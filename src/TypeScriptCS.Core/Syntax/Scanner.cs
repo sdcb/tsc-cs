@@ -17,6 +17,7 @@ public sealed class Scanner
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
     private readonly ReadOnlyMemory<byte> _bytes;
+    private Action<int, TextSpan, string>? _reportError;
     private int _position;
     private bool _tokenContainsInvalidEscape;
     private bool _tokenUnterminated;
@@ -33,6 +34,8 @@ public sealed class Scanner
     public int Position => _position;
 
     public Token Token { get; private set; }
+
+    internal void SetErrorReporter(Action<int, TextSpan, string>? reportError) => _reportError = reportError;
 
     public void NextToken()
     {
@@ -814,6 +817,9 @@ public sealed class Scanner
 
     private SyntaxKind ScanNumber()
     {
+        // Mirrors internal/scanner/scanner.go scanNumber/scanNumberFragment/
+        // scanHexDigits/scanBinaryOrOctalDigits from the pinned typescript-go scanner.
+        var start = _position;
         if (Current == '0' && !AtEnd)
         {
             var radix = Peek(1) switch
@@ -827,15 +833,11 @@ public sealed class Scanner
             if (radix != 0)
             {
                 _position += 2;
-                var digitStart = _position;
-                while (!AtEnd && (IsRadixDigit(Current, radix) || Current == '_'))
+                var digitCount = radix == 16 ? ScanHexDigits() : ScanBinaryOrOctalDigits(radix);
+                if (digitCount == 0)
                 {
-                    _position++;
-                }
-
-                if (_position == digitStart)
-                {
-                    ReportError(9025, TextSpan.FromBounds(digitStart - 2, _position), "Hexadecimal digit expected.");
+                    var code = radix == 16 ? 1125 : radix == 2 ? 1177 : 1178;
+                    ReportError(code, new TextSpan(_position, 0), DiagnosticMessages.Format(code));
                 }
 
                 if (!AtEnd && Current == 'n')
@@ -846,6 +848,12 @@ public sealed class Scanner
 
                 return SyntaxKind.NumericLiteral;
             }
+
+            if (Peek(1) == '_')
+            {
+                ReportError(6188, new TextSpan(start + 1, 1), DiagnosticMessages.Format(6188));
+                _position = start;
+            }
         }
 
         var isInteger = true;
@@ -855,12 +863,12 @@ public sealed class Scanner
             _position++;
         }
 
-        ScanDecimalDigits();
+        ScanNumberFragment();
         if (isInteger && !AtEnd && Current == '.')
         {
             isInteger = false;
             _position++;
-            ScanDecimalDigits();
+            ScanNumberFragment();
         }
 
         if (!AtEnd && Current is (byte)'e' or (byte)'E')
@@ -873,51 +881,186 @@ public sealed class Scanner
             }
 
             var exponentStart = _position;
-            ScanDecimalDigits();
+            ScanNumberFragment();
             if (_position == exponentStart)
             {
                 ReportError(17008, TextSpan.FromBounds(exponentStart - 1, _position), "An exponent value in a numeric literal must be specified.");
             }
         }
 
+        SyntaxKind result;
         if (isInteger && !AtEnd && Current == 'n')
         {
             _position++;
-            return SyntaxKind.BigIntLiteral;
+            result = SyntaxKind.BigIntLiteral;
+        }
+        else
+        {
+            result = SyntaxKind.NumericLiteral;
         }
 
-        return SyntaxKind.NumericLiteral;
+        ScanTrailingIdentifierAfterNumber();
+        return result;
     }
 
-    private void ScanDecimalDigits()
+    private int ScanHexDigits()
     {
-        var sawDigit = false;
-        var previousSeparator = false;
+        var digitCount = 0;
+        var allowSeparator = false;
+        var isPreviousTokenSeparator = false;
         while (!AtEnd)
         {
             var current = Current;
-            if (IsAsciiDigit(current))
+            if (IsAsciiHexDigit(current))
             {
-                sawDigit = true;
-                previousSeparator = false;
+                allowSeparator = true;
+                isPreviousTokenSeparator = false;
+                digitCount++;
                 _position++;
                 continue;
             }
 
-            if (current == '_' && sawDigit)
+            if (current == '_')
             {
-                if (!previousSeparator && IsAsciiDigit(Peek(1)))
+                if (allowSeparator)
                 {
-                    previousSeparator = true;
-                    _position++;
-                    continue;
+                    allowSeparator = false;
+                    isPreviousTokenSeparator = true;
+                }
+                else if (isPreviousTokenSeparator)
+                {
+                    ReportError(6189, new TextSpan(_position, 1), DiagnosticMessages.Format(6189));
+                }
+                else
+                {
+                    ReportError(6188, new TextSpan(_position, 1), DiagnosticMessages.Format(6188));
                 }
 
-                break;
+                _position++;
+                continue;
             }
 
             break;
         }
+
+        if (isPreviousTokenSeparator)
+        {
+            ReportError(6188, new TextSpan(_position - 1, 1), DiagnosticMessages.Format(6188));
+        }
+
+        return digitCount;
+    }
+
+    private int ScanBinaryOrOctalDigits(int radix)
+    {
+        var digitCount = 0;
+        var allowSeparator = false;
+        var isPreviousTokenSeparator = false;
+        while (!AtEnd)
+        {
+            var current = Current;
+            if (IsAsciiDigit(current) && current - '0' < radix)
+            {
+                allowSeparator = true;
+                isPreviousTokenSeparator = false;
+                digitCount++;
+            }
+            else if (current == '_')
+            {
+                if (allowSeparator)
+                {
+                    allowSeparator = false;
+                    isPreviousTokenSeparator = true;
+                }
+                else if (isPreviousTokenSeparator)
+                {
+                    ReportError(6189, new TextSpan(_position, 1), DiagnosticMessages.Format(6189));
+                }
+                else
+                {
+                    ReportError(6188, new TextSpan(_position, 1), DiagnosticMessages.Format(6188));
+                }
+            }
+            else
+            {
+                break;
+            }
+
+            _position++;
+        }
+
+        if (isPreviousTokenSeparator)
+        {
+            ReportError(6188, new TextSpan(_position - 1, 1), DiagnosticMessages.Format(6188));
+        }
+
+        return digitCount;
+    }
+
+    private void ScanNumberFragment()
+    {
+        var allowSeparator = false;
+        var isPreviousTokenSeparator = false;
+        while (!AtEnd)
+        {
+            var before = _position;
+            while (!AtEnd && IsAsciiDigit(Current))
+            {
+                _position++;
+            }
+
+            if (_position > before)
+            {
+                allowSeparator = true;
+                isPreviousTokenSeparator = false;
+            }
+
+            if (!AtEnd && Current == '_')
+            {
+                if (allowSeparator)
+                {
+                    allowSeparator = false;
+                    isPreviousTokenSeparator = true;
+                }
+                else if (isPreviousTokenSeparator)
+                {
+                    ReportError(6189, new TextSpan(_position, 1), DiagnosticMessages.Format(6189));
+                }
+                else
+                {
+                    ReportError(6188, new TextSpan(_position, 1), DiagnosticMessages.Format(6188));
+                }
+
+                _position++;
+                continue;
+            }
+
+            break;
+        }
+
+        if (isPreviousTokenSeparator)
+        {
+            ReportError(6188, new TextSpan(_position - 1, 1), DiagnosticMessages.Format(6188));
+        }
+    }
+
+    private void ScanTrailingIdentifierAfterNumber()
+    {
+        if (AtEnd)
+        {
+            return;
+        }
+
+        var current = Current;
+        if (!IsAsciiIdentifierStart(current) && !(current >= 0x80 && IsUnicodeIdentifierStartAt(_position)))
+        {
+            return;
+        }
+
+        var identifierStart = _position;
+        ScanIdentifierCharacters();
+        ReportError(1351, TextSpan.FromBounds(identifierStart, _position), DiagnosticMessages.Format(1351));
+        _position = identifierStart;
     }
 
     private SyntaxKind ScanString()
@@ -1240,7 +1383,7 @@ public sealed class Scanner
 
                 if (AtEnd)
                 {
-                    ReportError(1010, TextSpan.FromBounds(start, _position), DiagnosticMessages.Format(1010, "*/"));
+                    ReportError(1010, new TextSpan(_position, 0), DiagnosticMessages.Format(1010, "*/"));
                 }
                 else
                 {
@@ -1438,7 +1581,16 @@ public sealed class Scanner
         ReportError(1127, new TextSpan(start, size), $"Invalid character '{display}'.");
     }
 
-    private void ReportError(int code, TextSpan span, string message) => _diagnostics.ReportError(_source, span, code, message);
+    private void ReportError(int code, TextSpan span, string message)
+    {
+        if (_reportError is not null)
+        {
+            _reportError(code, span, message);
+            return;
+        }
+
+        _diagnostics.ReportError(_source, span, code, message);
+    }
 
     private static FrozenDictionary<ulong, SyntaxKind> CreateKeywordTable()
     {
@@ -1503,14 +1655,6 @@ public sealed class Scanner
         >= (byte)'0' and <= (byte)'9' => b - '0',
         >= (byte)'a' and <= (byte)'f' => b - 'a' + 10,
         _ => b - 'A' + 10,
-    };
-
-    private static bool IsRadixDigit(byte b, int radix) => radix switch
-    {
-        2 => b is (byte)'0' or (byte)'1',
-        8 => b is >= (byte)'0' and <= (byte)'7',
-        16 => IsAsciiDigit(b) || b is >= (byte)'a' and <= (byte)'f' or >= (byte)'A' and <= (byte)'F',
-        _ => false,
     };
 
     private static bool IsWhiteSpaceByte(byte b) => b is (byte)' ' or (byte)'\t' or 0x0B or 0x0C;
