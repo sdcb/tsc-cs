@@ -74,13 +74,15 @@ internal static class Program
                     first,
                     GetExecutable(options, first),
                     Path.Combine(workloadDirectory, first),
-                    options.ServerGc);
+                    options.ServerGc,
+                    options.CandidateUsesDotnet && first == "candidate");
                 var secondObservation = await ExecuteAsync(
                     workload,
                     second,
                     GetExecutable(options, second),
                     Path.Combine(workloadDirectory, second),
-                    options.ServerGc);
+                    options.ServerGc,
+                    options.CandidateUsesDotnet && second == "candidate");
                 EnsureEquivalent(workload, firstObservation, secondObservation);
                 if (iteration >= options.Warmups)
                 {
@@ -106,6 +108,7 @@ internal static class Program
             Samples = options.Samples,
             Warmups = options.Warmups,
             ServerGc = options.ServerGc,
+            CandidateUsesDotnet = options.CandidateUsesDotnet,
             Machine = new MachineInfo
             {
                 MachineName = Environment.MachineName,
@@ -158,8 +161,8 @@ internal static class Program
             var oracleFirst = (iteration & 1) == 0;
             var firstLabel = oracleFirst ? "oracle" : "control";
             var secondLabel = oracleFirst ? "control" : "oracle";
-            var first = await ExecuteAsync(workload, firstLabel, options.OracleExecutable, Path.Combine(directory, "oracle"), options.ServerGc);
-            var second = await ExecuteAsync(workload, secondLabel, options.OracleExecutable, Path.Combine(directory, "candidate"), options.ServerGc);
+            var first = await ExecuteAsync(workload, firstLabel, options.OracleExecutable, Path.Combine(directory, "oracle"), options.ServerGc, candidateUsesDotnet: false);
+            var second = await ExecuteAsync(workload, secondLabel, options.OracleExecutable, Path.Combine(directory, "candidate"), options.ServerGc, candidateUsesDotnet: false);
             EnsureEquivalent(workload, first, second);
             if (iteration < options.Warmups)
             {
@@ -198,7 +201,8 @@ internal static class Program
         string backend,
         string executable,
         string directory,
-        bool serverGc)
+        bool serverGc,
+        bool candidateUsesDotnet)
     {
         var outputDirectory = Path.Combine(directory, "out");
         if (Directory.Exists(outputDirectory))
@@ -208,13 +212,18 @@ internal static class Program
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = executable,
+            FileName = candidateUsesDotnet ? "dotnet" : executable,
             WorkingDirectory = directory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        if (candidateUsesDotnet)
+        {
+            startInfo.ArgumentList.Add(executable);
+        }
+
         foreach (var argument in workload.Arguments)
         {
             startInfo.ArgumentList.Add(argument);
@@ -380,6 +389,7 @@ internal static class Program
         Console.WriteLine("  --output <dir>  Fixture, raw artifact, and summary directory.");
         Console.WriteLine("  --filter <re>   Workload regex (version, medium, declarations, huge-file).");
         Console.WriteLine("  --server-gc     Request Server GC from .NET executables.");
+        Console.WriteLine("  --candidate-dotnet  Run --candidate as a managed DLL with dotnet.");
     }
 }
 
@@ -391,6 +401,7 @@ internal sealed class HarnessOptions
     public int Samples { get; init; } = 5;
     public int Warmups { get; init; } = 3;
     public bool ServerGc { get; init; }
+    public bool CandidateUsesDotnet { get; init; }
     public Regex Filter { get; init; } = new(".*", RegexOptions.CultureInvariant);
 
     public static HarnessOptions Parse(string[] args)
@@ -401,6 +412,7 @@ internal sealed class HarnessOptions
         var samples = 5;
         var warmups = 3;
         var serverGc = false;
+        var candidateUsesDotnet = false;
         var filter = new Regex(".*", RegexOptions.CultureInvariant);
         for (var i = 0; i < args.Length; i++)
         {
@@ -428,6 +440,9 @@ internal sealed class HarnessOptions
                 case "--server-gc":
                     serverGc = true;
                     break;
+                case "--candidate-dotnet":
+                    candidateUsesDotnet = true;
+                    break;
                 default:
                     throw new ArgumentException($"Unknown option '{argument}'.");
             }
@@ -445,12 +460,13 @@ internal sealed class HarnessOptions
 
         return new HarnessOptions
         {
-            OracleExecutable = oracle,
-            CandidateExecutable = candidate,
-            OutputDirectory = output,
+            OracleExecutable = Path.GetFullPath(oracle),
+            CandidateExecutable = Path.GetFullPath(candidate),
+            OutputDirectory = Path.GetFullPath(output),
             Samples = samples,
             Warmups = warmups,
             ServerGc = serverGc,
+            CandidateUsesDotnet = candidateUsesDotnet,
             Filter = filter,
         };
     }
@@ -580,6 +596,7 @@ internal sealed class HarnessReport
     public required int Samples { get; init; }
     public required int Warmups { get; init; }
     public required bool ServerGc { get; init; }
+    public required bool CandidateUsesDotnet { get; init; }
     public required MachineInfo Machine { get; init; }
     public required List<WorkloadSummary> Workloads { get; init; }
     public required NoiseControlSummary NoiseControl { get; init; }
