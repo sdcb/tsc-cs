@@ -83,6 +83,14 @@ public sealed class ModernJavaScriptEmitterTests
         Assert.Equal("\"use strict\";\n", Emit("declare module \"foo\";\n"));
     }
 
+    [Fact]
+    public void FormatsSingleReturnFunctionExpressionsOnOneLine()
+    {
+        var output = Emit("export const ok = items.every(function (val) { return val.ok; });\n");
+
+        Assert.Equal("export const ok = items.every(function (val) { return val.ok; });\n", output);
+    }
+
     private static string Emit(string text, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();

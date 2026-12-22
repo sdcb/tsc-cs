@@ -620,6 +620,10 @@ public sealed class JavaScriptEmitter
             _writer.Write(' ');
             WriteIdentifier(function.Name);
         }
+        else
+        {
+            _writer.Write(' ');
+        }
 
         _writer.Write('(');
         for (var i = 0; i < function.Parameters.Count; i++)
@@ -1000,6 +1004,10 @@ public sealed class JavaScriptEmitter
             _writer.Write(' ');
             WriteIdentifier(function.Name);
         }
+        else
+        {
+            _writer.Write(' ');
+        }
 
         _writer.Write('(');
         for (var i = 0; i < function.Parameters.Count; i++)
@@ -1010,6 +1018,20 @@ public sealed class JavaScriptEmitter
             }
 
             EmitParameter(function.Parameters[i]);
+        }
+
+        if (function.Body is not null && function.Body.Statements is [ReturnStatementSyntax returnStatement])
+        {
+            _writer.Write(") { ");
+            _writer.Write("return");
+            if (returnStatement.Expression is not null)
+            {
+                _writer.Write(' ');
+                WriteExpression(returnStatement.Expression);
+            }
+
+            _writer.Write("; }");
+            return;
         }
 
         _writer.Write(") ");
