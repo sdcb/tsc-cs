@@ -25,14 +25,27 @@ public sealed class SourceText
 
     public byte this[int index] => _bytes[index];
 
-    public static SourceText FromFile(string filePath) => new(Path.GetFullPath(filePath), File.ReadAllBytes(filePath));
+    /// <summary>
+    /// Reads a file at its normalized full path and applies the pinned VFS byte decoding
+    /// (UTF-8 BOM removal or BOM-marked UTF-16LE/BE conversion to UTF-8) before parsing.
+    /// </summary>
+    public static SourceText FromFile(string filePath) =>
+        new(Path.GetFullPath(filePath), SourceTextDecoder.DecodeOwnedBytes(File.ReadAllBytes(filePath)));
 
+    /// <summary>
+    /// Encodes a caller-provided host string directly as UTF-8. This does not apply the VFS
+    /// BOM-decoding rules; use <see cref="FromFile"/> for bytes read from disk.
+    /// </summary>
     public static SourceText FromString(string text, string filePath = "")
     {
         ArgumentNullException.ThrowIfNull(text);
         return new SourceText(filePath, Utf8.GetBytes(text));
     }
 
+    /// <summary>
+    /// Creates source text from bytes that are already in the compiler's source-byte domain.
+    /// The bytes are preserved exactly; no VFS BOM decoding is applied.
+    /// </summary>
     public static SourceText FromUtf8(ReadOnlySpan<byte> bytes, string filePath = "") => new(filePath, bytes.ToArray());
 
     internal static SourceText FromOwnedUtf8(byte[] bytes, string filePath = "") => new(filePath, bytes);
