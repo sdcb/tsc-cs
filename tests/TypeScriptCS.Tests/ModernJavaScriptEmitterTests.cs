@@ -99,6 +99,30 @@ public sealed class ModernJavaScriptEmitterTests
             Emit("var b = { foo: \"bar\" }; // expect error\n"));
     }
 
+    [Fact]
+    public void EmitsRuntimeNamespacesWithExportedMembers()
+    {
+        const string source =
+            "namespace N {\n" +
+            "    export const x: number = 1;\n" +
+            "    export function f(): number { return x; }\n" +
+            "    const y: number = 2;\n" +
+            "}\n";
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "var N;\n" +
+            "(function (N) {\n" +
+            "    N.x = 1;\n" +
+            "    function f() {\n" +
+            "        return x;\n" +
+            "    }\n" +
+            "    N.f = f;\n" +
+            "    const y = 2;\n" +
+            "})(N || (N = {}));\n",
+            Emit(source));
+    }
+
     private static string Emit(string text, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();

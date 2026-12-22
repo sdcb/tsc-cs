@@ -106,6 +106,7 @@ public sealed class JavaScriptEmitter
                 WriteEnumDeclaration(enumDeclaration);
                 break;
             case ModuleDeclarationSyntax moduleDeclaration:
+                EmitNamespaceDeclaration(moduleDeclaration);
                 break;
             case ExpressionStatementSyntax expression:
                 _writer.Write(string.Empty);
@@ -241,9 +242,12 @@ public sealed class JavaScriptEmitter
         return false;
     }
 
-    private void WriteClassDeclaration(ClassDeclarationSyntax declaration)
+    private void WriteClassDeclaration(ClassDeclarationSyntax declaration, bool suppressExport = false)
     {
-        EmitExportPrefix(declaration.Modifiers);
+        if (!suppressExport)
+        {
+            EmitExportPrefix(declaration.Modifiers);
+        }
         _writer.Write("class");
         if (declaration.Name is not null)
         {
@@ -485,9 +489,12 @@ public sealed class JavaScriptEmitter
         WriteIdentifier(name);
     }
 
-    private void WriteEnumDeclaration(EnumDeclarationSyntax declaration)
+    private void WriteEnumDeclaration(EnumDeclarationSyntax declaration, bool suppressExport = false)
     {
-        EmitExportPrefix(declaration.Modifiers);
+        if (!suppressExport)
+        {
+            EmitExportPrefix(declaration.Modifiers);
+        }
         _writer.Write("var ");
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(";");
@@ -602,9 +609,146 @@ public sealed class JavaScriptEmitter
         return false;
     }
 
-    private void EmitFunctionDeclaration(FunctionDeclarationSyntax function)
+    private void EmitNamespaceDeclaration(ModuleDeclarationSyntax declaration, bool suppressExport = false)
     {
-        EmitExportPrefix(function.Modifiers);
+        if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
+            declaration.Name is not IdentifierNameSyntax name ||
+            declaration.Body is not ModuleBlockSyntax block ||
+            !block.Statements.Any(HasRuntimeNamespaceStatement))
+        {
+            return;
+        }
+
+        if (!suppressExport)
+        {
+            EmitExportPrefix(declaration.Modifiers);
+        }
+
+        _writer.Write("var ");
+        WriteIdentifier(name);
+        _writer.WriteLine(";");
+        _writer.Write("(function (");
+        WriteIdentifier(name);
+        _writer.WriteLine(") {");
+        _writer.Indent();
+        foreach (var statement in block.Statements)
+        {
+            EmitNamespaceStatement(name, statement);
+        }
+
+        _writer.Unindent();
+        _writer.Write("})(");
+        WriteIdentifier(name);
+        _writer.Write(" || (");
+        WriteIdentifier(name);
+        _writer.WriteLine(" = {}));");
+    }
+
+    private static bool HasRuntimeNamespaceStatement(StatementSyntax statement) => statement switch
+    {
+        VariableStatementSyntax variable => (variable.Modifiers & SyntaxModifiers.Declare) == 0 && variable.DeclarationList.Declarations.Any(static item => item.Initializer is not null),
+        FunctionDeclarationSyntax function => (function.Modifiers & SyntaxModifiers.Declare) == 0 && function.Body is not null,
+        ClassDeclarationSyntax classDeclaration => (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0,
+        EnumDeclarationSyntax enumDeclaration => (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 && enumDeclaration.Members.Count > 0,
+        ModuleDeclarationSyntax module => module.Body is ModuleBlockSyntax block && block.Statements.Any(HasRuntimeNamespaceStatement),
+        _ => false,
+    };
+
+    private void EmitNamespaceStatement(IdentifierNameSyntax namespaceName, StatementSyntax statement)
+    {
+        var exported = (statement switch
+        {
+            VariableStatementSyntax variable => variable.Modifiers,
+            FunctionDeclarationSyntax function => function.Modifiers,
+            ClassDeclarationSyntax classDeclaration => classDeclaration.Modifiers,
+            EnumDeclarationSyntax enumDeclaration => enumDeclaration.Modifiers,
+            ModuleDeclarationSyntax moduleDeclaration => moduleDeclaration.Modifiers,
+            _ => SyntaxModifiers.None,
+        } & SyntaxModifiers.Export) != 0;
+
+        switch (statement)
+        {
+            case VariableStatementSyntax variable:
+                if (!exported)
+                {
+                    EmitVariableStatement(variable);
+                    break;
+                }
+
+                foreach (var declaration in variable.DeclarationList.Declarations)
+                {
+                    if (declaration.Initializer is null)
+                    {
+                        continue;
+                    }
+
+                    WriteNamespaceMember(namespaceName, declaration.Name);
+                    _writer.Write(" = ");
+                    WriteExpression(declaration.Initializer);
+                    _writer.WriteLine(";");
+                }
+
+                break;
+            case FunctionDeclarationSyntax function when function.Body is not null:
+                EmitFunctionDeclaration(function, suppressExport: true);
+                if (exported)
+                {
+                    WriteNamespaceMember(namespaceName, function.Name);
+                    _writer.Write(" = ");
+                    WriteIdentifier(function.Name);
+                    _writer.WriteLine(";");
+                }
+
+                break;
+            case ClassDeclarationSyntax classDeclaration when classDeclaration.Name is not null:
+                WriteClassDeclaration(classDeclaration, suppressExport: true);
+                if (exported)
+                {
+                    WriteNamespaceMember(namespaceName, classDeclaration.Name);
+                    _writer.Write(" = ");
+                    WriteIdentifier(classDeclaration.Name);
+                    _writer.WriteLine(";");
+                }
+
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                WriteEnumDeclaration(enumDeclaration, suppressExport: true);
+                if (exported)
+                {
+                    WriteNamespaceMember(namespaceName, enumDeclaration.Name);
+                    _writer.Write(" = ");
+                    WriteIdentifier(enumDeclaration.Name);
+                    _writer.WriteLine(";");
+                }
+
+                break;
+            case ModuleDeclarationSyntax nested when nested.Name is IdentifierNameSyntax nestedName:
+                EmitNamespaceDeclaration(nested, suppressExport: true);
+                if (exported)
+                {
+                    WriteNamespaceMember(namespaceName, nestedName);
+                    _writer.Write(" = ");
+                    WriteIdentifier(nestedName);
+                    _writer.WriteLine(";");
+                }
+
+                break;
+        }
+    }
+
+    private void WriteNamespaceMember(IdentifierNameSyntax namespaceName, NameSyntax memberName)
+    {
+        WriteIdentifier(namespaceName);
+        _writer.Write('.');
+        WriteIdentifier(memberName);
+    }
+
+    private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false)
+    {
+        if (!suppressExport)
+        {
+            EmitExportPrefix(function.Modifiers);
+        }
         if ((function.Modifiers & SyntaxModifiers.Async) != 0)
         {
             _writer.Write("async ");
