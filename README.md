@@ -5,18 +5,24 @@ first phase asks a deliberately open question: how close to the practical .NET p
 frontier can this implementation get while remaining faithful to a pinned compiler oracle?
 There is no precommitted requirement to match or beat Go.
 
-## Current milestone: first executable slice
+## Current milestone: overnight compiler waves
 
 The repository now contains a real compiler path on .NET 11 Native AOT:
 
-- UTF-8 source text and spans, scanner, recursive-descent parser, typed syntax tree, and
-  source diagnostics
-- first-pass binder, symbols, type resolver, and structural type checker
-- JavaScript and declaration emitters, including recursive conditional/mapped types in
-  declaration output
+- UTF-8 source storage and byte spans with VFS-compatible BOM/UTF-16 decoding, ECMAScript
+  line mapping, and UTF-8-to-UTF-16 position projection at JS-facing boundaries
+- scanner and typed parser covering templates, regex rescanning, classes, enums,
+  namespaces, ambient modules, binding patterns, and most declarations; all 108 bundled
+  libraries parse with zero syntax diagnostics
+- multi-file module graph and binder with relative `.js`-to-`.ts` mapping, imports,
+  re-exports, cycles, and on-demand bundled-library loading
+- evolving structural checker for interfaces, classes, aliases, generic constraints,
+  control-flow diagnostics, and `tsgo 7.1` exit-code conventions
+- JavaScript, CommonJS prologue, declaration, and V3 source-map emission
 - JSONC `tsconfig.json` loading, source discovery, output-path mapping, and `tsc-cs` CLI
 - the complete 108-file standard-library declaration set embedded from the pinned oracle
 - generated catalog of all 2,130 pinned upstream diagnostic templates
+- manifest-driven official conformance runner, plus Windows/Linux tests and Native AOT CI
 - differential benchmark harness comparing exit code, stdout/stderr, and emitted bytes
   against a pinned Go executable before accepting every timing sample
 
@@ -45,6 +51,7 @@ Build the pinned oracle and run the differential performance harness:
 ```powershell
 ./eng/bootstrap-oracle.ps1
 ./eng/benchmark.ps1
+./eng/conformance.ps1
 ```
 
 The benchmark scripts refuse to record speed until both compilers agree on all compared
@@ -66,6 +73,8 @@ See:
 
 - [`docs/architecture/phase-one.md`](docs/architecture/phase-one.md)
 - [`docs/research/benchmark-design.md`](docs/research/benchmark-design.md)
+- [`docs/research/conformance-runner.md`](docs/research/conformance-runner.md)
+- [`docs/architecture/text-model-decision.md`](docs/architecture/text-model-decision.md)
 - [`STATE.md`](STATE.md)
 
 The first phase covers the compiler core and real `tsc` compile path. Language services,
