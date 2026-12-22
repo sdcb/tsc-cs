@@ -1,0 +1,1273 @@
+{
+  "schemaVersion": 2,
+  "kind": "typescriptcs-conformance-baseline",
+  "name": "wave2-initial-curated",
+  "generatedAtUtc": "2026-12-22T16:03:15.0734409+00:00",
+  "manifestName": "wave2-expanded-curated",
+  "manifestSha256": "CC0CB250E732E98B6919F475FA846ED8819162663423CAD599419F9A05EBC1C5",
+  "sourceReport": "artifacts/conformance/wave2-ee3228c (wave-2 measured run; candidate ee3228c, SHA-256 6768FED02CD83B6863C09A9FCBF895D29CDFFBCD2FB7B05D68692C2863B766A7)",
+  "cases": [
+    {
+      "id": "check/any-assignable-to-object",
+      "manifestId": "check/any-assignable-to-object",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/any-assignable-to-void",
+      "manifestId": "check/any-assignable-to-void",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/assertion-function-wildcard-imports",
+      "manifestId": "check/assertion-function-wildcard-imports",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/conditional-type-relaxing",
+      "manifestId": "check/conditional-type-relaxing",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-assignment-expression",
+      "manifestId": "check/control-flow-assignment-expression",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-binary-and",
+      "manifestId": "check/control-flow-binary-and",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-binding-element",
+      "manifestId": "check/control-flow-binding-element",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-conditional",
+      "manifestId": "check/control-flow-conditional",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-delete-strict-null",
+      "manifestId": "check/control-flow-delete-strict-null",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-do-while",
+      "manifestId": "check/control-flow-do-while",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-element-access-strict",
+      "manifestId": "check/control-flow-element-access-strict",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-for-of",
+      "manifestId": "check/control-flow-for-of",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-generic-types",
+      "manifestId": "check/control-flow-generic-types",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-in-operator",
+      "manifestId": "check/control-flow-in-operator",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-iteration-errors",
+      "manifestId": "check/control-flow-iteration-errors",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/control-flow-nullish-coalesce",
+      "manifestId": "check/control-flow-nullish-coalesce",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/enum-equality",
+      "manifestId": "check/enum-equality",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-array-assignability-errors",
+      "manifestId": "check/generic-array-assignability-errors",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-base-class-property",
+      "manifestId": "check/generic-base-class-property",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-call-signature-assignability",
+      "manifestId": "check/generic-call-signature-assignability",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-constraint-base-reference",
+      "manifestId": "check/generic-constraint-base-reference",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-cyclic-instantiation",
+      "manifestId": "check/generic-cyclic-instantiation",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-destructuring-parameter",
+      "manifestId": "check/generic-destructuring-parameter",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-inherited-signature",
+      "manifestId": "check/generic-inherited-signature",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-interface-assignability",
+      "manifestId": "check/generic-interface-assignability",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-null-return",
+      "manifestId": "check/generic-null-return",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-recursive-overload-return",
+      "manifestId": "check/generic-recursive-overload-return",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-stricter-constraint",
+      "manifestId": "check/generic-stricter-constraint",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/generic-type-parameter-base",
+      "manifestId": "check/generic-type-parameter-base",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/mapped-type-any",
+      "manifestId": "check/mapped-type-any",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/multifile-alias-usage-generic",
+      "manifestId": "check/multifile-alias-usage-generic",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/non-null-constraint-string",
+      "manifestId": "check/non-null-constraint-string",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/nonprimitive-function",
+      "manifestId": "check/nonprimitive-function",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/nonprimitive-type-variables",
+      "manifestId": "check/nonprimitive-type-variables",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/optional-function-argument",
+      "manifestId": "check/optional-function-argument",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/optional-methods-strict-null",
+      "manifestId": "check/optional-methods-strict-null",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/readonly-array-assignability",
+      "manifestId": "check/readonly-array-assignability",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/recursive-mapped-type",
+      "manifestId": "check/recursive-mapped-type",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/satisfies-excess-property",
+      "manifestId": "check/satisfies-excess-property",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/strict-object-spread-accessor",
+      "manifestId": "check/strict-object-spread-accessor",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "check/transferable-array-buffer-noemit",
+      "manifestId": "check/transferable-array-buffer-noemit",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/alias-assignments-multifile",
+      "manifestId": "emit/alias-assignments-multifile",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/allow-synthetic-default-imports",
+      "manifestId": "emit/allow-synthetic-default-imports",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/ambient-module-declaration",
+      "manifestId": "emit/ambient-module-declaration",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/array-literal-script",
+      "manifestId": "emit/array-literal-script",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-abstract-generic",
+      "manifestId": "emit/class-abstract-generic",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-expression-basic",
+      "manifestId": "emit/class-expression-basic",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-expression-in-function",
+      "manifestId": "emit/class-expression-in-function",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-fields-es2015",
+      "manifestId": "emit/class-fields-es2015",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-interface-same-name",
+      "manifestId": "emit/class-interface-same-name",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-modifier-member-declaration",
+      "manifestId": "emit/class-modifier-member-declaration",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-es2015-false-fields",
+      "manifestId": "emit/class-static-block-es2015-false-fields",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-maps-declarations(target=es2022)",
+      "manifestId": "emit/class-static-block-maps-declarations",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-maps-declarations(target=esnext)",
+      "manifestId": "emit/class-static-block-maps-declarations",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-strict-es2015",
+      "manifestId": "emit/class-static-block-strict-es2015",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-use-define-fields(target=es2015)",
+      "manifestId": "emit/class-static-block-use-define-fields",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-use-define-fields(target=es2022)",
+      "manifestId": "emit/class-static-block-use-define-fields",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/class-static-block-use-define-fields(target=esnext)",
+      "manifestId": "emit/class-static-block-use-define-fields",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/clodule-split-across-files",
+      "manifestId": "emit/clodule-split-across-files",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/declaration-module-commonjs",
+      "manifestId": "emit/declaration-module-commonjs",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/es5-es2015-date-api(target=es2015)",
+      "manifestId": "emit/es5-es2015-date-api",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/es5-es2015-date-api(target=es5)",
+      "manifestId": "emit/es5-es2015-date-api",
+      "status": "skip",
+      "skipCode": "oracle-option-removed",
+      "failedChecks": [],
+      "candidateStatus": "skip",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/generic-nested-declaration",
+      "manifestId": "emit/generic-nested-declaration",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle",
+        "candidate-exit-code-matches-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/no-emit-on-error-sourcemap",
+      "manifestId": "emit/no-emit-on-error-sourcemap",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/nonprimitive-property-declaration",
+      "manifestId": "emit/nonprimitive-property-declaration",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "emit/variable-declarations",
+      "manifestId": "emit/variable-declarations",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-emissions-match-baseline",
+        "candidate-emissions-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/additive-expression",
+      "manifestId": "parser/additive-expression",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/empty-parenthesized-expression",
+      "manifestId": "parser/empty-parenthesized-expression",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/keyword-property-names",
+      "manifestId": "parser/keyword-property-names",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/multifile-numeric-separator-errors",
+      "manifestId": "parser/multifile-numeric-separator-errors",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/numeric-separators-binary",
+      "manifestId": "parser/numeric-separators-binary",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/object-creation-array-literal",
+      "manifestId": "parser/object-creation-array-literal",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/optional-type-members",
+      "manifestId": "parser/optional-type-members",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-argument-list",
+      "manifestId": "parser/recovery-argument-list",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-block",
+      "manifestId": "parser/recovery-block",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-class-element",
+      "manifestId": "parser/recovery-class-element",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-extends-or-implements",
+      "manifestId": "parser/recovery-extends-or-implements",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-if-statement",
+      "manifestId": "parser/recovery-if-statement",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-object-literal",
+      "manifestId": "parser/recovery-object-literal",
+      "status": "pass",
+      "failedChecks": [],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-parameter-list",
+      "manifestId": "parser/recovery-parameter-list",
+      "status": "fail",
+      "failedChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "pass",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-switch-statement",
+      "manifestId": "parser/recovery-switch-statement",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/recovery-variable-list",
+      "manifestId": "parser/recovery-variable-list",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/unterminated-comment",
+      "manifestId": "parser/unterminated-comment",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "parser/unterminated-generic",
+      "manifestId": "parser/unterminated-generic",
+      "status": "fail",
+      "failedChecks": [
+        "candidate-diagnostics-match-oracle",
+        "oracle-diagnostics-match-baseline"
+      ],
+      "candidateStatus": "fail",
+      "candidateFailedChecks": [
+        "candidate-diagnostics-match-oracle"
+      ],
+      "oracleDiscrepancyChecks": [
+        "oracle-diagnostics-match-baseline"
+      ],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "probe/current-directory-layout",
+      "manifestId": "probe/current-directory-layout",
+      "status": "skip",
+      "skipCode": "unsupported-current-directory",
+      "failedChecks": [],
+      "candidateStatus": "skip",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "probe/symlink-module-resolution",
+      "manifestId": "probe/symlink-module-resolution",
+      "status": "skip",
+      "skipCode": "unsupported-symlink-fixture",
+      "failedChecks": [],
+      "candidateStatus": "skip",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    },
+    {
+      "id": "skip/tsx-dynamic-tag",
+      "manifestId": "skip/tsx-dynamic-tag",
+      "status": "skip",
+      "skipCode": "tsx-not-supported",
+      "failedChecks": [],
+      "candidateStatus": "skip",
+      "candidateFailedChecks": [],
+      "oracleDiscrepancyChecks": [],
+      "runnerFailedChecks": []
+    }
+  ]
+}

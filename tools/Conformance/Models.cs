@@ -221,6 +221,7 @@ internal sealed class ReportPaths
     public required string Results { get; init; }
     public required string WorkDirectory { get; init; }
     public string? Comparison { get; init; }
+    public string? Gate { get; init; }
 }
 
 internal sealed class SummaryReport
@@ -246,6 +247,7 @@ internal sealed class SummaryReport
     public required List<TriageGroup> TriageGroups { get; init; }
     public required List<OracleDiscrepancyInfo> OracleDiscrepancies { get; init; }
     public ComparisonSummary? Comparison { get; init; }
+    public GateSummary? Gate { get; init; }
     public required ReportPaths Reports { get; init; }
 }
 
@@ -268,6 +270,10 @@ internal sealed class BaselineCaseRecord
     public required string Status { get; init; }
     public string? SkipCode { get; init; }
     public List<string> FailedChecks { get; init; } = [];
+    public string? CandidateStatus { get; init; }
+    public List<string>? CandidateFailedChecks { get; init; }
+    public List<string>? OracleDiscrepancyChecks { get; init; }
+    public List<string>? RunnerFailedChecks { get; init; }
 }
 
 internal sealed class ConformanceBaseline
@@ -372,5 +378,183 @@ internal sealed class ComparisonSummary
     public required List<ComparisonClusterCounts> NewlyExecutedClusters { get; init; }
     public required List<ComparisonClusterCounts> RegressionClusters { get; init; }
     public required List<ComparisonClusterCounts> RegressionTriageClusters { get; init; }
+    public required string ReportPath { get; init; }
+}
+
+internal sealed class GateViolation
+{
+    public required string Kind { get; init; }
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? ManifestCluster { get; init; }
+    public string? TriageCluster { get; init; }
+    public string? BaselineStatus { get; init; }
+    public string? BaselineCandidateStatus { get; init; }
+    public string? CurrentStatus { get; init; }
+    public string? CurrentCandidateStatus { get; init; }
+    public string? BaselineSkipCode { get; init; }
+    public string? CurrentSkipCode { get; init; }
+    public required List<string> BaselineCandidateFailedChecks { get; init; }
+    public required List<string> CurrentCandidateFailedChecks { get; init; }
+    public required List<string> NewFailedChecks { get; init; }
+    public required List<string> FixedFailedChecks { get; init; }
+    public required List<string> OracleDiscrepancyChecks { get; init; }
+    public required List<string> RunnerFailedChecks { get; init; }
+}
+
+internal sealed class GateFixedCase
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? ManifestCluster { get; init; }
+    public string? TriageCluster { get; init; }
+    public required string BaselineStatus { get; init; }
+    public required string CurrentStatus { get; init; }
+    public required string BaselineCandidateStatus { get; init; }
+    public required string CurrentCandidateStatus { get; init; }
+    public required List<string> FixedCandidateChecks { get; init; }
+    public required List<string> RemainingCandidateFailedChecks { get; init; }
+    public required List<string> OracleDiscrepancyChecks { get; init; }
+}
+
+internal sealed class GatePartialImprovement
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? ManifestCluster { get; init; }
+    public string? TriageCluster { get; init; }
+    public required List<string> BaselineCandidateFailedChecks { get; init; }
+    public required List<string> CurrentCandidateFailedChecks { get; init; }
+    public required List<string> FixedCandidateChecks { get; init; }
+    public required List<string> OracleDiscrepancyChecks { get; init; }
+}
+
+internal sealed class GateNewlyExecutedCase
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? ManifestCluster { get; init; }
+    public string? BaselineSkipCode { get; init; }
+    public required string CurrentStatus { get; init; }
+    public required string CurrentCandidateStatus { get; init; }
+    public required List<string> CurrentCandidateFailedChecks { get; init; }
+    public required List<string> OracleDiscrepancyChecks { get; init; }
+}
+
+internal sealed class GateSkipChange
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? BaselineSkipCode { get; init; }
+    public string? CurrentSkipCode { get; init; }
+}
+
+internal sealed class GateAddedCase
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public required string Status { get; init; }
+    public required string CandidateStatus { get; init; }
+    public string? SkipCode { get; init; }
+    public required List<string> CandidateFailedChecks { get; init; }
+    public required List<string> OracleDiscrepancyChecks { get; init; }
+}
+
+internal sealed class GateOracleDiscrepancyChange
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public string? BaselineStatus { get; init; }
+    public required string CurrentStatus { get; init; }
+    public required List<string> BaselineOracleDiscrepancyChecks { get; init; }
+    public required List<string> CurrentOracleDiscrepancyChecks { get; init; }
+    public required List<string> BaselineCandidateFailedChecks { get; init; }
+    public required List<string> CurrentCandidateFailedChecks { get; init; }
+}
+
+internal sealed class GateOracleDiscrepancyReport
+{
+    public required int BaselineCount { get; init; }
+    public required int CurrentCount { get; init; }
+    public required List<string> BaselineIds { get; init; }
+    public required List<string> CurrentIds { get; init; }
+    public required List<GateOracleDiscrepancyChange> NewlyObserved { get; init; }
+    public required List<GateOracleDiscrepancyChange> Resolved { get; init; }
+    public required List<GateOracleDiscrepancyChange> Changed { get; init; }
+    public required List<string> UnchangedIds { get; init; }
+}
+
+internal sealed class RegressionGateReport
+{
+    public int SchemaVersion { get; init; } = 1;
+    public string Kind { get; init; } = "typescriptcs-conformance-gate";
+    public required string GeneratedAtUtc { get; init; }
+    public required string BaselineName { get; init; }
+    public required string BaselinePath { get; init; }
+    public required string BaselineSha256 { get; init; }
+    public required int BaselineSchemaVersion { get; init; }
+    public required bool Filtered { get; init; }
+    public string? Filter { get; init; }
+    public required string ManifestName { get; init; }
+    public required string ManifestSha256 { get; init; }
+    public bool? ManifestMatchesBaseline { get; init; }
+    public required bool Passed { get; init; }
+    public required string Verdict { get; init; }
+    public required List<string> ViolationKinds { get; init; }
+    public required List<string> Warnings { get; init; }
+    public required int BaselineCaseCount { get; init; }
+    public required int BaselineCasesInScope { get; init; }
+    public required int BaselineCasesOutOfScope { get; init; }
+    public required List<string> BaselineOutOfScopeIds { get; init; }
+    public required int ComparedCaseCount { get; init; }
+    public required int UnchangedCaseCount { get; init; }
+    public required int AddedCaseCount { get; init; }
+    public required List<GateAddedCase> AddedCases { get; init; }
+    public required int CandidateRegressionCount { get; init; }
+    public required List<GateViolation> CandidateRegressions { get; init; }
+    public required int NewSkipCount { get; init; }
+    public required List<GateViolation> NewSkips { get; init; }
+    public required int MissingExpectedCaseCount { get; init; }
+    public required List<GateViolation> MissingExpectedCases { get; init; }
+    public required int RunnerIntegrityFailureCount { get; init; }
+    public required List<GateViolation> RunnerIntegrityFailures { get; init; }
+    public required int FixedCaseCount { get; init; }
+    public required List<GateFixedCase> FixedCases { get; init; }
+    public required int PartialImprovementCount { get; init; }
+    public required List<GatePartialImprovement> PartialImprovements { get; init; }
+    public required int NewlyExecutedCount { get; init; }
+    public required List<GateNewlyExecutedCase> NewlyExecuted { get; init; }
+    public required List<GateSkipChange> SkipReasonChanges { get; init; }
+    public required GateOracleDiscrepancyReport OracleDiscrepancies { get; init; }
+}
+
+internal sealed class GateSummary
+{
+    public required bool Passed { get; init; }
+    public required string Verdict { get; init; }
+    public required string BaselineName { get; init; }
+    public required string BaselinePath { get; init; }
+    public required string BaselineSha256 { get; init; }
+    public required int BaselineSchemaVersion { get; init; }
+    public required bool Filtered { get; init; }
+    public required int BaselineCasesInScope { get; init; }
+    public required int BaselineCasesOutOfScope { get; init; }
+    public required int CandidateRegressionCount { get; init; }
+    public required int NewSkipCount { get; init; }
+    public required int MissingExpectedCaseCount { get; init; }
+    public required int RunnerIntegrityFailureCount { get; init; }
+    public required int FixedCaseCount { get; init; }
+    public required int PartialImprovementCount { get; init; }
+    public required int NewlyExecutedCount { get; init; }
+    public required int AddedCaseCount { get; init; }
+    public required int OracleDiscrepancyCount { get; init; }
+    public required int OracleDiscrepancyBaselineCount { get; init; }
+    public required int OracleDiscrepanciesNewlyObservedCount { get; init; }
+    public required int OracleDiscrepanciesResolvedCount { get; init; }
+    public required List<string> ViolationKinds { get; init; }
+    public required List<string> CandidateRegressionIds { get; init; }
+    public required List<string> NewSkipIds { get; init; }
+    public required List<string> MissingExpectedCaseIds { get; init; }
+    public required List<string> RunnerIntegrityFailureIds { get; init; }
     public required string ReportPath { get; init; }
 }

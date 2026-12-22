@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -16,6 +15,8 @@ internal sealed class ConformanceRunOptions
     public required string CandidatePath { get; init; }
     public required string OutputRoot { get; init; }
     public string? BaselinePath { get; init; }
+    public string? GateBaselinePath { get; init; }
+    public bool Gate { get; init; }
     public Regex? Filter { get; init; }
     public string? FilterPattern { get; init; }
     public int TimeoutMs { get; init; } = 15000;
@@ -27,6 +28,7 @@ internal sealed class ConformanceRunOutcome
     public required ResultsReport Results { get; init; }
     public required InventoryReport Inventory { get; init; }
     public ComparisonReport? Comparison { get; init; }
+    public RegressionGateReport? Gate { get; init; }
 }
 
 internal sealed class ConformanceRunner
@@ -41,9 +43,8 @@ internal sealed class ConformanceRunner
     private readonly string _outputRoot;
     private readonly string _workRoot;
     private readonly string _baselineRoot;
-    private ConformanceBaseline? _comparisonBaseline;
-    private string? _comparisonBaselinePath;
-    private string? _comparisonBaselineSha256;
+    private readonly LoadedConformanceBaseline? _comparisonBaseline;
+    private readonly LoadedConformanceBaseline? _gateBaseline;
 
     internal ConformanceRunner(
         ConformanceRunOptions options,
@@ -64,7 +65,22 @@ internal sealed class ConformanceRunner
             "reference");
         if (!string.IsNullOrWhiteSpace(options.BaselinePath))
         {
-            LoadComparisonBaseline(options.BaselinePath);
+            _comparisonBaseline = BaselineLoader.Load(options.BaselinePath);
+        }
+
+        if (options.Gate)
+        {
+            if (string.IsNullOrWhiteSpace(options.GateBaselinePath))
+            {
+                throw new ArgumentException("--gate requires a conformance baseline; provide --gate-baseline <path>.");
+            }
+
+            var gatePath = Path.GetFullPath(options.GateBaselinePath);
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            _gateBaseline = _comparisonBaseline is not null &&
+                            string.Equals(_comparisonBaseline.FullPath, gatePath, pathComparison)
+                ? _comparisonBaseline
+                : BaselineLoader.Load(gatePath);
         }
     }
 
@@ -212,6 +228,37 @@ internal sealed class ConformanceRunner
             };
         }
 
+        RegressionGateReport? gateReport = null;
+        GateSummary? gateSummary = null;
+        string? gatePath = null;
+        if (_options.Gate)
+        {
+            gatePath = Path.Combine(_outputRoot, "gate.json");
+            var selectedManifestIds = selectedCases.Select(static item => item.Id).ToHashSet(StringComparer.Ordinal);
+            var currentCases = results
+                .Select(static result => new GateCurrentCase(
+                    OutcomeNormalizer.Normalize(
+                        result.Id,
+                        result.ManifestId,
+                        result.Status,
+                        result.Skip?.Code,
+                        result.Checks.Where(static check => !check.Passed).Select(static check => check.Name)),
+                    result.Cluster,
+                    result.Triage?.Cluster))
+                .ToList();
+            gateReport = RegressionGateEvaluator.Evaluate(
+                _gateBaseline!,
+                currentCases,
+                filtered: _options.Filter is not null,
+                filterPattern: _options.FilterPattern,
+                selectedManifestIds,
+                _manifest.Manifest.Name,
+                _manifest.Sha256,
+                generatedAt);
+            JsonIo.WriteJson(gatePath, gateReport);
+            gateSummary = RegressionGateEvaluator.ToSummary(gateReport, gatePath);
+        }
+
         var passed = results.Count(static item => item.Status == "pass");
         var failed = results.Count(static item => item.Status == "fail");
         var skipped = results.Count(static item => item.Status == "skip");
@@ -279,6 +326,7 @@ internal sealed class ConformanceRunner
             TriageGroups = triageGroups,
             OracleDiscrepancies = oracleDiscrepancies,
             Comparison = comparisonSummary,
+            Gate = gateSummary,
             Reports = new ReportPaths
             {
                 Summary = PathUtil.ToSlash(summaryPath),
@@ -286,6 +334,7 @@ internal sealed class ConformanceRunner
                 Results = PathUtil.ToSlash(resultsPath),
                 WorkDirectory = PathUtil.ToSlash(_workRoot),
                 Comparison = comparisonPath is null ? null : PathUtil.ToSlash(comparisonPath),
+                Gate = gatePath is null ? null : PathUtil.ToSlash(gatePath),
             },
         };
         JsonIo.WriteJson(summaryPath, summary);
@@ -296,6 +345,7 @@ internal sealed class ConformanceRunner
             Results = resultsReport,
             Inventory = inventory,
             Comparison = comparison,
+            Gate = gateReport,
         };
     }
 
@@ -1832,56 +1882,10 @@ internal sealed class ConformanceRunner
         return discrepancies;
     }
 
-    private void LoadComparisonBaseline(string baselinePath)
-    {
-        var fullPath = Path.GetFullPath(baselinePath);
-        if (!File.Exists(fullPath))
-        {
-            throw new InvalidOperationException($"Comparison baseline not found: {fullPath}");
-        }
-
-        ConformanceBaseline? baseline;
-        try
-        {
-            baseline = JsonSerializer.Deserialize<ConformanceBaseline>(
-                File.ReadAllText(fullPath),
-                new JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true,
-                    ReadCommentHandling = JsonCommentHandling.Skip,
-                    AllowTrailingCommas = true,
-                });
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException($"Failed to parse comparison baseline {fullPath}: {exception.Message}", exception);
-        }
-
-        if (baseline is null || baseline.SchemaVersion != 1 || baseline.Cases.Count == 0)
-        {
-            throw new InvalidOperationException($"Comparison baseline is empty or has an unsupported schema: {fullPath}");
-        }
-
-        var duplicateIds = baseline.Cases
-            .GroupBy(static item => item.Id, StringComparer.Ordinal)
-            .Where(static group => group.Count() > 1)
-            .Select(static group => group.Key)
-            .Order(StringComparer.Ordinal)
-            .ToArray();
-        if (duplicateIds.Length > 0)
-        {
-            throw new InvalidOperationException(
-                $"Comparison baseline contains duplicate configuration ids: {string.Join(", ", duplicateIds)}");
-        }
-
-        _comparisonBaseline = baseline;
-        _comparisonBaselinePath = fullPath;
-        _comparisonBaselineSha256 = PathUtil.FileSha256(fullPath);
-    }
-
     private ComparisonReport BuildComparison(IReadOnlyList<CaseResult> results, string generatedAt)
     {
-        var baseline = _comparisonBaseline!;
+        var loadedBaseline = _comparisonBaseline!;
+        var baseline = loadedBaseline.Document;
         var baselineById = baseline.Cases.ToDictionary(static item => item.Id, StringComparer.Ordinal);
         var currentById = results.ToDictionary(static item => item.Id, StringComparer.Ordinal);
         var commonResults = results.Where(result => baselineById.ContainsKey(result.Id)).ToList();
@@ -1954,8 +1958,8 @@ internal sealed class ConformanceRunner
         {
             GeneratedAtUtc = generatedAt,
             BaselineName = baseline.Name,
-            BaselinePath = PathUtil.ToSlash(_comparisonBaselinePath!),
-            BaselineSha256 = _comparisonBaselineSha256!,
+            BaselinePath = PathUtil.ToSlash(loadedBaseline.FullPath),
+            BaselineSha256 = loadedBaseline.Sha256,
             Filtered = filtered,
             Baseline = baselineCohort,
             Current = currentCohort,
@@ -1984,7 +1988,7 @@ internal sealed class ConformanceRunner
         CurrentStatus = current.Status,
         CurrentSkipCode = current.Skip?.Code,
         CurrentFailedChecks = current.Reasons.ToList(),
-        BaselineFailedChecks = previous.FailedChecks.ToList(),
+        BaselineFailedChecks = (previous.FailedChecks ?? []).ToList(),
         TriageCluster = current.Triage?.Cluster,
     };
 

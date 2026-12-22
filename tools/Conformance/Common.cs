@@ -19,6 +19,13 @@ internal static class JsonIo
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    internal static readonly JsonSerializerOptions CaseInsensitiveRead = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
     internal static readonly JsonSerializerOptions Manifest = new()
     {
         PropertyNameCaseInsensitive = true,

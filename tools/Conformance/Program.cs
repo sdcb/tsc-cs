@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace TypeScriptCS.Conformance;
@@ -21,7 +22,9 @@ internal static class Program
             {
                 "run" => await RunCommandAsync(args[1..]),
                 "inventory" => RunInventoryCommand(args[1..]),
-                _ => throw new ArgumentException($"Unknown command '{args[0]}'. Use 'run' or 'inventory'."),
+                "baseline" => RunBaselineCommand(args[1..]),
+                "selfcheck" => RunSelfCheckCommand(args[1..]),
+                _ => throw new ArgumentException($"Unknown command '{args[0]}'. Use 'run', 'inventory', 'baseline', or 'selfcheck'."),
             };
         }
         catch (ArgumentException exception)
@@ -67,6 +70,8 @@ internal static class Program
                 CandidatePath = options.CandidatePath,
                 OutputRoot = options.OutputRoot,
                 BaselinePath = options.BaselinePath,
+                GateBaselinePath = options.GateBaselinePath,
+                Gate = options.Gate,
                 Filter = options.Filter,
                 FilterPattern = options.FilterPattern,
                 TimeoutMs = options.TimeoutMs,
@@ -75,7 +80,42 @@ internal static class Program
             provenance);
         var outcome = await runner.RunAsync();
         PrintRunOutcome(outcome);
-        return options.FailOnFailure && outcome.Summary.Scope.FailedCount > 0 ? 1 : 0;
+        return ResolveRunExitCode(options.Gate, outcome.Gate, options.FailOnFailure, outcome.Summary.Scope.FailedCount);
+    }
+
+    internal static int ResolveRunExitCode(
+        bool gateEnabled,
+        RegressionGateReport? gate,
+        bool failOnFailure,
+        int failedCount)
+    {
+        if (gateEnabled && gate is { Passed: false })
+        {
+            return 1;
+        }
+
+        if (failOnFailure && failedCount > 0)
+        {
+            return 1;
+        }
+
+        return 0;
+    }
+
+    private static int RunSelfCheckCommand(string[] args)
+    {
+        if (args.Length == 0)
+        {
+            return SelfCheckRunner.Run();
+        }
+
+        if (args.Length == 1 && args[0] is "--help" or "-h")
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        throw new ArgumentException("selfcheck does not accept options.");
     }
 
     private static int RunInventoryCommand(string[] args)
@@ -92,6 +132,91 @@ internal static class Program
         return 0;
     }
 
+    private static int RunBaselineCommand(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "--help" or "-h")
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        var options = ParseBaselineOptions(args);
+        if (!File.Exists(options.ResultsPath))
+        {
+            throw new ArgumentException($"Results report not found: {options.ResultsPath}");
+        }
+
+        if (!File.Exists(options.ManifestPath))
+        {
+            throw new ArgumentException($"Manifest not found: {options.ManifestPath}");
+        }
+
+        ResultsReport? results;
+        try
+        {
+            results = JsonSerializer.Deserialize<ResultsReport>(
+                File.ReadAllText(options.ResultsPath),
+                JsonIo.CaseInsensitiveRead);
+        }
+        catch (JsonException exception)
+        {
+            throw new InvalidOperationException($"Failed to parse results report {options.ResultsPath}: {exception.Message}", exception);
+        }
+
+        if (results is null)
+        {
+            throw new InvalidOperationException($"Results report is empty: {options.ResultsPath}");
+        }
+
+        ConformanceManifest? manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<ConformanceManifest>(
+                File.ReadAllText(options.ManifestPath),
+                JsonIo.Manifest);
+        }
+        catch (JsonException exception)
+        {
+            throw new InvalidOperationException($"Failed to parse manifest {options.ManifestPath}: {exception.Message}", exception);
+        }
+
+        if (manifest is null || string.IsNullOrWhiteSpace(manifest.Name))
+        {
+            throw new InvalidOperationException($"Manifest has no name: {options.ManifestPath}");
+        }
+
+        var manifestSha256 = PathUtil.FileSha256(options.ManifestPath);
+        if (!string.IsNullOrWhiteSpace(results.ManifestSha256) &&
+            !string.Equals(results.ManifestSha256, manifestSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Results report manifestSha256 {results.ManifestSha256} does not match manifest file {manifestSha256}.");
+        }
+
+        var baseline = BaselineBuilder.BuildFromResults(
+            results,
+            manifest.Name,
+            options.Name,
+            manifestSha256,
+            options.SourceReport);
+        var outcomes = BaselineLoader.ValidateAndNormalize(baseline, "<generated>");
+        JsonIo.WriteJson(options.OutputPath, baseline);
+
+        var passed = outcomes.Values.Count(static item => item.Status == "pass");
+        var failed = outcomes.Values.Count(static item => item.Status == "fail");
+        var skipped = outcomes.Values.Count(static item => item.Status == "skip");
+        var candidatePassed = outcomes.Values.Count(static item => item.CandidateStatus == "pass");
+        var candidateFailed = outcomes.Values.Count(static item => item.CandidateStatus == "fail");
+        var oracleDiscrepancies = outcomes.Values.Count(static item => item.OracleDiscrepancyChecks.Count > 0);
+        Console.WriteLine("TypeScriptCS conformance baseline");
+        Console.WriteLine($"Name: {baseline.Name} (manifest: {baseline.ManifestName}, sha256 {manifestSha256[..12]})");
+        Console.WriteLine(
+            $"Cases: {outcomes.Count} — {passed} passed, {failed} failed, {skipped} skipped; " +
+            $"candidate {candidatePassed} passed, {candidateFailed} failed; oracle discrepancies {oracleDiscrepancies}");
+        Console.WriteLine($"Baseline: {PathUtil.ToSlash(options.OutputPath)}");
+        return 0;
+    }
+
     private static RunOptions ParseRunOptions(string[] args)
     {
         var defaults = DefaultPaths();
@@ -102,6 +227,10 @@ internal static class Program
         var candidate = defaults.Candidate;
         var output = defaults.Output;
         var baseline = DefaultBaseline();
+        var baselineExplicit = false;
+        var gate = false;
+        string? gateBaseline = null;
+        var gateBaselineExplicit = false;
         var timeoutMs = 15000;
         string? filterPattern = null;
         var failOnFailure = false;
@@ -130,6 +259,7 @@ internal static class Program
                     break;
                 case "--baseline":
                     baseline = TakeValue(args, ref index, argument);
+                    baselineExplicit = true;
                     if (baseline.Length == 0)
                     {
                         baseline = null;
@@ -138,6 +268,19 @@ internal static class Program
                     break;
                 case "--no-baseline":
                     baseline = null;
+                    break;
+                case "--gate":
+                case "--fail-on-regression":
+                    gate = true;
+                    break;
+                case "--gate-baseline":
+                    gateBaseline = TakeValue(args, ref index, argument);
+                    gateBaselineExplicit = true;
+                    if (gateBaseline.Length == 0)
+                    {
+                        throw new ArgumentException("--gate-baseline expects a non-empty path.");
+                    }
+
                     break;
                 case "--timeout-ms":
                     if (!int.TryParse(TakeValue(args, ref index, argument), NumberStyles.None, CultureInfo.InvariantCulture, out timeoutMs) ||
@@ -171,6 +314,28 @@ internal static class Program
             }
         }
 
+        if (gateBaselineExplicit && !gate)
+        {
+            throw new ArgumentException("--gate-baseline requires --gate.");
+        }
+
+        if (gate)
+        {
+            if (!gateBaselineExplicit)
+            {
+                gateBaseline = baselineExplicit && baseline is not null
+                    ? baseline
+                    : DefaultGateBaseline();
+            }
+
+            if (gateBaseline is null)
+            {
+                throw new ArgumentException(
+                    "--gate requires a conformance baseline. Provide --baseline or --gate-baseline, " +
+                    "or run from the repository root so benchmarks/conformance/wave2-baseline.json is available.");
+            }
+        }
+
         var fullUpstream = Path.GetFullPath(upstream);
         var submoduleRelative = ReadSubmodulePath(lockPath);
         return new RunOptions
@@ -183,6 +348,8 @@ internal static class Program
             CandidatePath = Path.GetFullPath(candidate),
             OutputRoot = Path.GetFullPath(output),
             BaselinePath = baseline is null ? null : Path.GetFullPath(baseline),
+            GateBaselinePath = gateBaseline is null ? null : Path.GetFullPath(gateBaseline),
+            Gate = gate,
             TimeoutMs = timeoutMs,
             FilterPattern = filterPattern,
             Filter = filter,
@@ -231,6 +398,71 @@ internal static class Program
         };
     }
 
+    private static BaselineOptions ParseBaselineOptions(string[] args)
+    {
+        string? results = null;
+        string? manifest = null;
+        string? output = null;
+        string? name = null;
+        string? sourceReport = null;
+        for (var index = 0; index < args.Length; index++)
+        {
+            var argument = args[index];
+            switch (argument)
+            {
+                case "--results":
+                    results = TakeValue(args, ref index, argument);
+                    break;
+                case "--manifest":
+                    manifest = TakeValue(args, ref index, argument);
+                    break;
+                case "--output":
+                    output = TakeValue(args, ref index, argument);
+                    break;
+                case "--name":
+                    name = TakeValue(args, ref index, argument);
+                    break;
+                case "--source-report":
+                    sourceReport = TakeValue(args, ref index, argument);
+                    break;
+                case "--help":
+                case "-h":
+                    throw new ArgumentException("Use 'tscs-conformance baseline --help' for baseline usage.");
+                default:
+                    throw new ArgumentException($"Unknown baseline option '{argument}'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(results))
+        {
+            throw new ArgumentException("baseline requires --results <path>.");
+        }
+
+        if (string.IsNullOrWhiteSpace(manifest))
+        {
+            throw new ArgumentException("baseline requires --manifest <path>.");
+        }
+
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            throw new ArgumentException("baseline requires --output <path>.");
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new ArgumentException("baseline requires --name <name>.");
+        }
+
+        return new BaselineOptions
+        {
+            ResultsPath = Path.GetFullPath(results),
+            ManifestPath = Path.GetFullPath(manifest),
+            OutputPath = Path.GetFullPath(output),
+            Name = name.Trim(),
+            SourceReport = string.IsNullOrWhiteSpace(sourceReport) ? null : sourceReport.Trim(),
+        };
+    }
+
     private static string ReadSubmodulePath(string lockPath)
     {
         var fullLockPath = Path.GetFullPath(lockPath);
@@ -259,6 +491,17 @@ internal static class Program
     {
         var path = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", "wave1-baseline.json");
         return File.Exists(path) ? path : null;
+    }
+
+    private static string? DefaultGateBaseline()
+    {
+        var wave2 = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", "wave2-baseline.json");
+        if (File.Exists(wave2))
+        {
+            return wave2;
+        }
+
+        return DefaultBaseline();
     }
 
     private static string TakeValue(string[] args, ref int index, string option)
@@ -381,10 +624,118 @@ internal static class Program
             }
         }
 
+        if (outcome.Gate is not null)
+        {
+            PrintGateOutcome(outcome.Gate);
+        }
+
         Console.WriteLine($"Reports: {summary.Reports.Summary}");
         if (summary.Reports.Comparison is not null)
         {
             Console.WriteLine($"Comparison: {summary.Reports.Comparison}");
+        }
+
+        if (summary.Reports.Gate is not null)
+        {
+            Console.WriteLine($"Gate: {summary.Reports.Gate}");
+        }
+    }
+
+    private static void PrintGateOutcome(RegressionGateReport gate)
+    {
+        static string ShortHash(string hash) => hash.Length <= 12 ? hash : hash[..12];
+        Console.WriteLine(
+            $"Regression gate ({gate.Verdict.ToUpperInvariant()}) vs {gate.BaselineName} " +
+            $"[schema {gate.BaselineSchemaVersion}, sha256 {ShortHash(gate.BaselineSha256)}]:");
+        Console.WriteLine(
+            $"  scope: {gate.BaselineCasesInScope} baseline cases in scope, {gate.BaselineCasesOutOfScope} filtered out, " +
+            $"{gate.AddedCaseCount} added{(gate.Filtered ? $"; filter '{gate.Filter}'" : string.Empty)}");
+        Console.WriteLine(
+            $"  violations: candidate regressions {gate.CandidateRegressionCount}, new skips {gate.NewSkipCount}, " +
+            $"missing expected cases {gate.MissingExpectedCaseCount}, runner integrity failures {gate.RunnerIntegrityFailureCount}");
+        Console.WriteLine(
+            $"  allowed: fixed {gate.FixedCaseCount}, partial improvements {gate.PartialImprovementCount}, " +
+            $"newly executed {gate.NewlyExecutedCount}");
+        Console.WriteLine(
+            $"  oracle-vs-official discrepancies retained separately: current {gate.OracleDiscrepancies.CurrentCount}, " +
+            $"baseline {gate.OracleDiscrepancies.BaselineCount}, newly observed {gate.OracleDiscrepancies.NewlyObserved.Count}, " +
+            $"resolved {gate.OracleDiscrepancies.Resolved.Count}, changed {gate.OracleDiscrepancies.Changed.Count}");
+        if (gate.Warnings.Count > 0)
+        {
+            Console.WriteLine("  warnings: " + string.Join(", ", gate.Warnings));
+        }
+
+        if (gate.CandidateRegressions.Count > 0)
+        {
+            Console.WriteLine("  candidate regressions:");
+            foreach (var violation in gate.CandidateRegressions.Take(30))
+            {
+                var newChecks = violation.NewFailedChecks.Count == 0
+                    ? string.Empty
+                    : $"; new failed checks: {string.Join(", ", violation.NewFailedChecks)}";
+                var fixedChecks = violation.FixedFailedChecks.Count == 0
+                    ? string.Empty
+                    : $"; fixed checks: {string.Join(", ", violation.FixedFailedChecks)}";
+                Console.WriteLine(
+                    $"    {violation.Id}: candidate {violation.BaselineCandidateStatus} -> {violation.CurrentCandidateStatus}{newChecks}{fixedChecks}");
+            }
+
+            if (gate.CandidateRegressions.Count > 30)
+            {
+                Console.WriteLine($"    ... +{gate.CandidateRegressions.Count - 30} more in gate.json");
+            }
+        }
+
+        if (gate.NewSkips.Count > 0)
+        {
+            Console.WriteLine("  new skips:");
+            foreach (var violation in gate.NewSkips.Take(30))
+            {
+                Console.WriteLine(
+                    $"    {violation.Id}: baseline {violation.BaselineStatus} -> skip ({violation.CurrentSkipCode ?? "no-code"})");
+            }
+
+            if (gate.NewSkips.Count > 30)
+            {
+                Console.WriteLine($"    ... +{gate.NewSkips.Count - 30} more in gate.json");
+            }
+        }
+
+        if (gate.MissingExpectedCases.Count > 0)
+        {
+            Console.WriteLine("  missing expected cases:");
+            foreach (var violation in gate.MissingExpectedCases.Take(30))
+            {
+                Console.WriteLine(
+                    $"    {violation.Id}: baseline {violation.BaselineStatus} (manifest {violation.ManifestId ?? "unknown"}) missing from current results");
+            }
+
+            if (gate.MissingExpectedCases.Count > 30)
+            {
+                Console.WriteLine($"    ... +{gate.MissingExpectedCases.Count - 30} more in gate.json");
+            }
+        }
+
+        if (gate.RunnerIntegrityFailures.Count > 0)
+        {
+            Console.WriteLine("  runner integrity failures:");
+            foreach (var violation in gate.RunnerIntegrityFailures.Take(30))
+            {
+                Console.WriteLine($"    {violation.Id}: {string.Join(", ", violation.NewFailedChecks)}");
+            }
+
+            if (gate.RunnerIntegrityFailures.Count > 30)
+            {
+                Console.WriteLine($"    ... +{gate.RunnerIntegrityFailures.Count - 30} more in gate.json");
+            }
+        }
+
+        if (gate.OracleDiscrepancies.NewlyObserved.Count > 0)
+        {
+            Console.WriteLine(
+                "  oracle discrepancies newly observed (retained separately): " +
+                string.Join(", ", gate.OracleDiscrepancies.NewlyObserved.Take(12).Select(static item => item.Id)) +
+                (gate.OracleDiscrepancies.NewlyObserved.Count > 12 ? $", +{gate.OracleDiscrepancies.NewlyObserved.Count - 12} more" : string.Empty));
         }
     }
 
@@ -413,11 +764,19 @@ internal static class Program
         Console.WriteLine("  --output <dir>          Report and evidence directory.");
         Console.WriteLine("  --baseline <path>       Previous result baseline for comparison.json (default benchmarks/conformance/wave1-baseline.json).");
         Console.WriteLine("  --no-baseline           Disable baseline comparison output.");
+        Console.WriteLine("  --gate                  Enable regression gate; compare normalized outcomes to the pinned gate baseline.");
+        Console.WriteLine("  --gate-baseline <path>  Pinned gate baseline (default: explicit --baseline, else benchmarks/conformance/wave2-baseline.json).");
         Console.WriteLine("  --filter <regex>        Select manifest ids or source paths.");
         Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 15000).");
         Console.WriteLine("  --fail-on-failure       Return exit code 1 when any executed case fails.");
         Console.WriteLine();
-        Console.WriteLine("tscs-conformance inventory [--manifest <path>] [--upstream <path>] [--output <dir>]");
+        Console.WriteLine("tscs-conformance inventory [--manifest <path>] [--upstream <path>] [--lock <path>] [--output <dir>]");
+        Console.WriteLine("tscs-conformance baseline --results <results.json> --manifest <manifest.json> --name <name> --output <baseline.json> [--source-report <text>]");
+        Console.WriteLine("tscs-conformance selfcheck");
+        Console.WriteLine();
+        Console.WriteLine("Exit codes: 0 success / gate passed; 1 gate violation or --fail-on-failure; 2 usage, configuration, or baseline validation error; 3 fatal runner error.");
+        Console.WriteLine("Regression gate violations: candidate regressions, new skips, missing expected cases, and runner integrity failures.");
+        Console.WriteLine("Oracle-vs-official discrepancies are retained separately and do not fail the gate by themselves.");
     }
 
     private sealed class RunOptions
@@ -430,10 +789,21 @@ internal static class Program
         public required string CandidatePath { get; init; }
         public required string OutputRoot { get; init; }
         public string? BaselinePath { get; init; }
+        public string? GateBaselinePath { get; init; }
+        public required bool Gate { get; init; }
         public required int TimeoutMs { get; init; }
         public string? FilterPattern { get; init; }
         public Regex? Filter { get; init; }
         public required bool FailOnFailure { get; init; }
+    }
+
+    private sealed class BaselineOptions
+    {
+        public required string ResultsPath { get; init; }
+        public required string ManifestPath { get; init; }
+        public required string OutputPath { get; init; }
+        public required string Name { get; init; }
+        public string? SourceReport { get; init; }
     }
 
     private sealed class InventoryOptions

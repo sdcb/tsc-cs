@@ -9,7 +9,9 @@ TypeScript submodule baselines. It is a measured slice, not a claim of full Type
 conformance. Wave-2 measured results and the like-for-like comparison with
 `benchmarks/conformance/wave1-baseline.json` are recorded in
 `docs/experiments/0005-official-conformance-wave2.md` and
-`benchmarks/conformance/wave2-summary.json`.
+`benchmarks/conformance/wave2-summary.json`. The regression gate, its pinned wave-2
+baseline, normalized outcome rules, filtered scope, and exit codes are documented in
+[`conformance-regression-gate.md`](conformance-regression-gate.md).
 
 ## Exact scope and denominator
 
@@ -128,17 +130,32 @@ Wave-2 skips in the 87 selected configurations:
   plus grouped newly-passed/newly-executed/regression clusters in `summary.json`.
 
 Filtered runs (`--filter`) flag `filtered: true` and compare the current selection against
-the baseline subset with matching IDs. Non-zero exit on conformance failures is opt-in with
-`--fail-on-failure`.
+the baseline subset with matching IDs.
+
+`--gate` enables the regression gate against a pinned normalized baseline
+(`--gate-baseline <path>`, an explicit `--baseline`, or
+`benchmarks/conformance/wave2-baseline.json` by default).
+It writes `gate.json` and adds a compact `gate` summary to `summary.json`. The gate fails on
+candidate regressions (including a newly failing candidate check on a previously failing
+case), new skips, missing expected cases, and runner-integrity failures; it allows fixed,
+partially fixed, newly executed, and added cases and retains oracle-vs-official discrepancies
+in a separate `oracleDiscrepancies` section. Filtered gate runs only require baseline cases
+belonging to the selected manifest cases; baseline cases outside the filter are reported as
+out of scope rather than missing. Exit codes are 0 for a successful run or passing gate, 1 for
+a gate violation or `--fail-on-failure`, 2 for usage/configuration/baseline validation errors,
+and 3 for unexpected fatal runner errors.
 
 Generated reports (ignored build evidence, not committed source):
 
 - `summary.json` — counts, denominator, provenance, tool hashes/versions, skip reasons,
   failed-check totals, mode/tag/cluster breakdowns, triage groups, oracle discrepancies,
-  comparison cohort/count/cluster summary, timeout and report paths.
+  comparison cohort/count/cluster summary, optional gate summary, timeout and report paths.
 - `inventory.json` — all 12,444 discovered official cases, suites/extensions, directive case
   counts, static classifications, and manifest overlap.
 - `comparison.json` — full baseline diff with per-case change lists and cohorts.
+- `gate.json` — normalized-outcome regression gate result when `--gate` is enabled, including
+  scoped baseline counts, violations, allowed movements, and separate oracle discrepancy
+  changes.
 - `results.json` — every expanded configuration with directives, effective options,
   materialization hashes, expected diagnostics/artifacts, oracle and candidate observations,
   per-check results, and bounded diffs.
@@ -149,19 +166,28 @@ Generated reports (ignored build evidence, not committed source):
 
 ```powershell
 ./eng/conformance.ps1 -Mode inventory
+./eng/conformance.ps1 -Mode selfcheck
 ./eng/conformance.ps1
 ./eng/conformance.ps1 -Filter '^emit/'
+./eng/conformance.ps1 -Gate
+./eng/conformance.ps1 -Gate -Filter '^emit/' -NoBuild
 ./eng/conformance.ps1 -FailOnFailure
 ./eng/conformance.ps1 -NoBuild
 ./eng/conformance.ps1 -Candidate artifacts/publish/win-x64-aot-<commit>/tsc-cs.exe `
   -OutputDirectory artifacts/conformance/wave2-<commit> `
-  -Baseline benchmarks/conformance/wave1-baseline.json
+  -Baseline benchmarks/conformance/wave1-baseline.json `
+  -Gate -GateBaseline benchmarks/conformance/wave2-baseline.json
 ```
 
 By default a completed run exits 0 even when the candidate has conformance failures, so
-baseline reports can be recorded. An existing Native AOT candidate is used; if the default
-candidate is absent, the script publishes it unless `-NoBuild` is supplied. The script
-verifies both pinned commits from `upstream.lock.json` before running.
+baseline reports can be recorded. With `-Gate`, the script exits 1 only on new gate
+violations (or on any overall failed case when `-FailOnFailure` is also supplied); known
+baseline failures and oracle-only discrepancies do not fail the gate. `-Baseline` controls
+`comparison.json` (default wave 1); `-GateBaseline` controls `gate.json` (default wave 2).
+An existing Native AOT candidate is used; if the default candidate is absent, the script
+publishes it unless `-NoBuild` is supplied. The script verifies both pinned commits from
+`upstream.lock.json` before running. `-Mode selfcheck` runs the built-in gate checks and
+does not require the upstream checkout.
 
 ## How to expand
 
@@ -177,5 +203,8 @@ verifies both pinned commits from `upstream.lock.json` before running.
    symlink fixtures, TSX/JSX, custom libs, and source-map/declaration-map comparison for
    additional cases are the next expansion boundary.
 4. Keep official baseline files read-only. If the pinned oracle disagrees with an official
-   baseline, record the discrepancy in `summary.json`/`comparison.json` and triage it
-   explicitly. Do not edit expected outputs to turn a failure into a pass.
+   baseline, record the discrepancy in `summary.json`/`comparison.json`/`gate.json` and triage
+   it explicitly. Do not edit expected outputs to turn a failure into a pass.
+5. When intentionally pinning a new checkpoint, generate a schema-2 baseline from an unfiltered
+   `results.json` with `tscs-conformance baseline` and review the committed diff; see
+   [`conformance-regression-gate.md`](conformance-regression-gate.md#updating-the-pinned-baseline).
