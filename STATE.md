@@ -32,34 +32,35 @@ upstream-tracking commitment.
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 135 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
+- 218 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
   all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
-- manifest-driven conformance runner over pinned official compiler cases. Wave 2 expanded
-  to 83 source cases / 87 configurations: 83 executed, 13 passed, 70 failed, 4 skipped,
-  with zero timeouts and a deterministic rerun. On the matched wave-1 cohort the candidate
-  moved from 5/32 to 9/35 with zero regressions
+- manifest-driven conformance runner over pinned official compiler cases. Wave 3 on clean
+  commit `12b4dee` passed **69/83 executed configurations (83.1%)** on the expanded
+  83-source-case / 87-configuration manifest, with 14 failures, 4 skips, zero timeouts,
+  24 newly fixed cases, and zero regressions
 - GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
 
 ## Known limitations
 
-The implementation is still far from full TypeScript conformance. Missing areas include
-complete parser recovery and cooked escapes, full generic and conditional/mapped type
-evaluation, control-flow narrowing, class/static semantics, JSX emit and type-checking
-semantics, ambient/global library merging, full CommonJS import/export transforms, some
-namespace/declaration closure paths, comment-preserving printing, incremental/watch/build,
-LSP, and API. Confirmed benchmark speedups are therefore not full-compiler claims.
+The implementation is still far from full TypeScript conformance. The curated wave-3 slice
+still has 14 runner failures (some retained oracle-vs-historical-baseline discrepancies,
+some parse-error checker pruning, source-map/declaration map fidelity, generic recursion and
+flow, synthetic default imports). Broader gaps include cooked escapes, the full upstream
+corpus, ambient/global library merging, comment-preserving printing everywhere,
+incremental/watch/build, LSP, and API. Confirmed benchmark speedups are therefore not
+full-compiler claims.
 
 ## Next work queue
 
-1. Finish exact recovery, cooked escapes, JSX/decorator sema and emit integration.
-2. Close the measured control-flow, generic, conditional/mapped, excess-property, and
-   nonprimitive checker clusters.
-3. Drive the expanded 83-case conformance pass count up case by case; retain skips and
-   oracle discrepancies explicitly.
-4. Complete CommonJS/ESM transforms, namespaces, comment printing, and declaration closure.
-5. Complete package/import edge cases and full ambient/library merging.
+1. Close the remaining curated cases: declaration-source maps, parse-error checker pruning,
+   synthetic default imports, recursive mapped types, and generic-flow diagnostics.
+2. Expand conformance beyond 83 cases with more multi-file, TSX, library, and option cases;
+   retain skips and oracle discrepancies explicitly.
+3. Finish cooked escapes, full error recovery parity, and comment-preserving printing.
+4. Complete ambient/global library merging and package/import edge cases.
+5. Scale to the full official compiler/conformance corpus and real projects.
 6. Profile equal-coverage paths; then test layout, GC, PGO, parallelism, and runtime modes.
 
 ## Recovery commands

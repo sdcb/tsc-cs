@@ -76,6 +76,7 @@ See:
 - [`docs/research/benchmark-design.md`](docs/research/benchmark-design.md)
 - [`docs/research/conformance-runner.md`](docs/research/conformance-runner.md)
 - [`docs/experiments/0005-official-conformance-wave2.md`](docs/experiments/0005-official-conformance-wave2.md)
+- [`docs/experiments/0006-official-conformance-wave3.md`](docs/experiments/0006-official-conformance-wave3.md)
 - [`docs/architecture/text-model-decision.md`](docs/architecture/text-model-decision.md)
 - [`STATE.md`](STATE.md)
 
