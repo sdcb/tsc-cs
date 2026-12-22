@@ -1,3 +1,4 @@
+using TypeScriptCS.Compilation;
 using TypeScriptCS.Project;
 
 namespace TypeScriptCS.Tests;
@@ -70,6 +71,21 @@ public sealed class PackageModuleResolverTests
         Assert.Null(traversal);
     }
 
+    [Fact]
+    public void CompilerLinksTypesFromBareNodeModulesPackage()
+    {
+        using var tree = new TemporaryTree();
+        tree.Write("tsconfig.json", "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true},\"files\":[\"src/index.ts\"]}");
+        tree.Write("src/index.ts", "import { value } from 'pkg';\nexport const result: number = value;\n");
+        tree.Write("node_modules/pkg/package.json", "{\"name\":\"pkg\",\"types\":\"index.d.ts\"}");
+        tree.Write("node_modules/pkg/index.d.ts", "export declare const value: number;\n");
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(tree.Root));
+
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
     private sealed class TemporaryTree : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "typescriptcs-package-tests", Guid.NewGuid().ToString("N"));
@@ -78,6 +94,8 @@ public sealed class PackageModuleResolverTests
         {
             Directory.CreateDirectory(_root);
         }
+
+        public string Root => _root;
 
         public string Write(string relativePath, string content)
         {
