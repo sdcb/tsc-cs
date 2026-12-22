@@ -60,6 +60,14 @@ public static partial class ProjectLoader
         options.InlineSources = ReadBoolean(compilerOptions, "inlineSources", options.InlineSources);
         options.NoEmit = ReadBoolean(compilerOptions, "noEmit", options.NoEmit);
         options.NoEmitOnError = ReadBoolean(compilerOptions, "noEmitOnError", options.NoEmitOnError);
+        if (ReadOptionalString(compilerOptions, "jsx") is { } jsx)
+        {
+            options.Jsx = jsx.ToLowerInvariant();
+        }
+
+        options.JsxFactory = ReadString(compilerOptions, "jsxFactory", options.JsxFactory);
+        options.JsxFragmentFactory = ReadString(compilerOptions, "jsxFragmentFactory", options.JsxFragmentFactory);
+        options.JsxImportSource = ReadString(compilerOptions, "jsxImportSource", options.JsxImportSource);
         options.Lib = ReadStringArray(compilerOptions, "lib");
         var rootDir = ReadOptionalString(compilerOptions, "rootDir");
         var outDir = ReadOptionalString(compilerOptions, "outDir");
@@ -118,7 +126,8 @@ public static partial class ProjectLoader
         var files = new List<string>();
         foreach (var file in Directory.EnumerateFiles(projectDirectory, "*", SearchOption.AllDirectories))
         {
-            if (!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) && !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase)) ||
+                file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

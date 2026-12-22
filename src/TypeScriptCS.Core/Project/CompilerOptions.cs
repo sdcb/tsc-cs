@@ -26,6 +26,28 @@ public sealed class CompilerOptions
 
     public bool NoEmitOnError { get; set; }
 
+    private string _jsx = "preserve";
+
+    public string Jsx
+    {
+        get => _jsx;
+        set
+        {
+            _jsx = value;
+            HasExplicitJsx = true;
+        }
+    }
+
+    // Upstream outputpaths.GetOutputExtension only uses the .jsx extension when the jsx
+    // mode is explicitly preserve; an unset jsx option still preserves syntax but uses .js.
+    public bool HasExplicitJsx { get; private set; }
+
+    public string JsxFactory { get; set; } = "React.createElement";
+
+    public string JsxFragmentFactory { get; set; } = "React.Fragment";
+
+    public string JsxImportSource { get; set; } = "react";
+
     public string? RootDir { get; set; }
 
     public string? OutDir { get; set; }

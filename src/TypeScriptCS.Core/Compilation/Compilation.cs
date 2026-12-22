@@ -101,6 +101,7 @@ public sealed class Compiler
     private static void EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var javaScriptOptions = CreateJavaScriptEmitOptions(project.Options);
         foreach (var file in files)
         {
             if (file.IsDeclarationFile)
@@ -123,12 +124,12 @@ public sealed class Compiler
             var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
             if (!project.Options.EmitDeclarationOnly)
             {
-                var generatedFileName = baseName + ".js";
+                var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
                 var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
                 if (project.Options.SourceMap)
                 {
                     var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
-                    var emitResult = new JavaScriptEmitter(new JavaScriptEmitOptions(project.Options.Module, project.Options.Target)).EmitWithSourceMap(
+                    var emitResult = new JavaScriptEmitter(javaScriptOptions).EmitWithSourceMap(
                         file.Syntax,
                         generatedFileName,
                         sourcePathInMap,
@@ -142,7 +143,7 @@ public sealed class Compiler
                 }
                 else
                 {
-                    File.WriteAllText(javaScriptPath, new JavaScriptEmitter(new JavaScriptEmitOptions(project.Options.Module, project.Options.Target)).Emit(file.Syntax), utf8);
+                    File.WriteAllText(javaScriptPath, new JavaScriptEmitter(javaScriptOptions).Emit(file.Syntax), utf8);
                     emitted.Add(javaScriptPath);
                 }
             }
@@ -172,6 +173,28 @@ public sealed class Compiler
                 }
             }
         }
+    }
+
+    private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options) =>
+        new(options.Module, options.Target)
+        {
+            Jsx = options.Jsx,
+            JsxFactory = options.JsxFactory,
+            JsxFragmentFactory = options.JsxFragmentFactory,
+            JsxImportSource = options.JsxImportSource,
+        };
+
+    private static string GetJavaScriptOutputExtension(string sourceFilePath, CompilerOptions options)
+    {
+        if (options.HasExplicitJsx &&
+            string.Equals(options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase) &&
+            (sourceFilePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+             sourceFilePath.EndsWith(".jsx", StringComparison.OrdinalIgnoreCase)))
+        {
+            return ".jsx";
+        }
+
+        return ".js";
     }
 
     private static string GetRelativeSourcePath(CompilerProject project, IReadOnlyList<FileCompilation> files, string sourcePath)
