@@ -24,6 +24,9 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
 - the complete 108-file standard-library declaration set embedded from the pinned oracle
 - generated catalog of all 2,130 pinned upstream diagnostic templates
 - manifest-driven official conformance runner, plus Windows/Linux tests and Native AOT CI
+- current curated milestone: **83/83 executed configurations match the pinned oracle**;
+  runner passes are 74 because nine historical baseline diagnostics intentionally differ
+  from the pinned oracle and remain visible
 - differential benchmark harness comparing exit code, stdout/stderr, and emitted bytes
   against a pinned Go executable before accepting every timing sample
 
@@ -77,6 +80,7 @@ See:
 - [`docs/research/conformance-runner.md`](docs/research/conformance-runner.md)
 - [`docs/experiments/0005-official-conformance-wave2.md`](docs/experiments/0005-official-conformance-wave2.md)
 - [`docs/experiments/0006-official-conformance-wave3.md`](docs/experiments/0006-official-conformance-wave3.md)
+- [`docs/experiments/0007-official-conformance-wave4.md`](docs/experiments/0007-official-conformance-wave4.md)
 - [`docs/architecture/text-model-decision.md`](docs/architecture/text-model-decision.md)
 - [`STATE.md`](STATE.md)
 

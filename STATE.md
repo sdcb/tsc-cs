@@ -32,32 +32,31 @@ upstream-tracking commitment.
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 218 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
+- 237 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
   all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
-- manifest-driven conformance runner over pinned official compiler cases. Wave 3 on clean
-  commit `12b4dee` passed **69/83 executed configurations (83.1%)** on the expanded
-  83-source-case / 87-configuration manifest, with 14 failures, 4 skips, zero timeouts,
-  24 newly fixed cases, and zero regressions
+- manifest-driven conformance runner over pinned official compiler cases. Wave 4 on clean
+  commit `d0b59ca` matches the pinned oracle on **83/83 executed configurations** in the
+  83-source-case / 87-configuration manifest: 74 runner passes, 9 retained
+  `oracle-diagnostics-match-baseline` discrepancies, 4 skips, zero candidate regressions;
+  the regression gate passes against the pinned wave-3 baseline
 - GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
 
 ## Known limitations
 
-The implementation is still far from full TypeScript conformance. The curated wave-3 slice
-still has 14 runner failures (some retained oracle-vs-historical-baseline discrepancies,
-some parse-error checker pruning, source-map/declaration map fidelity, generic recursion and
-flow, synthetic default imports). Broader gaps include cooked escapes, the full upstream
-corpus, ambient/global library merging, comment-preserving printing everywhere,
+The curated wave-4 slice matches the pinned oracle, but it is only 83 cases. Remaining work
+includes expanding into TSX/JSX, source maps, multi-file layouts, library declarations, more
+syntax/recovery, real projects, the full upstream corpus, ambient/global library merging,
 incremental/watch/build, LSP, and API. Confirmed benchmark speedups are therefore not
 full-compiler claims.
 
 ## Next work queue
 
-1. Close the remaining curated cases: declaration-source maps, parse-error checker pruning,
-   synthetic default imports, recursive mapped types, and generic-flow diagnostics.
-2. Expand conformance beyond 83 cases with more multi-file, TSX, library, and option cases;
-   retain skips and oracle discrepancies explicitly.
+1. Expand conformance beyond 83 cases with TSX, source maps, multi-file, library, and option
+   cases; retain skips and oracle discrepancies explicitly.
+2. Add real-project and performance workloads now that candidate-oracle parity holds on the
+   curated slice.
 3. Finish cooked escapes, full error recovery parity, and comment-preserving printing.
 4. Complete ambient/global library merging and package/import edge cases.
 5. Scale to the full official compiler/conformance corpus and real projects.
