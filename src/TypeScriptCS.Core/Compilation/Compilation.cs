@@ -14,6 +14,7 @@ public sealed class FileCompilation
     public required SourceFileSyntax Syntax { get; init; }
     public required SemanticModel Semantics { get; init; }
     public required DiagnosticBag Diagnostics { get; init; }
+    public bool IsDeclarationFile { get; init; }
 }
 
 public sealed class CompilationResult
@@ -21,6 +22,7 @@ public sealed class CompilationResult
     public required CompilerProject Project { get; init; }
     public required IReadOnlyList<FileCompilation> Files { get; init; }
     public required IReadOnlyList<string> EmittedFiles { get; init; }
+    public IReadOnlyList<string> LoadedLibraryFiles { get; init; } = [];
 
     public IEnumerable<Diagnostic> Diagnostics => Files.SelectMany(static file => file.Diagnostics.Diagnostics);
 
@@ -46,7 +48,25 @@ public sealed class Compiler
 
     public static CompilationResult CompileProject(CompilerProject project, bool emit = true)
     {
-        var files = project.SourceFiles.Select(CompileFile).ToArray();
+        var libraries = new BundledLibraryLoader(project.Options);
+        var graph = ModuleGraph.Build(project, ModuleResolver.Default);
+        graph.Context.BindModules(libraries);
+
+        var files = new List<FileCompilation>(graph.Modules.Count);
+        foreach (var module in graph.Modules)
+        {
+            var semantics = module.Checker.Check();
+            module.Diagnostics.SortAndDeduplicate();
+            files.Add(new FileCompilation
+            {
+                Source = module.Source,
+                Syntax = module.Syntax,
+                Semantics = semantics,
+                Diagnostics = module.Diagnostics,
+                IsDeclarationFile = module.IsDeclarationFile,
+            });
+        }
+
         var hasErrors = files.Any(static file => file.Diagnostics.HasErrors);
         var emitted = new List<string>();
         if (emit && !project.Options.NoEmit && !(hasErrors && project.Options.NoEmitOnError))
@@ -59,6 +79,7 @@ public sealed class Compiler
             Project = project,
             Files = files,
             EmittedFiles = emitted,
+            LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
         };
     }
 
@@ -67,7 +88,12 @@ public sealed class Compiler
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         foreach (var file in files)
         {
-            var relative = GetRelativeSourcePath(project, file.Source.FilePath);
+            if (file.IsDeclarationFile)
+            {
+                continue;
+            }
+
+            var relative = GetRelativeSourcePath(project, files, file.Source.FilePath);
             var relativeOutputDirectory = Path.GetDirectoryName(relative);
             var outputDirectory = project.Options.OutDir is null
                 ? Path.GetDirectoryName(file.Source.FilePath)!
@@ -95,12 +121,17 @@ public sealed class Compiler
         }
     }
 
-    private static string GetRelativeSourcePath(CompilerProject project, string sourcePath)
+    private static string GetRelativeSourcePath(CompilerProject project, IReadOnlyList<FileCompilation> files, string sourcePath)
     {
         var root = project.Options.RootDir;
         if (root is null)
         {
-            root = project.SourceFiles.Count == 0 ? project.Directory : GetCommonDirectory(project.SourceFiles.Select(Path.GetDirectoryName)!);
+            var sourceFiles = files.Where(static file => !file.IsDeclarationFile).Select(static file => file.Source.FilePath).ToArray();
+            root = sourceFiles.Length > 0
+                ? GetCommonDirectory(sourceFiles.Select(Path.GetDirectoryName)!)
+                : files.Count > 0
+                    ? GetCommonDirectory(files.Select(static file => Path.GetDirectoryName(file.Source.FilePath)!))
+                    : project.Directory;
         }
 
         return Path.GetRelativePath(root, sourcePath);

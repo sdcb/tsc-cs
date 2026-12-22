@@ -122,16 +122,23 @@ public sealed class ObjectType : TsType
     private IReadOnlyList<TsProperty>? _properties;
     private readonly IReadOnlyDictionary<string, TsType>? _typeArguments;
 
-    public ObjectType(string? name, Func<IReadOnlyList<TsProperty>>? propertyResolver = null, IReadOnlyDictionary<string, TsType>? typeArguments = null)
+    public ObjectType(
+        string? name,
+        Func<IReadOnlyList<TsProperty>>? propertyResolver = null,
+        IReadOnlyDictionary<string, TsType>? typeArguments = null,
+        TsType? indexValueType = null)
     {
         Name = name;
         _propertyResolver = propertyResolver;
         _typeArguments = typeArguments;
+        IndexValueType = indexValueType;
     }
 
     public string? Name { get; }
 
     public IReadOnlyDictionary<string, TsType>? TypeArguments => _typeArguments;
+
+    public TsType? IndexValueType { get; }
 
     public IReadOnlyList<TsProperty> Properties => _properties ??= _propertyResolver?.Invoke() ?? [];
 
@@ -146,13 +153,17 @@ public sealed class ObjectType : TsType
 
             var properties = Properties;
             return properties.Count == 0
-                ? "{}"
+                ? IndexValueType is null ? "{}" : $"{{ [key: string]: {IndexValueType.DisplayName} }}"
                 : $"{{ {string.Join("; ", properties.Select(static property => $"{property.Name}: {property.Type.DisplayName}"))}; }}";
         }
     }
 }
 
-public sealed class FunctionType(IReadOnlyList<ParameterType> parameters, TsType returnType, string? name = null) : TsType
+public sealed class FunctionType(
+    IReadOnlyList<ParameterType> parameters,
+    TsType returnType,
+    string? name = null,
+    IReadOnlyList<string>? typeParameterNames = null) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
 
@@ -160,17 +171,34 @@ public sealed class FunctionType(IReadOnlyList<ParameterType> parameters, TsType
 
     public string? Name { get; } = name;
 
+    public IReadOnlyList<string>? TypeParameterNames { get; } = typeParameterNames;
+
     public override string DisplayName
     {
         get
         {
-            var signature = $"({string.Join(", ", Parameters.Select(static parameter => $"{parameter.Name}: {parameter.Type.DisplayName}"))}) => {ReturnType.DisplayName}";
-            return Name is null ? signature : $"{Name}{signature[(signature.IndexOf(')') + 1)..]}";
+            var parameters = string.Join(", ", Parameters.Select(static parameter =>
+                $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+            var typeParameters = TypeParameterNames is { Count: > 0 }
+                ? $"<{string.Join(", ", TypeParameterNames)}>"
+                : string.Empty;
+            return $"{typeParameters}({parameters}) => {ReturnType.DisplayName}";
         }
     }
 }
 
 public sealed record ParameterType(string Name, TsType Type, bool IsOptional, bool IsRest);
+
+public sealed class ConstructorType(IReadOnlyList<ParameterType> parameters, TsType instanceType, string? name = null) : TsType
+{
+    public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
+
+    public TsType InstanceType { get; } = instanceType;
+
+    public string? Name { get; } = name;
+
+    public override string DisplayName => $"new {Name ?? "anonymous"}({string.Join(", ", Parameters.Select(static parameter => $"{parameter.Name}: {parameter.Type.DisplayName}"))}) => {InstanceType.DisplayName}";
+}
 
 public sealed class TypeParameterType(string name, TsType? constraint = null) : TsType
 {
@@ -188,7 +216,29 @@ public sealed class OpaqueType(string displayName) : TsType
 
 public static class TypeRelations
 {
+    private readonly record struct ComparisonPair(object SourceKey, object TargetKey);
+
+    [ThreadStatic]
+    private static HashSet<ComparisonPair>? t_active;
+
     public static bool IsAssignableTo(TsType source, TsType target)
+    {
+        var pooled = t_active ??= [];
+        var active = pooled.Count == 0 ? pooled : [];
+        try
+        {
+            return IsAssignableTo(source, target, active);
+        }
+        finally
+        {
+            if (ReferenceEquals(active, pooled))
+            {
+                active.Clear();
+            }
+        }
+    }
+
+    private static bool IsAssignableTo(TsType source, TsType target, HashSet<ComparisonPair> active)
     {
         if (source.IsAny || target.IsAny || source.IsNever || target is PrimitiveType { DisplayName: "unknown" })
         {
@@ -202,19 +252,35 @@ public static class TypeRelations
 
         if (source is UnionType sourceUnion)
         {
-            return sourceUnion.Types.All(type => IsAssignableTo(type, target));
+            foreach (var type in sourceUnion.Types)
+            {
+                if (!IsAssignableTo(type, target, active))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         if (target is UnionType targetUnion)
         {
-            return targetUnion.Types.Any(type => IsAssignableTo(source, type));
+            foreach (var type in targetUnion.Types)
+            {
+                if (IsAssignableTo(source, type, active))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         if (source is LiteralType literal)
         {
             return target is LiteralType targetLiteral
                 ? literal.Value == targetLiteral.Value && literal.BaseType == targetLiteral.BaseType
-                : IsAssignableTo(literal.BaseType, target);
+                : IsAssignableTo(literal.BaseType, target, active);
         }
 
         if (target is LiteralType)
@@ -224,74 +290,144 @@ public static class TypeRelations
 
         if (source is TypeParameterType sourceParameter)
         {
-            return sourceParameter.Constraint is null ? false : IsAssignableTo(sourceParameter.Constraint, target);
+            return sourceParameter.Constraint is not null && IsAssignableTo(sourceParameter.Constraint, target, active);
         }
 
         if (target is TypeParameterType targetParameter)
         {
             return source is TypeParameterType sourceTypeParameter && sourceTypeParameter.Name == targetParameter.Name ||
-                   targetParameter.Constraint is not null && IsAssignableTo(source, targetParameter.Constraint);
+                   targetParameter.Constraint is not null && IsAssignableTo(source, targetParameter.Constraint, active);
         }
 
-        if (source is ArrayType sourceArray)
+        var comparison = new ComparisonPair(GetComparisonKey(source), GetComparisonKey(target));
+        if (!active.Add(comparison))
         {
-            if (target is ArrayType targetArray)
-            {
-                return IsAssignableTo(sourceArray.ElementType, targetArray.ElementType);
-            }
-
-            if (target is PrimitiveType { DisplayName: "object" })
-            {
-                return true;
-            }
-        }
-
-        if (source is TupleType sourceTuple)
-        {
-            if (target is ArrayType targetArray)
-            {
-                return sourceTuple.ElementTypes.All(element => IsAssignableTo(element, targetArray.ElementType));
-            }
-
-            if (target is TupleType targetTuple && sourceTuple.ElementTypes.Count == targetTuple.ElementTypes.Count)
-            {
-                return sourceTuple.ElementTypes.Zip(targetTuple.ElementTypes).All(static pair => IsAssignableTo(pair.First, pair.Second));
-            }
-        }
-
-        if (source is ObjectType sourceObject && target is ObjectType targetObject)
-        {
-            return IsObjectAssignableTo(sourceObject, targetObject);
-        }
-
-        if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
-        {
-            return sourceFunction.Parameters.Count <= targetFunction.Parameters.Count &&
-                   targetFunction.Parameters.Zip(sourceFunction.Parameters).All(static pair =>
-                       IsAssignableTo(pair.First.Type, pair.Second.Type)) &&
-                   IsAssignableTo(sourceFunction.ReturnType, targetFunction.ReturnType);
-        }
-
-        if (source is ObjectType or FunctionType or ArrayType or TupleType && target is PrimitiveType { DisplayName: "object" })
-        {
+            // Recursive generic/object structures are checked coinductively: a pair already
+            // being compared is assumed compatible unless a finite path finds a mismatch.
             return true;
         }
 
-        if (source is IntersectionType sourceIntersection)
+        try
         {
-            return sourceIntersection.Types.Any(type => IsAssignableTo(type, target));
-        }
+            if (source is ArrayType sourceArray)
+            {
+                if (target is ArrayType targetArray)
+                {
+                    return IsAssignableTo(sourceArray.ElementType, targetArray.ElementType, active);
+                }
 
-        if (target is IntersectionType targetIntersection)
+                if (target is PrimitiveType { DisplayName: "object" })
+                {
+                    return true;
+                }
+            }
+
+            if (source is TupleType sourceTuple)
+            {
+                if (target is ArrayType targetArray)
+                {
+                    foreach (var element in sourceTuple.ElementTypes)
+                    {
+                        if (!IsAssignableTo(element, targetArray.ElementType, active))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                if (target is TupleType targetTuple && sourceTuple.ElementTypes.Count == targetTuple.ElementTypes.Count)
+                {
+                    for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
+                    {
+                        if (!IsAssignableTo(sourceTuple.ElementTypes[i], targetTuple.ElementTypes[i], active))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+            }
+
+            if (source is ObjectType sourceObject && target is ObjectType targetObject)
+            {
+                return IsObjectAssignableTo(sourceObject, targetObject, active);
+            }
+
+            if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
+            {
+                if (sourceFunction.Parameters.Count > targetFunction.Parameters.Count)
+                {
+                    return false;
+                }
+
+                for (var i = 0; i < sourceFunction.Parameters.Count; i++)
+                {
+                    if (!IsAssignableTo(targetFunction.Parameters[i].Type, sourceFunction.Parameters[i].Type, active))
+                    {
+                        return false;
+                    }
+                }
+
+                return IsAssignableTo(sourceFunction.ReturnType, targetFunction.ReturnType, active);
+            }
+
+            if (source is ObjectType or FunctionType or ArrayType or TupleType && target is PrimitiveType { DisplayName: "object" })
+            {
+                return true;
+            }
+
+            if (source is IntersectionType sourceIntersection)
+            {
+                foreach (var type in sourceIntersection.Types)
+                {
+                    if (IsAssignableTo(type, target, active))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (target is IntersectionType targetIntersection)
+            {
+                foreach (var type in targetIntersection.Types)
+                {
+                    if (!IsAssignableTo(source, type, active))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return ReferenceEquals(source, target) || source.GetType() == target.GetType() && source.DisplayName == target.DisplayName;
+        }
+        finally
         {
-            return targetIntersection.Types.All(type => IsAssignableTo(source, type));
+            active.Remove(comparison);
         }
-
-        return ReferenceEquals(source, target) || source.GetType() == target.GetType() && source.DisplayName == target.DisplayName;
     }
 
-    private static bool IsObjectAssignableTo(ObjectType source, ObjectType target)
+    private static object GetComparisonKey(TsType type) => type is ObjectType { Name: not null } named ? named.Name : type;
+
+    private static bool IsObjectAssignableTo(ObjectType source, ObjectType target, HashSet<ComparisonPair> active)
     {
+        if (target.IndexValueType is { } indexValueType)
+        {
+            foreach (var property in source.Properties)
+            {
+                if (!IsAssignableTo(property.Type, indexValueType, active))
+                {
+                    return false;
+                }
+            }
+        }
+
         foreach (var targetProperty in target.Properties)
         {
             var sourceProperty = source.Properties.FirstOrDefault(property => property.Name == targetProperty.Name);
@@ -305,7 +441,7 @@ public static class TypeRelations
                 continue;
             }
 
-            if (!IsAssignableTo(sourceProperty.Type, targetProperty.Type))
+            if (!IsAssignableTo(sourceProperty.Type, targetProperty.Type, active))
             {
                 return false;
             }

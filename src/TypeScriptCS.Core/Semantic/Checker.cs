@@ -10,12 +10,14 @@ public sealed class SemanticModel
         SourceFileSyntax sourceFile,
         IReadOnlyDictionary<string, TypeSymbol> types,
         IReadOnlyDictionary<string, ValueSymbol> values,
-        DiagnosticBag diagnostics)
+        DiagnosticBag diagnostics,
+        IReadOnlyList<ModuleImport>? imports = null)
     {
         SourceFile = sourceFile;
         Types = types;
         Values = values;
         Diagnostics = diagnostics;
+        Imports = imports ?? [];
     }
 
     public SourceFileSyntax SourceFile { get; }
@@ -25,16 +27,21 @@ public sealed class SemanticModel
     public IReadOnlyDictionary<string, ValueSymbol> Values { get; }
 
     public DiagnosticBag Diagnostics { get; }
+
+    public IReadOnlyList<ModuleImport> Imports { get; }
 }
 
 public sealed class Checker
 {
     private readonly SourceFileSyntax _sourceFile;
     private readonly DiagnosticBag _diagnostics;
-    private readonly Dictionary<string, TypeSymbol> _types = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ValueSymbol> _values = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TypeSymbol> _types;
+    private readonly Dictionary<string, ValueSymbol> _values;
     private readonly Stack<Dictionary<string, ValueSymbol>> _localScopes = new();
     private readonly TypeResolver _resolver;
+    private readonly SourceModule? _module;
+    private readonly ModuleLinkContext? _linkContext;
+    private readonly BundledLibraryLoader? _libraries;
     private TsType _currentReturnType = PrimitiveType.Any;
     private bool _hasReturnValue;
 
@@ -42,16 +49,37 @@ public sealed class Checker
     {
         _sourceFile = sourceFile;
         _diagnostics = diagnostics;
+        _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values);
     }
 
+    internal Checker(SourceModule module, ModuleLinkContext linkContext, BundledLibraryLoader? libraries)
+    {
+        _sourceFile = module.Syntax;
+        _diagnostics = module.Diagnostics;
+        _module = module;
+        _linkContext = linkContext;
+        _libraries = libraries;
+        _types = module.Types;
+        _values = module.Values;
+        _resolver = new TypeResolver(module.Source, module.Diagnostics, _types, _values, ResolveValueForTypeQuery, libraries);
+    }
+
+    internal TypeResolver Resolver => _resolver;
+
     public SemanticModel Check()
     {
-        RegisterTypeDeclarations();
-        RegisterValueDeclarations();
+        if (_module is null)
+        {
+            RegisterTypeDeclarations();
+            RegisterValueDeclarations();
+        }
+
+        ResolveTopLevelTypeAliases();
         ResolveTopLevelValueTypes();
         CheckTopLevelStatements();
-        return new SemanticModel(_sourceFile, _types, _values, _diagnostics);
+        return new SemanticModel(_sourceFile, _types, _values, _diagnostics, _module?.Imports);
     }
 
     private void RegisterTypeDeclarations()
@@ -65,6 +93,13 @@ public sealed class Checker
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
                     RegisterType(new TypeAliasSymbol(typeAlias, _resolver), typeAlias.Name.Span);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    var className = classDeclaration.Name?.Value ?? "default";
+                    RegisterType(new ClassSymbol(className, classDeclaration, _resolver), classDeclaration.Name?.Span ?? classDeclaration.Span);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    RegisterType(new EnumSymbol(enumDeclaration), enumDeclaration.Name.Span);
                     break;
             }
         }
@@ -105,6 +140,23 @@ public sealed class Checker
                         FunctionDeclaration = functionDeclaration,
                     });
                     break;
+                case ClassDeclarationSyntax classDeclaration:
+                    var className = classDeclaration.Name?.Value ?? "default";
+                    RegisterValue(new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
+                    {
+                        Modifiers = classDeclaration.Modifiers,
+                        ClassDeclaration = classDeclaration,
+                        DeclarationTypeSymbol = _types.GetValueOrDefault(className),
+                    });
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    RegisterValue(new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
+                    {
+                        Modifiers = enumDeclaration.Modifiers,
+                        EnumDeclaration = enumDeclaration,
+                        DeclarationTypeSymbol = _types.GetValueOrDefault(enumDeclaration.Name.Value),
+                    });
+                    break;
             }
         }
     }
@@ -121,11 +173,29 @@ public sealed class Checker
     {
         foreach (var symbol in _values.Values)
         {
+            if (symbol is ImportedValueSymbol or NamespaceValueSymbol)
+            {
+                continue;
+            }
+
             ResolveValueSymbolType(symbol, topLevel: true);
         }
     }
 
-    private void ResolveValueSymbolType(ValueSymbol symbol, bool topLevel)
+    private void ResolveTopLevelTypeAliases()
+    {
+        foreach (var statement in _sourceFile.Statements)
+        {
+            if (statement is TypeAliasDeclarationSyntax declaration &&
+                _types.TryGetValue(declaration.Name.Value, out var symbol) &&
+                symbol is TypeAliasSymbol alias)
+            {
+                _ = alias.Type;
+            }
+        }
+    }
+
+    internal void ResolveValueSymbolType(ValueSymbol symbol, bool topLevel)
     {
         if (symbol.IsTypeResolved)
         {
@@ -133,6 +203,36 @@ public sealed class Checker
         }
 
         symbol.IsTypeResolved = true;
+        if (symbol is ImportedValueSymbol imported)
+        {
+            ResolveImportedValueSymbol(imported);
+            return;
+        }
+
+        if (symbol is NamespaceValueSymbol namespaceSymbol)
+        {
+            symbol.Type = namespaceSymbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
+            return;
+        }
+
+        if (symbol.ExportExpressionDeclaration is { } exportExpression)
+        {
+            symbol.Type = CheckExpression(exportExpression);
+            return;
+        }
+
+        if (symbol.ClassDeclaration is { } classDeclaration)
+        {
+            ResolveClassValueType(symbol, classDeclaration);
+            return;
+        }
+
+        if (symbol.EnumDeclaration is { } enumDeclaration)
+        {
+            ResolveEnumValueType(symbol, enumDeclaration);
+            return;
+        }
+
         if (symbol.VariableDeclaration is { } declaration)
         {
             var declaredType = declaration.Type is null ? null : _resolver.ResolveType(declaration.Type);
@@ -155,17 +255,109 @@ public sealed class Checker
         symbol.Type = PrimitiveType.Any;
     }
 
+    private void ResolveClassValueType(ValueSymbol symbol, ClassDeclarationSyntax declaration)
+    {
+        var instanceType = symbol.DeclarationTypeSymbol?.Type ?? PrimitiveType.Any;
+        var constructor = declaration.Members
+            .OfType<ConstructorDeclarationSyntax>()
+            .FirstOrDefault(static constructor => constructor.Body is not null) ??
+            declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
+        var environment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var parameters = constructor is null
+            ? []
+            : constructor.Parameters.Select(parameter => new ParameterType(
+                parameter.Name.Value,
+                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, environment),
+                parameter.IsOptional || parameter.Initializer is not null,
+                parameter.IsRest)).ToArray();
+        symbol.Type = new ConstructorType(parameters, instanceType, symbol.Name);
+    }
+
+    private void ResolveEnumValueType(ValueSymbol symbol, EnumDeclarationSyntax declaration)
+    {
+        var enumType = symbol.DeclarationTypeSymbol?.Type ?? new OpaqueType(symbol.Name);
+        var properties = declaration.Members
+            .Select(member => new TsProperty(Unquote(member.Name.Value), enumType, false, true))
+            .ToArray();
+        symbol.Type = new ObjectType(symbol.Name, () => properties);
+    }
+
+    private void ResolveImportedValueSymbol(ImportedValueSymbol imported)
+    {
+        if (_linkContext is null)
+        {
+            imported.Issue = ImportedValueIssue.Missing;
+            imported.Type = ErrorType.Instance;
+            return;
+        }
+
+        var resolution = _linkContext.ResolveImportedValue(imported);
+        switch (resolution.Status)
+        {
+            case ValueResolutionStatus.Found when resolution.Owner is not null && resolution.Symbol is not null:
+                resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
+                imported.Type = resolution.Symbol.Type;
+                break;
+            case ValueResolutionStatus.OnlyType:
+                imported.Issue = ImportedValueIssue.OnlyType;
+                imported.Type = ErrorType.Instance;
+                break;
+            case ValueResolutionStatus.ExportedTypeOnly:
+                if (resolution.Owner is not null && resolution.Symbol is not null)
+                {
+                    resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
+                    imported.Type = resolution.Symbol.Type;
+                }
+                else
+                {
+                    imported.Type = ErrorType.Instance;
+                }
+
+                imported.Issue = ImportedValueIssue.ExportedTypeOnly;
+                break;
+            case ValueResolutionStatus.Circular:
+                imported.Issue = ImportedValueIssue.Circular;
+                imported.Type = ErrorType.Instance;
+                break;
+            default:
+                imported.Issue = ImportedValueIssue.Missing;
+                imported.Type = ErrorType.Instance;
+                break;
+        }
+    }
+
+    private TsType ResolveValueForTypeQuery(ValueSymbol symbol)
+    {
+        if (!symbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(symbol, topLevel: false);
+        }
+
+        return symbol.Type;
+    }
+
     private FunctionType ResolveFunctionSignature(FunctionDeclarationSyntax declaration)
     {
+        var environment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
         var parameters = declaration.Parameters
             .Select(parameter => new ParameterType(
                 parameter.Name.Value,
-                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type),
+                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, environment),
                 parameter.IsOptional || parameter.Initializer is not null,
                 parameter.IsRest))
             .ToArray();
-        var returnType = declaration.ReturnType is null ? PrimitiveType.Any : _resolver.ResolveType(declaration.ReturnType);
-        return new FunctionType(parameters, returnType, declaration.Name.Value);
+        var returnType = declaration.ReturnType is null ? PrimitiveType.Any : _resolver.ResolveType(declaration.ReturnType, environment);
+        return new FunctionType(
+            parameters,
+            returnType,
+            declaration.Name.Value,
+            declaration.TypeParameters.Select(static parameter => parameter.Name.Value).ToArray());
+    }
+
+    private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression)
+    {
+        CheckFunctionDeclaration(expression.Declaration);
+        return ResolveFunctionSignature(expression.Declaration);
     }
 
     private void CheckTopLevelStatements()
@@ -368,7 +560,7 @@ public sealed class Checker
         var expressionType = CheckExpression(statement.Expression);
         if (!TypeRelations.IsAssignableTo(expressionType, _currentReturnType))
         {
-            ReportTypeMismatch(expressionType, _currentReturnType, statement.Expression.Span);
+                ReportTypeMismatch(expressionType, _currentReturnType, statement.Span);
         }
     }
 
@@ -395,25 +587,61 @@ public sealed class Checker
             ArrowFunctionSyntax arrow => CheckArrow(arrow),
             AsExpressionSyntax assertion => CheckAssertion(assertion),
             NonNullExpressionSyntax nonNull => RemoveNullish(CheckExpression(nonNull.Expression)),
-            FunctionExpressionSyntax functionExpression => ResolveFunctionSignature(functionExpression.Declaration),
+            FunctionExpressionSyntax functionExpression => CheckFunctionExpression(functionExpression),
             _ => PrimitiveType.Any,
         };
     }
 
     private TsType ResolveIdentifier(IdentifierExpressionSyntax identifier)
     {
-        if (TryLookupValue(identifier.Value, out var symbol))
+        if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
-            if (!symbol.IsTypeResolved && symbol.VariableDeclaration is not null)
-            {
-                ResolveValueSymbolType(symbol, topLevel: false);
-            }
-
-            return symbol.Type;
+            return ResolveValueUse(symbol, identifier.Value, identifier.Span);
         }
 
         Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
         return ErrorType.Instance;
+    }
+
+    private TsType ResolveValueUse(ValueSymbol symbol, string name, TextSpan span)
+    {
+        if (!symbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(symbol, topLevel: false);
+        }
+
+        if (symbol is ImportedValueSymbol imported)
+        {
+            if (imported.Issue is ImportedValueIssue.Missing or ImportedValueIssue.Circular)
+            {
+                return ErrorType.Instance;
+            }
+
+            if (imported.IsTypeOnlyImport)
+            {
+                Report(span, 1361, DiagnosticMessages.Format(1361, name));
+                return ErrorType.Instance;
+            }
+
+            if (imported.Issue == ImportedValueIssue.OnlyType)
+            {
+                Report(span, 2693, DiagnosticMessages.Format(2693, name));
+                return ErrorType.Instance;
+            }
+
+            if (imported.Issue == ImportedValueIssue.ExportedTypeOnly)
+            {
+                Report(span, 1362, DiagnosticMessages.Format(1362, name));
+                return ErrorType.Instance;
+            }
+        }
+        else if (symbol is NamespaceValueSymbol { IsTypeOnlyImport: true, Target: not null })
+        {
+            Report(span, 1361, DiagnosticMessages.Format(1361, name));
+            return ErrorType.Instance;
+        }
+
+        return symbol.Type;
     }
 
     private TsType ResolveIdentifierName(string name, TextSpan span) => TryLookupValue(name, out var symbol)
@@ -442,10 +670,15 @@ public sealed class Checker
                     properties.Add(new TsProperty(Unquote(property.Name.Value), CheckExpression(property.Initializer), false, false));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    var type = TryLookupValue(shorthand.Name.Value, out var symbol) ? symbol.Type : ErrorType.Instance;
-                    if (!TryLookupValue(shorthand.Name.Value, out _))
+                    TsType type;
+                    if (TryLookupValueIncludingGlobals(shorthand.Name.Value, out var symbol))
+                    {
+                        type = ResolveValueUse(symbol, shorthand.Name.Value, shorthand.Name.Span);
+                    }
+                    else
                     {
                         Report(shorthand.Name.Span, 2304, DiagnosticMessages.Format(2304, shorthand.Name.Value));
+                        type = ErrorType.Instance;
                     }
 
                     properties.Add(new TsProperty(shorthand.Name.Value, type, false, false));
@@ -517,26 +750,35 @@ public sealed class Checker
 
     private void CheckArguments(FunctionType function, IReadOnlyList<TsType> argumentTypes, CallExpressionSyntax call)
     {
-        var required = function.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
-        if (argumentTypes.Count < required || argumentTypes.Count > function.Parameters.Count && function.Parameters.LastOrDefault()?.IsRest != true)
+        CheckArguments(function.Parameters, argumentTypes, call.Span, call.Arguments.Select(static argument => argument.Span).ToArray());
+    }
+
+    private void CheckArguments(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyList<TsType> argumentTypes,
+        TextSpan callSpan,
+        IReadOnlyList<TextSpan> argumentSpans)
+    {
+        var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+        if (argumentTypes.Count < required || argumentTypes.Count > parameters.Count && parameters.LastOrDefault()?.IsRest != true)
         {
-            if (required == function.Parameters.Count)
+            if (required == parameters.Count)
             {
-                Report(call.Span, 2554, DiagnosticMessages.Format(2554, required, argumentTypes.Count));
+                Report(callSpan, 2554, DiagnosticMessages.Format(2554, required, argumentTypes.Count));
             }
             else
             {
-                Report(call.Span, 2555, DiagnosticMessages.Format(2555, required, argumentTypes.Count));
+                Report(callSpan, 2555, DiagnosticMessages.Format(2555, required, argumentTypes.Count));
             }
         }
 
-        for (var i = 0; i < argumentTypes.Count && i < function.Parameters.Count; i++)
+        for (var i = 0; i < argumentTypes.Count && i < parameters.Count; i++)
         {
-            var parameter = function.Parameters[i];
+            var parameter = parameters[i];
             var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
             if (!TypeRelations.IsAssignableTo(argumentTypes[i], target))
             {
-                ReportTypeMismatch(argumentTypes[i], target, call.Arguments[i].Span);
+                ReportTypeMismatch(argumentTypes[i], target, argumentSpans[i]);
             }
         }
     }
@@ -544,12 +786,22 @@ public sealed class Checker
     private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access)
     {
         var expressionType = CheckExpression(access.Expression);
+        if (expressionType is ModuleNamespaceType namespaceType)
+        {
+            return CheckNamespacePropertyAccess(namespaceType, access);
+        }
+
         if (expressionType is ObjectType objectType)
         {
             var property = objectType.Properties.FirstOrDefault(item => item.Name == access.Name.Value);
             if (property is not null)
             {
                 return property.IsOptional ? (TsType)new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+            }
+
+            if (objectType.IndexValueType is { } indexValueType)
+            {
+                return indexValueType;
             }
         }
 
@@ -564,6 +816,31 @@ public sealed class Checker
         }
 
         Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, expressionType.DisplayName));
+        return ErrorType.Instance;
+    }
+
+    private TsType CheckNamespacePropertyAccess(ModuleNamespaceType namespaceType, PropertyAccessExpressionSyntax access)
+    {
+        var result = _linkContext?.LookupExport(namespaceType.Target, access.Name.Value);
+        if (result.HasValue &&
+            result.Value.Status == ExportLookupStatus.Found &&
+            result.Value.Binding is { IsTypeOnly: false, ValueSymbol: { } valueSymbol, Owner: { } owner })
+        {
+            owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            if (valueSymbol is ImportedValueSymbol imported && imported.Issue != ImportedValueIssue.None)
+            {
+                if (imported.Issue == ImportedValueIssue.OnlyType)
+                {
+                    Report(access.Name.Span, 2693, DiagnosticMessages.Format(2693, access.Name.Value));
+                }
+
+                return ErrorType.Instance;
+            }
+
+            return valueSymbol.Type;
+        }
+
+        Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, namespaceType.DisplayName));
         return ErrorType.Instance;
     }
 
@@ -582,12 +859,18 @@ public sealed class Checker
 
     private TsType CheckNew(NewExpressionSyntax expression)
     {
-        foreach (var argument in expression.Arguments)
+        var argumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+        var callee = CheckExpression(expression.Expression);
+        if (callee is ConstructorType constructor)
         {
-            CheckExpression(argument);
+            CheckArguments(
+                constructor.Parameters,
+                argumentTypes,
+                expression.Span,
+                expression.Arguments.Select(static argument => argument.Span).ToArray());
+            return constructor.InstanceType;
         }
 
-        var callee = CheckExpression(expression.Expression);
         return callee is ObjectType objectType ? new ObjectType(objectType.Name) : new ObjectType(null);
     }
 
@@ -597,7 +880,7 @@ public sealed class Checker
         var right = CheckExpression(assignment.Right);
         if (assignment.OperatorToken == SyntaxKind.EqualsToken && !TypeRelations.IsAssignableTo(right, left))
         {
-            ReportTypeMismatch(right, left, assignment.Right.Span);
+            ReportTypeMismatch(right, left, assignment.Span);
         }
 
         return right;
@@ -605,24 +888,79 @@ public sealed class Checker
 
     private FunctionType CheckArrow(ArrowFunctionSyntax arrow)
     {
+        var environment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters);
         var parameters = arrow.Parameters
             .Select(parameter => new ParameterType(
                 parameter.Name.Value,
-                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type),
+                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, environment),
                 parameter.IsOptional || parameter.Initializer is not null,
                 parameter.IsRest))
             .ToArray();
-        TsType returnType;
-        if (arrow.ReturnType is not null)
+        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        for (var i = 0; i < arrow.Parameters.Count; i++)
         {
-            returnType = _resolver.ResolveType(arrow.ReturnType);
-        }
-        else
-        {
-            returnType = arrow.Body is ExpressionSyntax bodyExpression ? CheckExpression(bodyExpression) : PrimitiveType.Any;
+            _localScopes.Peek()[arrow.Parameters[i].Name.Value] = new ValueSymbol(arrow.Parameters[i].Name.Value, arrow.Parameters[i].Name.Span)
+            {
+                Type = parameters[i].Type,
+                IsTypeResolved = true,
+            };
         }
 
-        return new FunctionType(parameters, returnType);
+        var explicitReturnType = arrow.ReturnType is null ? null : _resolver.ResolveType(arrow.ReturnType, environment);
+        var previousReturn = _currentReturnType;
+        var previousHasReturn = _hasReturnValue;
+        _currentReturnType = explicitReturnType ?? PrimitiveType.Any;
+        _hasReturnValue = false;
+        TsType returnType;
+        try
+        {
+            if (arrow.Body is ExpressionSyntax bodyExpression)
+            {
+                var expressionType = CheckExpression(bodyExpression);
+                if (explicitReturnType is not null)
+                {
+                    if (!TypeRelations.IsAssignableTo(expressionType, explicitReturnType))
+                    {
+                        ReportTypeMismatch(expressionType, explicitReturnType, bodyExpression.Span);
+                    }
+
+                    returnType = explicitReturnType;
+                }
+                else
+                {
+                    returnType = expressionType;
+                }
+            }
+            else if (arrow.Body is BlockSyntax bodyBlock)
+            {
+                CheckStatement(bodyBlock);
+                if (explicitReturnType is not null &&
+                    !explicitReturnType.IsAny &&
+                    explicitReturnType != PrimitiveType.Void &&
+                    explicitReturnType != PrimitiveType.Undefined &&
+                    !_hasReturnValue)
+                {
+                    Report(arrow.Span, 2355, DiagnosticMessages.Format(2355));
+                }
+
+                returnType = explicitReturnType ?? PrimitiveType.Any;
+            }
+            else
+            {
+                returnType = explicitReturnType ?? PrimitiveType.Any;
+            }
+        }
+        finally
+        {
+            _currentReturnType = previousReturn;
+            _hasReturnValue = previousHasReturn;
+            _localScopes.Pop();
+        }
+
+        return new FunctionType(
+            parameters,
+            returnType,
+            typeParameterNames: arrow.TypeParameters.Select(static parameter => parameter.Name.Value).ToArray());
     }
 
     private TsType CheckAssertion(AsExpressionSyntax assertion)
@@ -648,6 +986,16 @@ public sealed class Checker
         }
 
         return _values.TryGetValue(name, out symbol!);
+    }
+
+    private bool TryLookupValueIncludingGlobals(string name, out ValueSymbol symbol)
+    {
+        if (TryLookupValue(name, out symbol))
+        {
+            return true;
+        }
+
+        return _libraries is not null && _libraries.TryGetValue(name, out symbol!);
     }
 
     private void ReportTypeMismatch(TsType source, TsType target, TextSpan span)

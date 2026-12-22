@@ -18,7 +18,7 @@ if (args is ["--help"] or ["-h"] or ["?"])
 if (!CommandLineOptions.TryParse(args, out var commandLine, out var parseError))
 {
     Console.Error.WriteLine(parseError);
-    return 2;
+    return CompilerExitCodes.UsageOrConfigurationError;
 }
 
 CompilerProject project;
@@ -47,17 +47,27 @@ try
 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
 {
     Console.Error.WriteLine(exception.Message);
-    return 2;
+    return CompilerExitCodes.UsageOrConfigurationError;
 }
 
 commandLine.ApplyTo(project.Options);
-var result = Compiler.CompileProject(project);
+CompilationResult result;
+try
+{
+    result = Compiler.CompileProject(project);
+}
+catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine(exception.Message);
+    return CompilerExitCodes.UsageOrConfigurationError;
+}
+
 foreach (var diagnostic in result.Diagnostics.OrderBy(static item => item.FilePath, StringComparer.Ordinal).ThenBy(static item => item.Span.Start))
 {
     WriteDiagnostic(diagnostic, project.Directory);
 }
 
-return result.HasErrors ? 1 : 0;
+return CompilerExitCodes.FromResult(result, project.Options);
 
 static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
 {
@@ -95,6 +105,9 @@ internal sealed class CommandLineOptions
     public bool? Strict { get; private set; }
     public string? OutDir { get; private set; }
     public string? RootDir { get; private set; }
+    public string? Target { get; private set; }
+    public string? Module { get; private set; }
+    public IReadOnlyList<string>? Lib { get; private set; }
 
     public static bool TryParse(string[] args, out CommandLineOptions options, out string? error)
     {
@@ -154,14 +167,35 @@ internal sealed class CommandLineOptions
 
                     break;
                 case "--checkers":
-                case "--lib":
-                case "--target":
-                case "--module":
                     if (!TryTakeValue(args, ref i, argument, out _, out error))
                     {
                         return false;
                     }
 
+                    break;
+                case "--lib":
+                    if (!TryTakeValue(args, ref i, argument, out var lib, out error))
+                    {
+                        return false;
+                    }
+
+                    options.Lib = lib.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    break;
+                case "--target":
+                    if (!TryTakeValue(args, ref i, argument, out var target, out error))
+                    {
+                        return false;
+                    }
+
+                    options.Target = target.ToLowerInvariant();
+                    break;
+                case "--module":
+                    if (!TryTakeValue(args, ref i, argument, out var module, out error))
+                    {
+                        return false;
+                    }
+
+                    options.Module = module.ToLowerInvariant();
                     break;
                 default:
                     if (argument.StartsWith('-', StringComparison.Ordinal))
@@ -213,6 +247,21 @@ internal sealed class CommandLineOptions
         if (RootDir is not null)
         {
             compilerOptions.RootDir = Path.GetFullPath(RootDir);
+        }
+
+        if (Target is not null)
+        {
+            compilerOptions.Target = Target;
+        }
+
+        if (Module is not null)
+        {
+            compilerOptions.Module = Module;
+        }
+
+        if (Lib is not null)
+        {
+            compilerOptions.Lib = Lib;
         }
     }
 

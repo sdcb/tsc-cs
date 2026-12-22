@@ -1,0 +1,207 @@
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Semantic;
+
+public sealed record ModuleImport(string Specifier, string? ResolvedPath, bool IsTypeOnly, TextSpan Span);
+
+internal enum ExportLookupStatus
+{
+    Found,
+    NotFound,
+    Circular,
+    MissingModule,
+}
+
+internal sealed class ExportBinding(ModuleBinder owner, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol, bool isTypeOnly)
+{
+    public ModuleBinder Owner { get; } = owner;
+
+    public TypeSymbol? TypeSymbol { get; } = typeSymbol;
+
+    public ValueSymbol? ValueSymbol { get; } = valueSymbol;
+
+    public bool IsTypeOnly { get; } = isTypeOnly;
+}
+
+internal readonly record struct ExportLookupResult(ExportLookupStatus Status, ExportBinding? Binding = null)
+{
+    public static ExportLookupResult NotFound { get; } = new(ExportLookupStatus.NotFound);
+
+    public static ExportLookupResult Circular { get; } = new(ExportLookupStatus.Circular);
+
+    public static ExportLookupResult MissingModule { get; } = new(ExportLookupStatus.MissingModule);
+}
+
+internal enum ImportedValueIssue
+{
+    None,
+    Missing,
+    OnlyType,
+    ExportedTypeOnly,
+    Circular,
+}
+
+internal sealed record ModuleEdge(
+    StatementSyntax Statement,
+    string RawSpecifier,
+    string Specifier,
+    TextSpan SpecifierSpan,
+    ResolvedModule? Resolution,
+    bool IsImport);
+
+internal sealed class SourceModule(
+    string filePath,
+    SourceText source,
+    SourceFileSyntax syntax,
+    DiagnosticBag diagnostics,
+    bool isGeneratedLibrary = false)
+{
+    public string FilePath { get; } = filePath;
+
+    public SourceText Source { get; } = source;
+
+    public SourceFileSyntax Syntax { get; } = syntax;
+
+    public DiagnosticBag Diagnostics { get; } = diagnostics;
+
+    public bool IsGeneratedLibrary { get; } = isGeneratedLibrary;
+
+    public bool IsDeclarationFile { get; } = isGeneratedLibrary || IsDeclarationPath(filePath);
+
+    public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
+
+    public Dictionary<StatementSyntax, ModuleEdge> Edges { get; } = new();
+
+    public List<ModuleImport> Imports { get; } = [];
+
+    public ModuleBinder Binder { get; set; } = null!;
+
+    public Checker Checker { get; set; } = null!;
+
+    public string ModuleId { get; } = GetModuleId(filePath);
+
+    public static bool IsDeclarationPath(string path) =>
+        path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+
+    private static string GetModuleId(string path)
+    {
+        foreach (var extension in new[] { ".d.ts", ".d.mts", ".d.cts", ".tsx", ".mts", ".cts", ".ts" })
+        {
+            if (path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            {
+                path = path[..^extension.Length];
+                break;
+            }
+        }
+
+        return path.Replace('\\', '/');
+    }
+}
+
+internal sealed class ErrorTypeSymbol(string name, TextSpan span) : TypeSymbol(name, span)
+{
+    public override TsType Type => ErrorType.Instance;
+}
+
+internal sealed class ImportedTypeSymbol(
+    ModuleBinder importer,
+    ModuleBinder? target,
+    string exportName,
+    string localName,
+    TextSpan span,
+    bool isTypeOnlyImport)
+    : TypeSymbol(localName, span)
+{
+    private TsType? _type;
+    private bool _resolving;
+
+    public ModuleBinder? Target { get; } = target;
+
+    public string ExportName { get; } = exportName;
+
+    public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public ExportLookupResult LookupTarget() => Target is null
+        ? ExportLookupResult.MissingModule
+        : importer.Context.LookupExport(Target, ExportName);
+
+    public override TsType Type
+    {
+        get
+        {
+            if (_type is not null)
+            {
+                return _type;
+            }
+
+            if (_resolving)
+            {
+                return new OpaqueType(Name);
+            }
+
+            _resolving = true;
+            try
+            {
+                var resolution = LookupTarget();
+                _type = resolution.Status == ExportLookupStatus.Found && resolution.Binding?.TypeSymbol is { } symbol
+                    ? symbol.Type
+                    : ErrorType.Instance;
+                return _type;
+            }
+            finally
+            {
+                _resolving = false;
+            }
+        }
+    }
+}
+
+internal sealed class ImportedValueSymbol(
+    ModuleBinder importer,
+    ModuleBinder? target,
+    string exportName,
+    string localName,
+    TextSpan span,
+    bool isTypeOnlyImport)
+    : ValueSymbol(localName, span)
+{
+    public ModuleBinder Importer { get; } = importer;
+
+    public ModuleBinder? Target { get; } = target;
+
+    public string ExportName { get; } = exportName;
+
+    public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public ImportedValueIssue Issue { get; set; }
+}
+
+internal sealed class NamespaceValueSymbol(
+    ModuleBinder? target,
+    string localName,
+    TextSpan span,
+    bool isTypeOnlyImport)
+    : ValueSymbol(localName, span)
+{
+    public ModuleBinder? Target { get; } = target;
+
+    public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public ModuleNamespaceType? NamespaceType { get; } = target is null ? null : new ModuleNamespaceType(target, isTypeOnlyImport);
+}
+
+internal sealed class ModuleNamespaceType(ModuleBinder target, bool isTypeOnlyImport) : TsType
+{
+    public ModuleBinder Target { get; } = target;
+
+    public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public override string DisplayName => $"typeof import(\"{Target.Module.ModuleId}\")";
+}
