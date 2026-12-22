@@ -87,6 +87,8 @@ static void PrintHelp()
     Console.WriteLine("  --noEmit              Type-check without writing output.");
     Console.WriteLine("  --declaration         Emit declaration files.");
     Console.WriteLine("  --emitDeclarationOnly Emit declaration files only.");
+    Console.WriteLine("  --sourceMap           Emit .js.map source maps.");
+    Console.WriteLine("  --inlineSources       Include source text in source maps.");
     Console.WriteLine("  --outDir <path>       Redirect output files to a directory.");
     Console.WriteLine("  --rootDir <path>      Set the common source directory.");
     Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");

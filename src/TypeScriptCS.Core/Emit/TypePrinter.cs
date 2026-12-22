@@ -90,6 +90,7 @@ public sealed class TypePrinter(CodeWriter writer)
             case TypeQuerySyntax query:
                 writer.Write("typeof ");
                 WriteIdentifier(query.ExpressionName);
+                PrintTypeArguments(query.TypeArguments);
                 break;
             case ThisTypeSyntax:
                 writer.Write("this");
@@ -102,7 +103,74 @@ public sealed class TypePrinter(CodeWriter writer)
                 Print(optional.Type);
                 writer.Write('?');
                 break;
+            case NamedTupleMemberSyntax named:
+                if (named.IsRest)
+                {
+                    writer.Write("...");
+                }
+
+                WriteIdentifier(named.Name);
+                if (named.IsOptional)
+                {
+                    writer.Write('?');
+                }
+
+                writer.Write(": ");
+                Print(named.Type);
+                break;
+            case TypePredicateSyntax predicate:
+                if (predicate.IsAsserts)
+                {
+                    writer.Write("asserts ");
+                }
+
+                WriteIdentifier(predicate.ParameterName);
+                if (predicate.Type is not null)
+                {
+                    writer.Write(" is ");
+                    Print(predicate.Type);
+                }
+
+                break;
+            case ImportTypeSyntax importType:
+                if (importType.IsTypeOf)
+                {
+                    writer.Write("typeof ");
+                }
+
+                writer.Write("import(");
+                Print(importType.Argument);
+                if (importType.Attributes is not null)
+                {
+                    writer.Write(", ");
+                    Print(importType.Attributes);
+                }
+
+                writer.Write(')');
+                if (importType.Qualifier is not null)
+                {
+                    writer.Write('.');
+                    WriteIdentifier(importType.Qualifier);
+                }
+
+                PrintTypeArguments(importType.TypeArguments);
+                break;
+            case TemplateLiteralTypeSyntax template:
+                writer.WriteUtf8(template.Head.Source.Slice(template.Head.Span));
+                foreach (var templateSpan in template.Spans)
+                {
+                    Print(templateSpan.Type);
+                    writer.WriteUtf8(templateSpan.Literal.Source.Slice(templateSpan.Literal.Span));
+                }
+
+                break;
             case FunctionTypeSyntax function:
+                if (function.IsConstructor)
+                {
+                    writer.Write("new ");
+                }
+
+                PrintTypeParameters(function.TypeParameters);
                 writer.Write('(');
                 for (var i = 0; i < function.Parameters.Count; i++)
                 {
@@ -164,11 +232,14 @@ public sealed class TypePrinter(CodeWriter writer)
         writer.Write('>');
     }
 
-    public void PrintParameter(ParameterSyntax parameter)
+    public void PrintParameter(ParameterSyntax parameter, bool includeParameterProperties = false)
     {
-        if ((parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
+        if (includeParameterProperties)
         {
-            // Structurally typed declarations do not include constructor parameter modifiers in function types.
+            if ((parameter.Modifiers & SyntaxModifiers.Public) != 0) writer.Write("public ");
+            if ((parameter.Modifiers & SyntaxModifiers.Private) != 0) writer.Write("private ");
+            if ((parameter.Modifiers & SyntaxModifiers.Protected) != 0) writer.Write("protected ");
+            if ((parameter.Modifiers & SyntaxModifiers.Readonly) != 0) writer.Write("readonly ");
         }
 
         if (parameter.IsRest)
@@ -176,7 +247,7 @@ public sealed class TypePrinter(CodeWriter writer)
             writer.Write("...");
         }
 
-            WriteIdentifier(parameter.Name);
+        WriteIdentifier(parameter.Name);
         if (parameter.IsOptional)
         {
             writer.Write('?');
@@ -189,7 +260,7 @@ public sealed class TypePrinter(CodeWriter writer)
         }
     }
 
-    private void PrintTypeArguments(IReadOnlyList<TypeSyntax> typeArguments)
+    public void PrintTypeArguments(IReadOnlyList<TypeSyntax> typeArguments)
     {
         if (typeArguments.Count == 0)
         {
@@ -267,7 +338,7 @@ public sealed class TypePrinter(CodeWriter writer)
         writer.Write('}');
     }
 
-    private void PrintTypeElement(TypeElementSyntax member)
+    public void PrintTypeElement(TypeElementSyntax member)
     {
         switch (member)
         {
@@ -305,7 +376,88 @@ public sealed class TypePrinter(CodeWriter writer)
                 Print(index.ValueType);
                 writer.Write(';');
                 break;
+            case MethodSignatureSyntax method:
+                if ((method.Modifiers & SyntaxModifiers.Readonly) != 0)
+                {
+                    writer.Write("readonly ");
+                }
+
+                if (method.AccessorKind == AccessorKind.Get)
+                {
+                    writer.Write("get ");
+                }
+                else if (method.AccessorKind == AccessorKind.Set)
+                {
+                    writer.Write("set ");
+                }
+
+                WriteIdentifier(method.Name);
+                if (method.IsOptional)
+                {
+                    writer.Write('?');
+                }
+
+                PrintTypeParameters(method.TypeParameters);
+                writer.Write('(');
+                for (var i = 0; i < method.Parameters.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(", ");
+                    }
+
+                    PrintParameter(method.Parameters[i]);
+                }
+
+                writer.Write(')');
+                if (method.ReturnType is not null)
+                {
+                    writer.Write(": ");
+                    Print(method.ReturnType);
+                }
+
+                writer.Write(';');
+                break;
+            case CallSignatureSyntax call:
+                PrintSignature(call.TypeParameters, call.Parameters, call.ReturnType, isConstruct: false);
+                break;
+            case ConstructSignatureSyntax construct:
+                PrintSignature(construct.TypeParameters, construct.Parameters, construct.ReturnType, isConstruct: true);
+                break;
         }
+    }
+
+    private void PrintSignature(
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        IReadOnlyList<ParameterSyntax> parameters,
+        TypeSyntax? returnType,
+        bool isConstruct)
+    {
+        if (isConstruct)
+        {
+            writer.Write("new ");
+        }
+
+        PrintTypeParameters(typeParameters);
+        writer.Write('(');
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (i > 0)
+            {
+                writer.Write(", ");
+            }
+
+            PrintParameter(parameters[i]);
+        }
+
+        writer.Write(')');
+        if (returnType is not null)
+        {
+            writer.Write(": ");
+            Print(returnType);
+        }
+
+        writer.Write(';');
     }
 
     private void WriteIdentifier(SyntaxNode identifier) => writer.WriteUtf8(identifier.Source.Slice(identifier.Span));

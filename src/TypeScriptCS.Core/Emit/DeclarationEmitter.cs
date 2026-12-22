@@ -19,23 +19,38 @@ public sealed class DeclarationEmitter
         {
             switch (statement)
             {
-                case InterfaceDeclarationSyntax interfaceDeclaration when ShouldEmitTopLevelDeclaration(interfaceDeclaration.Modifiers, sourceFile):
+                case InterfaceDeclarationSyntax interfaceDeclaration:
                     EmitInterface(interfaceDeclaration);
                     break;
-                case TypeAliasDeclarationSyntax typeAlias when ShouldEmitTopLevelDeclaration(typeAlias.Modifiers, sourceFile):
+                case TypeAliasDeclarationSyntax typeAlias:
                     EmitTypeAlias(typeAlias);
                     break;
-                case VariableStatementSyntax variable when ShouldEmitTopLevelDeclaration(variable.Modifiers, sourceFile):
+                case VariableStatementSyntax variable when ShouldEmitValueDeclaration(variable.Modifiers, sourceFile):
                     EmitVariable(variable);
                     break;
-                case FunctionDeclarationSyntax function when ShouldEmitTopLevelDeclaration(function.Modifiers, sourceFile):
+                case FunctionDeclarationSyntax function when ShouldEmitValueDeclaration(function.Modifiers, sourceFile):
                     EmitFunction(function);
+                    break;
+                case ClassDeclarationSyntax classDeclaration when ShouldEmitValueDeclaration(classDeclaration.Modifiers, sourceFile):
+                    EmitClass(classDeclaration);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration when ShouldEmitValueDeclaration(enumDeclaration.Modifiers, sourceFile):
+                    EmitEnum(enumDeclaration);
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration when ShouldEmitValueDeclaration(moduleDeclaration.Modifiers, sourceFile):
+                    EmitModule(moduleDeclaration);
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals when !importEquals.IsTypeOnly:
+                    EmitImportEquals(importEquals);
                     break;
                 case ImportDeclarationSyntax import:
                     EmitImport(import);
                     break;
                 case ExportDeclarationSyntax export when !export.IsTypeOnly:
                     EmitExport(export);
+                    break;
+                case ExportAssignmentSyntax assignment:
+                    EmitExportAssignment(assignment);
                     break;
             }
         }
@@ -67,7 +82,7 @@ public sealed class DeclarationEmitter
         _writer.Indent();
         foreach (var member in declaration.Members)
         {
-            EmitTypeElement(member);
+            _typePrinter.PrintTypeElement(member);
             _writer.WriteLine();
         }
 
@@ -298,8 +313,315 @@ public sealed class DeclarationEmitter
         }
     }
 
-    private static bool ShouldEmitTopLevelDeclaration(SyntaxModifiers modifiers, SourceFileSyntax sourceFile) =>
-        (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Declare)) != 0;
+    private static bool ShouldEmitValueDeclaration(SyntaxModifiers modifiers, SourceFileSyntax sourceFile) =>
+        (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Declare)) != 0 || !sourceFile.IsExternalModule;
+
+    private void EmitClass(ClassDeclarationSyntax declaration)
+    {
+        EmitExport(declaration.Modifiers);
+        _writer.Write("declare ");
+        if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+        {
+            _writer.Write("abstract ");
+        }
+
+        _writer.Write("class");
+        if (declaration.Name is not null)
+        {
+            _writer.Write(' ');
+            WriteIdentifier(declaration.Name);
+        }
+
+        _typePrinter.PrintTypeParameters(declaration.TypeParameters);
+        PrintHeritage(declaration.HeritageClauses);
+        _writer.WriteLine(" {");
+        _writer.Indent();
+        foreach (var member in declaration.Members)
+        {
+            EmitClassMember(member);
+        }
+
+        _writer.Unindent();
+        _writer.WriteLine("}");
+    }
+
+    private void PrintHeritage(IReadOnlyList<HeritageClauseSyntax> clauses)
+    {
+        foreach (var clause in clauses)
+        {
+            if (clause.Token == SyntaxKind.ExtendsKeyword)
+            {
+                _writer.Write(" extends ");
+            }
+            else if (clause.Token == SyntaxKind.ImplementsKeyword)
+            {
+                _writer.Write(" implements ");
+            }
+            else
+            {
+                continue;
+            }
+
+            for (var i = 0; i < clause.Types.Count; i++)
+            {
+                if (i > 0)
+                {
+                    _writer.Write(", ");
+                }
+
+                PrintExpressionWithTypeArguments(clause.Types[i]);
+            }
+        }
+    }
+
+    private void PrintExpressionWithTypeArguments(ExpressionWithTypeArgumentsSyntax expression)
+    {
+        _writer.WriteUtf8(expression.Expression.Source.Slice(expression.Expression.Span));
+        _typePrinter.PrintTypeArguments(expression.TypeArguments);
+    }
+
+    private void EmitClassMember(ClassElementSyntax member)
+    {
+        switch (member)
+        {
+            case PropertyDeclarationSyntax property:
+                EmitMemberModifiers(property.Modifiers);
+                PrintName(property.Name);
+                if (property.IsOptional)
+                {
+                    _writer.Write('?');
+                }
+
+                if (property.Type is not null)
+                {
+                    _writer.Write(": ");
+                    _typePrinter.Print(property.Type);
+                }
+
+                _writer.WriteLine(";");
+                break;
+            case ConstructorDeclarationSyntax constructor:
+                EmitMethodModifiers(constructor.Modifiers);
+                _writer.Write("constructor(");
+                PrintParameters(constructor.Parameters, includeParameterProperties: true);
+                _writer.WriteLine(");");
+                break;
+            case MethodDeclarationSyntax method:
+                EmitMethodModifiers(method.Modifiers);
+                PrintName(method.Name);
+                if (method.IsOptional)
+                {
+                    _writer.Write('?');
+                }
+
+                _typePrinter.PrintTypeParameters(method.TypeParameters);
+                _writer.Write('(');
+                PrintParameters(method.Parameters, includeParameterProperties: false);
+                _writer.Write(')');
+                if (method.ReturnType is not null)
+                {
+                    _writer.Write(": ");
+                    _typePrinter.Print(method.ReturnType);
+                }
+
+                _writer.WriteLine(";");
+                break;
+            case GetAccessorDeclarationSyntax getter:
+                EmitMethodModifiers(getter.Modifiers);
+                _writer.Write("get ");
+                PrintName(getter.Name);
+                _writer.Write('(');
+                PrintParameters(getter.Parameters, includeParameterProperties: false);
+                _writer.Write(')');
+                if (getter.ReturnType is not null)
+                {
+                    _writer.Write(": ");
+                    _typePrinter.Print(getter.ReturnType);
+                }
+
+                _writer.WriteLine(";");
+                break;
+            case SetAccessorDeclarationSyntax setter:
+                EmitMethodModifiers(setter.Modifiers);
+                _writer.Write("set ");
+                PrintName(setter.Name);
+                _writer.Write('(');
+                PrintParameters(setter.Parameters, includeParameterProperties: false);
+                _writer.WriteLine(");");
+                break;
+            case ClassIndexSignatureSyntax index:
+                EmitMemberModifiers(index.Modifiers);
+                _writer.Write('[');
+                WriteIdentifier(index.ParameterName);
+                _writer.Write(": ");
+                _typePrinter.Print(index.KeyType);
+                _writer.Write("]: ");
+                _typePrinter.Print(index.ValueType);
+                _writer.WriteLine(";");
+                break;
+        }
+    }
+
+    private void EmitMemberModifiers(SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Public) != 0) _writer.Write("public ");
+        if ((modifiers & SyntaxModifiers.Private) != 0) _writer.Write("private ");
+        if ((modifiers & SyntaxModifiers.Protected) != 0) _writer.Write("protected ");
+        if ((modifiers & SyntaxModifiers.Static) != 0) _writer.Write("static ");
+        if ((modifiers & SyntaxModifiers.Abstract) != 0) _writer.Write("abstract ");
+        if ((modifiers & SyntaxModifiers.Readonly) != 0) _writer.Write("readonly ");
+    }
+
+    private void EmitMethodModifiers(SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Public) != 0) _writer.Write("public ");
+        if ((modifiers & SyntaxModifiers.Private) != 0) _writer.Write("private ");
+        if ((modifiers & SyntaxModifiers.Protected) != 0) _writer.Write("protected ");
+        if ((modifiers & SyntaxModifiers.Static) != 0) _writer.Write("static ");
+        if ((modifiers & SyntaxModifiers.Abstract) != 0) _writer.Write("abstract ");
+    }
+
+    private void PrintParameters(IReadOnlyList<ParameterSyntax> parameters, bool includeParameterProperties)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            _typePrinter.PrintParameter(parameters[i], includeParameterProperties);
+        }
+    }
+
+    private void EmitEnum(EnumDeclarationSyntax declaration)
+    {
+        EmitExport(declaration.Modifiers);
+        _writer.Write("declare enum ");
+        WriteIdentifier(declaration.Name);
+        _writer.WriteLine(" {");
+        _writer.Indent();
+        foreach (var member in declaration.Members)
+        {
+            PrintName(member.Name);
+            if (member.Initializer is not null)
+            {
+                _writer.Write(" = ");
+                _writer.WriteUtf8(member.Initializer.Source.Slice(member.Initializer.Span));
+            }
+
+            _writer.WriteLine(",");
+        }
+
+        _writer.Unindent();
+        _writer.WriteLine("}");
+    }
+
+    private void EmitModule(ModuleDeclarationSyntax declaration)
+    {
+        EmitExport(declaration.Modifiers);
+        _writer.Write("declare ");
+        _writer.Write(declaration.Keyword == SyntaxKind.NamespaceKeyword ? "namespace " : declaration.Keyword == SyntaxKind.GlobalKeyword ? "global" : "module ");
+        if (declaration.Keyword != SyntaxKind.GlobalKeyword)
+        {
+            _writer.WriteUtf8(declaration.Name.Source.Slice(declaration.Name.Span));
+        }
+
+        if (declaration.Body is ModuleBlockSyntax block)
+        {
+            _writer.WriteLine(" {");
+            _writer.Indent();
+            foreach (var statement in block.Statements)
+            {
+                EmitNestedStatement(statement);
+            }
+
+            _writer.Unindent();
+            _writer.WriteLine("}");
+        }
+        else if (declaration.Body is ModuleDeclarationSyntax nested)
+        {
+            _writer.Write('.');
+            _writer.WriteUtf8(nested.Name.Source.Slice(nested.Name.Span));
+            EmitModuleBody(nested);
+        }
+        else
+        {
+            _writer.WriteLine(";");
+        }
+    }
+
+    private void EmitModuleBody(ModuleDeclarationSyntax declaration)
+    {
+        if (declaration.Body is ModuleBlockSyntax block)
+        {
+            _writer.WriteLine(" {");
+            _writer.Indent();
+            foreach (var statement in block.Statements)
+            {
+                EmitNestedStatement(statement);
+            }
+
+            _writer.Unindent();
+            _writer.WriteLine("}");
+        }
+        else
+        {
+            _writer.WriteLine(";");
+        }
+    }
+
+    private void EmitNestedStatement(StatementSyntax statement)
+    {
+        switch (statement)
+        {
+            case VariableStatementSyntax variable:
+                EmitVariable(variable);
+                break;
+            case FunctionDeclarationSyntax function:
+                EmitFunction(function);
+                break;
+            case InterfaceDeclarationSyntax interfaceDeclaration:
+                EmitInterface(interfaceDeclaration);
+                break;
+            case TypeAliasDeclarationSyntax alias:
+                EmitTypeAlias(alias);
+                break;
+            case ClassDeclarationSyntax classDeclaration:
+                EmitClass(classDeclaration);
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                EmitEnum(enumDeclaration);
+                break;
+            case ModuleDeclarationSyntax module:
+                EmitModule(module);
+                break;
+        }
+    }
+
+    private void EmitImportEquals(ImportEqualsDeclarationSyntax declaration)
+    {
+        EmitExport(declaration.Modifiers);
+        _writer.Write("import ");
+        if (declaration.IsTypeOnly)
+        {
+            _writer.Write("type ");
+        }
+
+        WriteIdentifier(declaration.Name);
+        _writer.Write(" = ");
+        _writer.WriteUtf8(declaration.ModuleReference.Source.Slice(declaration.ModuleReference.Span));
+        _writer.WriteLine(";");
+    }
+
+    private void EmitExportAssignment(ExportAssignmentSyntax assignment)
+    {
+        _writer.Write(assignment.IsExportEquals ? "export = " : "export default ");
+        _writer.WriteUtf8(assignment.Expression.Source.Slice(assignment.Expression.Span));
+        _writer.WriteLine(";");
+    }
+
+    private void PrintName(NameSyntax name) => _writer.WriteUtf8(name.Source.Slice(name.Span));
 
     private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
 }
