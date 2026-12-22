@@ -1205,9 +1205,12 @@ public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, Sy
 
     public override string Text => _decodedText ??= Source.ToString(Span);
     public override string Value => _value ?? Text;
-    public string CookedValue => _cookedValue ??= Kind == SyntaxKind.StringLiteralExpression
-        ? JsStringLiteralDecoder.DecodeQuoted(Source.Slice(Span)).Value
-        : Text;
+    public string CookedValue => _cookedValue ??= Kind switch
+    {
+        SyntaxKind.StringLiteralExpression => JsStringLiteralDecoder.DecodeQuoted(Source.Slice(Span)).Value,
+        SyntaxKind.NoSubstitutionTemplateLiteral => JsStringLiteralDecoder.DecodeTemplate(Source.Slice(Span)).Value,
+        _ => Text,
+    };
 }
 
 public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)

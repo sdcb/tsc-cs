@@ -12,8 +12,14 @@ public readonly record struct DecodedJavaScriptString(byte[] Utf8Bytes, bool IsV
 public static class JsStringLiteralDecoder
 {
     public static DecodedJavaScriptString DecodeQuoted(ReadOnlySpan<byte> rawLiteral)
+        => DecodeCore(rawLiteral, normalizeLineTerminators: false);
+
+    public static DecodedJavaScriptString DecodeTemplate(ReadOnlySpan<byte> rawLiteral)
+        => DecodeCore(rawLiteral, normalizeLineTerminators: true);
+
+    private static DecodedJavaScriptString DecodeCore(ReadOnlySpan<byte> rawLiteral, bool normalizeLineTerminators)
     {
-        if (rawLiteral.Length < 2 || rawLiteral[0] is not ((byte)'\'' or (byte)'"') || rawLiteral[^1] != rawLiteral[0])
+        if (rawLiteral.Length < 2 || rawLiteral[0] is not ((byte)'\'' or (byte)'"' or (byte)'`') || rawLiteral[^1] != rawLiteral[0])
         {
             return new DecodedJavaScriptString([], false);
         }
@@ -27,16 +33,31 @@ public static class JsStringLiteralDecoder
             var current = rawLiteral[position];
             if (current != '\\')
             {
-                if (current == '\r' && position + 1 < end && rawLiteral[position + 1] == '\n')
+                if (current == '\r')
                 {
+                    if (normalizeLineTerminators)
+                    {
+                        output.Add((byte)'\n');
+                        position += position + 1 < end && rawLiteral[position + 1] == '\n' ? 2 : 1;
+                        continue;
+                    }
+
                     valid = false;
-                    position += 2;
+                    position += position + 1 < end && rawLiteral[position + 1] == '\n' ? 2 : 1;
                     continue;
                 }
 
-                if (current is (byte)'\r' or (byte)'\n')
+                if (current == '\n')
                 {
-                    valid = false;
+                    if (normalizeLineTerminators)
+                    {
+                        output.Add(current);
+                    }
+                    else
+                    {
+                        valid = false;
+                    }
+
                     position++;
                     continue;
                 }
