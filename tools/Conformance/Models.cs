@@ -16,6 +16,16 @@ internal sealed class SourceMaterializationInfo
     public required int UnitCount { get; init; }
     public string? UnitName { get; init; }
     public required int StrippedDirectiveLineCount { get; init; }
+    public List<SourceUnitInfo> Units { get; init; } = [];
+}
+
+internal sealed class SourceUnitInfo
+{
+    public required string Name { get; init; }
+    public required string RelativePath { get; init; }
+    public required string Sha256 { get; init; }
+    public required int LineCount { get; init; }
+    public required bool IsDeclaration { get; init; }
 }
 
 internal sealed class ConfigurationInfo
@@ -31,6 +41,7 @@ internal sealed class ExpectedArtifactInfo
     public required string FileName { get; init; }
     public required string Sha256 { get; init; }
     public required string Text { get; init; }
+    public string Kind { get; init; } = "emit";
 }
 
 internal sealed class ExpectedInfo
@@ -42,6 +53,9 @@ internal sealed class ExpectedInfo
     public required bool EmitBaselinePresent { get; init; }
     public string? EmitBaselinePath { get; init; }
     public string? EmitBaselineSha256 { get; init; }
+    public bool MapBaselinePresent { get; init; }
+    public string? MapBaselinePath { get; init; }
+    public string? MapBaselineSha256 { get; init; }
     public required List<ExpectedArtifactInfo> Artifacts { get; init; }
 }
 
@@ -83,6 +97,46 @@ internal sealed class Difference
     public string? Actual { get; init; }
 }
 
+internal sealed class DiagnosticCodeCount
+{
+    public required string Code { get; init; }
+    public required int Count { get; init; }
+}
+
+internal sealed class TriageInfo
+{
+    public required string Cluster { get; init; }
+    public string? PrimaryCode { get; init; }
+    public string? PrimaryCodeDirection { get; init; }
+    public required int MissingDiagnosticCount { get; init; }
+    public required int UnexpectedDiagnosticCount { get; init; }
+    public required int MatchedDiagnosticCount { get; init; }
+    public required List<DiagnosticCodeCount> MissingDiagnosticCodes { get; init; }
+    public required List<DiagnosticCodeCount> UnexpectedDiagnosticCodes { get; init; }
+    public string? EmitSummary { get; init; }
+}
+
+internal sealed class TriageGroup
+{
+    public required string Cluster { get; init; }
+    public string? PrimaryCode { get; init; }
+    public string? PrimaryCodeDirection { get; init; }
+    public required int Count { get; init; }
+    public required List<string> CaseIds { get; init; }
+    public required List<string> FailedChecks { get; init; }
+}
+
+internal sealed class OracleDiscrepancyInfo
+{
+    public required string Id { get; init; }
+    public required List<string> FailedChecks { get; init; }
+    public required int ExpectedDiagnosticCount { get; init; }
+    public required int OracleDiagnosticCount { get; init; }
+    public required List<DiagnosticCodeCount> MissingOracleDiagnosticCodes { get; init; }
+    public required List<DiagnosticCodeCount> UnexpectedOracleDiagnosticCodes { get; init; }
+    public string? EmitSummary { get; init; }
+}
+
 internal sealed class CaseResult
 {
     public required string Id { get; init; }
@@ -90,6 +144,7 @@ internal sealed class CaseResult
     public required string Source { get; init; }
     public required string Suite { get; init; }
     public required string Mode { get; init; }
+    public required string Cluster { get; init; }
     public required List<string> Tags { get; init; }
     public required string Status { get; init; }
     public required List<string> Reasons { get; init; }
@@ -101,6 +156,7 @@ internal sealed class CaseResult
     public ExpectedInfo? Expected { get; init; }
     public ProcessInfo? Oracle { get; init; }
     public ProcessInfo? Candidate { get; init; }
+    public TriageInfo? Triage { get; init; }
     public required List<CheckResult> Checks { get; init; }
     public required List<Difference> Differences { get; init; }
     public string? WorkDirectory { get; init; }
@@ -145,12 +201,24 @@ internal sealed class TagCounts
     public int Skipped { get; set; }
 }
 
+internal sealed class ClusterCounts
+{
+    public required string Cluster { get; init; }
+    public int Passed { get; set; }
+    public int Failed { get; set; }
+    public int Skipped { get; set; }
+    public int Executed { get; set; }
+    public double? PassRateOfExecuted { get; set; }
+    public double PassRateOfCluster { get; set; }
+}
+
 internal sealed class ReportPaths
 {
     public required string Summary { get; init; }
     public required string Inventory { get; init; }
     public required string Results { get; init; }
     public required string WorkDirectory { get; init; }
+    public string? Comparison { get; init; }
 }
 
 internal sealed class SummaryReport
@@ -172,6 +240,10 @@ internal sealed class SummaryReport
     public required Dictionary<string, int> FailedChecks { get; init; }
     public required Dictionary<string, ModeCounts> ByMode { get; init; }
     public required List<TagCounts> ByTag { get; init; }
+    public required List<ClusterCounts> ByCluster { get; init; }
+    public required List<TriageGroup> TriageGroups { get; init; }
+    public required List<OracleDiscrepancyInfo> OracleDiscrepancies { get; init; }
+    public ComparisonSummary? Comparison { get; init; }
     public required ReportPaths Reports { get; init; }
 }
 
@@ -185,4 +257,90 @@ internal sealed class ResultsReport
     public string? Filter { get; init; }
     public required int TimeoutMs { get; init; }
     public required List<CaseResult> Cases { get; init; }
+}
+
+internal sealed class BaselineCaseRecord
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public required string Status { get; init; }
+    public string? SkipCode { get; init; }
+    public List<string> FailedChecks { get; init; } = [];
+}
+
+internal sealed class ConformanceBaseline
+{
+    public int SchemaVersion { get; init; } = 1;
+    public string Kind { get; init; } = "typescriptcs-conformance-baseline";
+    public string Name { get; init; } = string.Empty;
+    public string? GeneratedAtUtc { get; init; }
+    public string? ManifestName { get; init; }
+    public string? ManifestSha256 { get; init; }
+    public string? SourceReport { get; init; }
+    public List<BaselineCaseRecord> Cases { get; init; } = [];
+}
+
+internal sealed class ComparisonCohort
+{
+    public required int Configurations { get; init; }
+    public required int Executed { get; init; }
+    public required int Passed { get; init; }
+    public required int Failed { get; init; }
+    public required int Skipped { get; init; }
+    public double? PassRateOfExecuted { get; init; }
+    public required double PassRateOfSelectedConfigurations { get; init; }
+}
+
+internal sealed class ComparisonChange
+{
+    public required string Id { get; init; }
+    public string? ManifestId { get; init; }
+    public required string BaselineStatus { get; init; }
+    public string? BaselineSkipCode { get; init; }
+    public required string CurrentStatus { get; init; }
+    public string? CurrentSkipCode { get; init; }
+    public required List<string> CurrentFailedChecks { get; init; }
+    public required List<string> BaselineFailedChecks { get; init; }
+    public string? TriageCluster { get; init; }
+}
+
+internal sealed class ComparisonReport
+{
+    public int SchemaVersion { get; init; } = 1;
+    public string Kind { get; init; } = "typescriptcs-conformance-comparison";
+    public required string GeneratedAtUtc { get; init; }
+    public required string BaselineName { get; init; }
+    public required string BaselinePath { get; init; }
+    public required string BaselineSha256 { get; init; }
+    public required bool Filtered { get; init; }
+    public required ComparisonCohort Baseline { get; init; }
+    public required ComparisonCohort Current { get; init; }
+    public required ComparisonCohort BaselineCohortInCurrent { get; init; }
+    public required ComparisonCohort NewCohortInCurrent { get; init; }
+    public required int AddedConfigurationCount { get; init; }
+    public int? RemovedConfigurationCount { get; init; }
+    public required List<ComparisonChange> NewlyFixed { get; init; }
+    public required List<ComparisonChange> NewlyPassingAfterSkip { get; init; }
+    public required List<ComparisonChange> NewlyExecuted { get; init; }
+    public required List<ComparisonChange> Regressions { get; init; }
+    public required List<ComparisonChange> NewlySkipped { get; init; }
+    public required List<string> StillFailing { get; init; }
+}
+
+internal sealed class ComparisonSummary
+{
+    public required string BaselineName { get; init; }
+    public required string BaselinePath { get; init; }
+    public required bool Filtered { get; init; }
+    public required double? BaselineExecutedPassRate { get; init; }
+    public required double? CurrentExecutedPassRate { get; init; }
+    public required double? BaselineCohortExecutedPassRate { get; init; }
+    public required double? NewCohortExecutedPassRate { get; init; }
+    public required double? ExecutedPassRateDeltaPoints { get; init; }
+    public required int NewlyFixedCount { get; init; }
+    public required int NewlyPassingAfterSkipCount { get; init; }
+    public required int NewlyExecutedCount { get; init; }
+    public required int RegressionCount { get; init; }
+    public required int NewlySkippedCount { get; init; }
+    public required string ReportPath { get; init; }
 }

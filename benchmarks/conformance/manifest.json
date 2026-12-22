@@ -1,223 +1,96 @@
 {
   "schemaVersion": 1,
-  "name": "wave1-initial-curated",
-  "description": "Curated single-file slice of the pinned TypeScript compiler and conformance suites for differential checks against the pinned typescript-go CLI. Modes: 'check' forces noEmit to isolate diagnostics; 'official' honors the materialized test directives and compares emit.",
+  "name": "wave2-expanded-curated",
+  "description": "Wave-2 curated clusters (control flow, generics, classes/emit, parser recovery, multi-file modules, plus directive probes) from the pinned TypeScript compiler and conformance suites for differential checks against the pinned typescript-go CLI. Modes: 'check' forces noEmit to isolate diagnostics; 'official' honors materialized directives and compares emit.",
   "cases": [
-    {
-      "id": "parser/numeric-separators-binary",
-      "source": "tests/cases/conformance/parser/ecmascript2021/numericSeparators/parser.numericSeparators.binary.ts",
-      "mode": "check",
-      "tags": ["parser", "scanner", "target"]
-    },
-    {
-      "id": "parser/additive-expression",
-      "source": "tests/cases/conformance/parser/ecmascript5/parserAdditiveExpression1.ts",
-      "mode": "check",
-      "tags": ["parser", "checking"]
-    },
-    {
-      "id": "parser/keyword-property-names",
-      "source": "tests/cases/conformance/parser/ecmascript5/parserKeywordsAsIdentifierName1.ts",
-      "mode": "check",
-      "tags": ["parser", "expressions"]
-    },
-    {
-      "id": "parser/unterminated-comment",
-      "source": "tests/cases/conformance/parser/ecmascript5/parserKeywordsAsIdentifierName2.ts",
-      "mode": "check",
-      "tags": ["parser", "diagnostics"]
-    },
-    {
-      "id": "parser/object-creation-array-literal",
-      "source": "tests/cases/conformance/parser/ecmascript5/parserObjectCreationArrayLiteral1.ts",
-      "mode": "check",
-      "tags": ["parser", "diagnostics"]
-    },
-    {
-      "id": "parser/optional-type-members",
-      "source": "tests/cases/conformance/parser/ecmascript5/parserOptionalTypeMembers1.ts",
-      "mode": "check",
-      "tags": ["parser", "interfaces"]
-    },
-    {
-      "id": "parser/multifile-numeric-separator-errors",
-      "source": "tests/cases/conformance/parser/ecmascript2021/numericSeparators/parser.numericSeparators.binaryNegative.ts",
-      "mode": "check",
-      "tags": ["parser", "skip-probe", "multifile"]
-    },
-    {
-      "id": "check/any-assignable-to-void",
-      "source": "tests/cases/compiler/anyIsAssignableToVoid.ts",
-      "mode": "check",
-      "tags": ["checking", "assignability", "interfaces"]
-    },
-    {
-      "id": "check/any-assignable-to-object",
-      "source": "tests/cases/compiler/anyIsAssignableToObject.ts",
-      "mode": "check",
-      "tags": ["checking", "assignability", "interfaces"]
-    },
-    {
-      "id": "check/generic-null-return",
-      "source": "tests/cases/compiler/genericParameterAssignability1.ts",
-      "mode": "check",
-      "tags": ["checking", "generics", "diagnostics"]
-    },
-    {
-      "id": "check/generic-stricter-constraint",
-      "source": "tests/cases/compiler/assignmentStricterConstraints.ts",
-      "mode": "check",
-      "tags": ["checking", "generics", "functions"]
-    },
-    {
-      "id": "check/optional-function-argument",
-      "source": "tests/cases/compiler/optionalFunctionArgAssignability.ts",
-      "mode": "check",
-      "tags": ["checking", "functions", "assignability"]
-    },
-    {
-      "id": "check/non-null-constraint-string",
-      "source": "tests/cases/compiler/nonNullParameterExtendingStringAssignableToString.ts",
-      "mode": "check",
-      "tags": ["checking", "strict", "generics"]
-    },
-    {
-      "id": "check/nonprimitive-type-variables",
-      "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveAndTypeVariables.ts",
-      "mode": "check",
-      "tags": ["checking", "mapped-types", "strict"]
-    },
-    {
-      "id": "check/nonprimitive-function",
-      "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveInFunction.ts",
-      "mode": "check",
-      "tags": ["checking", "functions", "diagnostics"]
-    },
-    {
-      "id": "check/satisfies-excess-property",
-      "source": "tests/cases/conformance/expressions/typeSatisfaction/typeSatisfaction_propertyValueConformance3.ts",
-      "mode": "check",
-      "tags": ["checking", "object-literals", "satisfies"]
-    },
-    {
-      "id": "check/control-flow-conditional",
-      "source": "tests/cases/conformance/controlFlow/controlFlowConditionalExpression.ts",
-      "mode": "check",
-      "tags": ["checking", "control-flow"]
-    },
-    {
-      "id": "check/control-flow-binary-and",
-      "source": "tests/cases/conformance/controlFlow/controlFlowBinaryAndExpression.ts",
-      "mode": "check",
-      "tags": ["checking", "control-flow"]
-    },
-    {
-      "id": "check/control-flow-nullish-coalesce",
-      "source": "tests/cases/conformance/controlFlow/controlFlowNullishCoalesce.ts",
-      "mode": "check",
-      "tags": ["checking", "control-flow", "strict"]
-    },
-    {
-      "id": "check/strict-object-spread-accessor",
-      "source": "tests/cases/conformance/types/spread/objectSpreadSetonlyAccessor.ts",
-      "mode": "check",
-      "tags": ["checking", "strict", "expressions"]
-    },
-    {
-      "id": "check/enum-equality",
-      "source": "tests/cases/conformance/types/typeRelationships/comparable/equalityWithEnumTypes.ts",
-      "mode": "check",
-      "tags": ["checking", "strict", "enums"]
-    },
-    {
-      "id": "check/readonly-array-assignability",
-      "source": "tests/cases/compiler/arrayOfSubtypeIsAssignableToReadonlyArray.ts",
-      "mode": "check",
-      "tags": ["checking", "classes", "assignability"]
-    },
-    {
-      "id": "check/conditional-type-relaxing",
-      "source": "tests/cases/compiler/conditionalTypeRelaxingConstraintAssignability.ts",
-      "mode": "check",
-      "tags": ["checking", "conditional-types", "strict"]
-    },
-    {
-      "id": "check/mapped-type-any",
-      "source": "tests/cases/conformance/types/mapped/mappedTypeWithAny.ts",
-      "mode": "check",
-      "tags": ["checking", "mapped-types", "strict"]
-    },
-    {
-      "id": "check/recursive-mapped-type",
-      "source": "tests/cases/conformance/types/mapped/recursiveMappedTypes.ts",
-      "mode": "check",
-      "tags": ["checking", "mapped-types"]
-    },
-    {
-      "id": "check/transferable-array-buffer-noemit",
-      "source": "tests/cases/conformance/es2024/transferableArrayBuffer.ts",
-      "mode": "official",
-      "tags": ["checking", "noEmit", "lib", "strict"]
-    },
-    {
-      "id": "check/optional-methods-strict-null",
-      "source": "tests/cases/conformance/types/namedTypes/optionalMethods.ts",
-      "mode": "check",
-      "tags": ["checking", "skip-probe", "strict-null-checks"]
-    },
-    {
-      "id": "emit/array-literal-script",
-      "source": "tests/cases/conformance/parser/ecmascript5/ArrayLiteralExpressions/parserArrayLiteralExpression1.ts",
-      "mode": "official",
-      "tags": ["emit", "parser", "target"]
-    },
-    {
-      "id": "emit/class-fields-es2015",
-      "source": "tests/cases/compiler/2dArrays.ts",
-      "mode": "official",
-      "tags": ["emit", "classes", "target"]
-    },
-    {
-      "id": "emit/ambient-module-declaration",
-      "source": "tests/cases/conformance/ambient/ambientShorthand_declarationEmit.ts",
-      "mode": "official",
-      "tags": ["emit", "declaration", "ambient"]
-    },
-    {
-      "id": "emit/variable-declarations",
-      "source": "tests/cases/compiler/vardecl.ts",
-      "mode": "official",
-      "tags": ["emit", "declaration", "variables"]
-    },
-    {
-      "id": "emit/declaration-module-commonjs",
-      "source": "tests/cases/compiler/DeclarationErrorsNoEmitOnError.ts",
-      "mode": "official",
-      "tags": ["emit", "declaration", "module"]
-    },
-    {
-      "id": "emit/nonprimitive-property-declaration",
-      "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveAsProperty.ts",
-      "mode": "official",
-      "tags": ["emit", "declaration", "diagnostics"]
-    },
-    {
-      "id": "emit/es5-es2015-date-api",
-      "source": "tests/cases/conformance/es5/es5DateAPIs.ts",
-      "mode": "official",
-      "tags": ["emit", "variation", "target", "lib"]
-    },
-    {
-      "id": "emit/no-emit-on-error-sourcemap",
-      "source": "tests/cases/compiler/noEmitOnError.ts",
-      "mode": "official",
-      "tags": ["emit", "skip-probe", "noEmitOnError"]
-    },
-    {
-      "id": "skip/tsx-dynamic-tag",
-      "source": "tests/cases/conformance/jsx/tsxDynamicTagName1.tsx",
-      "mode": "official",
-      "tags": ["skip-probe", "tsx", "jsx"]
-    }
+    { "id": "parser/numeric-separators-binary", "source": "tests/cases/conformance/parser/ecmascript2021/numericSeparators/parser.numericSeparators.binary.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "scanner", "target"] },
+    { "id": "parser/additive-expression", "source": "tests/cases/conformance/parser/ecmascript5/parserAdditiveExpression1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "checking"] },
+    { "id": "parser/keyword-property-names", "source": "tests/cases/conformance/parser/ecmascript5/parserKeywordsAsIdentifierName1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "expressions"] },
+    { "id": "parser/unterminated-comment", "source": "tests/cases/conformance/parser/ecmascript5/parserKeywordsAsIdentifierName2.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "diagnostics"] },
+    { "id": "parser/object-creation-array-literal", "source": "tests/cases/conformance/parser/ecmascript5/parserObjectCreationArrayLiteral1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "diagnostics"] },
+    { "id": "parser/optional-type-members", "source": "tests/cases/conformance/parser/ecmascript5/parserOptionalTypeMembers1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "interfaces"] },
+    { "id": "parser/multifile-numeric-separator-errors", "source": "tests/cases/conformance/parser/ecmascript2021/numericSeparators/parser.numericSeparators.binaryNegative.ts", "mode": "check", "cluster": "multi-file-modules", "tags": ["parser", "skip-probe", "multifile"] },
+    { "id": "check/any-assignable-to-void", "source": "tests/cases/compiler/anyIsAssignableToVoid.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "assignability", "interfaces"] },
+    { "id": "check/any-assignable-to-object", "source": "tests/cases/compiler/anyIsAssignableToObject.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "assignability", "interfaces"] },
+    { "id": "check/generic-null-return", "source": "tests/cases/compiler/genericParameterAssignability1.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "diagnostics"] },
+    { "id": "check/generic-stricter-constraint", "source": "tests/cases/compiler/assignmentStricterConstraints.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "functions"] },
+    { "id": "check/optional-function-argument", "source": "tests/cases/compiler/optionalFunctionArgAssignability.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "functions", "assignability"] },
+    { "id": "check/non-null-constraint-string", "source": "tests/cases/compiler/nonNullParameterExtendingStringAssignableToString.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "strict", "generics"] },
+    { "id": "check/nonprimitive-type-variables", "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveAndTypeVariables.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "mapped-types", "strict"] },
+    { "id": "check/nonprimitive-function", "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveInFunction.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "functions", "diagnostics"] },
+    { "id": "check/satisfies-excess-property", "source": "tests/cases/conformance/expressions/typeSatisfaction/typeSatisfaction_propertyValueConformance3.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "object-literals", "satisfies"] },
+    { "id": "check/control-flow-conditional", "source": "tests/cases/conformance/controlFlow/controlFlowConditionalExpression.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-binary-and", "source": "tests/cases/conformance/controlFlow/controlFlowBinaryAndExpression.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-nullish-coalesce", "source": "tests/cases/conformance/controlFlow/controlFlowNullishCoalesce.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "strict"] },
+    { "id": "check/strict-object-spread-accessor", "source": "tests/cases/conformance/types/spread/objectSpreadSetonlyAccessor.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "strict", "expressions"] },
+    { "id": "check/enum-equality", "source": "tests/cases/conformance/types/typeRelationships/comparable/equalityWithEnumTypes.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "strict", "enums"] },
+    { "id": "check/readonly-array-assignability", "source": "tests/cases/compiler/arrayOfSubtypeIsAssignableToReadonlyArray.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "classes", "assignability"] },
+    { "id": "check/conditional-type-relaxing", "source": "tests/cases/compiler/conditionalTypeRelaxingConstraintAssignability.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "conditional-types", "strict"] },
+    { "id": "check/mapped-type-any", "source": "tests/cases/conformance/types/mapped/mappedTypeWithAny.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "mapped-types", "strict"] },
+    { "id": "check/recursive-mapped-type", "source": "tests/cases/conformance/types/mapped/recursiveMappedTypes.ts", "mode": "check", "cluster": "type-checking", "tags": ["checking", "mapped-types"] },
+    { "id": "check/transferable-array-buffer-noemit", "source": "tests/cases/conformance/es2024/transferableArrayBuffer.ts", "mode": "official", "cluster": "type-checking", "tags": ["checking", "noEmit", "lib", "strict"] },
+    { "id": "check/optional-methods-strict-null", "source": "tests/cases/conformance/types/namedTypes/optionalMethods.ts", "mode": "check", "cluster": "classes-emit", "tags": ["checking", "skip-probe", "strict-null-checks"] },
+    { "id": "emit/array-literal-script", "source": "tests/cases/conformance/parser/ecmascript5/ArrayLiteralExpressions/parserArrayLiteralExpression1.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "parser", "target"] },
+    { "id": "emit/class-fields-es2015", "source": "tests/cases/compiler/2dArrays.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "target"] },
+    { "id": "emit/ambient-module-declaration", "source": "tests/cases/conformance/ambient/ambientShorthand_declarationEmit.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "declaration", "ambient"] },
+    { "id": "emit/variable-declarations", "source": "tests/cases/compiler/vardecl.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "declaration", "variables"] },
+    { "id": "emit/declaration-module-commonjs", "source": "tests/cases/compiler/DeclarationErrorsNoEmitOnError.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "declaration", "module"] },
+    { "id": "emit/nonprimitive-property-declaration", "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveAsProperty.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "declaration", "diagnostics"] },
+    { "id": "emit/es5-es2015-date-api", "source": "tests/cases/conformance/es5/es5DateAPIs.ts", "mode": "official", "cluster": "directive-and-layout-probes", "tags": ["emit", "variation", "target", "lib"] },
+    { "id": "emit/no-emit-on-error-sourcemap", "source": "tests/cases/compiler/noEmitOnError.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "skip-probe", "noEmitOnError"] },
+    { "id": "skip/tsx-dynamic-tag", "source": "tests/cases/conformance/jsx/tsxDynamicTagName1.tsx", "mode": "official", "cluster": "directive-and-layout-probes", "tags": ["skip-probe", "tsx", "jsx"] },
+
+    { "id": "check/control-flow-assignment-expression", "source": "tests/cases/conformance/controlFlow/controlFlowAssignmentExpression.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-do-while", "source": "tests/cases/conformance/controlFlow/controlFlowDoWhileStatement.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-for-of", "source": "tests/cases/conformance/controlFlow/controlFlowForOfStatement.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-in-operator", "source": "tests/cases/conformance/controlFlow/controlFlowInOperator.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow"] },
+    { "id": "check/control-flow-element-access-strict", "source": "tests/cases/conformance/controlFlow/controlFlowElementAccess2.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "strict"] },
+    { "id": "check/control-flow-delete-strict-null", "source": "tests/cases/conformance/controlFlow/controlFlowDeleteOperator.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "strict-null-checks"] },
+    { "id": "check/control-flow-binding-element", "source": "tests/cases/conformance/controlFlow/controlFlowBindingElement.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "strict-null-checks", "unreachable-code"] },
+    { "id": "check/control-flow-iteration-errors", "source": "tests/cases/conformance/controlFlow/controlFlowIterationErrors.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "no-implicit-any"] },
+    { "id": "check/control-flow-generic-types", "source": "tests/cases/conformance/controlFlow/controlFlowGenericTypes.ts", "mode": "check", "cluster": "control-flow", "tags": ["checking", "control-flow", "generics", "strict"] },
+
+    { "id": "check/generic-array-assignability-errors", "source": "tests/cases/compiler/genericArrayAssignmentCompatErrors.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "assignability", "arrays"] },
+    { "id": "check/generic-constraint-base-reference", "source": "tests/cases/compiler/constraintCheckInGenericBaseTypeReference.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "constraints", "classes"] },
+    { "id": "check/generic-cyclic-instantiation", "source": "tests/cases/compiler/cyclicGenericTypeInstantiation.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "instantiations"] },
+    { "id": "check/generic-recursive-overload-return", "source": "tests/cases/compiler/functionOverloadsRecursiveGenericReturnType.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "functions", "overloads"] },
+    { "id": "check/generic-call-signature-assignability", "source": "tests/cases/compiler/genericArgumentCallSigAssignmentCompat.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "assignability", "functions"] },
+    { "id": "check/generic-destructuring-parameter", "source": "tests/cases/compiler/destructuringWithGenericParameter.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "destructuring"] },
+    { "id": "check/generic-inherited-signature", "source": "tests/cases/compiler/genericAndNonGenericInheritedSignature1.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "inheritance"] },
+    { "id": "check/generic-base-class-property", "source": "tests/cases/compiler/genericBaseClassLiteralProperty.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "classes"] },
+    { "id": "check/generic-interface-assignability", "source": "tests/cases/compiler/genericAssignmentCompatWithInterfaces1.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "assignability", "interfaces"] },
+    { "id": "check/generic-type-parameter-base", "source": "tests/cases/conformance/types/typeParameters/typeParameterAsBaseType.ts", "mode": "check", "cluster": "generics", "tags": ["checking", "generics", "type-parameters"] },
+    { "id": "emit/generic-nested-declaration", "source": "tests/cases/compiler/declarationEmitNestedGenerics.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "declaration", "generics", "target"] },
+
+    { "id": "emit/class-static-block-es2015-false-fields", "source": "tests/cases/conformance/classes/classStaticBlock/classStaticBlock12.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "static-block", "class-fields", "target"] },
+    { "id": "emit/class-static-block-use-define-fields", "source": "tests/cases/conformance/classes/classStaticBlock/classStaticBlock13.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "static-block", "class-fields", "variation", "target"] },
+    { "id": "emit/class-static-block-maps-declarations", "source": "tests/cases/conformance/classes/classStaticBlock/classStaticBlock25.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "static-block", "declaration", "sourcemap", "variation", "target"] },
+    { "id": "emit/class-static-block-strict-es2015", "source": "tests/cases/conformance/classes/classStaticBlock/classStaticBlock28.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "static-block", "strict", "target"] },
+    { "id": "emit/class-expression-basic", "source": "tests/cases/conformance/classes/classExpressions/classExpression3.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "expressions", "target"] },
+    { "id": "emit/class-expression-in-function", "source": "tests/cases/conformance/classes/classExpressions/genericClassExpressionInFunction.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "expressions", "generics", "target"] },
+    { "id": "emit/class-abstract-generic", "source": "tests/cases/conformance/classes/classDeclarations/classAbstractKeyword/classAbstractGeneric.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "abstract", "generics", "target"] },
+    { "id": "emit/class-interface-same-name", "source": "tests/cases/conformance/classes/classDeclarations/classAndInterfaceWithSameName.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "declarations", "merging", "target"] },
+    { "id": "emit/class-modifier-member-declaration", "source": "tests/cases/conformance/classes/classDeclarations/modifierOnClassDeclarationMemberInFunction.ts", "mode": "official", "cluster": "classes-emit", "tags": ["emit", "classes", "declaration", "target"] },
+
+    { "id": "check/multifile-alias-usage-generic", "source": "tests/cases/compiler/aliasUsageInGenericFunction.ts", "mode": "check", "cluster": "multi-file-modules", "tags": ["checking", "generics", "module", "multifile"] },
+    { "id": "emit/alias-assignments-multifile", "source": "tests/cases/compiler/aliasAssignments.ts", "mode": "official", "cluster": "multi-file-modules", "tags": ["emit", "module", "multifile", "diagnostics"] },
+    { "id": "emit/clodule-split-across-files", "source": "tests/cases/compiler/cloduleSplitAcrossFiles.ts", "mode": "official", "cluster": "multi-file-modules", "tags": ["emit", "classes", "namespaces", "multifile", "target"] },
+    { "id": "check/assertion-function-wildcard-imports", "source": "tests/cases/compiler/assertionFunctionWildcardImport1.ts", "mode": "check", "cluster": "multi-file-modules", "tags": ["checking", "module", "nested-directories", "multifile", "strict"] },
+    { "id": "emit/allow-synthetic-default-imports", "source": "tests/cases/compiler/allowSyntheticDefaultImports1.ts", "mode": "official", "cluster": "multi-file-modules", "tags": ["emit", "module", "declarations", "multifile", "directive"] },
+
+    { "id": "parser/empty-parenthesized-expression", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/parserEmptyParenthesizedExpression1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "diagnostics", "target"] },
+    { "id": "parser/unterminated-generic", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/parserUnterminatedGeneric1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "generics", "diagnostics", "target"] },
+    { "id": "parser/recovery-argument-list", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/ArgumentLists/parserErrorRecovery_ArgumentList1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "diagnostics", "target"] },
+    { "id": "parser/recovery-block", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/Blocks/parserErrorRecovery_Block1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "diagnostics", "target"] },
+    { "id": "parser/recovery-class-element", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/ClassElements/parserErrorRecovery_ClassElement1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "classes", "diagnostics", "target"] },
+    { "id": "parser/recovery-extends-or-implements", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/ExtendsOrImplementsClauses/parserErrorRecovery_ExtendsOrImplementsClause1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "classes", "diagnostics", "target"] },
+    { "id": "parser/recovery-if-statement", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/IfStatements/parserErrorRecoveryIfStatement1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "statements", "diagnostics", "target"] },
+    { "id": "parser/recovery-object-literal", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/ObjectLiterals/parserErrorRecovery_ObjectLiteral1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "expressions", "diagnostics", "target"] },
+    { "id": "parser/recovery-parameter-list", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/ParameterLists/parserErrorRecovery_ParameterList1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "functions", "diagnostics", "target"] },
+    { "id": "parser/recovery-switch-statement", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/SwitchStatements/parserErrorRecovery_SwitchStatement1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "statements", "diagnostics", "target"] },
+    { "id": "parser/recovery-variable-list", "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/VariableLists/parserErrorRecovery_VariableList1.ts", "mode": "check", "cluster": "parser-recovery", "tags": ["parser", "recovery", "variables", "diagnostics", "target"] },
+
+    { "id": "probe/current-directory-layout", "source": "tests/cases/conformance/references/library-reference-3.ts", "mode": "check", "cluster": "directive-and-layout-probes", "tags": ["skip-probe", "directive", "layout", "multifile"] },
+    { "id": "probe/symlink-module-resolution", "source": "tests/cases/compiler/moduleResolutionWithSymlinks.ts", "mode": "check", "cluster": "directive-and-layout-probes", "tags": ["skip-probe", "directive", "layout", "symlink", "multifile"] }
   ]
 }

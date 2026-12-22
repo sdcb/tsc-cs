@@ -8,6 +8,7 @@ param(
     [string]$Oracle = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
     [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\conformance\latest'),
+    [string]$Baseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave1-baseline.json'),
     [string]$Filter = '',
     [int]$TimeoutMs = 15000,
     [switch]$NoBuild,
@@ -22,6 +23,9 @@ $LockFile = [IO.Path]::GetFullPath($LockFile)
 $Oracle = [IO.Path]::GetFullPath($Oracle)
 $Candidate = [IO.Path]::GetFullPath($Candidate)
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+if ($Baseline) {
+    $Baseline = [IO.Path]::GetFullPath($Baseline)
+}
 
 if (-not (Test-Path -LiteralPath $Upstream -PathType Container)) {
     throw "Pinned typescript-go checkout not found: $Upstream. Run ./eng/bootstrap-oracle.ps1 first."
@@ -107,6 +111,13 @@ if ($Mode -eq 'run') {
     if ($Filter) {
         $arguments.Add('--filter')
         $arguments.Add($Filter)
+    }
+    if ($Baseline) {
+        $arguments.Add('--baseline')
+        $arguments.Add($Baseline)
+    }
+    else {
+        $arguments.Add('--no-baseline')
     }
     if ($FailOnFailure) {
         $arguments.Add('--fail-on-failure')

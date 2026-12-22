@@ -66,6 +66,7 @@ internal static class Program
                 OraclePath = options.OraclePath,
                 CandidatePath = options.CandidatePath,
                 OutputRoot = options.OutputRoot,
+                BaselinePath = options.BaselinePath,
                 Filter = options.Filter,
                 FilterPattern = options.FilterPattern,
                 TimeoutMs = options.TimeoutMs,
@@ -100,6 +101,7 @@ internal static class Program
         var oracle = defaults.Oracle;
         var candidate = defaults.Candidate;
         var output = defaults.Output;
+        var baseline = DefaultBaseline();
         var timeoutMs = 15000;
         string? filterPattern = null;
         var failOnFailure = false;
@@ -125,6 +127,17 @@ internal static class Program
                     break;
                 case "--output":
                     output = TakeValue(args, ref index, argument);
+                    break;
+                case "--baseline":
+                    baseline = TakeValue(args, ref index, argument);
+                    if (baseline.Length == 0)
+                    {
+                        baseline = null;
+                    }
+
+                    break;
+                case "--no-baseline":
+                    baseline = null;
                     break;
                 case "--timeout-ms":
                     if (!int.TryParse(TakeValue(args, ref index, argument), NumberStyles.None, CultureInfo.InvariantCulture, out timeoutMs) ||
@@ -169,6 +182,7 @@ internal static class Program
             OraclePath = Path.GetFullPath(oracle),
             CandidatePath = Path.GetFullPath(candidate),
             OutputRoot = Path.GetFullPath(output),
+            BaselinePath = baseline is null ? null : Path.GetFullPath(baseline),
             TimeoutMs = timeoutMs,
             FilterPattern = filterPattern,
             Filter = filter,
@@ -241,6 +255,12 @@ internal static class Program
             Path.Combine(root, "artifacts", "conformance", "latest"));
     }
 
+    private static string? DefaultBaseline()
+    {
+        var path = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", "wave1-baseline.json");
+        return File.Exists(path) ? path : null;
+    }
+
     private static string TakeValue(string[] args, ref int index, string option)
     {
         if (index + 1 >= args.Length)
@@ -302,6 +322,44 @@ internal static class Program
             Console.WriteLine("Failed checks: " + string.Join(", ", summary.FailedChecks.Select(pair => $"{pair.Key}={pair.Value}")));
         }
 
+        if (summary.TriageGroups.Count > 0)
+        {
+            Console.WriteLine("Triage groups:");
+            foreach (var group in summary.TriageGroups.Take(12))
+            {
+                var code = group.PrimaryCode is null
+                    ? string.Empty
+                    : group.PrimaryCodeDirection is null
+                        ? $" [{group.PrimaryCode}]"
+                        : $" [{group.PrimaryCodeDirection} {group.PrimaryCode}]";
+                var sample = string.Join(", ", group.CaseIds.Take(4));
+                var more = group.CaseIds.Count > 4 ? $", +{group.CaseIds.Count - 4} more" : string.Empty;
+                Console.WriteLine($"  {group.Count,3}  {group.Cluster}{code}: {sample}{more}");
+            }
+        }
+
+        if (summary.OracleDiscrepancies.Count > 0)
+        {
+            Console.WriteLine("Oracle-vs-official discrepancies: " + string.Join(
+                ", ",
+                summary.OracleDiscrepancies.Select(item => $"{item.Id} ({string.Join("+", item.FailedChecks)})")));
+        }
+
+        if (summary.Comparison is not null)
+        {
+            var comparison = summary.Comparison;
+            Console.WriteLine(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Baseline comparison ({comparison.BaselineName}{(comparison.Filtered ? "; filtered selection" : string.Empty)}): executed pass rate " +
+                    $"{(comparison.BaselineExecutedPassRate is null ? "n/a" : comparison.BaselineExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))} -> " +
+                    $"{(comparison.CurrentExecutedPassRate is null ? "n/a" : comparison.CurrentExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))} " +
+                    $"({(comparison.ExecutedPassRateDeltaPoints is null ? "n/a" : comparison.ExecutedPassRateDeltaPoints.Value.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + " pp")}); " +
+                    $"wave-1 cohort pass rate {(comparison.BaselineCohortExecutedPassRate is null ? "n/a" : comparison.BaselineCohortExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))}; " +
+                    $"newly fixed {comparison.NewlyFixedCount}, newly passing after skip {comparison.NewlyPassingAfterSkipCount}, " +
+                    $"newly executed {comparison.NewlyExecutedCount}, regressions {comparison.RegressionCount}"));
+        }
+
         Console.WriteLine($"Reports: {summary.Reports.Summary}");
     }
 
@@ -328,6 +386,8 @@ internal static class Program
         Console.WriteLine("  --oracle <exe>          Pinned tsgo executable.");
         Console.WriteLine("  --candidate <exe>       Candidate tsc-cs executable.");
         Console.WriteLine("  --output <dir>          Report and evidence directory.");
+        Console.WriteLine("  --baseline <path>       Previous result baseline for comparison.json (default benchmarks/conformance/wave1-baseline.json).");
+        Console.WriteLine("  --no-baseline           Disable baseline comparison output.");
         Console.WriteLine("  --filter <regex>        Select manifest ids or source paths.");
         Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 15000).");
         Console.WriteLine("  --fail-on-failure       Return exit code 1 when any executed case fails.");
@@ -344,6 +404,7 @@ internal static class Program
         public required string OraclePath { get; init; }
         public required string CandidatePath { get; init; }
         public required string OutputRoot { get; init; }
+        public string? BaselinePath { get; init; }
         public required int TimeoutMs { get; init; }
         public string? FilterPattern { get; init; }
         public Regex? Filter { get; init; }

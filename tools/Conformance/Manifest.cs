@@ -15,6 +15,7 @@ internal sealed class ManifestCase
     public string Id { get; set; } = string.Empty;
     public string Source { get; set; } = string.Empty;
     public string Mode { get; set; } = "official";
+    public string Cluster { get; set; } = "uncategorized";
     public List<string> Tags { get; set; } = [];
     public string? Notes { get; set; }
 }
@@ -122,6 +123,9 @@ internal static class ManifestLoader
             }
 
             manifestCase.Source = normalizedSource;
+            manifestCase.Cluster = string.IsNullOrWhiteSpace(manifestCase.Cluster)
+                ? "uncategorized"
+                : manifestCase.Cluster.Trim();
             manifestCase.Tags = manifestCase.Tags.Distinct(StringComparer.Ordinal).ToList();
             sourcePaths[manifestCase.Id] = fullSource;
         }

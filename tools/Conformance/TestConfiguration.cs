@@ -6,12 +6,17 @@ internal enum OptionValueKind
     Target,
     Module,
     ModuleResolution,
+    ModuleDetection,
     List,
     RelativePath,
     RootDirectory,
+    HarnessBoolean,
 }
 
-internal sealed record OptionSpec(string Name, OptionValueKind Kind, bool Vary);
+internal sealed record OptionSpec(string Name, OptionValueKind Kind, bool Vary, string? TsConfigName)
+{
+    internal bool IsCompilerOption => Kind != OptionValueKind.HarnessBoolean;
+}
 
 internal sealed class ExpandedConfiguration
 {
@@ -31,18 +36,67 @@ internal static class OptionCatalog
 {
     internal static readonly OptionSpec[] All =
     [
-        new("target", OptionValueKind.Target, true),
-        new("module", OptionValueKind.Module, true),
-        new("moduleresolution", OptionValueKind.ModuleResolution, true),
-        new("strict", OptionValueKind.Boolean, true),
-        new("skiplibcheck", OptionValueKind.Boolean, true),
-        new("declaration", OptionValueKind.Boolean, true),
-        new("emitdeclarationonly", OptionValueKind.Boolean, true),
-        new("noemit", OptionValueKind.Boolean, true),
-        new("noemitonerror", OptionValueKind.Boolean, true),
-        new("lib", OptionValueKind.List, false),
-        new("outdir", OptionValueKind.RelativePath, false),
-        new("rootdir", OptionValueKind.RootDirectory, false),
+        new("target", OptionValueKind.Target, true, "target"),
+        new("module", OptionValueKind.Module, true, "module"),
+        new("moduleresolution", OptionValueKind.ModuleResolution, true, "moduleResolution"),
+        new("moduledetection", OptionValueKind.ModuleDetection, true, "moduleDetection"),
+        new("strict", OptionValueKind.Boolean, true, "strict"),
+        new("strictnullchecks", OptionValueKind.Boolean, true, "strictNullChecks"),
+        new("strictfunctiontypes", OptionValueKind.Boolean, true, "strictFunctionTypes"),
+        new("strictbindcallapply", OptionValueKind.Boolean, true, "strictBindCallApply"),
+        new("strictbuiltiniteratorreturn", OptionValueKind.Boolean, true, "strictBuiltinIteratorReturn"),
+        new("strictpropertyinitialization", OptionValueKind.Boolean, true, "strictPropertyInitialization"),
+        new("noimplicitany", OptionValueKind.Boolean, true, "noImplicitAny"),
+        new("noimplicitthis", OptionValueKind.Boolean, true, "noImplicitThis"),
+        new("noimplicitreturns", OptionValueKind.Boolean, true, "noImplicitReturns"),
+        new("noimplicitoverride", OptionValueKind.Boolean, true, "noImplicitOverride"),
+        new("nofallthroughcasesinswitch", OptionValueKind.Boolean, true, "noFallthroughCasesInSwitch"),
+        new("exactoptionalpropertytypes", OptionValueKind.Boolean, true, "exactOptionalPropertyTypes"),
+        new("nouncheckedindexedaccess", OptionValueKind.Boolean, true, "noUncheckedIndexedAccess"),
+        new("nouncheckedsideeffectimports", OptionValueKind.Boolean, true, "noUncheckedSideEffectImports"),
+        new("nopropertyaccessfromindexsignature", OptionValueKind.Boolean, true, "noPropertyAccessFromIndexSignature"),
+        new("nounusedlocals", OptionValueKind.Boolean, true, "noUnusedLocals"),
+        new("nounusedparameters", OptionValueKind.Boolean, true, "noUnusedParameters"),
+        new("useunknownincatchvariables", OptionValueKind.Boolean, true, "useUnknownInCatchVariables"),
+        new("usedefineforclassfields", OptionValueKind.Boolean, true, "useDefineForClassFields"),
+        new("preserveconstenums", OptionValueKind.Boolean, true, "preserveConstEnums"),
+        new("removecomments", OptionValueKind.Boolean, true, "removeComments"),
+        new("esmoduleinterop", OptionValueKind.Boolean, true, "esModuleInterop"),
+        new("allowsyntheticdefaultimports", OptionValueKind.Boolean, true, "allowSyntheticDefaultImports"),
+        new("forceconsistentcasinginfilenames", OptionValueKind.Boolean, true, "forceConsistentCasingInFileNames"),
+        new("isolatedmodules", OptionValueKind.Boolean, true, "isolatedModules"),
+        new("isolateddeclarations", OptionValueKind.Boolean, true, "isolatedDeclarations"),
+        new("verbatimmodulesyntax", OptionValueKind.Boolean, true, "verbatimModuleSyntax"),
+        new("erasablesyntaxonly", OptionValueKind.Boolean, true, "erasableSyntaxOnly"),
+        new("allowunreachablecode", OptionValueKind.Boolean, true, "allowUnreachableCode"),
+        new("allowunusedlabels", OptionValueKind.Boolean, true, "allowUnusedLabels"),
+        new("allowumdglobalaccess", OptionValueKind.Boolean, true, "allowUmdGlobalAccess"),
+        new("noresolve", OptionValueKind.Boolean, true, "noResolve"),
+        new("downleveliteration", OptionValueKind.Boolean, true, "downlevelIteration"),
+        new("noemithelpers", OptionValueKind.Boolean, true, "noEmitHelpers"),
+        new("importhelpers", OptionValueKind.Boolean, true, "importHelpers"),
+        new("preservesymlinks", OptionValueKind.Boolean, true, "preserveSymlinks"),
+        new("experimentaldecorators", OptionValueKind.Boolean, true, "experimentalDecorators"),
+        new("emitdecoratormetadata", OptionValueKind.Boolean, true, "emitDecoratorMetadata"),
+        new("skiplibcheck", OptionValueKind.Boolean, true, "skipLibCheck"),
+        new("skipdefaultlibcheck", OptionValueKind.Boolean, true, "skipDefaultLibCheck"),
+        new("noerrortruncation", OptionValueKind.Boolean, true, "noErrorTruncation"),
+        new("declaration", OptionValueKind.Boolean, true, "declaration"),
+        new("declarationmap", OptionValueKind.Boolean, true, "declarationMap"),
+        new("emitdeclarationonly", OptionValueKind.Boolean, true, "emitDeclarationOnly"),
+        new("sourcemap", OptionValueKind.Boolean, true, "sourceMap"),
+        new("inlinesources", OptionValueKind.Boolean, true, "inlineSources"),
+        new("noemit", OptionValueKind.Boolean, true, "noEmit"),
+        new("noemitonerror", OptionValueKind.Boolean, true, "noEmitOnError"),
+        new("nolib", OptionValueKind.Boolean, true, "noLib"),
+        new("resolvejsonmodule", OptionValueKind.Boolean, true, "resolveJsonModule"),
+        new("alwaysstrict", OptionValueKind.Boolean, true, "alwaysStrict"),
+        new("lib", OptionValueKind.List, false, "lib"),
+        new("outdir", OptionValueKind.RelativePath, false, "outDir"),
+        new("rootdir", OptionValueKind.RootDirectory, false, "rootDir"),
+        new("declarationdir", OptionValueKind.RelativePath, false, "declarationDir"),
+        new("noimplicitreferences", OptionValueKind.HarnessBoolean, false, null),
+        new("notypesandsymbols", OptionValueKind.HarnessBoolean, false, null),
     ];
 
     internal static readonly IReadOnlyDictionary<string, OptionSpec> ByName =
@@ -51,6 +105,13 @@ internal static class OptionCatalog
     internal static readonly HashSet<string> StructuralDirectiveNames = new(StringComparer.Ordinal)
     {
         "filename",
+        "currentdirectory",
+        "symlink",
+        "link",
+    };
+
+    internal static readonly HashSet<string> LayoutDirectiveNames = new(StringComparer.Ordinal)
+    {
         "currentdirectory",
         "symlink",
         "link",
@@ -77,10 +138,18 @@ internal static class OptionCatalog
 
     private static readonly HashSet<string> SupportedModuleResolutions = new(StringComparer.Ordinal)
     {
-        "node", "node10", "node16", "nodenext", "bundler",
+        "node16", "nodenext", "bundler",
     };
 
-    private static readonly HashSet<string> RemovedModuleResolutions = new(StringComparer.Ordinal) { "classic" };
+    private static readonly HashSet<string> RemovedModuleResolutions = new(StringComparer.Ordinal)
+    {
+        "classic", "node", "node10",
+    };
+
+    private static readonly HashSet<string> SupportedModuleDetections = new(StringComparer.Ordinal)
+    {
+        "auto", "legacy", "force",
+    };
 
     private static readonly HashSet<string> SupportedLibs = new(StringComparer.Ordinal)
     {
@@ -264,6 +333,44 @@ internal static class OptionCatalog
             }
         }
 
+        if (values.TryGetValue("moduledetection", out var moduleDetection) &&
+            !SupportedModuleDetections.Contains(moduleDetection))
+        {
+            return new SkipReason
+            {
+                Code = "unsupported-oracle-option-value",
+                Detail = $"moduleDetection={moduleDetection}",
+            };
+        }
+
+        if (values.TryGetValue("esmoduleinterop", out var esModuleInterop) && esModuleInterop == "false")
+        {
+            return new SkipReason
+            {
+                Code = "oracle-option-unsupported",
+                Detail = "esModuleInterop=false is unsupported by the pinned typescript-go harness",
+            };
+        }
+
+        if (values.TryGetValue("allowsyntheticdefaultimports", out var allowSyntheticDefaultImports) &&
+            allowSyntheticDefaultImports == "false")
+        {
+            return new SkipReason
+            {
+                Code = "oracle-option-unsupported",
+                Detail = "allowSyntheticDefaultImports=false is unsupported by the pinned typescript-go harness",
+            };
+        }
+
+        if (values.TryGetValue("alwaysstrict", out var alwaysStrict) && alwaysStrict == "false")
+        {
+            return new SkipReason
+            {
+                Code = "oracle-option-unsupported",
+                Detail = "alwaysStrict=false is unsupported by the pinned typescript-go harness",
+            };
+        }
+
         if (values.TryGetValue("lib", out var lib))
         {
             foreach (var library in lib.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -369,16 +476,16 @@ internal static class OptionCatalog
                     rootValue = ".";
                 }
 
-                if (rootValue != ".")
+                if (rootValue != "." && !PathUtil.IsSafeRelativePath(rootValue, allowCurrentDirectory: true))
                 {
                     return (null, new SkipReason
                     {
-                        Code = "unsupported-rootdir-layout",
-                        Detail = $"rootDir={rawValue} requires a multi-directory fixture layout not yet implemented",
+                        Code = "unsafe-or-unsupported-path-directive",
+                        Detail = $"@rootdir: {rawValue}",
                     });
                 }
 
-                return (".", null);
+                return (rootValue, null);
 
             default:
                 return NormalizeScalarValue(spec, rawValue, out var skip) is { } normalized
@@ -396,7 +503,8 @@ internal static class OptionCatalog
             return null;
         }
 
-        if (spec.Kind == OptionValueKind.Boolean && value is not ("true" or "false"))
+        if ((spec.Kind is OptionValueKind.Boolean or OptionValueKind.HarnessBoolean) &&
+            value is not ("true" or "false"))
         {
             skip = InvalidValue(spec.Name, rawValue, "expected true or false");
             return null;
@@ -413,6 +521,11 @@ internal static class OptionCatalog
         OptionValueKind.ModuleResolution when normalizedValue == "node" => "node10",
         _ => normalizedValue,
     };
+
+    internal static string ToTsConfigName(string directiveName) =>
+        ByName.TryGetValue(directiveName, out var spec) && spec.TsConfigName is not null
+            ? spec.TsConfigName
+            : directiveName;
 
     private static SkipReason InvalidValue(string name, string rawValue, string reason) => new()
     {

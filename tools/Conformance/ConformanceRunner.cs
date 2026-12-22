@@ -15,6 +15,7 @@ internal sealed class ConformanceRunOptions
     public required string OraclePath { get; init; }
     public required string CandidatePath { get; init; }
     public required string OutputRoot { get; init; }
+    public string? BaselinePath { get; init; }
     public Regex? Filter { get; init; }
     public string? FilterPattern { get; init; }
     public int TimeoutMs { get; init; } = 15000;
@@ -25,16 +26,24 @@ internal sealed class ConformanceRunOutcome
     public required SummaryReport Summary { get; init; }
     public required ResultsReport Results { get; init; }
     public required InventoryReport Inventory { get; init; }
+    public ComparisonReport? Comparison { get; init; }
 }
 
 internal sealed class ConformanceRunner
 {
+    private static readonly Regex ReferencePathRegex = new(
+        @"reference\s+path",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private readonly ConformanceRunOptions _options;
     private readonly LoadedManifest _manifest;
     private readonly ProvenanceInfo _provenance;
     private readonly string _outputRoot;
     private readonly string _workRoot;
     private readonly string _baselineRoot;
+    private ConformanceBaseline? _comparisonBaseline;
+    private string? _comparisonBaselinePath;
+    private string? _comparisonBaselineSha256;
 
     internal ConformanceRunner(
         ConformanceRunOptions options,
@@ -53,6 +62,10 @@ internal sealed class ConformanceRunner
             "tests",
             "baselines",
             "reference");
+        if (!string.IsNullOrWhiteSpace(options.BaselinePath))
+        {
+            LoadComparisonBaseline(options.BaselinePath);
+        }
     }
 
     internal async Task<ConformanceRunOutcome> RunAsync()
@@ -140,6 +153,37 @@ internal sealed class ConformanceRunner
         JsonIo.WriteJson(resultsPath, resultsReport);
         JsonIo.WriteJson(inventoryPath, inventory);
 
+        var triageGroups = BuildTriageGroups(results);
+        var oracleDiscrepancies = BuildOracleDiscrepancies(results);
+        ComparisonReport? comparison = null;
+        ComparisonSummary? comparisonSummary = null;
+        string? comparisonPath = null;
+        if (_comparisonBaseline is not null)
+        {
+            comparisonPath = Path.Combine(_outputRoot, "comparison.json");
+            comparison = BuildComparison(results, generatedAt);
+            JsonIo.WriteJson(comparisonPath, comparison);
+            comparisonSummary = new ComparisonSummary
+            {
+                BaselineName = comparison.BaselineName,
+                BaselinePath = comparison.BaselinePath,
+                Filtered = comparison.Filtered,
+                BaselineExecutedPassRate = comparison.Baseline.PassRateOfExecuted,
+                CurrentExecutedPassRate = comparison.Current.PassRateOfExecuted,
+                BaselineCohortExecutedPassRate = comparison.BaselineCohortInCurrent.PassRateOfExecuted,
+                NewCohortExecutedPassRate = comparison.NewCohortInCurrent.PassRateOfExecuted,
+                ExecutedPassRateDeltaPoints = DeltaPoints(
+                    comparison.Current.PassRateOfExecuted,
+                    comparison.Baseline.PassRateOfExecuted),
+                NewlyFixedCount = comparison.NewlyFixed.Count,
+                NewlyPassingAfterSkipCount = comparison.NewlyPassingAfterSkip.Count,
+                NewlyExecutedCount = comparison.NewlyExecuted.Count,
+                RegressionCount = comparison.Regressions.Count,
+                NewlySkippedCount = comparison.NewlySkipped.Count,
+                ReportPath = PathUtil.ToSlash(comparisonPath),
+            };
+        }
+
         var passed = results.Count(static item => item.Status == "pass");
         var failed = results.Count(static item => item.Status == "fail");
         var skipped = results.Count(static item => item.Status == "skip");
@@ -185,6 +229,7 @@ internal sealed class ConformanceRunner
 
         var byMode = BuildModeCounts(results);
         var byTag = BuildTagCounts(results);
+        var byCluster = BuildClusterCounts(results);
         var summary = new SummaryReport
         {
             GeneratedAtUtc = generatedAt,
@@ -202,12 +247,17 @@ internal sealed class ConformanceRunner
             FailedChecks = new Dictionary<string, int>(failedChecks, StringComparer.Ordinal),
             ByMode = byMode,
             ByTag = byTag,
+            ByCluster = byCluster,
+            TriageGroups = triageGroups,
+            OracleDiscrepancies = oracleDiscrepancies,
+            Comparison = comparisonSummary,
             Reports = new ReportPaths
             {
                 Summary = PathUtil.ToSlash(summaryPath),
                 Inventory = PathUtil.ToSlash(inventoryPath),
                 Results = PathUtil.ToSlash(resultsPath),
                 WorkDirectory = PathUtil.ToSlash(_workRoot),
+                Comparison = comparisonPath is null ? null : PathUtil.ToSlash(comparisonPath),
             },
         };
         JsonIo.WriteJson(summaryPath, summary);
@@ -217,6 +267,7 @@ internal sealed class ConformanceRunner
             Summary = summary,
             Results = resultsReport,
             Inventory = inventory,
+            Comparison = comparison,
         };
     }
 
@@ -234,12 +285,12 @@ internal sealed class ConformanceRunner
             return CreateSkipResult(manifestCase, container, expansion, configuration, validationSkip);
         }
 
-        var unit = container.Units[0];
-        var sourceFileName = unit.Name;
-        var sourceStem = Path.GetFileNameWithoutExtension(sourceFileName);
+        var units = container.Units;
+        var sourceStem = Path.GetFileNameWithoutExtension(container.SourcePath);
         var configuredStem = configuration.Name.Length == 0
             ? sourceStem
             : $"{sourceStem}({configuration.Name})";
+        var rootUnitPaths = SelectRootUnitPaths(container);
         var errorsBaselinePath = Path.Combine(_baselineRoot, configuredStem + ".errors.txt");
         var errorsBaselineExists = File.Exists(errorsBaselinePath);
         var expectedParse = errorsBaselineExists
@@ -253,13 +304,29 @@ internal sealed class ConformanceRunner
                               (configuration.Values.TryGetValue("noemit", out var noEmitValue) && noEmitValue == "true");
         var noEmitOnError = configuration.Values.TryGetValue("noemitonerror", out var noEmitOnErrorValue) &&
                             noEmitOnErrorValue == "true";
+        var hasNonDtsFiles = units.Any(static unit => !unit.Name.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase));
         var emitBaselinePath = Path.Combine(_baselineRoot, configuredStem + ".js");
         EmitBaseline? emitBaseline = null;
+        EmitBaseline? mapBaseline = null;
         if (!effectiveNoEmit)
         {
             if (File.Exists(emitBaselinePath))
             {
-                emitBaseline = EmitBaselineLoader.Load(emitBaselinePath, sourceFileName);
+                emitBaseline = EmitBaselineLoader.Load(emitBaselinePath, units);
+                if (!emitBaseline.LayoutValid)
+                {
+                    return CreateSkipResult(
+                        manifestCase,
+                        container,
+                        expansion,
+                        configuration,
+                        new SkipReason
+                        {
+                            Code = "emit-baseline-layout-mismatch",
+                            Detail = emitBaseline.LayoutDetail ?? "could not align baseline source sections with materialized units",
+                        });
+                }
+
                 if (emitBaseline.HasDtsFileErrorsSection)
                 {
                     return CreateSkipResult(
@@ -273,8 +340,22 @@ internal sealed class ConformanceRunner
                             Detail = "official emit baseline contains a DtsFileErrors section that requires a second declaration compilation",
                         });
                 }
+
+                if (emitBaseline.HasDuplicateOutputNames)
+                {
+                    return CreateSkipResult(
+                        manifestCase,
+                        container,
+                        expansion,
+                        configuration,
+                        new SkipReason
+                        {
+                            Code = "duplicate-emit-section-name",
+                            Detail = "official emit baseline contains multiple output sections with the same base file name",
+                        });
+                }
             }
-            else if (!(expectedErrorCount > 0 && noEmitOnError))
+            else if (hasNonDtsFiles && !(expectedErrorCount > 0 && noEmitOnError))
             {
                 return CreateSkipResult(
                     manifestCase,
@@ -287,9 +368,58 @@ internal sealed class ConformanceRunner
                         Detail = PathUtil.ToSlash(Path.GetRelativePath(_baselineRoot, emitBaselinePath)),
                     });
             }
+
+            var usesSourceMap = configuration.Values.TryGetValue("sourcemap", out var sourceMapValue) && sourceMapValue == "true";
+            var usesDeclarationMap = configuration.Values.TryGetValue("declarationmap", out var declarationMapValue) &&
+                                     declarationMapValue == "true";
+            if (usesSourceMap || usesDeclarationMap)
+            {
+                var mapBaselinePath = Path.Combine(_baselineRoot, configuredStem + ".js.map");
+                if (File.Exists(mapBaselinePath))
+                {
+                    mapBaseline = EmitBaselineLoader.LoadMapBaseline(mapBaselinePath);
+                    if (!mapBaseline.LayoutValid)
+                    {
+                        return CreateSkipResult(
+                            manifestCase,
+                            container,
+                            expansion,
+                            configuration,
+                            new SkipReason
+                            {
+                                Code = "map-baseline-layout-mismatch",
+                                Detail = mapBaseline.LayoutDetail ?? "could not parse official map baseline sections",
+                            });
+                    }
+
+                    if (mapBaseline.HasDuplicateOutputNames)
+                    {
+                        return CreateSkipResult(
+                            manifestCase,
+                            container,
+                            expansion,
+                            configuration,
+                            new SkipReason
+                            {
+                                Code = "duplicate-map-section-name",
+                                Detail = "official map baseline contains duplicate output section names",
+                            });
+                    }
+                }
+            }
         }
 
-        var expectedOutputs = emitBaseline?.Outputs ?? [];
+        var expectedOutputs = new List<EmitOutputBaseline>();
+        if (emitBaseline is not null)
+        {
+            expectedOutputs.AddRange(emitBaseline.Outputs);
+        }
+
+        if (mapBaseline is not null)
+        {
+            expectedOutputs.AddRange(mapBaseline.Outputs);
+        }
+
         var expectedInfo = new ExpectedInfo
         {
             DiagnosticsBaselinePresent = errorsBaselineExists,
@@ -302,11 +432,17 @@ internal sealed class ConformanceRunner
                 ? PathUtil.ToSlash(Path.GetRelativePath(_options.TypeScriptSubmoduleRoot, emitBaselinePath))
                 : null,
             EmitBaselineSha256 = emitBaseline?.RawSha256,
+            MapBaselinePresent = mapBaseline?.Exists == true,
+            MapBaselinePath = mapBaseline?.Exists == true
+                ? PathUtil.ToSlash(Path.GetRelativePath(_options.TypeScriptSubmoduleRoot, mapBaseline.Path!))
+                : null,
+            MapBaselineSha256 = mapBaseline?.RawSha256,
             Artifacts = expectedOutputs.Select(static output => new ExpectedArtifactInfo
             {
                 FileName = output.FileName,
                 Sha256 = output.Sha256,
                 Text = output.Text,
+                Kind = output.Kind,
             }).ToList(),
             EmitBaselinePresent = emitBaseline?.Exists == true,
         };
@@ -314,8 +450,8 @@ internal sealed class ConformanceRunner
         var caseWorkDirectory = Path.Combine(_workRoot, safeId);
         var oracleDirectory = Path.Combine(caseWorkDirectory, "oracle");
         var candidateDirectory = Path.Combine(caseWorkDirectory, "candidate");
-        PrepareProject(oracleDirectory, unit, configuration, manifestCase.Mode, effectiveNoEmit);
-        PrepareProject(candidateDirectory, unit, configuration, manifestCase.Mode, effectiveNoEmit);
+        PrepareProject(oracleDirectory, units, rootUnitPaths, configuration, manifestCase.Mode, effectiveNoEmit);
+        PrepareProject(candidateDirectory, units, rootUnitPaths, configuration, manifestCase.Mode, effectiveNoEmit);
 
         var oracleRun = await RunProcessAsync(
             _options.OraclePath,
@@ -331,8 +467,10 @@ internal sealed class ConformanceRunner
         WriteLogs(caseWorkDirectory, "oracle", oracleRun);
         WriteLogs(caseWorkDirectory, "candidate", candidateRun);
 
-        var oracleArtifacts = SnapshotArtifacts(oracleDirectory, ["tsconfig.json", sourceFileName]);
-        var candidateArtifacts = SnapshotArtifacts(candidateDirectory, ["tsconfig.json", sourceFileName]);
+        var excludedInputs = new List<string> { "tsconfig.json" };
+        excludedInputs.AddRange(units.Select(static unit => NormalizeUnitPath(unit.Name)));
+        var oracleArtifacts = SnapshotArtifacts(oracleDirectory, excludedInputs);
+        var candidateArtifacts = SnapshotArtifacts(candidateDirectory, excludedInputs);
         var oracleProcess = BuildProcessInfo(oracleRun, oracleDirectory, oracleArtifacts);
         var candidateProcess = BuildProcessInfo(candidateRun, candidateDirectory, candidateArtifacts);
         var checks = new List<CheckResult>();
@@ -388,7 +526,7 @@ internal sealed class ConformanceRunner
         // an error-suppressed emit (noEmitOnError) to 1. Keep that pinned CLI behavior explicit.
         var expectedOracleExitCode = expectedErrorCount == 0
             ? 0
-            : (noEmitOnError && oracleProcess.Artifacts.Count == 0 ? 1 : 2);
+            : (!effectiveNoEmit && noEmitOnError && oracleProcess.Artifacts.Count == 0 ? 1 : 2);
         var oracleExitConsistent = oracleCompleted && oracleProcess.ExitCode == expectedOracleExitCode;
         AddCheck(checks, "oracle-exit-code-consistent", oracleExitConsistent);
         if (!oracleExitConsistent)
@@ -508,6 +646,10 @@ internal sealed class ConformanceRunner
         }
 
         var failedChecks = checks.Where(static check => !check.Passed).Select(static check => check.Name).ToList();
+        var status = failedChecks.Count == 0 ? "pass" : "fail";
+        var triage = status == "fail"
+            ? BuildTriageInfo(failedChecks, differences, expectedDiagnostics, oracleProcess.Diagnostics, candidateProcess.Diagnostics)
+            : null;
         return new CaseResult
         {
             Id = resultId,
@@ -515,8 +657,9 @@ internal sealed class ConformanceRunner
             Source = manifestCase.Source,
             Suite = GetSuite(manifestCase.Source),
             Mode = manifestCase.Mode,
+            Cluster = manifestCase.Cluster,
             Tags = manifestCase.Tags,
-            Status = failedChecks.Count == 0 ? "pass" : "fail",
+            Status = status,
             Reasons = failedChecks,
             Directives = container.Directives.ToList(),
             UnsupportedDirectives = expansion.UnsupportedDirectives,
@@ -525,6 +668,7 @@ internal sealed class ConformanceRunner
             Expected = expectedInfo,
             Oracle = oracleProcess,
             Candidate = candidateProcess,
+            Triage = triage,
             Checks = checks,
             Differences = differences,
             WorkDirectory = PathUtil.ToSlash(Path.GetRelativePath(_outputRoot, caseWorkDirectory)),
@@ -545,6 +689,7 @@ internal sealed class ConformanceRunner
             Source = manifestCase.Source,
             Suite = GetSuite(manifestCase.Source),
             Mode = manifestCase.Mode,
+            Cluster = manifestCase.Cluster,
             Tags = manifestCase.Tags,
             Status = "skip",
             Reasons = [],
@@ -560,39 +705,50 @@ internal sealed class ConformanceRunner
 
     private static SkipReason? GetPreExecutionSkip(ParsedTestContainer container, string sourcePath)
     {
-        if (sourcePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
+        if (sourcePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+            container.Units.Any(static unit => unit.Name.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase)))
         {
             return new SkipReason
             {
-                Code = "tsx-not-in-wave1",
-                Detail = "TSX/JSX compilation is outside the initial single-file .ts conformance slice",
+                Code = "tsx-not-supported",
+                Detail = "TSX/JSX compilation is outside the wave-2 TypeScript-only conformance slice",
             };
         }
 
-        var structuralDirectives = container.Directives
-            .Where(static directive => OptionCatalog.StructuralDirectiveNames.Contains(directive.Name))
+        var currentDirectory = container.Directives
+            .LastOrDefault(static directive => directive.Name == "currentdirectory");
+        if (currentDirectory is not null &&
+            currentDirectory.Value.Length > 0 &&
+            currentDirectory.Value != ".")
+        {
+            return new SkipReason
+            {
+                Code = "unsupported-current-directory",
+                Detail = $"@currentdirectory: {currentDirectory.Value} requires virtual-root filesystem mapping",
+            };
+        }
+
+        var symlinkDirectives = container.Directives
+            .Where(static directive => directive.Name is "symlink" or "link")
             .Select(static directive => "@" + directive.Name)
             .Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
             .ToArray();
-        if (container.HadCodeBeforeFirstFilename || container.HasStructuralDirective || container.Units.Count != 1)
+        if (symlinkDirectives.Length > 0)
         {
-            var details = new List<string>();
-            if (structuralDirectives.Length > 0)
-            {
-                details.Add("directives: " + string.Join(", ", structuralDirectives));
-            }
-
-            details.Add($"parsed units: {container.Units.Count}");
-            if (container.HadCodeBeforeFirstFilename)
-            {
-                details.Add("code appears before the first @filename directive");
-            }
-
             return new SkipReason
             {
-                Code = "multi-file-or-structural-directive",
-                Detail = string.Join("; ", details),
+                Code = "unsupported-symlink-fixture",
+                Detail = "directives: " + string.Join(", ", symlinkDirectives),
+            };
+        }
+
+        if (container.HadCodeBeforeFirstFilename)
+        {
+            return new SkipReason
+            {
+                Code = "code-before-first-filename",
+                Detail = "non-comment test content appears before the first @filename directive",
             };
         }
 
@@ -601,31 +757,53 @@ internal sealed class ConformanceRunner
             return new SkipReason { Code = "empty-test-container", Detail = "no source units were materialized" };
         }
 
-        var unit = container.Units[0];
-        if (string.IsNullOrWhiteSpace(unit.Name) ||
-            unit.Name.Contains('/', StringComparison.Ordinal) ||
-            unit.Name.Contains('\\', StringComparison.Ordinal) ||
-            Path.IsPathRooted(unit.Name) ||
-            unit.Name is "." or "..")
+        var normalizedUnitPaths = new List<string>(container.Units.Count);
+        var seenUnitPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var unit in container.Units)
         {
-            return new SkipReason
+            var normalizedPath = TryNormalizeUnitPath(unit.Name);
+            if (normalizedPath is null)
             {
-                Code = "unsupported-unit-name",
-                Detail = $"unit name '{unit.Name}' is not a simple file name",
-            };
+                return new SkipReason
+                {
+                    Code = "unsafe-or-unsupported-unit-path",
+                    Detail = $"unit name '{unit.Name}' is rooted, escapes the project, or is empty",
+                };
+            }
+
+            if (!seenUnitPaths.Add(normalizedPath))
+            {
+                return new SkipReason
+                {
+                    Code = "duplicate-unit-name",
+                    Detail = $"multiple units resolve to '{normalizedPath}'",
+                };
+            }
+
+            var baseName = normalizedPath[(normalizedPath.LastIndexOf('/') + 1)..];
+            if (baseName.Equals("tsconfig.json", StringComparison.OrdinalIgnoreCase) ||
+                baseName.Equals("jsconfig.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return new SkipReason
+                {
+                    Code = "embedded-tsconfig-fixture",
+                    Detail = $"unit '{normalizedPath}' is an embedded project configuration",
+                };
+            }
+
+            if (!normalizedPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+            {
+                return new SkipReason
+                {
+                    Code = "unsupported-source-extension",
+                    Detail = $"unit '{unit.Name}' is not a .ts or .d.ts file",
+                };
+            }
+
+            normalizedUnitPaths.Add(normalizedPath);
         }
 
-        if (!unit.Name.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
-            unit.Name.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
-        {
-            return new SkipReason
-            {
-                Code = "unsupported-source-extension",
-                Detail = $"unit name '{unit.Name}' is not a .ts implementation file",
-            };
-        }
-
-        if (unit.Content.Contains("/.lib/", StringComparison.Ordinal))
+        if (container.Units.Any(static unit => unit.Content.Contains("/.lib/", StringComparison.Ordinal)))
         {
             return new SkipReason
             {
@@ -634,85 +812,210 @@ internal sealed class ConformanceRunner
             };
         }
 
+        var hasExplicitOutDir = container.CompilerSettings.TryGetValue("outdir", out var configuredOutDir);
+        var outDir = hasExplicitOutDir ? TryNormalizeUnitPath(configuredOutDir!) ?? "." : null;
+        if (outDir is not null && outDir != ".")
+        {
+            var outPrefix = outDir + "/";
+            if (normalizedUnitPaths.Any(path => path.Equals(outDir, StringComparison.OrdinalIgnoreCase) ||
+                                                path.StartsWith(outPrefix, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new SkipReason
+                {
+                    Code = "unit-collides-with-output-directory",
+                    Detail = $"a materialized unit is inside outDir '{outDir}'",
+                };
+            }
+        }
+        else
+        {
+            var declarationUnits = normalizedUnitPaths
+                .Where(static path => path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (declarationUnits.Count > 0)
+            {
+                foreach (var path in normalizedUnitPaths.Where(static path => !path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var emittedDeclaration = path[..^3] + ".d.ts";
+                    if (declarationUnits.Contains(emittedDeclaration))
+                    {
+                        return new SkipReason
+                        {
+                            Code = "unit-collides-with-emitted-output",
+                            Detail = $"unit '{path}' would emit a declaration over materialized unit '{emittedDeclaration}'",
+                        };
+                    }
+                }
+            }
+        }
+
         return null;
     }
 
+    private static List<string> SelectRootUnitPaths(ParsedTestContainer container)
+    {
+        var paths = container.Units.Select(static unit => NormalizeUnitPath(unit.Name)!).ToList();
+        if (paths.Count <= 1)
+        {
+            return paths;
+        }
+
+        var lastContent = container.Units[^1].Content;
+        var hasNoImplicitReferences = container.CompilerSettings.TryGetValue("noimplicitreferences", out var value) &&
+                                      value.Length > 0;
+        if (hasNoImplicitReferences ||
+            lastContent.Contains("require(", StringComparison.Ordinal) ||
+            ReferencePathRegex.IsMatch(lastContent))
+        {
+            return [paths[^1]];
+        }
+
+        return paths;
+    }
+
+    private static string? TryNormalizeUnitPath(string rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return null;
+        }
+
+        var normalized = rawName.Trim().Replace('\\', '/');
+        if (normalized.StartsWith('/', StringComparison.Ordinal) ||
+            normalized.Contains(':', StringComparison.Ordinal) ||
+            Path.IsPathRooted(normalized))
+        {
+            return null;
+        }
+
+        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var cleaned = new List<string>(parts.Length);
+        foreach (var part in parts)
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+
+            if (part == ".." || part.Length == 0)
+            {
+                return null;
+            }
+
+            if (part.EndsWith(' ') || part.EndsWith('.') ||
+                part.Any(static character => character < 32 || character is '<' or '>' or ':' or '"' or '|' or '?' or '*') ||
+                IsWindowsReservedName(part))
+            {
+                return null;
+            }
+
+            cleaned.Add(part);
+        }
+
+        return cleaned.Count == 0 ? null : string.Join('/', cleaned);
+    }
+
+    private static bool IsWindowsReservedName(string part)
+    {
+        var stem = part.Split('.', 2)[0];
+        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return stem.Length == 4 &&
+               (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+               stem[3] is >= '1' and <= '9';
+    }
+
+    private static string NormalizeUnitPath(string rawName) =>
+        TryNormalizeUnitPath(rawName) ?? rawName.Replace('\\', '/');
+
     private static void PrepareProject(
         string projectDirectory,
-        ParsedTestUnit unit,
+        IReadOnlyList<ParsedTestUnit> units,
+        IReadOnlyList<string> rootUnitPaths,
         ExpandedConfiguration configuration,
         string mode,
         bool effectiveNoEmit)
     {
         Directory.CreateDirectory(projectDirectory);
-        var compilerOptions = new JsonObject();
-        AddStringOption(compilerOptions, "target", configuration.Values, "target");
-        AddStringOption(compilerOptions, "module", configuration.Values, "module");
-        AddStringOption(compilerOptions, "moduleResolution", configuration.Values, "moduleresolution");
-        AddBoolOption(compilerOptions, "strict", configuration.Values, "strict");
-        AddBoolOption(compilerOptions, "skipLibCheck", configuration.Values, "skiplibcheck");
-        AddBoolOption(compilerOptions, "declaration", configuration.Values, "declaration");
-        AddBoolOption(compilerOptions, "emitDeclarationOnly", configuration.Values, "emitdeclarationonly");
+        // Match the upstream test harness defaults, then let explicit directives override them.
+        var compilerOptions = new JsonObject
+        {
+            ["noErrorTruncation"] = true,
+            ["skipDefaultLibCheck"] = true,
+        };
+        foreach (var spec in OptionCatalog.All)
+        {
+            if (!spec.IsCompilerOption ||
+                !configuration.Values.TryGetValue(spec.Name, out var value) ||
+                spec.TsConfigName is null)
+            {
+                continue;
+            }
+
+            switch (spec.Kind)
+            {
+                case OptionValueKind.Boolean:
+                    compilerOptions[spec.TsConfigName] = value == "true";
+                    break;
+                case OptionValueKind.List:
+                    var list = new JsonArray();
+                    foreach (var library in value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        list.Add(library);
+                    }
+
+                    compilerOptions[spec.TsConfigName] = list;
+                    break;
+                default:
+                    compilerOptions[spec.TsConfigName] = value;
+                    break;
+            }
+        }
+
         if (mode == "check")
         {
             compilerOptions["noEmit"] = true;
         }
-        else
+
+        var files = new JsonArray();
+        foreach (var rootUnitPath in rootUnitPaths)
         {
-            AddBoolOption(compilerOptions, "noEmit", configuration.Values, "noemit");
+            files.Add(rootUnitPath);
         }
 
-        AddBoolOption(compilerOptions, "noEmitOnError", configuration.Values, "noemitonerror");
-        if (configuration.Values.TryGetValue("lib", out var lib))
-        {
-            var libraries = new JsonArray();
-            foreach (var library in lib.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                libraries.Add(library);
-            }
-
-            compilerOptions["lib"] = libraries;
-        }
-
-        AddStringOption(compilerOptions, "rootDir", configuration.Values, "rootdir");
-        var outDir = configuration.Values.TryGetValue("outdir", out var explicitOutDir) ? explicitOutDir : "out";
-        compilerOptions["outDir"] = outDir;
-
-        // Match the upstream test harness defaults that do not change the compiler's language semantics.
-        compilerOptions["noErrorTruncation"] = true;
-        compilerOptions["skipDefaultLibCheck"] = true;
-
-        var files = new JsonArray(unit.Name);
         var root = new JsonObject
         {
             ["compilerOptions"] = compilerOptions,
             ["files"] = files,
         };
         JsonIo.WriteText(Path.Combine(projectDirectory, "tsconfig.json"), root.ToJsonString(JsonIo.Indented) + "\n");
-        JsonIo.WriteText(Path.Combine(projectDirectory, unit.Name), unit.Content);
-    }
-
-    private static void AddStringOption(
-        JsonObject target,
-        string tsconfigName,
-        IReadOnlyDictionary<string, string> values,
-        string directiveName)
-    {
-        if (values.TryGetValue(directiveName, out var value))
+        var projectFull = Path.GetFullPath(projectDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                          Path.DirectorySeparatorChar;
+        foreach (var unit in units)
         {
-            target[tsconfigName] = value;
-        }
-    }
+            var relativePath = NormalizeUnitPath(unit.Name);
+            var fullPath = Path.GetFullPath(Path.Combine(
+                projectDirectory,
+                relativePath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!fullPath.StartsWith(projectFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Refusing to materialize unit outside project directory: {unit.Name}");
+            }
 
-    private static void AddBoolOption(
-        JsonObject target,
-        string tsconfigName,
-        IReadOnlyDictionary<string, string> values,
-        string directiveName)
-    {
-        if (values.TryGetValue(directiveName, out var value))
-        {
-            target[tsconfigName] = value == "true";
+            var parent = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            JsonIo.WriteText(fullPath, unit.Content);
         }
     }
 
@@ -1028,19 +1331,43 @@ internal sealed class ConformanceRunner
     {
         var rawNormalized = PathUtil.NormalizeTextLineEndings(container.RawText);
         var originalLineCount = CountTextLines(rawNormalized);
-        var unit = container.Units.FirstOrDefault();
-        var materialized = unit?.Content ?? string.Empty;
-        var materializedLineCount = CountTextLines(materialized);
+        var unitInfos = new List<SourceUnitInfo>(container.Units.Count);
+        var materializedLineCount = 0;
+        foreach (var unit in container.Units)
+        {
+            var normalizedPath = NormalizeUnitPath(unit.Name);
+            var lineCount = CountTextLines(unit.Content);
+            materializedLineCount += lineCount;
+            unitInfos.Add(new SourceUnitInfo
+            {
+                Name = unit.Name,
+                RelativePath = normalizedPath,
+                Sha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(unit.Content)),
+                LineCount = lineCount,
+                IsDeclaration = normalizedPath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase),
+            });
+        }
+
+        var materializedSha = unitInfos.Count switch
+        {
+            0 => PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(string.Empty)),
+            1 => unitInfos[0].Sha256,
+            _ => PathUtil.Sha256Hex(string.Join(
+                "\n",
+                unitInfos.Select(static unit => $"{unit.RelativePath}\t{unit.Sha256}"))),
+        };
+        var firstUnit = unitInfos.FirstOrDefault();
         return new SourceMaterializationInfo
         {
             SourcePath = manifestSource,
             RawSha256 = container.RawSha256,
-            MaterializedSha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(materialized)),
+            MaterializedSha256 = materializedSha,
             OriginalLineCount = originalLineCount,
             MaterializedLineCount = materializedLineCount,
             UnitCount = container.Units.Count,
-            UnitName = unit?.Name,
+            UnitName = firstUnit?.Name,
             StrippedDirectiveLineCount = container.StrippedDirectiveLineCount,
+            Units = unitInfos,
         };
     }
 
@@ -1060,32 +1387,39 @@ internal sealed class ConformanceRunner
         var varying = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in configuration.VaryingValues)
         {
-            varying[ToTsConfigName(pair.Key)] = pair.Value;
+            if (OptionCatalog.ByName.TryGetValue(pair.Key, out var spec) && spec.IsCompilerOption)
+            {
+                varying[ToTsConfigName(pair.Key)] = pair.Value;
+            }
         }
 
         var effective = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in configuration.Values)
         {
-            effective[ToTsConfigName(pair.Key)] = pair.Value;
+            if (OptionCatalog.ByName.TryGetValue(pair.Key, out var spec) && spec.IsCompilerOption)
+            {
+                effective[ToTsConfigName(pair.Key)] = pair.Value;
+            }
         }
 
         var runnerDefaults = new List<string>();
-        if (!effective.ContainsKey("outDir"))
-        {
-            effective["outDir"] = "out";
-            runnerDefaults.Add("outDir=out (isolated runner output directory)");
-        }
-
         if (mode == "check")
         {
             effective["noEmit"] = "true";
             runnerDefaults.Add("noEmit=true (forced by manifest mode=check)");
         }
 
-        effective["noErrorTruncation"] = "true";
-        effective["skipDefaultLibCheck"] = "true";
-        runnerDefaults.Add("noErrorTruncation=true (upstream harness default)");
-        runnerDefaults.Add("skipDefaultLibCheck=true (upstream harness default)");
+        if (!effective.ContainsKey("noErrorTruncation"))
+        {
+            effective["noErrorTruncation"] = "true";
+            runnerDefaults.Add("noErrorTruncation=true (upstream harness default)");
+        }
+
+        if (!effective.ContainsKey("skipDefaultLibCheck"))
+        {
+            effective["skipDefaultLibCheck"] = "true";
+            runnerDefaults.Add("skipDefaultLibCheck=true (upstream harness default)");
+        }
 
         return new ConfigurationInfo
         {
@@ -1096,17 +1430,7 @@ internal sealed class ConformanceRunner
         };
     }
 
-    private static string ToTsConfigName(string directiveName) => directiveName switch
-    {
-        "moduleresolution" => "moduleResolution",
-        "skiplibcheck" => "skipLibCheck",
-        "emitdeclarationonly" => "emitDeclarationOnly",
-        "noemit" => "noEmit",
-        "noemitonerror" => "noEmitOnError",
-        "rootdir" => "rootDir",
-        "outdir" => "outDir",
-        _ => directiveName,
-    };
+    private static string ToTsConfigName(string directiveName) => OptionCatalog.ToTsConfigName(directiveName);
 
     private static Dictionary<string, ModeCounts> BuildModeCounts(IReadOnlyList<CaseResult> results)
     {
@@ -1166,6 +1490,502 @@ internal sealed class ConformanceRunner
 
         return tags.Values.ToList();
     }
+
+    private static List<ClusterCounts> BuildClusterCounts(IReadOnlyList<CaseResult> results)
+    {
+        var clusters = new SortedDictionary<string, ClusterCounts>(StringComparer.Ordinal);
+        foreach (var result in results)
+        {
+            if (!clusters.TryGetValue(result.Cluster, out var counts))
+            {
+                counts = new ClusterCounts { Cluster = result.Cluster };
+                clusters[result.Cluster] = counts;
+            }
+
+            switch (result.Status)
+            {
+                case "pass":
+                    counts.Passed++;
+                    break;
+                case "fail":
+                    counts.Failed++;
+                    break;
+                default:
+                    counts.Skipped++;
+                    break;
+            }
+        }
+
+        var list = clusters.Values.ToList();
+        foreach (var counts in list)
+        {
+            var total = counts.Passed + counts.Failed + counts.Skipped;
+            counts.Executed = counts.Passed + counts.Failed;
+            counts.PassRateOfExecuted = counts.Executed == 0
+                ? null
+                : Math.Round((double)counts.Passed / counts.Executed, 6);
+            counts.PassRateOfCluster = total == 0 ? 0 : Math.Round((double)counts.Passed / total, 6);
+        }
+
+        return list;
+    }
+
+    private static TriageInfo BuildTriageInfo(
+        IReadOnlyList<string> failedChecks,
+        IReadOnlyList<Difference> differences,
+        IReadOnlyList<DiagnosticRecord> expectedDiagnostics,
+        IReadOnlyList<DiagnosticRecord> oracleDiagnostics,
+        IReadOnlyList<DiagnosticRecord> candidateDiagnostics)
+    {
+        var failed = new HashSet<string>(failedChecks, StringComparer.Ordinal);
+        var oracleBaselineMismatch = failed.Contains("oracle-diagnostics-match-baseline") ||
+                                     failed.Contains("oracle-emissions-match-baseline") ||
+                                     failed.Contains("oracle-exit-code-consistent");
+        var candidateCompleted = !failed.Contains("candidate-process-completed");
+        var diagnosticsFailed = failed.Contains("candidate-diagnostics-match-oracle");
+        var emissionsFailed = failed.Contains("candidate-emissions-match-oracle") ||
+                              failed.Contains("candidate-emissions-match-baseline");
+        var oracleExpectedDiff = DiffDiagnosticSets(expectedDiagnostics, oracleDiagnostics);
+        var candidateDiff = DiffDiagnosticSets(oracleDiagnostics, candidateDiagnostics);
+        var emitSummary = differences
+            .FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-oracle")?.Summary ??
+            differences.FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-baseline")?.Summary;
+
+        string cluster;
+        if (oracleBaselineMismatch)
+        {
+            cluster = "oracle-baseline-discrepancy";
+        }
+        else if (!candidateCompleted)
+        {
+            cluster = "candidate-timeout-or-start-failure";
+        }
+        else if (failed.Contains("candidate-output-matches-oracle"))
+        {
+            cluster = "candidate-output-mismatch";
+        }
+        else if (diagnosticsFailed && emissionsFailed)
+        {
+            cluster = "candidate-diagnostics-and-emit";
+        }
+        else if (diagnosticsFailed)
+        {
+            cluster = (candidateDiff.MissingCount > 0, candidateDiff.UnexpectedCount > 0) switch
+            {
+                (true, false) => "diagnostics/missing-oracle-diagnostics",
+                (false, true) => "diagnostics/extra-candidate-diagnostics",
+                (true, true) => "diagnostics/mixed-diagnostics",
+                _ => "diagnostics/other-mismatch",
+            };
+        }
+        else if (emissionsFailed)
+        {
+            cluster = "candidate-emit-mismatch";
+        }
+        else if (failed.Contains("candidate-exit-code-matches-oracle"))
+        {
+            cluster = "candidate-exit-code-only";
+        }
+        else if (failed.Contains("expected-diagnostics-baseline-valid"))
+        {
+            cluster = "baseline-parse-error";
+        }
+        else
+        {
+            cluster = "candidate-other";
+        }
+
+        List<DiagnosticCodeCount> missingCodes;
+        List<DiagnosticCodeCount> unexpectedCodes;
+        int missingCount;
+        int unexpectedCount;
+        int matchedCount;
+        if (oracleBaselineMismatch && failed.Contains("oracle-diagnostics-match-baseline"))
+        {
+            missingCodes = oracleExpectedDiff.MissingCodes;
+            unexpectedCodes = oracleExpectedDiff.UnexpectedCodes;
+            missingCount = oracleExpectedDiff.MissingCount;
+            unexpectedCount = oracleExpectedDiff.UnexpectedCount;
+            matchedCount = oracleExpectedDiff.MatchedCount;
+        }
+        else
+        {
+            missingCodes = candidateDiff.MissingCodes;
+            unexpectedCodes = candidateDiff.UnexpectedCodes;
+            missingCount = candidateDiff.MissingCount;
+            unexpectedCount = candidateDiff.UnexpectedCount;
+            matchedCount = candidateDiff.MatchedCount;
+        }
+
+        string? primaryCode;
+        string? primaryDirection;
+        if (cluster == "oracle-baseline-discrepancy")
+        {
+            (primaryCode, primaryDirection) = missingCodes.Count > 0
+                ? (missingCodes[0].Code, "missing")
+                : unexpectedCodes.Count > 0
+                    ? (unexpectedCodes[0].Code, "unexpected")
+                    : ("oracle-emit-or-exit", null);
+        }
+        else if (!candidateCompleted)
+        {
+            (primaryCode, primaryDirection) = ("timeout-or-start", null);
+        }
+        else if (cluster == "candidate-output-mismatch")
+        {
+            (primaryCode, primaryDirection) = ("non-diagnostic-output", null);
+        }
+        else if (cluster == "candidate-emit-mismatch" || cluster == "candidate-diagnostics-and-emit" && missingCodes.Count == 0 && unexpectedCodes.Count == 0)
+        {
+            (primaryCode, primaryDirection) = ("emit", null);
+        }
+        else if (cluster == "candidate-exit-code-only")
+        {
+            (primaryCode, primaryDirection) = ("exit-code", null);
+        }
+        else if (missingCodes.Count > 0)
+        {
+            (primaryCode, primaryDirection) = (missingCodes[0].Code, "missing");
+        }
+        else if (unexpectedCodes.Count > 0)
+        {
+            (primaryCode, primaryDirection) = (unexpectedCodes[0].Code, "unexpected");
+        }
+        else
+        {
+            (primaryCode, primaryDirection) = (failedChecks.Order(StringComparer.Ordinal).FirstOrDefault(), null);
+        }
+
+        return new TriageInfo
+        {
+            Cluster = cluster,
+            PrimaryCode = primaryCode,
+            PrimaryCodeDirection = primaryDirection,
+            MissingDiagnosticCount = missingCount,
+            UnexpectedDiagnosticCount = unexpectedCount,
+            MatchedDiagnosticCount = matchedCount,
+            MissingDiagnosticCodes = missingCodes,
+            UnexpectedDiagnosticCodes = unexpectedCodes,
+            EmitSummary = emitSummary,
+        };
+    }
+
+    private static DiagnosticSetDiff DiffDiagnosticSets(
+        IReadOnlyList<DiagnosticRecord> expected,
+        IReadOnlyList<DiagnosticRecord> actual)
+    {
+        var expectedCounts = new Dictionary<DiagnosticRecord, int>();
+        foreach (var diagnostic in expected)
+        {
+            expectedCounts[diagnostic] = expectedCounts.GetValueOrDefault(diagnostic) + 1;
+        }
+
+        var actualCounts = new Dictionary<DiagnosticRecord, int>();
+        foreach (var diagnostic in actual)
+        {
+            actualCounts[diagnostic] = actualCounts.GetValueOrDefault(diagnostic) + 1;
+        }
+
+        var missing = new Dictionary<int, int>();
+        var unexpected = new Dictionary<int, int>();
+        var matched = 0;
+        foreach (var pair in expectedCounts)
+        {
+            var common = Math.Min(pair.Value, actualCounts.GetValueOrDefault(pair.Key));
+            matched += common;
+            var missingCount = pair.Value - common;
+            if (missingCount > 0)
+            {
+                missing[pair.Key.Code] = missing.GetValueOrDefault(pair.Key.Code) + missingCount;
+            }
+        }
+
+        foreach (var pair in actualCounts)
+        {
+            var common = Math.Min(pair.Value, expectedCounts.GetValueOrDefault(pair.Key));
+            var unexpectedCount = pair.Value - common;
+            if (unexpectedCount > 0)
+            {
+                unexpected[pair.Key.Code] = unexpected.GetValueOrDefault(pair.Key.Code) + unexpectedCount;
+            }
+        }
+
+        return new DiagnosticSetDiff(
+            missing.Values.Sum(),
+            unexpected.Values.Sum(),
+            matched,
+            FormatCodeCounts(missing),
+            FormatCodeCounts(unexpected));
+    }
+
+    private static List<DiagnosticCodeCount> FormatCodeCounts(Dictionary<int, int> counts) =>
+        counts
+            .OrderByDescending(static pair => pair.Value)
+            .ThenBy(static pair => pair.Key)
+            .Select(static pair => new DiagnosticCodeCount
+            {
+                Code = $"TS{pair.Key.ToString(System.Globalization.CultureInfo.InvariantCulture)}",
+                Count = pair.Value,
+            })
+            .ToList();
+
+    private static List<TriageGroup> BuildTriageGroups(IReadOnlyList<CaseResult> results)
+    {
+        var groups = results
+            .Where(static result => result.Status == "fail" && result.Triage is not null)
+            .GroupBy(static result => (
+                result.Triage!.Cluster,
+                result.Triage.PrimaryCode,
+                result.Triage.PrimaryCodeDirection))
+            .Select(group => new TriageGroup
+            {
+                Cluster = group.Key.Cluster,
+                PrimaryCode = group.Key.PrimaryCode,
+                PrimaryCodeDirection = group.Key.PrimaryCodeDirection,
+                Count = group.Count(),
+                CaseIds = group.Select(static result => result.Id).Order(StringComparer.Ordinal).ToList(),
+                FailedChecks = group
+                    .SelectMany(static result => result.Reasons)
+                    .Distinct(StringComparer.Ordinal)
+                    .Order(StringComparer.Ordinal)
+                    .ToList(),
+            })
+            .OrderByDescending(static group => group.Count)
+            .ThenBy(static group => group.Cluster, StringComparer.Ordinal)
+            .ThenBy(static group => group.PrimaryCode, StringComparer.Ordinal)
+            .ThenBy(static group => group.PrimaryCodeDirection, StringComparer.Ordinal)
+            .ToList();
+        return groups;
+    }
+
+    private static List<OracleDiscrepancyInfo> BuildOracleDiscrepancies(IReadOnlyList<CaseResult> results)
+    {
+        var discrepancies = new List<OracleDiscrepancyInfo>();
+        foreach (var result in results.OrderBy(static item => item.Id, StringComparer.Ordinal))
+        {
+            var oracleChecks = result.Checks
+                .Where(static check => !check.Passed && check.Name.StartsWith("oracle-", StringComparison.Ordinal))
+                .Select(static check => check.Name)
+                .Order(StringComparer.Ordinal)
+                .ToList();
+            if (oracleChecks.Count == 0)
+            {
+                continue;
+            }
+
+            var expectedDiagnostics = result.Expected?.Diagnostics ?? [];
+            var oracleDiagnostics = result.Oracle?.Diagnostics ?? [];
+            var diff = DiffDiagnosticSets(expectedDiagnostics, oracleDiagnostics);
+            var emitSummary = result.Differences
+                .FirstOrDefault(static difference => difference.Check == "oracle-emissions-match-baseline")?.Summary;
+            discrepancies.Add(new OracleDiscrepancyInfo
+            {
+                Id = result.Id,
+                FailedChecks = oracleChecks,
+                ExpectedDiagnosticCount = expectedDiagnostics.Count,
+                OracleDiagnosticCount = oracleDiagnostics.Count,
+                MissingOracleDiagnosticCodes = diff.MissingCodes,
+                UnexpectedOracleDiagnosticCodes = diff.UnexpectedCodes,
+                EmitSummary = emitSummary,
+            });
+        }
+
+        return discrepancies;
+    }
+
+    private void LoadComparisonBaseline(string baselinePath)
+    {
+        var fullPath = Path.GetFullPath(baselinePath);
+        if (!File.Exists(fullPath))
+        {
+            throw new InvalidOperationException($"Comparison baseline not found: {fullPath}");
+        }
+
+        ConformanceBaseline? baseline;
+        try
+        {
+            baseline = JsonSerializer.Deserialize<ConformanceBaseline>(
+                File.ReadAllText(fullPath),
+                new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
+        }
+        catch (JsonException exception)
+        {
+            throw new InvalidOperationException($"Failed to parse comparison baseline {fullPath}: {exception.Message}", exception);
+        }
+
+        if (baseline is null || baseline.SchemaVersion != 1 || baseline.Cases.Count == 0)
+        {
+            throw new InvalidOperationException($"Comparison baseline is empty or has an unsupported schema: {fullPath}");
+        }
+
+        var duplicateIds = baseline.Cases
+            .GroupBy(static item => item.Id, StringComparer.Ordinal)
+            .Where(static group => group.Count() > 1)
+            .Select(static group => group.Key)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        if (duplicateIds.Length > 0)
+        {
+            throw new InvalidOperationException(
+                $"Comparison baseline contains duplicate configuration ids: {string.Join(", ", duplicateIds)}");
+        }
+
+        _comparisonBaseline = baseline;
+        _comparisonBaselinePath = fullPath;
+        _comparisonBaselineSha256 = PathUtil.FileSha256(fullPath);
+    }
+
+    private ComparisonReport BuildComparison(IReadOnlyList<CaseResult> results, string generatedAt)
+    {
+        var baseline = _comparisonBaseline!;
+        var baselineById = baseline.Cases.ToDictionary(static item => item.Id, StringComparer.Ordinal);
+        var currentById = results.ToDictionary(static item => item.Id, StringComparer.Ordinal);
+        var commonResults = results.Where(result => baselineById.ContainsKey(result.Id)).ToList();
+        var newResults = results.Where(result => !baselineById.ContainsKey(result.Id)).ToList();
+        var filtered = _options.Filter is not null;
+
+        var newlyFixed = new List<ComparisonChange>();
+        var newlyPassingAfterSkip = new List<ComparisonChange>();
+        var newlyExecuted = new List<ComparisonChange>();
+        var regressions = new List<ComparisonChange>();
+        var newlySkipped = new List<ComparisonChange>();
+        var stillFailing = new List<string>();
+        foreach (var current in commonResults)
+        {
+            var previous = baselineById[current.Id];
+            if (previous.Status != "pass" && current.Status == "pass")
+            {
+                var change = ToComparisonChange(previous, current);
+                if (previous.Status == "skip")
+                {
+                    newlyPassingAfterSkip.Add(change);
+                }
+                else
+                {
+                    newlyFixed.Add(change);
+                }
+            }
+
+            if (previous.Status == "skip" && current.Status is "pass" or "fail")
+            {
+                newlyExecuted.Add(ToComparisonChange(previous, current));
+            }
+
+            if (previous.Status == "pass" && current.Status != "pass")
+            {
+                regressions.Add(ToComparisonChange(previous, current));
+            }
+
+            if (previous.Status != "skip" && current.Status == "skip")
+            {
+                newlySkipped.Add(ToComparisonChange(previous, current));
+            }
+
+            if (previous.Status == "fail" && current.Status == "fail")
+            {
+                stillFailing.Add(current.Id);
+            }
+        }
+
+        newlyFixed.Sort(static (left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        newlyPassingAfterSkip.Sort(static (left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        newlyExecuted.Sort(static (left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        regressions.Sort(static (left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        newlySkipped.Sort(static (left, right) => string.Compare(left.Id, right.Id, StringComparison.Ordinal));
+        stillFailing.Sort(StringComparer.Ordinal);
+
+        var baselineCohort = BuildComparisonCohort(baseline.Cases.Select(static item => item.Status));
+        var currentCohort = BuildComparisonCohort(results.Select(static item => item.Status));
+        var baselineCohortInCurrent = BuildComparisonCohort(commonResults.Select(static item => item.Status));
+        var newCohortInCurrent = BuildComparisonCohort(newResults.Select(static item => item.Status));
+        return new ComparisonReport
+        {
+            GeneratedAtUtc = generatedAt,
+            BaselineName = baseline.Name,
+            BaselinePath = PathUtil.ToSlash(_comparisonBaselinePath!),
+            BaselineSha256 = _comparisonBaselineSha256!,
+            Filtered = filtered,
+            Baseline = baselineCohort,
+            Current = currentCohort,
+            BaselineCohortInCurrent = baselineCohortInCurrent,
+            NewCohortInCurrent = newCohortInCurrent,
+            AddedConfigurationCount = newResults.Count,
+            RemovedConfigurationCount = filtered
+                ? null
+                : baseline.Cases.Count(item => !currentById.ContainsKey(item.Id)),
+            NewlyFixed = newlyFixed,
+            NewlyPassingAfterSkip = newlyPassingAfterSkip,
+            NewlyExecuted = newlyExecuted,
+            Regressions = regressions,
+            NewlySkipped = newlySkipped,
+            StillFailing = stillFailing,
+        };
+    }
+
+    private static ComparisonChange ToComparisonChange(BaselineCaseRecord previous, CaseResult current) => new()
+    {
+        Id = current.Id,
+        ManifestId = current.ManifestId,
+        BaselineStatus = previous.Status,
+        BaselineSkipCode = previous.SkipCode,
+        CurrentStatus = current.Status,
+        CurrentSkipCode = current.Skip?.Code,
+        CurrentFailedChecks = current.Reasons.ToList(),
+        BaselineFailedChecks = previous.FailedChecks.ToList(),
+        TriageCluster = current.Triage?.Cluster,
+    };
+
+    private static ComparisonCohort BuildComparisonCohort(IEnumerable<string> statuses)
+    {
+        var passed = 0;
+        var failed = 0;
+        var skipped = 0;
+        foreach (var status in statuses)
+        {
+            switch (status)
+            {
+                case "pass":
+                    passed++;
+                    break;
+                case "fail":
+                    failed++;
+                    break;
+                default:
+                    skipped++;
+                    break;
+            }
+        }
+
+        var executed = passed + failed;
+        var configurations = executed + skipped;
+        return new ComparisonCohort
+        {
+            Configurations = configurations,
+            Executed = executed,
+            Passed = passed,
+            Failed = failed,
+            Skipped = skipped,
+            PassRateOfExecuted = executed == 0 ? null : Math.Round((double)passed / executed, 6),
+            PassRateOfSelectedConfigurations = configurations == 0 ? 0 : Math.Round((double)passed / configurations, 6),
+        };
+    }
+
+    private static double? DeltaPoints(double? current, double? baseline) =>
+        current is null || baseline is null
+            ? null
+            : Math.Round((current.Value - baseline.Value) * 100, 2);
+
+    private sealed record DiagnosticSetDiff(
+        int MissingCount,
+        int UnexpectedCount,
+        int MatchedCount,
+        List<DiagnosticCodeCount> MissingCodes,
+        List<DiagnosticCodeCount> UnexpectedCodes);
 
     private static ToolInfo ProbeTool(string executablePath)
     {

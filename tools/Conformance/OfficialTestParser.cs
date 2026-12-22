@@ -183,13 +183,42 @@ internal static partial class OfficialTestParser
 
     private static bool HasCodeOutsideComments(string text)
     {
-        if (text.Length == 0)
+        var index = 0;
+        if (text.StartsWith("#!", StringComparison.Ordinal))
         {
-            return false;
+            var newline = text.IndexOf('\n');
+            index = newline < 0 ? text.Length : newline + 1;
         }
 
-        var withoutBlockComments = Regex.Replace(text, @"/\*.*?\*/", string.Empty, RegexOptions.Singleline | RegexOptions.CultureInvariant);
-        var withoutLineComments = Regex.Replace(withoutBlockComments, @"//[^\n]*", string.Empty, RegexOptions.CultureInvariant);
-        return !string.IsNullOrWhiteSpace(withoutLineComments);
+        while (index < text.Length)
+        {
+            var current = text[index];
+            if (char.IsWhiteSpace(current))
+            {
+                index++;
+                continue;
+            }
+
+            if (current == '/' && index + 1 < text.Length)
+            {
+                if (text[index + 1] == '/')
+                {
+                    var newline = text.IndexOf('\n', index + 2);
+                    index = newline < 0 ? text.Length : newline + 1;
+                    continue;
+                }
+
+                if (text[index + 1] == '*')
+                {
+                    var end = text.IndexOf("*/", index + 2, StringComparison.Ordinal);
+                    index = end < 0 ? text.Length : end + 2;
+                    continue;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 }

@@ -172,6 +172,7 @@ internal static class InventoryBuilder
         }
 
         return settings.TryGetValue("moduleresolution", out var resolution) &&
-               resolution.Equals("classic", StringComparison.OrdinalIgnoreCase);
+               resolution.Split(',', StringSplitOptions.TrimEntries)
+                   .Any(static value => value.ToLowerInvariant() is "classic" or "node" or "node10");
     }
 }

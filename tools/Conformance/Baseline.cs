@@ -232,6 +232,7 @@ internal sealed class EmitOutputBaseline
     public required string FileName { get; init; }
     public required string Text { get; init; }
     public required string Sha256 { get; init; }
+    public string Kind { get; init; } = "emit";
 }
 
 internal sealed class EmitBaseline
@@ -241,6 +242,10 @@ internal sealed class EmitBaseline
     public string? RawSha256 { get; init; }
     public List<EmitOutputBaseline> Outputs { get; init; } = [];
     public bool HasDtsFileErrorsSection { get; init; }
+    public bool HasNoCheckComparison { get; init; }
+    public bool HasDuplicateOutputNames { get; init; }
+    public bool LayoutValid { get; init; } = true;
+    public string? LayoutDetail { get; init; }
     public List<string> SectionNames { get; init; } = [];
 }
 
@@ -250,7 +255,20 @@ internal static class EmitBaselineLoader
         @"^//// \[(?<name>.+)\]$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    internal static EmitBaseline Load(string baselinePath, string sourceFileName)
+    internal static EmitBaseline Load(string baselinePath, IReadOnlyList<ParsedTestUnit> units)
+    {
+        return LoadCore(baselinePath, units, mapBaseline: false);
+    }
+
+    internal static EmitBaseline LoadMapBaseline(string baselinePath)
+    {
+        return LoadCore(baselinePath, [], mapBaseline: true);
+    }
+
+    private static EmitBaseline LoadCore(
+        string baselinePath,
+        IReadOnlyList<ParsedTestUnit> units,
+        bool mapBaseline)
     {
         if (!File.Exists(baselinePath))
         {
@@ -262,40 +280,108 @@ internal static class EmitBaselineLoader
         var offset = TextSourceReader.HasUtf8Bom(bytes) ? 3 : 0;
         var rawText = Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
         var text = PathUtil.NormalizeTextLineEndings(rawText);
-        var headers = FindSectionHeaders(text);
-        var stem = Path.GetFileNameWithoutExtension(sourceFileName);
-        var expectedJsName = stem + ".js";
-        var expectedDtsName = stem + ".d.ts";
+        var tokens = FindTokens(text, mapBaseline);
+        var headers = tokens.Where(static token => token.Name is not null).ToList();
         var outputs = new List<EmitOutputBaseline>();
         var hasDtsErrors = headers.Any(static header => header.Name == "DtsFileErrors");
+        var layoutValid = true;
+        string? layoutDetail = null;
+        var hasNoCheckComparison = false;
 
-        for (var index = 0; index < headers.Count; index++)
+        if (mapBaseline)
         {
-            var header = headers[index];
-            (string Name, int LineStart, int ContentStart)? next = index + 1 < headers.Count ? headers[index + 1] : null;
-            if (header.Name != expectedJsName && header.Name != expectedDtsName)
+            for (var index = 0; index < tokens.Count; index++)
             {
-                continue;
-            }
+                var token = tokens[index];
+                if (token.Name is null || token.Name == "DtsFileErrors")
+                {
+                    continue;
+                }
 
-            var contentStart = header.ContentStart;
-            var contentEnd = next?.LineStart ?? text.Length;
-            var content = text[contentStart..contentEnd];
-            if (next is not null &&
-                (next.Value.Name == "DtsFileErrors" ||
-                 (header.Name == expectedJsName && next.Value.Name == expectedDtsName)) &&
-                content.EndsWith("\n\n", StringComparison.Ordinal))
-            {
-                content = content[..^2];
+                var nextLineStart = index + 1 < tokens.Count ? tokens[index + 1].LineStart : text.Length;
+                var content = text[token.ContentStart..nextLineStart].TrimEnd('\n');
+                outputs.Add(new EmitOutputBaseline
+                {
+                    FileName = token.Name,
+                    Text = content,
+                    Sha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(content)),
+                    Kind = "map",
+                });
             }
-
-            outputs.Add(new EmitOutputBaseline
-            {
-                FileName = header.Name,
-                Text = content,
-                Sha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(content)),
-            });
         }
+        else
+        {
+            var expectedSourceCount = units.Count;
+            var seenSourceHeaders = 0;
+            for (var index = 0; index < tokens.Count; index++)
+            {
+                var token = tokens[index];
+                if (token.IsMarker)
+                {
+                    if (token.MarkerText?.StartsWith("!!!! File ", StringComparison.Ordinal) == true)
+                    {
+                        hasNoCheckComparison = true;
+                    }
+
+                    break;
+                }
+
+                if (token.Name is null)
+                {
+                    continue;
+                }
+
+                if (seenSourceHeaders < expectedSourceCount)
+                {
+                    var expectedName = GetUnitBaseName(units[seenSourceHeaders].Name);
+                    if (!string.Equals(token.Name, expectedName, StringComparison.Ordinal))
+                    {
+                        layoutValid = false;
+                        layoutDetail = $"source section {seenSourceHeaders + 1} is '{token.Name}', expected '{expectedName}'";
+                        break;
+                    }
+
+                    seenSourceHeaders++;
+                    continue;
+                }
+
+                if (token.Name == "DtsFileErrors")
+                {
+                    hasDtsErrors = true;
+                    break;
+                }
+
+                var next = index + 1 < tokens.Count ? tokens[index + 1] : null;
+                var contentEnd = next?.LineStart ?? text.Length;
+                var content = text[token.ContentStart..contentEnd];
+                if (next is not null &&
+                    (next.IsMarker ||
+                     next.Name == "DtsFileErrors" ||
+                     (IsJavaScriptOutput(token.Name) && next.Name is not null && IsDeclarationOutput(next.Name))) &&
+                    content.EndsWith("\n\n", StringComparison.Ordinal))
+                {
+                    content = content[..^2];
+                }
+
+                outputs.Add(new EmitOutputBaseline
+                {
+                    FileName = token.Name,
+                    Text = content,
+                    Sha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(content)),
+                    Kind = "emit",
+                });
+            }
+
+            if (layoutValid && seenSourceHeaders != expectedSourceCount)
+            {
+                layoutValid = false;
+                layoutDetail = $"expected {expectedSourceCount} source sections, found {seenSourceHeaders}";
+            }
+        }
+
+        var duplicateOutput = outputs
+            .GroupBy(static output => output.FileName, StringComparer.Ordinal)
+            .Any(static group => group.Count() > 1);
 
         return new EmitBaseline
         {
@@ -304,24 +390,54 @@ internal static class EmitBaselineLoader
             RawSha256 = rawSha,
             Outputs = outputs,
             HasDtsFileErrorsSection = hasDtsErrors,
-            SectionNames = headers.Select(static header => header.Name).ToList(),
+            HasNoCheckComparison = hasNoCheckComparison,
+            HasDuplicateOutputNames = duplicateOutput,
+            LayoutValid = layoutValid,
+            LayoutDetail = layoutDetail,
+            SectionNames = headers.Select(static header => header.Name!).ToList(),
         };
     }
 
-    private static List<(string Name, int LineStart, int ContentStart)> FindSectionHeaders(string text)
+    private static string GetUnitBaseName(string unitName)
     {
-        var result = new List<(string Name, int LineStart, int ContentStart)>();
+        var normalized = unitName.Replace('\\', '/');
+        var slash = normalized.LastIndexOf('/');
+        return slash < 0 ? normalized : normalized[(slash + 1)..];
+    }
+
+    private static bool IsJavaScriptOutput(string fileName) =>
+        fileName.EndsWith(".js", StringComparison.Ordinal) ||
+        fileName.EndsWith(".jsx", StringComparison.Ordinal) ||
+        fileName.EndsWith(".mjs", StringComparison.Ordinal) ||
+        fileName.EndsWith(".cjs", StringComparison.Ordinal);
+
+    private static bool IsDeclarationOutput(string fileName) =>
+        fileName.EndsWith(".d.ts", StringComparison.Ordinal) ||
+        fileName.EndsWith(".d.mts", StringComparison.Ordinal) ||
+        fileName.EndsWith(".d.cts", StringComparison.Ordinal);
+
+    private static List<BaselineToken> FindTokens(string text, bool mapBaseline)
+    {
+        var result = new List<BaselineToken>();
         var position = 0;
         while (position < text.Length)
         {
             var newline = text.IndexOf('\n', position);
             var lineEnd = newline >= 0 ? newline : text.Length;
             var line = text[position..lineEnd];
+            var contentStart = newline >= 0 ? newline + 1 : text.Length;
             var match = SectionHeaderRegex.Match(line);
             if (match.Success)
             {
-                var contentStart = newline >= 0 ? newline + 1 : text.Length;
-                result.Add((match.Groups["name"].Value, position, contentStart));
+                result.Add(new BaselineToken(match.Groups["name"].Value, false, null, position, contentStart));
+            }
+            else if (mapBaseline && line.StartsWith("//// https://", StringComparison.Ordinal))
+            {
+                result.Add(new BaselineToken(null, true, line, position, contentStart));
+            }
+            else if (!mapBaseline && line.StartsWith("!!!! File ", StringComparison.Ordinal))
+            {
+                result.Add(new BaselineToken(null, true, line, position, contentStart));
             }
 
             if (newline < 0)
@@ -334,4 +450,11 @@ internal static class EmitBaselineLoader
 
         return result;
     }
+
+    private sealed record BaselineToken(
+        string? Name,
+        bool IsMarker,
+        string? MarkerText,
+        int LineStart,
+        int ContentStart);
 }
