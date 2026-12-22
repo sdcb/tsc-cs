@@ -27,6 +27,9 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
 - current curated milestone: **83/83 executed configurations match the pinned oracle**;
   runner passes are 74 because nine historical baseline diagnostics intentionally differ
   from the pinned oracle and remain visible
+- expanded 159-source-case / 209-configuration stress set adds TSX, source maps, module
+  edges, libraries and option variations; the `9754bd6` checkpoint passes **85/206 executed**
+  while the regression gate confirms zero regressions in the original curated cohort
 - differential benchmark harness comparing exit code, stdout/stderr, and emitted bytes
   against a pinned Go executable before accepting every timing sample
 

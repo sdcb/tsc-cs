@@ -115,3 +115,28 @@ never to claim a win from incomplete phase coverage.
 - Commit and clean-verify the Syntax performance wave only if output hashes and tests pass.
 - Drive the expanded 159-case manifest upward with coherent parser/checker/emit fixes.
 - Add real-project correctness and performance workloads, then revisit AOT/CoreCLR tuning.
+
+## Morning close-out — 07:50
+
+The parallel execution channel hit provider `429 Too Many Requests` after the hour-three
+checkpoint; three queued workstreams failed before writing code. This caused a wall-clock gap
+until the user resumed the session at 07:33. No synthetic hourly results are attributed to
+that blocked period. The repository was clean and pushed at `9754bd6` throughout the gap.
+
+After resumption, the overnight evidence was revalidated and consolidated:
+
+- `dotnet test TypeScriptCS.slnx -c Release`: **253/253 passing**.
+- Clean AOT artifact `9754bd6` (9,391,104 bytes, SHA-256
+  `79B4B788867BAD65BF26C3AB432D63E381631D02A3C27974EE6BABE202B7C131`) rerun on the expanded
+  209-configuration manifest: **85 passed, 121 failed, 3 skipped (206 executed, 41.3%)**;
+  candidate-oracle parity 95/206 with 27 oracle-baseline discrepancies retained separately.
+- Regression gate against the original 87-configuration cohort: **PASS**, zero regressions,
+  zero new skips, zero missing expected cases, 122 newly added cases. The original curated
+  cohort's 83/83 candidate-oracle result remains protected by the gate.
+- Performance wave: Native AOT `huge-file` 249.16 → 227.41 ms (-8.7%), `declarations`
+  75.40 → 69.28 ms (-8.1%), parse allocation -15.1%, scanner-only -50.1%, with all output
+  fingerprints unchanged. CoreCLR showed corresponding gains.
+- Expanded TSX/source-map/module/library/options runs are now the primary queue; new gaps
+  are documented in `docs/experiments/0008` and the final aggregate in `0010`.
+
+All work is committed and pushed to private `sdcb/tsc-cs`; Git working tree is clean.

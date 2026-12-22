@@ -495,7 +495,7 @@ internal static class Program
 
     private static string? DefaultGateBaseline()
     {
-        foreach (var fileName in new[] { "wave5-baseline.json", "wave4-baseline.json" })
+        foreach (var fileName in new[] { "wave6-baseline.json", "wave5-baseline.json", "wave4-baseline.json" })
         {
             var path = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", fileName);
             if (File.Exists(path))

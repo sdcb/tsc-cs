@@ -32,7 +32,7 @@ upstream-tracking commitment.
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 237 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
+- 253 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
   all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
@@ -41,6 +41,10 @@ upstream-tracking commitment.
   83-source-case / 87-configuration manifest: 74 runner passes, 9 retained
   `oracle-diagnostics-match-baseline` discrepancies, 4 skips, zero candidate regressions;
   the regression gate passes against the pinned wave-3 baseline
+- expanded wave-5 manifest: 159 source cases / 209 configurations with 206 executed (85
+  pass, 121 fail, 3 skip; 41.3% pass), candidate-oracle parity 95/206, and 27
+  oracle-vs-historical-baseline discrepancies retained. The regression gate against the
+  original 87-configuration cohort passes with zero regressions and 122 added cases
 - GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
 
 ## Known limitations

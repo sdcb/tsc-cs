@@ -30,9 +30,10 @@ The file was generated from the unfiltered clean-candidate evidence artifact
 SHA-256 `265A6509DEA0008FC06B0CC89F79D556606CAB014BBE9AAD19001824D98AAFA6`, manifest SHA-256
 `121CD579A119376E64FB77A9110D8DE1F9B83ED32F0ED9BB7A47D3EE4598A206`) using the same normalizer
 as the gate, and its counts and IDs were checked against
-`benchmarks/conformance/wave5-summary.json`. The wave-4 baseline
-(`benchmarks/conformance/wave4-baseline.json`, `wave4-74`, 87 configurations) and wave-1
-baseline remain available for historical comparisons and prior-cohort gates. Wave 5 passed
+`benchmarks/conformance/wave5-summary.json`. The newest default gate baseline is
+`benchmarks/conformance/wave6-baseline.json` (`wave6-85`, 209 configurations, clean commit
+`9754bd6`); wave-4 (`wave4-74`, 87 configurations), wave-5 (`wave5-81`), and wave-1
+baselines remain available for historical comparisons and prior-cohort gates. Wave 6 passed
 the wave-4 gate with zero candidate regressions, zero new skips, zero missing expected
 cases, and zero runner-integrity failures; the manifest SHA-256 warning is expected because
 the manifest was expanded from 83 to 159 source cases.
@@ -198,10 +199,10 @@ passes through runner codes 0-3 and maps its own precondition/build errors to 2.
 
 Direct runner options are `--gate` (alias `--fail-on-regression`), `--gate-baseline <path>`,
 and `--fail-on-failure`. When `--gate-baseline` is omitted, the runner uses an explicitly
-passed `--baseline` path if any, otherwise `benchmarks/conformance/wave5-baseline.json`
-(falling back to wave 4 and then wave 1). `--no-baseline` disables `comparison.json` only.
+passed `--baseline` path if any, otherwise `benchmarks/conformance/wave6-baseline.json`
+(falling back to wave 5, wave 4, then wave 1). `--no-baseline` disables `comparison.json` only.
 The PowerShell wrapper keeps `-Baseline` (default wave 1) and `-GateBaseline` (currently
-defaulting to wave 4 in `eng/conformance.ps1`) as independent settings; pass
+defaulting to wave 6 in `eng/conformance.ps1`) as independent settings; pass
 `-GateBaseline benchmarks/conformance/wave5-baseline.json` for the wave-5 pin.
 `-GateBaseline` without `-Gate` is a usage error.
 

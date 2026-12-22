@@ -9,7 +9,7 @@ param(
     [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\conformance\latest'),
     [string]$Baseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave1-baseline.json'),
-    [string]$GateBaseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave4-baseline.json'),
+    [string]$GateBaseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave6-baseline.json'),
     [string]$Filter = '',
     [int]$TimeoutMs = 15000,
     [switch]$NoBuild,
