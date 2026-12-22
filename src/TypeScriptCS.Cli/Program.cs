@@ -86,6 +86,7 @@ static void PrintHelp()
     Console.WriteLine("  -p, --project <path>  Compile a tsconfig.json project.");
     Console.WriteLine("  --noEmit              Type-check without writing output.");
     Console.WriteLine("  --declaration         Emit declaration files.");
+    Console.WriteLine("  --declarationMap      Emit declaration source maps.");
     Console.WriteLine("  --emitDeclarationOnly Emit declaration files only.");
     Console.WriteLine("  --sourceMap           Emit .js.map source maps.");
     Console.WriteLine("  --inlineSources       Include source text in source maps.");
@@ -102,6 +103,7 @@ internal sealed class CommandLineOptions
     public List<string> Files { get; } = [];
     public bool? NoEmit { get; private set; }
     public bool? Declaration { get; private set; }
+    public bool? DeclarationMap { get; private set; }
     public bool? EmitDeclarationOnly { get; private set; }
     public bool? SourceMap { get; private set; }
     public bool? InlineSources { get; private set; }
@@ -136,6 +138,10 @@ internal sealed class CommandLineOptions
                     break;
                 case "--declaration":
                     options.Declaration = true;
+                    break;
+                case "--declarationMap":
+                    options.Declaration = true;
+                    options.DeclarationMap = true;
                     break;
                 case "--emitDeclarationOnly":
                     options.Declaration = true;
@@ -232,6 +238,11 @@ internal sealed class CommandLineOptions
         if (Declaration is not null)
         {
             compilerOptions.Declaration = Declaration.Value;
+        }
+
+        if (DeclarationMap is not null)
+        {
+            compilerOptions.DeclarationMap = DeclarationMap.Value;
         }
 
         if (EmitDeclarationOnly is not null)
