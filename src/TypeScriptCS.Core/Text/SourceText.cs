@@ -7,6 +7,7 @@ public sealed class SourceText
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
     private readonly byte[] _bytes;
     private int[]? _lineStarts;
+    private PositionMap? _positionMap;
 
     private SourceText(string filePath, byte[] bytes)
     {
@@ -38,6 +39,15 @@ public sealed class SourceText
 
     public int LineCount => LineStarts.Length;
 
+    public PositionMap PositionMap => Volatile.Read(ref _positionMap) ?? Interlocked.CompareExchange(
+        ref _positionMap,
+        PositionMap.Compute(_bytes),
+        null) ?? _positionMap!;
+
+    public int Utf8OffsetToUtf16Offset(int byteOffset) => PositionMap.Utf8ToUtf16(byteOffset);
+
+    public int Utf16OffsetToUtf8Offset(int utf16Offset) => PositionMap.Utf16ToUtf8(utf16Offset);
+
     public ReadOnlySpan<byte> Slice(TextSpan span) => _bytes.AsSpan(span.Start, span.Length);
 
     public ReadOnlySpan<byte> Slice(int start, int length) => _bytes.AsSpan(start, length);
@@ -54,7 +64,7 @@ public sealed class SourceText
         var lineStarts = LineStarts;
         var line = FindLine(lineStarts, byteOffset);
         var lineStart = lineStarts[line];
-        var character = Utf8.GetCharCount(_bytes, lineStart, byteOffset - lineStart);
+        var character = Utf8OffsetToUtf16Offset(byteOffset) - Utf8OffsetToUtf16Offset(lineStart);
         return new LinePosition(line, character);
     }
 
