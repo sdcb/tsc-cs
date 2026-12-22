@@ -107,9 +107,29 @@ public sealed class Compiler
             var baseName = Path.GetFileNameWithoutExtension(relative);
             if (!project.Options.EmitDeclarationOnly)
             {
-                var javaScriptPath = Path.Combine(outputDirectory, baseName + ".js");
-                File.WriteAllText(javaScriptPath, new JavaScriptEmitter().Emit(file.Syntax), utf8);
-                emitted.Add(javaScriptPath);
+                var generatedFileName = baseName + ".js";
+                var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
+                if (project.Options.SourceMap)
+                {
+                    var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
+                    var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
+                    var emitResult = new JavaScriptEmitter().EmitWithSourceMap(
+                        file.Syntax,
+                        generatedFileName,
+                        sourcePathInMap,
+                        sourceContent,
+                        project.Options.InlineSources);
+                    File.WriteAllText(javaScriptPath, emitResult.JavaScript, utf8);
+                    var sourceMapPath = Path.Combine(outputDirectory, emitResult.SourceMapFileName);
+                    File.WriteAllText(sourceMapPath, emitResult.SourceMap, utf8);
+                    emitted.Add(javaScriptPath);
+                    emitted.Add(sourceMapPath);
+                }
+                else
+                {
+                    File.WriteAllText(javaScriptPath, new JavaScriptEmitter().Emit(file.Syntax), utf8);
+                    emitted.Add(javaScriptPath);
+                }
             }
 
             if (project.Options.Declaration || project.Options.EmitDeclarationOnly)

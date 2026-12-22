@@ -16,6 +16,10 @@ public sealed class CompilerOptions
 
     public bool EmitDeclarationOnly { get; set; }
 
+    public bool SourceMap { get; set; }
+
+    public bool InlineSources { get; set; }
+
     public bool NoEmit { get; set; }
 
     public bool NoEmitOnError { get; set; }

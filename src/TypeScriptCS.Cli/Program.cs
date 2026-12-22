@@ -101,6 +101,8 @@ internal sealed class CommandLineOptions
     public bool? NoEmit { get; private set; }
     public bool? Declaration { get; private set; }
     public bool? EmitDeclarationOnly { get; private set; }
+    public bool? SourceMap { get; private set; }
+    public bool? InlineSources { get; private set; }
     public bool? NoEmitOnError { get; private set; }
     public bool? Strict { get; private set; }
     public string? OutDir { get; private set; }
@@ -136,6 +138,12 @@ internal sealed class CommandLineOptions
                 case "--emitDeclarationOnly":
                     options.Declaration = true;
                     options.EmitDeclarationOnly = true;
+                    break;
+                case "--sourceMap":
+                    options.SourceMap = true;
+                    break;
+                case "--inlineSources":
+                    options.InlineSources = true;
                     break;
                 case "--noEmitOnError":
                     options.NoEmitOnError = true;
@@ -227,6 +235,16 @@ internal sealed class CommandLineOptions
         if (EmitDeclarationOnly is not null)
         {
             compilerOptions.EmitDeclarationOnly = EmitDeclarationOnly.Value;
+        }
+
+        if (SourceMap is not null)
+        {
+            compilerOptions.SourceMap = SourceMap.Value;
+        }
+
+        if (InlineSources is not null)
+        {
+            compilerOptions.InlineSources = InlineSources.Value;
         }
 
         if (NoEmitOnError is not null)

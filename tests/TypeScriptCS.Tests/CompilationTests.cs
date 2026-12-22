@@ -67,6 +67,43 @@ public sealed class CompilationTests
         Assert.False(Directory.Exists(Path.Combine(project.Directory, "out")));
     }
 
+    [Fact]
+    public void SourceMapWritesV3MapAndUrlComment()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"sourceMap":true,"rootDir":"src","outDir":"out"},"files":["src/index.ts"]}""",
+            ("src/index.ts", "export const answer: number = 42;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors);
+        var javaScript = File.ReadAllText(Path.Combine(project.Directory, "out", "index.js"));
+        Assert.EndsWith("//# sourceMappingURL=index.js.map\n", javaScript);
+        var mapPath = Path.Combine(project.Directory, "out", "index.js.map");
+        Assert.True(File.Exists(mapPath));
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(mapPath));
+        var root = document.RootElement;
+        Assert.Equal(3, root.GetProperty("version").GetInt32());
+        Assert.Equal("index.js", root.GetProperty("file").GetString());
+        Assert.Equal("../src/index.ts", root.GetProperty("sources")[0].GetString());
+        Assert.False(string.IsNullOrEmpty(root.GetProperty("mappings").GetString()));
+        Assert.False(root.TryGetProperty("sourcesContent", out _));
+    }
+
+    [Fact]
+    public void InlineSourcesAddsOriginalUtf8TextToMap()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"sourceMap":true,"inlineSources":true,"rootDir":"src","outDir":"out"},"files":["src/index.ts"]}""",
+            ("src/index.ts", "export const café: string = '世界 😀';\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors);
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(project.Directory, "out", "index.js.map")));
+        Assert.Equal("export const café: string = '世界 😀';\n", document.RootElement.GetProperty("sourcesContent")[0].GetString());
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)
