@@ -1,0 +1,840 @@
+using System.Collections.Immutable;
+
+namespace TypeScriptCS.Semantic;
+
+/// <summary>
+/// A reference to a generic type alias whose arguments are not yet fully evaluated. Keeping the
+/// reference lazy lets recursive aliases such as DeepPartial materialize only when their type
+/// arguments become concrete, matching the pinned evaluator's deferred instantiation behavior.
+/// </summary>
+internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments) : DeferredType
+{
+    public TypeAliasSymbol Alias { get; } = alias;
+
+    public IReadOnlyList<TsType> Arguments { get; } = arguments;
+
+    public override string DisplayName => Arguments.Count == 0
+        ? Alias.Name
+        : $"{Alias.Name}<{string.Join(", ", Arguments.Select(static argument => argument.DisplayName))}>";
+
+    internal override TsType Materialize() => Alias.Instantiate(Arguments);
+
+    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
+        new TypeAliasReference(Alias, Arguments.Select(argument => TypeRelations.Substitute(argument, mapping)).ToArray());
+}
+
+internal sealed class InferTypePlaceholder(string name, TsType? constraint = null) : TsType
+{
+    public string Name { get; } = name;
+
+    public TsType? Constraint { get; } = constraint;
+
+    public object Identity { get; } = new();
+
+    public override string DisplayName => Name;
+}
+
+internal sealed class KeyOfType(TsType target) : DeferredType
+{
+    public TsType Target { get; } = target;
+
+    public override string DisplayName => $"keyof {Target.DisplayName}";
+
+    internal override TsType Materialize() => TypeOperations.ResolveKeyOf(this) ?? this;
+
+    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
+        new KeyOfType(TypeRelations.Substitute(Target, mapping));
+}
+
+internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : DeferredType
+{
+    public TsType ObjectType { get; } = objectType;
+
+    public TsType IndexType { get; } = indexType;
+
+    public override string DisplayName => $"{ObjectType.DisplayName}[{IndexType.DisplayName}]";
+
+    internal override TsType Materialize() => TypeOperations.ResolveIndexedAccess(this) ?? this;
+
+    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
+        new IndexedAccessType(TypeRelations.Substitute(ObjectType, mapping), TypeRelations.Substitute(IndexType, mapping));
+}
+
+internal sealed class ConditionalType(
+    TsType checkType,
+    TsType extendsType,
+    TsType trueType,
+    TsType falseType,
+    object? checkParameterIdentity = null) : DeferredType
+{
+    public TsType CheckType { get; } = checkType;
+
+    public TsType ExtendsType { get; } = extendsType;
+
+    public TsType TrueType { get; } = trueType;
+
+    public TsType FalseType { get; } = falseType;
+
+    public object? CheckParameterIdentity { get; } = checkParameterIdentity;
+
+    public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueType.DisplayName} : {FalseType.DisplayName}";
+
+    internal override TsType Materialize() => TypeOperations.ResolveConditional(this) ?? this;
+
+    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) => new ConditionalType(
+        TypeRelations.Substitute(CheckType, mapping),
+        TypeRelations.Substitute(ExtendsType, mapping),
+        TypeRelations.Substitute(TrueType, mapping),
+        TypeRelations.Substitute(FalseType, mapping),
+        CheckParameterIdentity);
+}
+
+internal sealed class MappedType(
+    TypeParameterType parameter,
+    TsType constraint,
+    TsType? nameType,
+    TsType? valueType,
+    bool isOptional,
+    bool isReadonly,
+    bool removeOptional,
+    bool removeReadonly,
+    TsType? homomorphicSource,
+    TsType? homomorphicConstraint,
+    string displayText) : DeferredType
+{
+    public TypeParameterType Parameter { get; } = parameter;
+
+    public TsType Constraint { get; } = constraint;
+
+    public TsType? NameType { get; } = nameType;
+
+    public TsType? ValueType { get; } = valueType;
+
+    public bool IsOptional { get; } = isOptional;
+
+    public bool IsReadonly { get; } = isReadonly;
+
+    public bool RemoveOptional { get; } = removeOptional;
+
+    public bool RemoveReadonly { get; } = removeReadonly;
+
+    public TypeParameterType? HomomorphicSource { get; } = homomorphicSource as TypeParameterType;
+
+    public TsType? HomomorphicConstraint { get; } = homomorphicConstraint;
+
+    public bool IsHomomorphic => Constraint is KeyOfType;
+
+    public string DisplayText { get; } = displayText;
+
+    public string? AliasDisplayName { get; set; }
+
+    public override string DisplayName => AliasDisplayName ?? DisplayText;
+
+    internal override TsType Materialize() => TypeOperations.ResolveMapped(this) ?? this;
+
+    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping)
+    {
+        var next = new MappedType(
+            Parameter,
+            TypeRelations.Substitute(Constraint, mapping),
+            NameType is null ? null : TypeRelations.Substitute(NameType, mapping),
+            ValueType is null ? null : TypeRelations.Substitute(ValueType, mapping),
+            IsOptional,
+            IsReadonly,
+            RemoveOptional,
+            RemoveReadonly,
+            HomomorphicSource is null ? null : TypeRelations.Substitute(HomomorphicSource, mapping),
+            HomomorphicConstraint is null ? null : TypeRelations.Substitute(HomomorphicConstraint, mapping),
+            DisplayText)
+        {
+            AliasDisplayName = AliasDisplayName,
+        };
+        return next;
+    }
+}
+
+internal static class TypeOperations
+{
+    public static TsType? ResolveKeyOf(KeyOfType keyOf)
+    {
+        var target = TypeRelations.Materialize(keyOf.Target);
+        if (target is DeferredType || ContainsUnresolved(target))
+        {
+            return null;
+        }
+
+        if (target.IsAny || target is PrimitiveType { DisplayName: "never" or "unknown" })
+        {
+            return new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+        }
+
+        if (target is ObjectType obj)
+        {
+            var keys = new List<TsType>();
+            foreach (var property in obj.Properties)
+            {
+                keys.Add(StringLiteral(property.Name));
+            }
+
+            foreach (var signature in obj.IndexSignatures)
+            {
+                keys.Add(signature.KeyType);
+            }
+
+            return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
+        }
+
+        if (target is ArrayType)
+        {
+            return new UnionType([PrimitiveType.Number, StringLiteral("length")]);
+        }
+
+        if (target is TupleType tuple)
+        {
+            var keys = new List<TsType> { StringLiteral("length") };
+            for (var i = 0; i < tuple.ElementTypes.Count; i++)
+            {
+                keys.Add(StringLiteral(i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            }
+
+            return new UnionType(keys);
+        }
+
+        if (target is UnionType union)
+        {
+            var common = new List<TsType>();
+            IReadOnlyList<TsType>? sharedNames = null;
+            foreach (var member in union.Types)
+            {
+                var memberKeyOf = ResolveKeyOf(new KeyOfType(member));
+                if (memberKeyOf is null)
+                {
+                    return null;
+                }
+
+                var names = KeyNames(memberKeyOf).ToHashSet(StringComparer.Ordinal);
+                if (sharedNames is null)
+                {
+                    sharedNames = names.Select(name => (TsType)StringLiteral(name)).ToArray();
+                }
+                else
+                {
+                    sharedNames = sharedNames.Where(name => name is LiteralType literal && names.Contains(Unquote(literal.Value))).ToArray();
+                }
+            }
+
+            return sharedNames is { Count: > 0 } ? new UnionType(sharedNames) : PrimitiveType.Never;
+        }
+
+        if (target is IntersectionType intersection)
+        {
+            var keys = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (ResolveKeyOf(new KeyOfType(member)) is { } memberKeys)
+                {
+                    keys.AddRange(memberKeys is UnionType u ? u.Types : [memberKeys]);
+                }
+            }
+
+            return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
+        }
+
+        if (target is PrimitiveType { DisplayName: "string" })
+        {
+            return new UnionType([PrimitiveType.Number, StringLiteral("length")]);
+        }
+
+        if (target is PrimitiveType { DisplayName: "number" or "boolean" or "symbol" or "bigint" })
+        {
+            return StringLiteral("toString");
+        }
+
+        return null;
+    }
+
+    public static TsType? ResolveIndexedAccess(IndexedAccessType access)
+    {
+        var obj = TypeRelations.Materialize(access.ObjectType);
+        var index = TypeRelations.Materialize(access.IndexType);
+        if (obj is DeferredType || index is DeferredType || ContainsUnresolved(obj) || ContainsUnresolved(index))
+        {
+            return null;
+        }
+
+        if (obj.IsAny || obj is ErrorType)
+        {
+            return PrimitiveType.Any;
+        }
+
+        if (index is UnionType indexUnion)
+        {
+            var results = new List<TsType>();
+            foreach (var item in indexUnion.Types)
+            {
+                var resolved = ResolveIndexedAccess(new IndexedAccessType(obj, item));
+                if (resolved is null)
+                {
+                    return null;
+                }
+
+                results.Add(resolved);
+            }
+
+            return new UnionType(results);
+        }
+
+        if (obj is UnionType objectUnion)
+        {
+            var results = new List<TsType>();
+            foreach (var item in objectUnion.Types)
+            {
+                var resolved = ResolveIndexedAccess(new IndexedAccessType(item, index));
+                if (resolved is null)
+                {
+                    return null;
+                }
+
+                results.Add(resolved);
+            }
+
+            return new UnionType(results);
+        }
+
+        if (index is PrimitiveType { DisplayName: "never" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (obj is ObjectType objType)
+        {
+            if (TryGetLiteralKey(index, out var keyName))
+            {
+                var property = objType.Properties.FirstOrDefault(item => item.Name == keyName);
+                if (property is not null)
+                {
+                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                }
+            }
+
+            if (index is LiteralType literal)
+            {
+                return objType.GetIndexValueType(literal.BaseType) ?? PrimitiveType.Undefined;
+            }
+
+            if (index is PrimitiveType primitive && primitive.DisplayName is "string" or "number" or "symbol")
+            {
+                return objType.GetIndexValueType(primitive) ?? PrimitiveType.Undefined;
+            }
+
+            return objType.GetIndexValueType(index);
+        }
+
+        if (obj is ArrayType array)
+        {
+            if (TryGetLiteralKey(index, out var keyName) && keyName == "length")
+            {
+                return PrimitiveType.Number;
+            }
+
+            if (index is PrimitiveType { DisplayName: "number" or "string" } || index is LiteralType { BaseType.DisplayName: "number" })
+            {
+                return array.ElementType;
+            }
+
+            return null;
+        }
+
+        if (obj is TupleType tuple)
+        {
+            if (TryGetLiteralKey(index, out var keyName))
+            {
+                if (keyName == "length")
+                {
+                    return PrimitiveType.Number;
+                }
+
+                if (int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count)
+                {
+                    return tuple.ElementTypes[position];
+                }
+            }
+
+            if (index is PrimitiveType { DisplayName: "number" } || index is LiteralType { BaseType.DisplayName: "number" })
+            {
+                return tuple.ElementTypes.Count == 0 ? PrimitiveType.Never : new UnionType(tuple.ElementTypes);
+            }
+
+            return null;
+        }
+
+        if (obj is PrimitiveType { DisplayName: "string" })
+        {
+            if (TryGetLiteralKey(index, out var keyName) && keyName == "length")
+            {
+                return PrimitiveType.Number;
+            }
+
+            return index is LiteralType { BaseType.DisplayName: "number" } || index is PrimitiveType { DisplayName: "number" }
+                ? PrimitiveType.String
+                : null;
+        }
+
+        return null;
+    }
+
+    public static TsType? ResolveConditional(ConditionalType conditional)
+    {
+        var checkType = TypeRelations.Materialize(conditional.CheckType);
+        var extendsType = TypeRelations.Materialize(conditional.ExtendsType);
+        if (checkType is DeferredType || extendsType is DeferredType || ContainsUnresolved(extendsType))
+        {
+            return null;
+        }
+
+        if (conditional.CheckParameterIdentity is not null && checkType is UnionType distributed)
+        {
+            if (distributed.Types.Count == 0)
+            {
+                return PrimitiveType.Never;
+            }
+
+            var results = new List<TsType>();
+            foreach (var member in distributed.Types)
+            {
+                var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                {
+                    [conditional.CheckParameterIdentity] = member,
+                };
+                var result = EvaluateConditionalBranch(
+                    member,
+                    TypeRelations.Substitute(extendsType, mapping),
+                    TypeRelations.Substitute(conditional.TrueType, mapping),
+                    TypeRelations.Substitute(conditional.FalseType, mapping));
+                if (result is null)
+                {
+                    return null;
+                }
+
+                results.Add(result);
+            }
+
+            return new UnionType(results);
+        }
+
+        if (conditional.CheckParameterIdentity is not null && checkType is PrimitiveType { DisplayName: "never" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        return EvaluateConditionalBranch(checkType, extendsType, conditional.TrueType, conditional.FalseType);
+    }
+
+    private static TsType? EvaluateConditionalBranch(TsType checkType, TsType extendsType, TsType trueType, TsType falseType)
+    {
+        if (ContainsUnresolved(checkType))
+        {
+            return null;
+        }
+
+        if (checkType is PrimitiveType { IsAny: true })
+        {
+            if (extendsType is PrimitiveType { DisplayName: "any" or "unknown" })
+            {
+                return TypeRelations.Materialize(trueType);
+            }
+
+            return new UnionType([TypeRelations.Materialize(trueType), TypeRelations.Materialize(falseType)]);
+        }
+
+        var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        if (InferFromPattern(checkType, extendsType, bindings))
+        {
+            var substitutedExtends = TypeRelations.Substitute(extendsType, bindings);
+            if (TypeRelations.IsAssignableTo(checkType, substitutedExtends))
+            {
+                return TypeRelations.Materialize(TypeRelations.Substitute(trueType, bindings));
+            }
+        }
+
+        if (TypeRelations.IsAssignableTo(checkType, extendsType))
+        {
+            return TypeRelations.Materialize(trueType);
+        }
+
+        return TypeRelations.Materialize(falseType);
+    }
+
+    public static TsType? ResolveMapped(MappedType mapped)
+    {
+        if (mapped.Constraint is KeyOfType keyOf)
+        {
+            var source = TypeRelations.Materialize(keyOf.Target);
+            if (source is DeferredType || ContainsUnresolved(source))
+            {
+                return null;
+            }
+
+            if (source.IsAny || source is PrimitiveType { DisplayName: "unknown" })
+            {
+                var constraint = mapped.HomomorphicConstraint is null
+                    ? null
+                    : TypeRelations.Materialize(mapped.HomomorphicConstraint);
+                if (constraint is ArrayType or TupleType)
+                {
+                    return ResolveHomomorphicArrayAny(mapped, constraint);
+                }
+
+                return ResolveIndexMapped(mapped, PrimitiveType.String, null);
+            }
+
+            return ResolveHomomorphic(mapped, source);
+        }
+
+        var resolvedConstraint = TypeRelations.Materialize(mapped.Constraint);
+        if (resolvedConstraint is DeferredType || ContainsUnresolved(resolvedConstraint))
+        {
+            return null;
+        }
+
+        if (resolvedConstraint is PrimitiveType { IsAny: true })
+        {
+            return ResolveIndexMapped(mapped, PrimitiveType.String, null);
+        }
+
+        if (resolvedConstraint is PrimitiveType { DisplayName: "string" or "number" or "symbol" } indexKey)
+        {
+            return ResolveIndexMapped(mapped, indexKey, null);
+        }
+
+        var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
+        var properties = new List<TsProperty>();
+        foreach (var keyType in keyTypes)
+        {
+            if (keyType is PrimitiveType { DisplayName: "string" or "number" or "symbol" })
+            {
+                return ResolveIndexMapped(mapped, keyType, null);
+            }
+
+            var property = ResolveMappedProperty(mapped, keyType, isOptional: mapped.IsOptional, isReadonly: mapped.IsReadonly);
+            if (property is not null)
+            {
+                properties.Add(property);
+            }
+        }
+
+        return new ObjectType(null, () => properties);
+    }
+
+    private static TsType ResolveIndexMapped(MappedType mapped, TsType indexKey, string? aliasDisplayName)
+    {
+        var value = SubstituteMappedParameter(mapped, indexKey);
+        var indexSignatures = new List<IndexSignatureType> { new(indexKey, value) };
+        if (indexKey is PrimitiveType { DisplayName: "string" } && mapped.Parameter is not null)
+        {
+            indexSignatures.Add(new IndexSignatureType(PrimitiveType.Number, SubstituteMappedParameter(mapped, PrimitiveType.Number)));
+        }
+
+        var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
+        {
+            AliasDisplayName = mapped.AliasDisplayName ?? aliasDisplayName,
+        };
+        return obj;
+    }
+
+    private static TsType ResolveHomomorphicArrayAny(MappedType mapped, TsType constraint)
+    {
+        var element = SubstituteMappedParameter(mapped, PrimitiveType.Number);
+        var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
+        return new ArrayType(element, isReadonly);
+    }
+
+    private static TsType ResolveHomomorphic(MappedType mapped, TsType source)
+    {
+        if (source is ArrayType array)
+        {
+            var element = SubstituteMappedParameter(mapped, PrimitiveType.Number);
+            var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || array.IsReadonly;
+            return new ArrayType(element, isReadonly);
+        }
+
+        if (source is TupleType tuple)
+        {
+            var elements = new List<TsType>();
+            for (var i = 0; i < tuple.ElementTypes.Count; i++)
+            {
+                var key = new LiteralType(new ExpressionSyntaxValue(i.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
+                elements.Add(SubstituteMappedParameter(mapped, key));
+            }
+
+            var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || tuple.IsReadonly;
+            return new TupleType(elements, isReadonly);
+        }
+
+        if (source is ObjectType obj)
+        {
+            var properties = new List<TsProperty>();
+            foreach (var property in obj.Properties)
+            {
+                var keyType = StringLiteral(property.Name);
+                var mappedProperty = ResolveMappedProperty(
+                    mapped,
+                    keyType,
+                    isOptional: mapped.RemoveOptional ? false : mapped.IsOptional || property.IsOptional,
+                    isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly);
+                if (mappedProperty is not null)
+                {
+                    properties.Add(mappedProperty with
+                    {
+                        IsOptional = mapped.IsOptional && !mapped.RemoveOptional || (!mapped.RemoveOptional && property.IsOptional),
+                        IsReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly,
+                    });
+                }
+            }
+
+            var indexSignatures = new List<IndexSignatureType>();
+            foreach (var signature in obj.IndexSignatures)
+            {
+                var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
+                var value = mapped.IsOptional && !mapped.RemoveOptional
+                    ? new UnionType([SubstituteMappedParameter(mapped, key), PrimitiveType.Undefined])
+                    : SubstituteMappedParameter(mapped, key);
+                indexSignatures.Add(new IndexSignatureType(key, value));
+            }
+
+            var stringIndex = indexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
+            return new ObjectType(
+                null,
+                () => properties,
+                indexValueType: stringIndex ?? obj.IndexValueType,
+                indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
+            {
+                AliasDisplayName = mapped.AliasDisplayName,
+            };
+        }
+
+        if (source is UnionType union)
+        {
+            var properties = new List<TsProperty>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var member in union.Types)
+            {
+                if (member is not LiteralType literal)
+                {
+                    return mapped;
+                }
+
+                if (!seen.Add(Unquote(literal.Value)))
+                {
+                    continue;
+                }
+
+                var mappedProperty = ResolveMappedProperty(
+                    mapped,
+                    literal,
+                    isOptional: mapped.IsOptional,
+                    isReadonly: mapped.IsReadonly);
+                if (mappedProperty is not null)
+                {
+                    properties.Add(mappedProperty);
+                }
+            }
+
+            return new ObjectType(null, () => properties) { AliasDisplayName = mapped.AliasDisplayName };
+        }
+
+        return mapped;
+    }
+
+    private static TsProperty? ResolveMappedProperty(MappedType mapped, TsType keyType, bool isOptional, bool isReadonly)
+    {
+        var name = UnquoteLiteralKey(keyType);
+        if (name is null)
+        {
+            return null;
+        }
+
+        if (mapped.NameType is not null)
+        {
+            var remapped = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [mapped.Parameter.Identity] = keyType,
+            }));
+            if (remapped is PrimitiveType { IsNever: true })
+            {
+                return null;
+            }
+
+            var remappedName = UnquoteLiteralKey(remapped);
+            if (remappedName is null)
+            {
+                return null;
+            }
+
+            name = remappedName;
+        }
+
+        var value = mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType);
+        return new TsProperty(name, value, isOptional, isReadonly);
+    }
+
+    private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType)
+    {
+        var value = mapped.ValueType is null
+            ? TypeRelations.Materialize(mapped.Constraint is KeyOfType keyOf ? keyOf.Target : PrimitiveType.Any)
+            : TypeRelations.Substitute(mapped.ValueType, new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [mapped.Parameter.Identity] = keyType,
+            });
+        var materialized = TypeRelations.Materialize(value);
+        if (mapped.IsOptional && !mapped.RemoveOptional && materialized is not UnionType union || mapped.IsOptional && !mapped.RemoveOptional && materialized is UnionType u2 && !u2.Types.Any(static t => t is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return new UnionType([materialized, PrimitiveType.Undefined]);
+        }
+
+        return materialized;
+    }
+
+    private static bool InferFromPattern(TsType checkType, TsType pattern, Dictionary<object, TsType> bindings)
+    {
+        pattern = TypeRelations.Materialize(pattern);
+        if (pattern is InferTypePlaceholder infer)
+        {
+            if (infer.Constraint is not null && !TypeRelations.IsAssignableTo(checkType, infer.Constraint))
+            {
+                return false;
+            }
+
+            bindings[infer.Identity] = checkType;
+            return true;
+        }
+
+        if (pattern is ArrayType patternArray)
+        {
+            if (checkType is ArrayType checkArray)
+            {
+                return InferFromPattern(checkArray.ElementType, patternArray.ElementType, bindings);
+            }
+
+            if (checkType is TupleType checkTuple)
+            {
+                var elementType = checkTuple.ElementTypes.Count == 0 ? (TsType)PrimitiveType.Never : new UnionType(checkTuple.ElementTypes);
+                return InferFromPattern(elementType, patternArray.ElementType, bindings);
+            }
+
+            return false;
+        }
+
+        if (pattern is TupleType patternTuple)
+        {
+            if (checkType is not TupleType checkTuple || checkTuple.ElementTypes.Count != patternTuple.ElementTypes.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
+            {
+                if (!InferFromPattern(checkTuple.ElementTypes[i], patternTuple.ElementTypes[i], bindings))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (pattern is FunctionType patternFunction && checkType is FunctionType checkFunction)
+        {
+            if (!InferFromPattern(checkFunction.ReturnType, patternFunction.ReturnType, bindings))
+            {
+                return false;
+            }
+
+            for (var i = 0; i < Math.Min(patternFunction.Parameters.Count, checkFunction.Parameters.Count); i++)
+            {
+                if (!InferFromPattern(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (pattern is ObjectType patternObject && checkType is ObjectType checkObject)
+        {
+            foreach (var patternProperty in patternObject.Properties)
+            {
+                var checkProperty = checkObject.Properties.FirstOrDefault(property => property.Name == patternProperty.Name);
+                if (checkProperty is not null && !InferFromPattern(checkProperty.Type, patternProperty.Type, bindings))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return true;
+    }
+
+    public static bool ContainsUnresolved(TsType type) => type switch
+    {
+        TypeParameterType => true,
+        InferTypePlaceholder => true,
+        DeferredType => false,
+        ArrayType array => ContainsUnresolved(array.ElementType),
+        TupleType tuple => tuple.ElementTypes.Any(ContainsUnresolved),
+        UnionType union => union.Types.Any(ContainsUnresolved),
+        IntersectionType intersection => intersection.Types.Any(ContainsUnresolved),
+        FunctionType function => ContainsUnresolved(function.ReturnType) || function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type)),
+        ConstructorType constructor => ContainsUnresolved(constructor.InstanceType) || constructor.Parameters.Any(parameter => ContainsUnresolved(parameter.Type)),
+        ObjectType obj => obj.Properties.Any(property => ContainsUnresolved(property.Type)),
+        _ => false,
+    };
+
+    public static LiteralType StringLiteral(string value) =>
+        new(new ExpressionSyntaxValue($"\"{value}\""), PrimitiveType.String);
+
+    public static bool TryGetLiteralKey(TsType type, out string name)
+    {
+        if (type is LiteralType literal)
+        {
+            name = Unquote(literal.Value);
+            return true;
+        }
+
+        name = string.Empty;
+        return false;
+    }
+
+    public static string? UnquoteLiteralKey(TsType type) => type switch
+    {
+        LiteralType literal => Unquote(literal.Value),
+        _ => null,
+    };
+
+    private static IEnumerable<string> KeyNames(TsType keyOf)
+    {
+        if (keyOf is UnionType union)
+        {
+            foreach (var member in union.Types)
+            {
+                if (TryGetLiteralKey(member, out var name))
+                {
+                    yield return name;
+                }
+            }
+
+            yield break;
+        }
+
+        if (TryGetLiteralKey(keyOf, out var single))
+        {
+            yield return single;
+        }
+    }
+
+    public static string Unquote(string value) =>
+        value.Length >= 2 && (value[0] == '\'' || value[0] == '"' || value[0] == '`') ? value[1..^1] : value;
+}

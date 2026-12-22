@@ -15,6 +15,8 @@ namespace TypeScriptCS.Semantic;
 /// </summary>
 internal sealed class BundledLibraryLoader(CompilerOptions options)
 {
+    internal CompilerOptions Options => options;
+
     private static readonly Regex ReferenceLibPattern = new(
         "///\\s*<reference\\s+lib\\s*=\\s*\"(?<name>[^\"]+)\"\\s*/>",
         RegexOptions.CultureInvariant);
@@ -27,6 +29,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
     private readonly Dictionary<string, string> _texts = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _searchedNames = new(StringComparer.Ordinal);
     private readonly List<string> _loadedFileNames = [];
+    private readonly Dictionary<string, TypeSymbol> _mergedTypes = new(StringComparer.Ordinal);
     private Dictionary<string, List<string>>? _declarationIndex;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
@@ -34,6 +37,12 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
         EnsureCandidatesLoaded(name);
+        MergeLoadedInterfaces(name);
+        if (_mergedTypes.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
         foreach (var library in _loaded.Values)
         {
             if (library.Model.Types.TryGetValue(name, out symbol!))
@@ -49,6 +58,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
     public bool TryGetValue(string name, out ValueSymbol symbol)
     {
         EnsureCandidatesLoaded(name);
+        MergeLoadedInterfaces(name);
         foreach (var library in _loaded.Values)
         {
             if (!library.Model.Values.TryGetValue(name, out symbol!))
@@ -66,6 +76,59 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
 
         symbol = null!;
         return false;
+    }
+
+    private void MergeLoadedInterfaces(string name)
+    {
+        if (_mergedTypes.ContainsKey(name))
+        {
+            return;
+        }
+
+        var matches = new List<(ParsedLibrary Library, InterfaceSymbol Symbol)>();
+        foreach (var library in _loaded.Values)
+        {
+            if (library.Model.Types.TryGetValue(name, out var candidate) && candidate is InterfaceSymbol interfaceSymbol)
+            {
+                matches.Add((library, interfaceSymbol));
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            return;
+        }
+
+        if (matches.Count > 1)
+        {
+            var firstDeclaration = matches[0].Symbol.Declaration;
+            if (matches.All(match => match.Symbol.Declaration.TypeParameters.Count == firstDeclaration.TypeParameters.Count))
+            {
+                var extends = matches.SelectMany(match => match.Symbol.Declaration.Extends).ToArray();
+                var members = matches.SelectMany(match => match.Symbol.Declaration.Members).ToArray();
+                var mergedDeclaration = new InterfaceDeclarationSyntax(
+                    firstDeclaration.Source,
+                    firstDeclaration.Span,
+                    firstDeclaration.Modifiers,
+                    firstDeclaration.Name,
+                    firstDeclaration.TypeParameters,
+                    extends,
+                    members);
+                var merged = new InterfaceSymbol(mergedDeclaration, matches[0].Library.Checker.Resolver);
+                _mergedTypes[name] = merged;
+                foreach (var match in matches)
+                {
+                    if (match.Library.Model.Types is Dictionary<string, TypeSymbol> types)
+                    {
+                        types[name] = merged;
+                    }
+                }
+
+                return;
+            }
+        }
+
+        _mergedTypes[name] = matches[0].Symbol;
     }
 
     private void EnsureCandidatesLoaded(string name)

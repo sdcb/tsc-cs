@@ -1,5 +1,6 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using System.Globalization;
 
 namespace TypeScriptCS.Semantic;
 
@@ -30,10 +31,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     public InterfaceDeclarationSyntax Declaration => _declaration;
 
-    public override TsType Type => _type ??= new ObjectType(
-        Name,
-        () => _resolver.ResolveInterfaceProperties(_declaration),
-        _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
+    public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
@@ -44,7 +42,20 @@ public sealed class InterfaceSymbol : TypeSymbol
 
         var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
         var displayName = $"{Name}<{string.Join(", ", arguments.Select(static type => type.DisplayName))}>";
-        return new ObjectType(displayName, () => _resolver.ResolveInterfaceProperties(_declaration, environment), environment);
+        return CreateObjectType(displayName, environment);
+    }
+
+    private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
+    {
+        ResolvedObjectMembers? resolved = null;
+        ResolvedObjectMembers GetMembers() => resolved ??= _resolver.ResolveInterfaceMembers(_declaration, environment);
+        return new ObjectType(
+            displayName,
+            () => GetMembers().Properties,
+            environment,
+            indexSignatureResolver: () => GetMembers().IndexSignatures,
+            callSignatureResolver: () => GetMembers().CallSignatures,
+            constructSignatureResolver: () => GetMembers().ConstructSignatures);
     }
 }
 
@@ -54,7 +65,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private readonly TypeAliasDeclarationSyntax _declaration;
     private TsType? _type;
     private bool _resolving;
-    private bool _instantiating;
+    private int _instantiationDepth;
+
+    [ThreadStatic]
+    private static HashSet<string>? t_activeInstantiations;
 
     public TypeAliasSymbol(TypeAliasDeclarationSyntax declaration, TypeResolver resolver)
         : base(declaration.Name.Value, declaration.Name.Span)
@@ -76,14 +90,27 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
             if (_resolving)
             {
-                return new OpaqueType(Name);
+                return new TypeAliasReference(this, []);
             }
 
             _resolving = true;
             try
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
-                _type = _resolver.ResolveType(_declaration.Type, environment);
+                var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
+                if (_declaration.TypeParameters.Count == 0)
+                {
+                    if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
+                    {
+                        objectType.AliasDisplayName = Name;
+                    }
+                    else if (resolved is MappedType { AliasDisplayName: null } mappedType)
+                    {
+                        mappedType.AliasDisplayName = Name;
+                    }
+                }
+
+                _type = resolved;
                 return _type;
             }
             finally
@@ -100,25 +127,69 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
-        return _resolver.ResolveType(_declaration.Type, environment);
+        return _resolver.ResolveTypeAlias(_declaration, environment);
     }
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
-        if (_resolving || _instantiating)
+        if (_declaration.TypeParameters.Count == 0)
         {
-            return new OpaqueType(Name);
+            return Type;
         }
 
-        _instantiating = true;
+        var aliasDisplayName = _declaration.TypeParameters.Count > 0
+            ? $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>"
+            : Name;
+        if (_resolving)
+        {
+            return new TypeAliasReference(this, arguments);
+        }
+
+        var active = t_activeInstantiations ??= new HashSet<string>(StringComparer.Ordinal);
+        var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this)}:{string.Join(",", arguments.Select(static argument => argument.DisplayName))}";
+        if (active.Contains(key))
+        {
+            return new OpaqueType(aliasDisplayName);
+        }
+
+        if (_instantiationDepth > 0)
+        {
+            return new TypeAliasReference(this, arguments);
+        }
+
+        active.Add(key);
+        _instantiationDepth++;
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-            return _resolver.ResolveType(_declaration.Type, environment);
+            var result = _resolver.ResolveTypeAlias(_declaration, environment);
+            if (result is DeferredType)
+            {
+                var materialized = TypeRelations.Materialize(result);
+                if (materialized is not DeferredType)
+                {
+                    result = materialized;
+                }
+            }
+
+            if (_declaration.TypeParameters.Count > 0)
+            {
+                if (result is ObjectType { Name: null, AliasDisplayName: null } objectType)
+                {
+                    objectType.AliasDisplayName = aliasDisplayName;
+                }
+                else if (result is MappedType { AliasDisplayName: null } mappedType)
+                {
+                    mappedType.AliasDisplayName = aliasDisplayName;
+                }
+            }
+
+            return result;
         }
         finally
         {
-            _instantiating = false;
+            _instantiationDepth--;
+            active.Remove(key);
         }
     }
 }
@@ -138,10 +209,7 @@ public sealed class ClassSymbol : TypeSymbol
 
     public ClassDeclarationSyntax Declaration => _declaration;
 
-    public override TsType Type => _type ??= new ObjectType(
-        Name,
-        () => _resolver.ResolveClassProperties(_declaration),
-        _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
+    public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
@@ -152,7 +220,21 @@ public sealed class ClassSymbol : TypeSymbol
 
         var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
         var displayName = $"{Name}<{string.Join(", ", arguments.Select(static type => type.DisplayName))}>";
-        return new ObjectType(displayName, () => _resolver.ResolveClassProperties(_declaration, environment), environment);
+        return CreateObjectType(displayName, environment);
+    }
+
+    private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
+    {
+        ResolvedObjectMembers? resolved = null;
+        ResolvedObjectMembers GetMembers() => resolved ??= _resolver.ResolveClassMembers(_declaration, environment);
+        var arrayElementType = _resolver.ResolveClassArrayElementType(_declaration, environment);
+        return new ObjectType(
+            displayName,
+            () => GetMembers().Properties,
+            environment,
+            arrayElementType: arrayElementType,
+            isArrayDerived: arrayElementType is not null,
+            indexSignatureResolver: () => GetMembers().IndexSignatures);
     }
 }
 
@@ -164,12 +246,139 @@ public sealed class EnumSymbol : TypeSymbol
         : base(declaration.Name.Value, declaration.Name.Span)
     {
         _declaration = declaration;
-        Type = new OpaqueType(declaration.Name.Value);
+        Type = BuildEnumType(declaration);
     }
 
     public EnumDeclarationSyntax Declaration => _declaration;
 
     public override TsType Type { get; }
+
+    private static TsType BuildEnumType(EnumDeclarationSyntax declaration)
+    {
+        var members = new Dictionary<string, double>(StringComparer.Ordinal);
+        var knownValues = new List<double>();
+        var hasUnknownValues = false;
+        var hasStringValues = false;
+        double? nextValue = 0;
+        foreach (var member in declaration.Members)
+        {
+            var name = member.Name.Value;
+            if (member.Initializer is null)
+            {
+                if (nextValue is { } next)
+                {
+                    members[name] = next;
+                    knownValues.Add(next);
+                    nextValue = next + 1;
+                }
+                else
+                {
+                    hasUnknownValues = true;
+                }
+
+                continue;
+            }
+
+            if (member.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression })
+            {
+                hasStringValues = true;
+                nextValue = null;
+                continue;
+            }
+
+            if (TryEvaluateNumeric(member.Initializer, members, out var value))
+            {
+                members[name] = value;
+                if (!knownValues.Any(known => Math.Abs(known - value) < double.Epsilon))
+                {
+                    knownValues.Add(value);
+                }
+
+                nextValue = value + 1;
+            }
+            else
+            {
+                hasUnknownValues = true;
+                nextValue = null;
+            }
+        }
+
+        return new EnumType(declaration.Name.Value, knownValues, hasUnknownValues, isNumeric: !hasStringValues);
+    }
+
+    private static bool TryEvaluateNumeric(ExpressionSyntax expression, IReadOnlyDictionary<string, double> members, out double value)
+    {
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax parenthesized:
+                return TryEvaluateNumeric(parenthesized.Expression, members, out value);
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NumericLiteralExpression && literal.Text is { } text:
+                return double.TryParse(text.Replace("_", string.Empty, StringComparison.Ordinal), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+            case IdentifierExpressionSyntax identifier when members.TryGetValue(identifier.Value, out value):
+                return true;
+            case PrefixUnaryExpressionSyntax prefix when TryEvaluateNumeric(prefix.Operand, members, out var operand):
+                switch (prefix.OperatorToken)
+                {
+                    case SyntaxKind.PlusToken:
+                        value = operand;
+                        return true;
+                    case SyntaxKind.MinusToken:
+                        value = -operand;
+                        return true;
+                    case SyntaxKind.TildeToken:
+                        value = ~(long)operand;
+                        return true;
+                    default:
+                        value = 0;
+                        return false;
+                }
+            case BinaryExpressionSyntax binary when TryEvaluateNumeric(binary.Left, members, out var left) && TryEvaluateNumeric(binary.Right, members, out var right):
+                switch (binary.OperatorToken)
+                {
+                    case SyntaxKind.PlusToken:
+                        value = left + right;
+                        return true;
+                    case SyntaxKind.MinusToken:
+                        value = left - right;
+                        return true;
+                    case SyntaxKind.AsteriskToken:
+                        value = left * right;
+                        return true;
+                    case SyntaxKind.SlashToken when right != 0:
+                        value = left / right;
+                        return true;
+                    case SyntaxKind.PercentToken when right != 0:
+                        value = left % right;
+                        return true;
+                    case SyntaxKind.AsteriskAsteriskToken:
+                        value = Math.Pow(left, right);
+                        return true;
+                    case SyntaxKind.LessThanLessThanToken:
+                        value = (int)left << (int)right;
+                        return true;
+                    case SyntaxKind.GreaterThanGreaterThanToken:
+                        value = (int)left >> (int)right;
+                        return true;
+                    case SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
+                        value = (uint)left >> (int)right;
+                        return true;
+                    case SyntaxKind.AmpersandToken:
+                        value = (int)left & (int)right;
+                        return true;
+                    case SyntaxKind.BarToken:
+                        value = (int)left | (int)right;
+                        return true;
+                    case SyntaxKind.CaretToken:
+                        value = (int)left ^ (int)right;
+                        return true;
+                }
+
+                break;
+        }
+
+        value = 0;
+        return false;
+    }
 }
 
 public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
@@ -184,7 +393,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public VariableDeclarationSyntax? VariableDeclaration { get; init; }
 
-    public FunctionDeclarationSyntax? FunctionDeclaration { get; init; }
+    public FunctionDeclarationSyntax? FunctionDeclaration { get; set; }
 
     public ExpressionSyntax? ExportExpressionDeclaration { get; init; }
 

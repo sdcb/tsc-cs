@@ -1,0 +1,900 @@
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Semantic;
+
+public sealed partial class Checker
+{
+    private sealed class FlowState
+    {
+        public Dictionary<ValueSymbol, bool> Assigned { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<ValueSymbol, TsType> Narrowed { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<FlowPath, TsType> Paths { get; } = new();
+
+        public bool IsUnreachable { get; set; }
+
+        public FlowState Clone()
+        {
+            var clone = new FlowState { IsUnreachable = IsUnreachable };
+            foreach (var pair in Assigned)
+            {
+                clone.Assigned[pair.Key] = pair.Value;
+            }
+
+            foreach (var pair in Narrowed)
+            {
+                clone.Narrowed[pair.Key] = pair.Value;
+            }
+
+            foreach (var pair in Paths)
+            {
+                clone.Paths[pair.Key] = pair.Value;
+            }
+
+            return clone;
+        }
+    }
+
+    private readonly record struct FlowPath(ValueSymbol Root, string? Property);
+
+    private sealed class FlowResult
+    {
+        public List<FlowState> Normals { get; } = [];
+
+        public List<FlowState> Breaks { get; } = [];
+
+        public List<FlowState> Continues { get; } = [];
+
+        public List<FlowState> Terminating { get; } = [];
+
+        public static FlowResult FallThrough(FlowState state) => new() { Normals = { state } };
+
+        public static FlowResult Terminate(FlowState state) => new() { Terminating = { state } };
+
+        public void AddBranches(FlowResult other)
+        {
+            Normals.AddRange(other.Normals);
+            Breaks.AddRange(other.Breaks);
+            Continues.AddRange(other.Continues);
+            Terminating.AddRange(other.Terminating);
+        }
+    }
+
+    private static FlowState? MergeStates(IEnumerable<FlowState> states)
+    {
+        var list = states.Where(static state => !state.IsUnreachable).ToArray();
+        if (list.Length == 0)
+        {
+            return null;
+        }
+
+        var merged = list[0].Clone();
+        for (var i = 1; i < list.Length; i++)
+        {
+            var other = list[i];
+            var assignedSymbols = new List<ValueSymbol>(merged.Assigned.Keys);
+            foreach (var symbol in other.Assigned.Keys)
+            {
+                if (!assignedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
+                {
+                    assignedSymbols.Add(symbol);
+                }
+            }
+
+            foreach (var symbol in assignedSymbols)
+            {
+                var leftAssigned = merged.Assigned.TryGetValue(symbol, out var leftValue) && leftValue;
+                var rightAssigned = other.Assigned.TryGetValue(symbol, out var rightValue) && rightValue;
+                merged.Assigned[symbol] = leftAssigned && rightAssigned;
+            }
+
+            var narrowedSymbols = new List<ValueSymbol>(merged.Narrowed.Keys);
+            foreach (var symbol in other.Narrowed.Keys)
+            {
+                if (!narrowedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
+                {
+                    narrowedSymbols.Add(symbol);
+                }
+            }
+
+            foreach (var symbol in narrowedSymbols)
+            {
+                var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
+                var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
+                if (hasLeft && hasRight && leftType!.DisplayName == rightType!.DisplayName)
+                {
+                    merged.Narrowed[symbol] = leftType;
+                    continue;
+                }
+
+                if (hasLeft && hasRight && symbol.Type is not PrimitiveType { IsAny: true })
+                {
+                    var union = new UnionType([leftType!, rightType!]);
+                    if (union.DisplayName != symbol.Type.DisplayName)
+                    {
+                        merged.Narrowed[symbol] = union;
+                    }
+                    else
+                    {
+                        merged.Narrowed.Remove(symbol);
+                    }
+
+                    continue;
+                }
+
+                merged.Narrowed.Remove(symbol);
+            }
+
+            foreach (var path in merged.Paths.Keys.ToArray())
+            {
+                if (!other.Paths.TryGetValue(path, out var rightPathType) ||
+                    merged.Paths[path].DisplayName != rightPathType.DisplayName)
+                {
+                    merged.Paths.Remove(path);
+                }
+            }
+        }
+
+        return merged;
+    }
+
+    private TsType GetFlowType(ValueSymbol symbol)
+    {
+        if (_flow.Narrowed.TryGetValue(symbol, out var narrowed))
+        {
+            return narrowed;
+        }
+
+        return symbol.Type;
+    }
+
+    private void SetFlowType(FlowState state, ValueSymbol symbol, TsType type)
+    {
+        if (type is DeferredType)
+        {
+            type = TypeRelations.Materialize(type);
+        }
+
+        if (type is PrimitiveType { IsNever: true })
+        {
+            state.Narrowed[symbol] = type;
+            return;
+        }
+
+        if (type.DisplayName == symbol.Type.DisplayName)
+        {
+            state.Narrowed.Remove(symbol);
+        }
+        else
+        {
+            state.Narrowed[symbol] = type;
+        }
+    }
+
+    private FlowState NarrowState(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        var narrowed = state.Clone();
+        ApplyNarrowing(narrowed, condition, whenTrue);
+        return narrowed;
+    }
+
+    private FlowState NarrowToNullish(FlowState state, ExpressionSyntax expression)
+    {
+        var narrowed = state.Clone();
+        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        {
+            NarrowFlowPath(narrowed, path, KeepNullish);
+        }
+
+        return narrowed;
+    }
+
+    private FlowState NarrowToNonNullish(FlowState state, ExpressionSyntax expression)
+    {
+        var narrowed = state.Clone();
+        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        {
+            NarrowFlowPath(narrowed, path, RemoveNullish);
+        }
+
+        return narrowed;
+    }
+
+    private static TsType KeepNullish(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is UnionType union)
+        {
+            var kept = union.Types.Where(IsNullishType).ToArray();
+            return kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept);
+        }
+
+        return IsNullishType(type) ? type : PrimitiveType.Never;
+    }
+
+    private void ApplyNarrowing(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        while (condition is ParenthesizedExpressionSyntax parenthesized)
+        {
+            condition = parenthesized.Expression;
+        }
+
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            ApplyNarrowing(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (condition is BinaryExpressionSyntax binary)
+        {
+            switch (binary.OperatorToken)
+            {
+                case SyntaxKind.AmpersandAmpersandToken:
+                    if (whenTrue)
+                    {
+                        ApplyNarrowing(state, binary.Left, true);
+                        ApplyNarrowing(state, binary.Right, true);
+                    }
+
+                    return;
+                case SyntaxKind.BarBarToken:
+                    if (!whenTrue)
+                    {
+                        ApplyNarrowing(state, binary.Left, false);
+                        ApplyNarrowing(state, binary.Right, false);
+                    }
+
+                    return;
+                case SyntaxKind.QuestionQuestionToken:
+                    ApplyNarrowingToPath(state, binary.Left, NarrowTypeForTruthy, truthy: whenTrue);
+                    return;
+                case SyntaxKind.InKeyword:
+                    ApplyInNarrowing(state, binary, whenTrue);
+                    return;
+                case SyntaxKind.InstanceOfKeyword:
+                    return;
+                case SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
+                    SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken:
+                    ApplyEqualityNarrowing(state, binary, whenTrue);
+                    return;
+            }
+        }
+
+        ApplyNarrowingToPath(state, condition, NarrowTypeForTruthy, truthy: whenTrue);
+    }
+
+    private void ApplyEqualityNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
+    {
+        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+        var equal = conditionTrue == isEquality;
+        if (TryUnwrapTypeof(binary.Left, out var typeofOperand))
+        {
+            if (TryGetTypeofLiteral(binary.Right, out var kind))
+            {
+                ApplyNarrowingToPath(state, typeofOperand, (type, keep) => NarrowTypeForTypeof(type, kind, keep), equal);
+            }
+
+            return;
+        }
+
+        if (TryUnwrapTypeof(binary.Right, out typeofOperand))
+        {
+            if (TryGetTypeofLiteral(binary.Left, out var kind))
+            {
+                ApplyNarrowingToPath(state, typeofOperand, (type, keep) => NarrowTypeForTypeof(type, kind, keep), equal);
+            }
+
+            return;
+        }
+
+        var loose = binary.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+        var leftIsValue = TryEvalComparisonValue(binary.Left, out var leftValue);
+        var rightIsValue = TryEvalComparisonValue(binary.Right, out var rightValue);
+        if (leftIsValue && !rightIsValue)
+        {
+            ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
+            return;
+        }
+
+        if (rightIsValue && !leftIsValue)
+        {
+            ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
+        }
+    }
+
+    private bool TryEvalComparisonValue(ExpressionSyntax expression, out TsType value)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                value = ResolveLiteral(literal);
+                return true;
+            case IdentifierExpressionSyntax identifier when identifier.Value == "undefined":
+                value = PrimitiveType.Undefined;
+                return true;
+            case IdentifierExpressionSyntax identifier when identifier.Value == "null":
+                value = PrimitiveType.Null;
+                return true;
+            case IdentifierExpressionSyntax identifier when TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                symbol.IsConst && symbol.VariableDeclaration?.Initializer is { } initializer:
+                if (initializer is LiteralExpressionSyntax literalInitializer)
+                {
+                    value = ResolveLiteral(literalInitializer);
+                    return true;
+                }
+
+                break;
+        }
+
+        value = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryUnwrapTypeof(ExpressionSyntax expression, out ExpressionSyntax operand)
+    {
+        if (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            return TryUnwrapTypeof(parenthesized.Expression, out operand);
+        }
+
+        if (expression is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.TypeOfKeyword } typeOf)
+        {
+            operand = typeOf.Operand;
+            return true;
+        }
+
+        operand = expression;
+        return false;
+    }
+
+    private static bool TryGetTypeofLiteral(ExpressionSyntax expression, out string kind)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } literal)
+        {
+            kind = TypeOperations.Unquote(literal.Text ?? string.Empty);
+            return true;
+        }
+
+        kind = string.Empty;
+        return false;
+    }
+
+    private void ApplyNarrowingToPath(
+        FlowState state,
+        ExpressionSyntax expression,
+        Func<TsType, bool, TsType> narrow,
+        bool truthy)
+    {
+        if (TryGetFlowPath(expression, out var path) && path is { Root: not null } targetPath)
+        {
+            NarrowFlowPath(state, targetPath, type => narrow(type, truthy));
+            return;
+        }
+
+        if (TryGetDiscriminantTarget(expression, out var discriminantPath))
+        {
+            NarrowByDiscriminant(state, discriminantPath, type => narrow(type, truthy));
+        }
+    }
+
+    private void NarrowFlowPath(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
+    {
+        if (path.Property is null)
+        {
+            var current = GetFlowType(path.Root);
+            SetFlowType(state, path.Root, narrow(current));
+            return;
+        }
+
+        var rootType = state.Narrowed.TryGetValue(path.Root, out var narrowedRoot) ? narrowedRoot : path.Root.Type;
+        if (rootType is UnionType rootUnion)
+        {
+            var kept = new List<TsType>();
+            foreach (var constituent in rootUnion.Types)
+            {
+                var propertyType = GetPropertyTypeForNarrowing(constituent, path.Property, out var hasProperty);
+                if (!hasProperty)
+                {
+                    if (narrow(PrimitiveType.Undefined) is not PrimitiveType { IsNever: true })
+                    {
+                        kept.Add(constituent);
+                    }
+
+                    continue;
+                }
+
+                if (narrow(propertyType) is not PrimitiveType { IsNever: true })
+                {
+                    kept.Add(constituent);
+                }
+            }
+
+            var result = kept.Count == 0 ? (TsType)PrimitiveType.Never : new UnionType(kept);
+            SetFlowType(state, path.Root, result);
+            return;
+        }
+
+        if (rootType is DeferredType)
+        {
+            return;
+        }
+
+        TsType currentPathType;
+        bool exists;
+        if (state.Paths.TryGetValue(path, out var narrowedPath))
+        {
+            currentPathType = narrowedPath;
+            exists = true;
+        }
+        else
+        {
+            currentPathType = GetPropertyTypeForNarrowing(rootType, path.Property, out exists);
+        }
+        if (!exists && rootType is not UnionType)
+        {
+            currentPathType = PrimitiveType.Undefined;
+        }
+
+        var nextPathType = narrow(currentPathType);
+        if (nextPathType is PrimitiveType { IsNever: true } && rootType is PrimitiveType { IsAny: true })
+        {
+            return;
+        }
+
+        state.Paths[path] = nextPathType;
+    }
+
+    private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
+    {
+        NarrowFlowPath(state, path, narrow);
+    }
+
+    private TsType GetPropertyTypeForNarrowing(TsType type, string propertyName, out bool exists)
+    {
+        type = TypeRelations.Materialize(type);
+        switch (type)
+        {
+            case ObjectType obj:
+                var property = obj.Properties.FirstOrDefault(item => item.Name == propertyName);
+                if (property is not null)
+                {
+                    exists = true;
+                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                }
+
+                if (obj.GetIndexValueType(PrimitiveType.String) is { } indexType)
+                {
+                    exists = true;
+                    return indexType;
+                }
+
+                exists = false;
+                return PrimitiveType.Undefined;
+            case ArrayType array when propertyName == "length":
+                exists = true;
+                return PrimitiveType.Number;
+            case ArrayType array:
+                exists = true;
+                return PrimitiveType.Any;
+            case TupleType tuple when propertyName == "length":
+                exists = true;
+                return PrimitiveType.Number;
+            case PrimitiveType { IsAny: true }:
+                exists = true;
+                return PrimitiveType.Any;
+            case PrimitiveType { DisplayName: "string" } when propertyName == "length":
+                exists = true;
+                return PrimitiveType.Number;
+            case PrimitiveType { DisplayName: "string" }:
+                exists = true;
+                return PrimitiveType.Any;
+            case PrimitiveType { DisplayName: "null" or "undefined" }:
+                exists = false;
+                return PrimitiveType.Undefined;
+            case UnionType union:
+                var parts = new List<TsType>();
+                var sawProperty = false;
+                foreach (var member in union.Types)
+                {
+                    if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+                    {
+                        continue;
+                    }
+
+                    var memberType = GetPropertyTypeForNarrowing(member, propertyName, out var memberHasProperty);
+                    if (memberHasProperty)
+                    {
+                        sawProperty = true;
+                        parts.Add(memberType);
+                    }
+                }
+
+                exists = sawProperty;
+                return sawProperty ? new UnionType(parts) : PrimitiveType.Undefined;
+            default:
+                exists = false;
+                return PrimitiveType.Undefined;
+        }
+    }
+
+    private void ApplyInNarrowing(FlowState state, BinaryExpressionSyntax binary, bool whenTrue)
+    {
+        if (!TryEvalPropertyKey(binary.Left, out var propertyName) ||
+            !TryGetFlowPath(binary.Right, out var path) ||
+            path is not { Root: not null, Property: null } rootPath)
+        {
+            return;
+        }
+
+        var rootType = state.Narrowed.TryGetValue(rootPath.Root, out var narrowedRoot) ? narrowedRoot : rootPath.Root.Type;
+        if (rootType is not UnionType union)
+        {
+            return;
+        }
+
+        var kept = union.Types.Where(member =>
+        {
+            var hasProperty = member is ObjectType obj &&
+                (obj.Properties.Any(property => property.Name == propertyName) ||
+                 obj.GetIndexValueType(PrimitiveType.String) is not null);
+            return whenTrue ? hasProperty : !hasProperty;
+        }).ToArray();
+        SetFlowType(state, rootPath.Root, kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept));
+    }
+
+    private bool TryEvalPropertyKey(ExpressionSyntax expression, out string name)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (TryEvalComparisonValue(expression, out var value) && TypeOperations.TryGetLiteralKey(value, out name))
+        {
+            return true;
+        }
+
+        name = string.Empty;
+        return false;
+    }
+
+    private TsType NarrowTypeForTypeof(TsType type, string kind, bool keep)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
+        {
+            return type;
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = union.Types
+                .Select(member => NarrowTypeForTypeof(member, kind, keep))
+                .Where(static member => member is not PrimitiveType { IsNever: true })
+                .ToArray();
+            return kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept);
+        }
+
+        if (type is TypeParameterType parameter && parameter.Constraint is not null)
+        {
+            var narrowed = NarrowTypeForTypeof(parameter.Constraint, kind, keep);
+            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.WithConstraint(narrowed);
+        }
+
+        var matches = MatchesTypeofKind(type, kind);
+        if (keep)
+        {
+            return matches ? type : PrimitiveType.Never;
+        }
+
+        return matches ? PrimitiveType.Never : type;
+    }
+
+    private static bool MatchesTypeofKind(TsType type, string kind)
+    {
+        type = TypeRelations.Materialize(type);
+        return kind switch
+        {
+            "string" => type is PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" },
+            "number" => type is PrimitiveType { DisplayName: "number" } or LiteralType { BaseType.DisplayName: "number" } or EnumType { IsNumeric: true },
+            "boolean" => type is PrimitiveType { DisplayName: "boolean" } or LiteralType { BaseType.DisplayName: "boolean" },
+            "undefined" => type is PrimitiveType { DisplayName: "undefined" },
+            "bigint" => type is PrimitiveType { DisplayName: "bigint" },
+            "symbol" => type is PrimitiveType { DisplayName: "symbol" },
+            "function" => type is FunctionType or ConstructorType or ObjectType { CallSignatures.Count: > 0 },
+            "object" => type is ObjectType or ArrayType or TupleType or EnumType,
+            _ => false,
+        };
+    }
+
+    private TsType NarrowTypeForTruthy(TsType type, bool truthy)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
+        {
+            return type;
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = union.Types.Where(member => truthy ? CanBeTruthy(member) : CanBeFalsy(member)).ToArray();
+            if (kept.Length == 0)
+            {
+                return PrimitiveType.Never;
+            }
+
+            return kept.Length == union.Types.Count ? type : new UnionType(kept);
+        }
+
+        if (type is TypeParameterType parameter && parameter.Constraint is not null)
+        {
+            var narrowed = NarrowTypeForTruthy(parameter.Constraint, truthy);
+            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.WithConstraint(narrowed);
+        }
+
+        if (truthy)
+        {
+            return CanBeTruthy(type) ? type : PrimitiveType.Never;
+        }
+
+        return CanBeFalsy(type) ? type : PrimitiveType.Never;
+    }
+
+    private static bool CanBeTruthy(TsType type) => TypeRelations.Materialize(type) switch
+    {
+        PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } => true,
+        PrimitiveType { DisplayName: "null" or "undefined" } => false,
+        PrimitiveType { DisplayName: "boolean" or "string" or "number" or "bigint" or "symbol" } => true,
+        LiteralType literal => literal.BaseType.DisplayName switch
+        {
+            "boolean" => literal.Value == "true",
+            "string" => TypeOperations.Unquote(literal.Value).Length > 0,
+            "number" => !double.TryParse(literal.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number) || number != 0,
+            _ => true,
+        },
+        UnionType union => union.Types.Any(CanBeTruthy),
+        TypeParameterType parameter => parameter.Constraint is null || CanBeTruthy(parameter.Constraint),
+        DeferredType => true,
+        _ => true,
+    };
+
+    private static bool CanBeFalsy(TsType type) => TypeRelations.Materialize(type) switch
+    {
+        PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } => true,
+        PrimitiveType { DisplayName: "null" or "undefined" } => true,
+        PrimitiveType { DisplayName: "boolean" or "string" or "number" or "bigint" or "symbol" } => true,
+        LiteralType literal => literal.BaseType.DisplayName switch
+        {
+            "boolean" => literal.Value == "false",
+            "string" => TypeOperations.Unquote(literal.Value).Length == 0,
+            "number" => double.TryParse(literal.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number) && number == 0,
+            _ => false,
+        },
+        UnionType union => union.Types.Any(CanBeFalsy),
+        TypeParameterType parameter => parameter.Constraint is null || CanBeFalsy(parameter.Constraint),
+        DeferredType => true,
+        _ => false,
+    };
+
+    private TsType NarrowTypeForEquality(TsType type, TsType literal, bool equal, bool loose)
+    {
+        type = TypeRelations.Materialize(type);
+        literal = TypeRelations.Materialize(literal);
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
+        {
+            return type;
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>();
+            foreach (var member in union.Types)
+            {
+                var narrowedMember = NarrowTypeForEquality(member, literal, equal, loose);
+                if (narrowedMember is not PrimitiveType { IsNever: true })
+                {
+                    kept.Add(narrowedMember);
+                }
+            }
+
+            return kept.Count == 0 ? PrimitiveType.Never : kept.Count == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        var looseNullish = loose && literal is PrimitiveType { DisplayName: "null" or "undefined" };
+        var strictNullish = IsNullishType(literal);
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" } nullishType)
+        {
+            var matches = looseNullish || strictNullish && nullishType.DisplayName == literal.DisplayName;
+            return matches == equal ? type : PrimitiveType.Never;
+        }
+
+        if (looseNullish || strictNullish)
+        {
+            return equal ? PrimitiveType.Never : type;
+        }
+
+        if (type is EnumType enumType)
+        {
+            if (literal is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
+                double.TryParse(numberLiteral.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number))
+            {
+                return !enumType.ContainsNumber(number) && equal ? PrimitiveType.Never : type;
+            }
+
+            return type;
+        }
+
+        if (type is LiteralType typeLiteral)
+        {
+            var matches = literal is LiteralType other &&
+                typeLiteral.BaseType.DisplayName == other.BaseType.DisplayName &&
+                typeLiteral.Value == other.Value;
+            return matches == equal ? type : PrimitiveType.Never;
+        }
+
+        if (type is TypeParameterType parameter && parameter.Constraint is not null)
+        {
+            var narrowedConstraint = NarrowTypeForEquality(parameter.Constraint, literal, equal, loose);
+            return narrowedConstraint is PrimitiveType { IsNever: true }
+                ? PrimitiveType.Never
+                : parameter.WithConstraint(narrowedConstraint);
+        }
+
+        var comparable = IsComparableForNarrowing(type, literal);
+        if (!comparable)
+        {
+            return equal ? PrimitiveType.Never : type;
+        }
+
+        return type;
+    }
+
+    private static bool IsNullishType(TsType type) =>
+        TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "null" or "undefined" };
+
+    private static bool IsComparableForNarrowing(TsType type, TsType literal)
+    {
+        type = TypeRelations.Materialize(type);
+        literal = TypeRelations.Materialize(literal);
+        if (type is EnumType enumType && literal is LiteralType { BaseType.DisplayName: "number" } numberLiteral)
+        {
+            return double.TryParse(numberLiteral.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var value) &&
+                enumType.ContainsNumber(value);
+        }
+
+        if (type is UnionType union)
+        {
+            return union.Types.Any(member => IsComparableForNarrowing(member, literal));
+        }
+
+        if (literal is UnionType literalUnion)
+        {
+            return literalUnion.Types.Any(member => IsComparableForNarrowing(type, member));
+        }
+
+        if (type is LiteralType leftLiteral && literal is LiteralType rightLiteral)
+        {
+            return leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName && leftLiteral.Value == rightLiteral.Value;
+        }
+
+        if (literal is LiteralType literalType && type is PrimitiveType primitive)
+        {
+            return literalType.BaseType.DisplayName == primitive.DisplayName;
+        }
+
+        return TypeRelations.AreComparable(type, literal);
+    }
+
+    private bool TryGetFlowPath(ExpressionSyntax expression, out FlowPath path)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is IdentifierExpressionSyntax identifier && TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            path = new FlowPath(symbol, null);
+            return true;
+        }
+
+        if (expression is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedIdentifier } &&
+            TryLookupValueIncludingGlobals(assignedIdentifier.Value, out var assignedSymbol))
+        {
+            path = new FlowPath(assignedSymbol, null);
+            return true;
+        }
+
+        if (expression is PropertyAccessExpressionSyntax access)
+        {
+            var inner = UnwrapParentheses(access.Expression);
+            ValueSymbol? root = null;
+            if (inner is IdentifierExpressionSyntax rootIdentifier && TryLookupValueIncludingGlobals(rootIdentifier.Value, out var rootSymbol))
+            {
+                root = rootSymbol;
+            }
+            else if (inner is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedLeft } &&
+                TryLookupValueIncludingGlobals(assignedLeft.Value, out var assignedRoot))
+            {
+                root = assignedRoot;
+            }
+
+            if (root is not null)
+            {
+                path = new FlowPath(root, access.Name.Value);
+                return true;
+            }
+        }
+
+        if (expression is ElementAccessExpressionSyntax element && TryEvalPropertyKey(element.ArgumentExpression, out var propertyName))
+        {
+            var inner = UnwrapParentheses(element.Expression);
+            ValueSymbol? root = null;
+            if (inner is IdentifierExpressionSyntax rootIdentifier && TryLookupValueIncludingGlobals(rootIdentifier.Value, out var rootSymbol))
+            {
+                root = rootSymbol;
+            }
+            else if (inner is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedLeft } &&
+                TryLookupValueIncludingGlobals(assignedLeft.Value, out var assignedRoot))
+            {
+                root = assignedRoot;
+            }
+
+            if (root is not null)
+            {
+                path = new FlowPath(root, propertyName);
+                return true;
+            }
+        }
+
+        path = default;
+        return false;
+    }
+
+    private bool TryGetDiscriminantTarget(ExpressionSyntax expression, out FlowPath path)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is PropertyAccessExpressionSyntax access &&
+            (UnwrapParentheses(access.Expression) is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax } || UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax) &&
+            TryGetFlowPath(access, out path) && path.Property is not null)
+        {
+            return true;
+        }
+
+        if (expression is ElementAccessExpressionSyntax element &&
+            (UnwrapParentheses(element.Expression) is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax } || UnwrapParentheses(element.Expression) is IdentifierExpressionSyntax) &&
+            TryGetFlowPath(element, out path) && path.Property is not null)
+        {
+            return true;
+        }
+
+        path = default;
+        return false;
+    }
+
+    private static ExpressionSyntax UnwrapParentheses(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression;
+    }
+}

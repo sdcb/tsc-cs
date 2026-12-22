@@ -65,6 +65,8 @@ internal sealed class ModuleLinkContext
             binder.RegisterDeclarations();
         }
 
+        ReportCrossFileNamespaceMerges(binders);
+
         foreach (var binder in binders)
         {
             binder.BindImports();
@@ -140,6 +142,47 @@ internal sealed class ModuleLinkContext
             return new ValueResolution(exportedTypeOnly ? ValueResolutionStatus.ExportedTypeOnly : ValueResolutionStatus.OnlyType);
         }
     }
+
+    private static void ReportCrossFileNamespaceMerges(IReadOnlyList<ModuleBinder> binders)
+    {
+        var scriptBinders = binders.Where(static binder => !binder.Module.Syntax.IsExternalModule).ToArray();
+        if (scriptBinders.Length < 2)
+        {
+            return;
+        }
+
+        foreach (var binder in scriptBinders)
+        {
+            var otherValueNames = scriptBinders
+                .Where(other => !ReferenceEquals(other, binder))
+                .SelectMany(static other => other.Module.Syntax.Statements)
+                .Select(static statement => statement switch
+                {
+                    ClassDeclarationSyntax @class => @class.Name?.Value,
+                    FunctionDeclarationSyntax function => function.Name.Value,
+                    _ => null,
+                })
+                .Where(static name => name is not null)
+                .ToHashSet(StringComparer.Ordinal);
+            if (otherValueNames.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (var statement in binder.Module.Syntax.Statements)
+            {
+                if (statement is ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } &&
+                    otherValueNames.Contains(namespaceName.Value))
+                {
+                    binder.Module.Diagnostics.ReportError(
+                        binder.Module.Source,
+                        namespaceName.Span,
+                        2433,
+                        DiagnosticMessages.Format(2433));
+                }
+            }
+        }
+    }
 }
 
 internal sealed class ModuleBinder
@@ -189,6 +232,9 @@ internal sealed class ModuleBinder
                     var enumSymbol = new EnumSymbol(declaration);
                     RegisterType(enumSymbol, declaration.Name.Span);
                     AddDeclarationExport(declaration.Modifiers, enumSymbol, valueSymbol: null);
+                    break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock }:
+                    RegisterNamespaceDeclarations([namespaceName.Value], namespaceBlock);
                     break;
             }
         }
@@ -249,8 +295,66 @@ internal sealed class ModuleBinder
                     RegisterValue(enumValue);
                     AddDeclarationExport(enumDeclaration.Modifiers, typeSymbol: null, enumValue);
                     break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } moduleBlock } moduleDeclaration:
+                    RegisterValue(CreateNamespaceValueSymbol(namespaceName, moduleBlock));
+                    AddDeclarationExport(moduleDeclaration.Modifiers, typeSymbol: null, _module.Values.GetValueOrDefault(namespaceName.Value));
+                    break;
             }
         }
+    }
+
+    private ValueSymbol CreateNamespaceValueSymbol(IdentifierNameSyntax name, ModuleBlockSyntax block)
+    {
+        var properties = new List<TsProperty>();
+        foreach (var statement in block.Statements)
+        {
+            if ((statement switch
+                {
+                    VariableStatementSyntax variable => variable.Modifiers,
+                    FunctionDeclarationSyntax function => function.Modifiers,
+                    ClassDeclarationSyntax @class => @class.Modifiers,
+                    EnumDeclarationSyntax @enum => @enum.Modifiers,
+                    _ => SyntaxModifiers.None,
+                } & SyntaxModifiers.Export) == 0)
+            {
+                continue;
+            }
+
+            switch (statement)
+            {
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        var type = declaration.Type is not null
+                            ? _resolver.ResolveType(declaration.Type)
+                            : declaration.Initializer?.Kind switch
+                            {
+                                SyntaxKind.StringLiteralExpression => PrimitiveType.String,
+                                SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
+                                SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => PrimitiveType.Boolean,
+                                _ => PrimitiveType.Any,
+                            };
+                        properties.Add(new TsProperty(declaration.Name.Value, type, false, false));
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    properties.Add(new TsProperty(functionDeclaration.Name.Value, PrimitiveType.Any, false, false));
+                    break;
+                case ClassDeclarationSyntax classDeclaration when classDeclaration.Name is not null:
+                    properties.Add(new TsProperty(classDeclaration.Name.Value, PrimitiveType.Any, false, false));
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    properties.Add(new TsProperty(enumDeclaration.Name.Value, PrimitiveType.Any, false, false));
+                    break;
+            }
+        }
+
+        return new ValueSymbol(name.Value, name.Span)
+        {
+            Type = new ObjectType(name.Value, () => properties),
+            IsTypeResolved = true,
+        };
     }
 
     public void BindImports()
@@ -785,18 +889,83 @@ internal sealed class ModuleBinder
 
     private void RegisterType(TypeSymbol symbol, TextSpan span)
     {
-        if (!_module.Types.TryAdd(symbol.Name, symbol))
+        if (_module.Types.TryGetValue(symbol.Name, out var existing))
         {
+            if (existing is ClassSymbol or InterfaceSymbol && symbol is ClassSymbol or InterfaceSymbol)
+            {
+                if (symbol is ClassSymbol)
+                {
+                    _module.Types[symbol.Name] = symbol;
+                }
+
+                return;
+            }
+
             Report(span, 2300, DiagnosticMessages.Format(2300, symbol.Name));
+            return;
+        }
+
+        _module.Types[symbol.Name] = symbol;
+    }
+
+    private void RegisterNamespaceDeclarations(IReadOnlyList<string> namespacePath, ModuleBlockSyntax block)
+    {
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax interfaceDeclaration:
+                    _resolver.RegisterNamespaceMember(namespacePath, new InterfaceSymbol(interfaceDeclaration, _resolver), null);
+                    break;
+                case TypeAliasDeclarationSyntax typeAlias:
+                    _resolver.RegisterNamespaceMember(namespacePath, new TypeAliasSymbol(typeAlias, _resolver), null);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    var className = classDeclaration.Name?.Value ?? "default";
+                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver);
+                    _resolver.RegisterNamespaceMember(namespacePath, classSymbol, new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
+                    {
+                        Modifiers = classDeclaration.Modifiers,
+                        ClassDeclaration = classDeclaration,
+                        DeclarationTypeSymbol = classSymbol,
+                    });
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    var enumSymbol = new EnumSymbol(enumDeclaration);
+                    _resolver.RegisterNamespaceMember(namespacePath, enumSymbol, new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
+                    {
+                        Modifiers = enumDeclaration.Modifiers,
+                        EnumDeclaration = enumDeclaration,
+                        DeclarationTypeSymbol = enumSymbol,
+                    });
+                    break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
+                    RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
+                    break;
+            }
         }
     }
 
     private void RegisterValue(ValueSymbol symbol)
     {
-        if (!_module.Values.TryAdd(symbol.Name, symbol))
+        if (_module.Values.TryGetValue(symbol.Name, out var existing))
         {
+            if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
+                symbol is { IsFunction: true, FunctionDeclaration: not null })
+            {
+                if (existing.FunctionDeclaration.Body is null && symbol.FunctionDeclaration.Body is not null)
+                {
+                    existing.FunctionDeclaration = symbol.FunctionDeclaration;
+                }
+
+                return;
+            }
+
             Report(symbol.Span, 2300, DiagnosticMessages.Format(2300, symbol.Name));
+            return;
         }
+
+        _module.Values[symbol.Name] = symbol;
     }
 
     private void RegisterImportedAlias(TypeSymbol typeSymbol, ValueSymbol valueSymbol)
