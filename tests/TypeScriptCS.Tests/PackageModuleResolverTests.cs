@@ -104,6 +104,21 @@ public sealed class PackageModuleResolverTests
         Assert.Empty(result.Diagnostics);
     }
 
+    [Fact]
+    public void CompilerResolvesPackageJsonImportsSubpaths()
+    {
+        using var tree = new TemporaryTree();
+        tree.Write("tsconfig.json", "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true},\"files\":[\"src/index.ts\"]}");
+        tree.Write("package.json", "{\"name\":\"app\",\"imports\":{\"#internal/*\":{\"types\":\"./src/internal/*.ts\",\"default\":\"./dist/*.js\"}}}");
+        tree.Write("src/index.ts", "import { secret } from '#internal/value';\nexport const result: number = secret;\n");
+        tree.Write("src/internal/value.ts", "export const secret: number = 9;\n");
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(tree.Root));
+
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
     private sealed class TemporaryTree : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "typescriptcs-package-tests", Guid.NewGuid().ToString("N"));
