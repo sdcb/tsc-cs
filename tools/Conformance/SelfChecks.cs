@@ -30,6 +30,12 @@ internal static class SelfCheckRunner
             ("gate-fails-on-runner-integrity-failure", GateFailsOnRunnerIntegrityFailure),
             ("baseline-builder-and-json-roundtrip-are-stable", BaselineRoundtripAndBuilder),
             ("run-exit-code-mapping-is-explicit", ExitCodeMapping),
+            ("option-catalog-expands-jsx-variations-and-preserves-string-values", OptionCatalogExpandsJsxAndStrings),
+            ("unit-materialization-supports-tsx-modern-modules-and-json-roots", UnitMaterializationSupportsNewExtensions),
+            ("pre-execution-skips-allow-tsx-and-reject-unsafe-layouts", PreExecutionSkipsAllowTsx),
+            ("expected-diagnostics-ignore-squiggle-duplicate-lines", ExpectedDiagnosticsIgnoreSquiggleDuplicates),
+            ("map-baseline-loader-parses-multiple-map-sections", MapBaselineLoaderParsesSections),
+            ("emit-baseline-loader-parses-glued-declaration-map-headers", EmitBaselineLoaderParsesGluedHeaders),
         };
 
         var failed = 0;
@@ -510,6 +516,258 @@ internal static class SelfCheckRunner
         AssertEqual(0, Program.ResolveRunExitCode(false, null, failOnFailure: false, failedCount: 10), "run without gate exit code");
         AssertEqual(0, Program.ResolveRunExitCode(false, null, failOnFailure: true, failedCount: 0), "clean run exit code");
     }
+
+    private static void OptionCatalogExpandsJsxAndStrings()
+    {
+        var variation = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["jsx"] = "preserve, react, react-jsx, react-jsxdev",
+            },
+            [new ParsedTestUnit { Name = "file.tsx", Content = "const el = <div />;\n" }]);
+        var expanded = OptionCatalog.Expand(variation);
+        AssertTrue(expanded.GlobalSkip is null, "jsx variation should expand");
+        AssertEqual(4, expanded.Configurations.Count, "jsx variation count");
+        AssertSequence(
+            ["jsx=preserve", "jsx=react", "jsx=react-jsx", "jsx=react-jsxdev"],
+            expanded.Configurations.Select(static configuration => configuration.Name),
+            "jsx variation names");
+        foreach (var configuration in expanded.Configurations)
+        {
+            AssertTrue(OptionCatalog.ValidateForOracle(configuration.Values) is null, "known jsx mode should be oracle-valid");
+        }
+
+        var settings = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["jsx"] = "react",
+                ["jsxfactory"] = "MyLib.createElement",
+                ["jsxfragmentfactory"] = "Frag",
+                ["jsximportsource"] = "@emotion/react",
+                ["reactnamespace"] = "myReactLib",
+                ["sourceroot"] = "LocalRoot",
+                ["maproot"] = "/maps",
+            },
+            [new ParsedTestUnit { Name = "file.tsx", Content = "const el = <div />;\n" }]);
+        var strings = OptionCatalog.Expand(settings);
+        AssertTrue(strings.GlobalSkip is null, "jsx string options should expand");
+        var values = strings.Configurations.Single().Values;
+        AssertEqual("MyLib.createElement", values["jsxfactory"], "jsxFactory case");
+        AssertEqual("Frag", values["jsxfragmentfactory"], "jsxFragmentFactory case");
+        AssertEqual("@emotion/react", values["jsximportsource"], "jsxImportSource case");
+        AssertEqual("myReactLib", values["reactnamespace"], "reactNamespace case");
+        AssertEqual("LocalRoot", values["sourceroot"], "sourceRoot case");
+        AssertEqual("/maps", values["maproot"], "mapRoot case");
+        AssertEqual("jsxFactory", OptionCatalog.ToTsConfigName("jsxfactory"), "jsxFactory tsconfig name");
+        AssertEqual("reactNamespace", OptionCatalog.ToTsConfigName("reactnamespace"), "reactNamespace tsconfig name");
+        AssertEqual("sourceRoot", OptionCatalog.ToTsConfigName("sourceroot"), "sourceRoot tsconfig name");
+        AssertEqual("mapRoot", OptionCatalog.ToTsConfigName("maproot"), "mapRoot tsconfig name");
+
+        var unknown = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["jsx"] = "custom" },
+            [new ParsedTestUnit { Name = "file.tsx", Content = "" }]);
+        var unknownExpansion = OptionCatalog.Expand(unknown);
+        AssertTrue(unknownExpansion.GlobalSkip is null, "unknown jsx mode should reach oracle validation");
+        var unknownSkip = OptionCatalog.ValidateForOracle(unknownExpansion.Configurations.Single().Values);
+        AssertEqual("unsupported-oracle-option-value", unknownSkip?.Code, "unknown jsx skip code");
+
+        var emptyFactory = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["jsxfactory"] = "   " },
+            [new ParsedTestUnit { Name = "file.tsx", Content = "" }]);
+        var emptyExpansion = OptionCatalog.Expand(emptyFactory);
+        AssertEqual("invalid-directive-value", emptyExpansion.GlobalSkip?.Code, "empty jsxFactory skip code");
+    }
+
+    private static void UnitMaterializationSupportsNewExtensions()
+    {
+        foreach (var path in new[] { "index.ts", "index.tsx", "index.mts", "index.cts", "index.d.ts", "index.d.mts", "index.d.cts", "node_modules/pkg/package.json" })
+        {
+            AssertTrue(ConformanceRunner.IsSupportedUnitPath(path), $"supported unit: {path}");
+            AssertTrue(ConformanceRunner.TryNormalizeUnitPath(path) == path, $"normalized unit: {path}");
+        }
+
+        foreach (var path in new[] { "index.js", "index.jsx", "style.css", "" })
+        {
+            AssertTrue(!ConformanceRunner.IsSupportedUnitPath(path), $"unsupported unit: {path}");
+        }
+
+        foreach (var path in new[] { "/index.ts", "../index.ts", "C:/index.ts", "CON.ts", "bad?.ts", "." })
+        {
+            AssertTrue(ConformanceRunner.TryNormalizeUnitPath(path) is null, $"unsafe unit rejected: {path}");
+        }
+
+        AssertTrue(ConformanceRunner.IsDeclarationUnitPath("types.d.ts"), ".d.ts declaration");
+        AssertTrue(ConformanceRunner.IsDeclarationUnitPath("types.d.mts"), ".d.mts declaration");
+        AssertTrue(ConformanceRunner.IsDeclarationUnitPath("types.d.cts"), ".d.cts declaration");
+        AssertTrue(!ConformanceRunner.IsDeclarationUnitPath("index.tsx"), "tsx is not a declaration");
+
+        var jsonLast = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "index.ts", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "index.mts", Content = "export const y = 2;\n" },
+                new ParsedTestUnit { Name = "index.cts", Content = "export const z = 3;\n" },
+                new ParsedTestUnit { Name = "package.json", Content = "{}" },
+            ]);
+        AssertSequence(
+            ["index.ts", "index.mts", "index.cts"],
+            ConformanceRunner.SelectRootUnitPaths(jsonLast),
+            "json unit excluded from roots");
+
+        var noImplicitReferences = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["noimplicitreferences"] = "true" },
+            [
+                new ParsedTestUnit { Name = "dep.ts", Content = "export const dep = 1;\n" },
+                new ParsedTestUnit { Name = "package.json", Content = "{}" },
+                new ParsedTestUnit { Name = "main.ts", Content = "import { dep } from './dep';\n" },
+            ]);
+        AssertSequence(["main.ts"], ConformanceRunner.SelectRootUnitPaths(noImplicitReferences), "noImplicitReferences root selection");
+
+        var requireLast = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "dep.ts", Content = "export const dep = 1;\n" },
+                new ParsedTestUnit { Name = "main.ts", Content = "const dep = require('./dep');\n" },
+            ]);
+        AssertSequence(["main.ts"], ConformanceRunner.SelectRootUnitPaths(requireLast), "require root selection");
+    }
+
+    private static void PreExecutionSkipsAllowTsx()
+    {
+        var tsx = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "file.tsx", Content = "const el = <div />;\n" }]);
+        AssertTrue(ConformanceRunner.GetPreExecutionSkip(tsx, "case.tsx") is null, "tsx should no longer be pre-skipped");
+
+        var jsonOnly = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "package.json", Content = "{}" }]);
+        AssertEqual("no-source-units", ConformanceRunner.GetPreExecutionSkip(jsonOnly, "case.ts")?.Code, "json-only skip");
+
+        var scriptUnit = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "file.js", Content = "module.exports = {};\n" }]);
+        AssertEqual("unsupported-source-extension", ConformanceRunner.GetPreExecutionSkip(scriptUnit, "case.ts")?.Code, "js unit skip");
+
+        var outDirCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["outdir"] = "out" },
+            [new ParsedTestUnit { Name = "out/index.ts", Content = "export const x = 1;\n" }]);
+        AssertEqual("unit-collides-with-output-directory", ConformanceRunner.GetPreExecutionSkip(outDirCollision, "case.ts")?.Code, "outDir collision skip");
+
+        var declarationDirCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["declarationdir"] = "types", ["declaration"] = "true" },
+            [new ParsedTestUnit { Name = "types/index.d.ts", Content = "export declare const x: number;\n" }]);
+        AssertEqual("unit-collides-with-output-directory", ConformanceRunner.GetPreExecutionSkip(declarationDirCollision, "case.ts")?.Code, "declarationDir collision skip");
+
+        var declarationCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["declaration"] = "true" },
+            [
+                new ParsedTestUnit { Name = "index.tsx", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "index.d.ts", Content = "export declare const x: number;\n" },
+            ]);
+        AssertEqual("unit-collides-with-emitted-output", ConformanceRunner.GetPreExecutionSkip(declarationCollision, "case.tsx")?.Code, "emitted declaration collision skip");
+
+        var noDeclarationCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "index.ts", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "index.d.ts", Content = "export declare const x: number;\n" },
+            ]);
+        AssertTrue(ConformanceRunner.GetPreExecutionSkip(noDeclarationCollision, "case.ts") is null, "no-declaration layout should not collide");
+    }
+
+    private static void ExpectedDiagnosticsIgnoreSquiggleDuplicates()
+    {
+        const string baseline = "error TS5069: Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.\n\n\n!!! error TS5069: Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.\n==== declarationMapsWithoutDeclaration.ts (0 errors) ====\n    const x = 1;\n";
+        var parsed = DiagnosticTextParser.ParseExpected(baseline);
+        AssertEqual(1, parsed.Diagnostics.Count, "global diagnostic count");
+        AssertEqual("Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.", parsed.Diagnostics[0].Message, "global diagnostic message");
+        AssertSequence([], parsed.UnparsedOutput, "squiggle duplicate lines must not be unparsed");
+
+        const string continued = "error TS6046: Argument for option '--target' must be one of the following values.\n  'es5'\n\n!!! error TS6046: duplicate\n==== a.ts (0 errors) ====\n";
+        var parsedContinued = DiagnosticTextParser.ParseExpected(continued);
+        AssertEqual(1, parsedContinued.Diagnostics.Count, "continued global diagnostic count");
+        AssertSequence([], parsedContinued.UnparsedOutput, "continued global diagnostic unparsed");
+        AssertTrue(parsedContinued.Diagnostics[0].Message.Contains("'es5'", StringComparison.Ordinal), "continuation retained");
+    }
+
+    private static void MapBaselineLoaderParsesSections()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-conformance-selfcheck", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "case.js.map");
+            File.WriteAllText(
+                path,
+                "//// [a.js.map]\n{\"version\":3,\"file\":\"a.js\"}\n//// https://sokra.github.io/source-map-visualization#base64,abc\n//// [a.d.ts.map]\n{\"version\":3,\"file\":\"a.d.ts\"}\n");
+            var baseline = EmitBaselineLoader.LoadMapBaseline(path);
+            AssertTrue(baseline.Exists, "map baseline exists");
+            AssertTrue(baseline.LayoutValid, "map baseline layout valid");
+            AssertTrue(!baseline.HasDuplicateOutputNames, "map baseline unique names");
+            AssertSequence(["a.js.map", "a.d.ts.map"], baseline.Outputs.Select(static output => output.FileName), "map baseline output names");
+            AssertEqual("{\"version\":3,\"file\":\"a.js\"}", baseline.Outputs[0].Text, "js map text");
+            AssertEqual("{\"version\":3,\"file\":\"a.d.ts\"}", baseline.Outputs[1].Text, "declaration map text");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void EmitBaselineLoaderParsesGluedHeaders()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-conformance-selfcheck", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "multi.js");
+            File.WriteAllText(
+                path,
+                "//// [a.ts]\nexport const x = 1;\n//// [b.ts]\nexport const y = 2;\n//// [a.js]\nexports.x = 1;\n//// [b.js]\nexports.y = 2;\n\n//// [a.d.ts]\nexport declare const x: number;\n//# sourceMappingURL=a.d.ts.map//// [b.d.ts]\nexport declare const y: number;\n//# sourceMappingURL=b.d.ts.map");
+            var units = new[]
+            {
+                new ParsedTestUnit { Name = "a.ts", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "b.ts", Content = "export const y = 2;\n" },
+            };
+            var baseline = EmitBaselineLoader.Load(path, units);
+            AssertTrue(baseline.Exists, "emit baseline exists");
+            AssertTrue(baseline.LayoutValid, "emit baseline layout valid");
+            AssertTrue(!baseline.HasDuplicateOutputNames, "emit baseline unique names");
+            AssertSequence(
+                ["a.js", "b.js", "a.d.ts", "b.d.ts"],
+                baseline.Outputs.Select(static output => output.FileName),
+                "emit baseline output names");
+            AssertEqual(
+                "export declare const x: number;\n//# sourceMappingURL=a.d.ts.map",
+                baseline.Outputs[2].Text,
+                "glued declaration text excludes next header");
+            AssertEqual(
+                "export declare const y: number;\n//# sourceMappingURL=b.d.ts.map",
+                baseline.Outputs[3].Text,
+                "second declaration text");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static ParsedTestContainer MakeParsedContainer(
+        IReadOnlyDictionary<string, string> compilerSettings,
+        IReadOnlyList<ParsedTestUnit> units) => new()
+    {
+        SourcePath = "selfcheck/case.ts",
+        RawText = string.Empty,
+        RawSha256 = "SELFCHECK",
+        Units = units,
+        Directives = [],
+        CompilerSettings = compilerSettings,
+        GlobalOptions = compilerSettings,
+        HasStructuralDirective = false,
+        HadCodeBeforeFirstFilename = false,
+        StrippedDirectiveLineCount = 0,
+    };
 
     private static ConformanceBaseline MakeDocument(params BaselineCaseRecord[] records) => new()
     {

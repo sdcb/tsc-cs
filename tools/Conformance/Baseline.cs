@@ -134,6 +134,15 @@ internal static class DiagnosticTextParser
                 break;
             }
 
+            if (expectedBaseline && lineText.StartsWith("!!!", StringComparison.Ordinal))
+            {
+                // Global-only diagnostic baselines repeat the raw diagnostic in the
+                // squiggle block with a leading "!!!". The leading raw diagnostics
+                // above are authoritative; do not treat the duplicate as unparsed.
+                Flush();
+                continue;
+            }
+
             var fileMatch = FileDiagnosticRegex.Match(lineText);
             if (fileMatch.Success)
             {
@@ -445,6 +454,28 @@ internal static class EmitBaselineLoader
             else if (!mapBaseline && line.StartsWith("!!!! File ", StringComparison.Ordinal))
             {
                 result.Add(new BaselineToken(null, true, line, position, contentStart));
+            }
+            else if (!mapBaseline && line.StartsWith("//# sourceMappingURL=", StringComparison.Ordinal))
+            {
+                // The official JS emit baseline does not insert a separator between
+                // declaration outputs. A declaration-map sourceMappingURL has no
+                // trailing newline, so the next "//// [name]" header can be glued
+                // directly onto this line. Split it out without dropping either
+                // section's bytes.
+                var gluedHeaderIndex = line.IndexOf("//// [", StringComparison.Ordinal);
+                if (gluedHeaderIndex > 0)
+                {
+                    var gluedMatch = SectionHeaderRegex.Match(line[gluedHeaderIndex..]);
+                    if (gluedMatch.Success)
+                    {
+                        result.Add(new BaselineToken(
+                            gluedMatch.Groups["name"].Value,
+                            false,
+                            null,
+                            position + gluedHeaderIndex,
+                            contentStart));
+                    }
+                }
             }
 
             if (newline < 0)

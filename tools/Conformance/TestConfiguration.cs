@@ -7,6 +7,8 @@ internal enum OptionValueKind
     Module,
     ModuleResolution,
     ModuleDetection,
+    Jsx,
+    String,
     List,
     RelativePath,
     RootDirectory,
@@ -95,6 +97,13 @@ internal static class OptionCatalog
         new("outdir", OptionValueKind.RelativePath, false, "outDir"),
         new("rootdir", OptionValueKind.RootDirectory, false, "rootDir"),
         new("declarationdir", OptionValueKind.RelativePath, false, "declarationDir"),
+        new("jsx", OptionValueKind.Jsx, true, "jsx"),
+        new("jsxfactory", OptionValueKind.String, false, "jsxFactory"),
+        new("jsxfragmentfactory", OptionValueKind.String, false, "jsxFragmentFactory"),
+        new("jsximportsource", OptionValueKind.String, false, "jsxImportSource"),
+        new("reactnamespace", OptionValueKind.String, false, "reactNamespace"),
+        new("sourceroot", OptionValueKind.String, false, "sourceRoot"),
+        new("maproot", OptionValueKind.String, false, "mapRoot"),
         new("noimplicitreferences", OptionValueKind.HarnessBoolean, false, null),
         new("notypesandsymbols", OptionValueKind.HarnessBoolean, false, null),
     ];
@@ -149,6 +158,11 @@ internal static class OptionCatalog
     private static readonly HashSet<string> SupportedModuleDetections = new(StringComparer.Ordinal)
     {
         "auto", "legacy", "force",
+    };
+
+    private static readonly HashSet<string> SupportedJsx = new(StringComparer.Ordinal)
+    {
+        "preserve", "react", "react-native", "react-jsx", "react-jsxdev",
     };
 
     private static readonly HashSet<string> SupportedLibs = new(StringComparer.Ordinal)
@@ -343,6 +357,15 @@ internal static class OptionCatalog
             };
         }
 
+        if (values.TryGetValue("jsx", out var jsx) && !SupportedJsx.Contains(jsx))
+        {
+            return new SkipReason
+            {
+                Code = "unsupported-oracle-option-value",
+                Detail = $"jsx={jsx}",
+            };
+        }
+
         if (values.TryGetValue("esmoduleinterop", out var esModuleInterop) && esModuleInterop == "false")
         {
             return new SkipReason
@@ -384,17 +407,6 @@ internal static class OptionCatalog
                     };
                 }
             }
-        }
-
-        var emitDeclarationOnly = values.TryGetValue("emitdeclarationonly", out var emitOnly) && emitOnly == "true";
-        var declaration = values.TryGetValue("declaration", out var declarationValue) && declarationValue == "true";
-        if (emitDeclarationOnly && !declaration)
-        {
-            return new SkipReason
-            {
-                Code = "invalid-option-combination",
-                Detail = "emitDeclarationOnly=true requires declaration=true in this runner",
-            };
         }
 
         return null;
@@ -496,6 +508,25 @@ internal static class OptionCatalog
 
     private static string? NormalizeScalarValue(OptionSpec spec, string rawValue, out SkipReason? skip)
     {
+        if (spec.Kind == OptionValueKind.String)
+        {
+            var stringValue = rawValue.Trim();
+            if (stringValue.Length == 0)
+            {
+                skip = InvalidValue(spec.Name, rawValue, "empty value");
+                return null;
+            }
+
+            if (stringValue.Any(static character => char.IsControl(character)))
+            {
+                skip = InvalidValue(spec.Name, rawValue, "control characters are not allowed");
+                return null;
+            }
+
+            skip = null;
+            return stringValue;
+        }
+
         var value = rawValue.Trim().ToLowerInvariant();
         if (value.Length == 0)
         {

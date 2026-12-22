@@ -382,7 +382,7 @@ internal sealed class ConformanceRunner
                               (configuration.Values.TryGetValue("noemit", out var noEmitValue) && noEmitValue == "true");
         var noEmitOnError = configuration.Values.TryGetValue("noemitonerror", out var noEmitOnErrorValue) &&
                             noEmitOnErrorValue == "true";
-        var hasNonDtsFiles = units.Any(static unit => !unit.Name.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase));
+        var hasNonDtsFiles = units.Any(static unit => !IsDeclarationUnitPath(NormalizeUnitPath(unit.Name)));
         var emitBaselinePath = Path.Combine(_baselineRoot, configuredStem + ".js");
         EmitBaseline? emitBaseline = null;
         EmitBaseline? mapBaseline = null;
@@ -600,12 +600,24 @@ internal sealed class ConformanceRunner
                     : oracleProcess.StartError ?? "oracle timed out");
         }
 
-        // Pinned typescript-go 7.1 maps diagnostics to 2 even when noEmit is set; it maps
-        // an error-suppressed emit (noEmitOnError) to 1. Keep that pinned CLI behavior explicit.
-        var expectedOracleExitCode = expectedErrorCount == 0
-            ? 0
-            : (!effectiveNoEmit && noEmitOnError && oracleProcess.Artifacts.Count == 0 ? 1 : 2);
-        var oracleExitConsistent = oracleCompleted && oracleProcess.ExitCode == expectedOracleExitCode;
+        // Pinned typescript-go 7.1 exit statuses distinguish diagnostics with outputs
+        // generated (2) from diagnostics with outputs skipped (1). noEmit diagnostics still
+        // exit 2; noEmitOnError forces status 1. Without noEmitOnError, declaration emit can
+        // still be blocked by declaration diagnostics while JS emits, so both 1 and 2 are
+        // valid diagnostic statuses when emit is enabled.
+        var allowedOracleExitCodes = expectedErrorCount == 0
+            ? new[] { 0 }
+            : effectiveNoEmit
+                ? new[] { 2 }
+                : noEmitOnError
+                    ? new[] { 1 }
+                    : new[] { 1, 2 };
+        var expectedOracleExitLabel = string.Join(
+            " or ",
+            allowedOracleExitCodes.Select(static code => code.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        var oracleExitConsistent = oracleCompleted &&
+                                   oracleProcess.ExitCode is { } oracleExitCode &&
+                                   allowedOracleExitCodes.Contains(oracleExitCode);
         AddCheck(checks, "oracle-exit-code-consistent", oracleExitConsistent);
         if (!oracleExitConsistent)
         {
@@ -613,7 +625,7 @@ internal sealed class ConformanceRunner
                 differences,
                 "oracle-exit-code-consistent",
                 "Pinned oracle exit code does not match the pinned typescript-go exit-status convention for the baseline result.",
-                expectedOracleExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                expectedOracleExitLabel,
                 oracleProcess.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<no exit code>");
         }
 
@@ -781,18 +793,8 @@ internal sealed class ConformanceRunner
         };
     }
 
-    private static SkipReason? GetPreExecutionSkip(ParsedTestContainer container, string sourcePath)
+    internal static SkipReason? GetPreExecutionSkip(ParsedTestContainer container, string sourcePath)
     {
-        if (sourcePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
-            container.Units.Any(static unit => unit.Name.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase)))
-        {
-            return new SkipReason
-            {
-                Code = "tsx-not-supported",
-                Detail = "TSX/JSX compilation is outside the wave-2 TypeScript-only conformance slice",
-            };
-        }
-
         var currentDirectory = container.Directives
             .LastOrDefault(static directive => directive.Name == "currentdirectory");
         if (currentDirectory is not null &&
@@ -869,16 +871,25 @@ internal sealed class ConformanceRunner
                 };
             }
 
-            if (!normalizedPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+            if (!IsSupportedUnitPath(normalizedPath))
             {
                 return new SkipReason
                 {
                     Code = "unsupported-source-extension",
-                    Detail = $"unit '{unit.Name}' is not a .ts or .d.ts file",
+                    Detail = $"unit '{unit.Name}' is not a supported .ts/.tsx/.mts/.cts/.json or declaration file",
                 };
             }
 
             normalizedUnitPaths.Add(normalizedPath);
+        }
+
+        if (!normalizedUnitPaths.Any(static path => !IsJsonUnitPath(path)))
+        {
+            return new SkipReason
+            {
+                Code = "no-source-units",
+                Detail = "no .ts, .tsx, .mts, or .cts source units were materialized",
+            };
         }
 
         if (container.Units.Any(static unit => unit.Content.Contains("/.lib/", StringComparison.Ordinal)))
@@ -905,24 +916,43 @@ internal sealed class ConformanceRunner
                 };
             }
         }
-        else
+
+        var hasExplicitDeclarationDir = container.CompilerSettings.TryGetValue("declarationdir", out var configuredDeclarationDir);
+        var declarationDir = hasExplicitDeclarationDir ? TryNormalizeUnitPath(configuredDeclarationDir!) ?? "." : null;
+        var willEmitDeclarations =
+            (container.CompilerSettings.TryGetValue("declaration", out var declarationSetting) &&
+             declarationSetting.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
+            (container.CompilerSettings.TryGetValue("emitdeclarationonly", out var emitDeclarationOnlySetting) &&
+             emitDeclarationOnlySetting.Equals("true", StringComparison.OrdinalIgnoreCase));
+        if (willEmitDeclarations && declarationDir is not null && declarationDir != ".")
         {
-            var declarationUnits = normalizedUnitPaths
-                .Where(static path => path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (declarationUnits.Count > 0)
+            var declarationPrefix = declarationDir + "/";
+            if (normalizedUnitPaths.Any(path => path.Equals(declarationDir, StringComparison.OrdinalIgnoreCase) ||
+                                                path.StartsWith(declarationPrefix, StringComparison.OrdinalIgnoreCase)))
             {
-                foreach (var path in normalizedUnitPaths.Where(static path => !path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase)))
+                return new SkipReason
                 {
-                    var emittedDeclaration = path[..^3] + ".d.ts";
-                    if (declarationUnits.Contains(emittedDeclaration))
+                    Code = "unit-collides-with-output-directory",
+                    Detail = $"a materialized unit is inside declarationDir '{declarationDir}'",
+                };
+            }
+        }
+
+        if (willEmitDeclarations &&
+            (outDir is null || outDir == ".") &&
+            (declarationDir is null || declarationDir == "."))
+        {
+            var unitPathSet = normalizedUnitPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in normalizedUnitPaths)
+            {
+                var emittedDeclaration = GetDeclarationOutputPath(path);
+                if (emittedDeclaration is not null && unitPathSet.Contains(emittedDeclaration))
+                {
+                    return new SkipReason
                     {
-                        return new SkipReason
-                        {
-                            Code = "unit-collides-with-emitted-output",
-                            Detail = $"unit '{path}' would emit a declaration over materialized unit '{emittedDeclaration}'",
-                        };
-                    }
+                        Code = "unit-collides-with-emitted-output",
+                        Detail = $"unit '{path}' would emit a declaration over materialized unit '{emittedDeclaration}'",
+                    };
                 }
             }
         }
@@ -930,10 +960,22 @@ internal sealed class ConformanceRunner
         return null;
     }
 
-    private static List<string> SelectRootUnitPaths(ParsedTestContainer container)
+    internal static List<string> SelectRootUnitPaths(ParsedTestContainer container)
     {
-        var paths = container.Units.Select(static unit => NormalizeUnitPath(unit.Name)!).ToList();
-        if (paths.Count <= 1)
+        var units = container.Units
+            .Select(static unit =>
+            {
+                var path = NormalizeUnitPath(unit.Name);
+                return (Path: path, IsJson: IsJsonUnitPath(path));
+            })
+            .ToList();
+        var paths = units.Where(static unit => !unit.IsJson).Select(static unit => unit.Path).ToList();
+        if (paths.Count == 0)
+        {
+            return paths;
+        }
+
+        if (units.Count <= 1)
         {
             return paths;
         }
@@ -945,13 +987,55 @@ internal sealed class ConformanceRunner
             lastContent.Contains("require(", StringComparison.Ordinal) ||
             ReferencePathRegex.IsMatch(lastContent))
         {
-            return [paths[^1]];
+            return units[^1].IsJson ? [] : [units[^1].Path];
         }
 
         return paths;
     }
 
-    private static string? TryNormalizeUnitPath(string rawName)
+    internal static bool IsSupportedUnitPath(string normalizedPath) =>
+        normalizedPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase) ||
+        IsJsonUnitPath(normalizedPath);
+
+    internal static bool IsJsonUnitPath(string normalizedPath) =>
+        normalizedPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsDeclarationUnitPath(string normalizedPath) =>
+        normalizedPath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+        normalizedPath.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+
+    private static string? GetDeclarationOutputPath(string normalizedPath)
+    {
+        if (IsJsonUnitPath(normalizedPath) || IsDeclarationUnitPath(normalizedPath))
+        {
+            return null;
+        }
+
+        if (normalizedPath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+            normalizedPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+        {
+            var extensionLength = normalizedPath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ? 4 : 3;
+            return normalizedPath[..^extensionLength] + ".d.ts";
+        }
+
+        if (normalizedPath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        {
+            return normalizedPath[..^4] + ".d.mts";
+        }
+
+        if (normalizedPath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return normalizedPath[..^4] + ".d.cts";
+        }
+
+        return null;
+    }
+
+    internal static string? TryNormalizeUnitPath(string rawName)
     {
         if (string.IsNullOrWhiteSpace(rawName))
         {
@@ -1424,7 +1508,7 @@ internal sealed class ConformanceRunner
                 RelativePath = normalizedPath,
                 Sha256 = PathUtil.Sha256Hex(Encoding.UTF8.GetBytes(unit.Content)),
                 LineCount = lineCount,
-                IsDeclaration = normalizedPath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase),
+                IsDeclaration = IsDeclarationUnitPath(normalizedPath),
             });
         }
 

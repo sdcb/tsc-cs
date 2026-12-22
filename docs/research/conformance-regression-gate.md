@@ -14,22 +14,28 @@ separately (`--baseline benchmarks/conformance/wave1-baseline.json`, `comparison
 
 ## Pinned baseline
 
-The default gate baseline is `benchmarks/conformance/wave4-baseline.json` (schema version 2,
-`wave2-initial-curated`). It pins the **87 configurations** of the wave-2 manifest:
+The default runner gate baseline is `benchmarks/conformance/wave5-baseline.json` (schema
+version 2, `wave5-expanded-curated`, name `wave5-81`). It pins the **209 configurations** of
+the wave-5 manifest:
 
-- 13 overall passes, 70 overall failures, 4 skips;
-- normalized candidate outcomes: 14 candidate-pass and 69 candidate-fail configurations
-  (`parser/recovery-parameter-list` is overall-fail because of an oracle-only discrepancy while
-  its candidate checks all pass);
-- 9 configurations with pinned oracle-vs-official-baseline discrepancies, retained separately
-  from candidate failures.
+- 81 overall passes, 125 overall failures, 3 skips;
+- normalized candidate outcomes: 91 candidate-pass and 115 candidate-fail configurations
+  (10 overall failures match the pinned oracle but retain an oracle-vs-official discrepancy,
+  so their candidate checks all pass);
+- 27 configurations with pinned oracle-vs-official-baseline discrepancies, retained
+  separately from candidate failures.
 
-The file was generated from the existing wave-2 evidence artifact
-`artifacts/conformance/wave2-ee3228c/results.json` (candidate `ee3228c`, SHA-256
-`6768FED02CD83B6863C09A9FCBF895D29CDFFBCD2FB7B05D68692C2863B766A7`) using the same normalizer
+The file was generated from the unfiltered clean-candidate evidence artifact
+`artifacts/conformance/wave5-d0b59ca/results.json` (candidate commit `d0b59ca`, AOT executable
+SHA-256 `265A6509DEA0008FC06B0CC89F79D556606CAB014BBE9AAD19001824D98AAFA6`, manifest SHA-256
+`121CD579A119376E64FB77A9110D8DE1F9B83ED32F0ED9BB7A47D3EE4598A206`) using the same normalizer
 as the gate, and its counts and IDs were checked against
-`benchmarks/conformance/wave2-summary.json`. `benchmarks/conformance/wave1-baseline.json` is
-unchanged and remains the default for historical `comparison.json` output.
+`benchmarks/conformance/wave5-summary.json`. The wave-4 baseline
+(`benchmarks/conformance/wave4-baseline.json`, `wave4-74`, 87 configurations) and wave-1
+baseline remain available for historical comparisons and prior-cohort gates. Wave 5 passed
+the wave-4 gate with zero candidate regressions, zero new skips, zero missing expected
+cases, and zero runner-integrity failures; the manifest SHA-256 warning is expected because
+the manifest was expanded from 83 to 159 source cases.
 
 The gate report records the baseline path, schema version, and SHA-256. A baseline update is
 an explicit committed change; see [Updating the pinned baseline](#updating-the-pinned-baseline).
@@ -174,33 +180,34 @@ passes through runner codes 0-3 and maps its own precondition/build errors to 2.
 ./eng/conformance.ps1 -Mode selfcheck
 ./eng/conformance.ps1 -Mode selfcheck -NoBuild
 
-# Full regression gate against the pinned wave-2 baseline (comparison still vs wave 1)
-./eng/conformance.ps1 -Gate
+# Full regression gate against the pinned wave-5 baseline (comparison still vs wave 1)
+./eng/conformance.ps1 -Gate -GateBaseline benchmarks/conformance/wave5-baseline.json
 
 # Filtered gate run for fast iteration
-./eng/conformance.ps1 -Gate -Filter '^emit/' -NoBuild
+./eng/conformance.ps1 -Gate -GateBaseline benchmarks/conformance/wave5-baseline.json -Filter '^emit/tsx' -NoBuild
 
 # Filtered smoke against existing artifacts
 ./eng/conformance.ps1 -Gate -NoBuild -Filter '^emit/array-literal-script$' `
   -Candidate artifacts/publish/win-x64-aot-ee3228c/tsc-cs.exe `
   -OutputDirectory artifacts/conformance/gate-smoke
 
-# Override either baseline independently
+# Override either baseline independently (for example, prior-cohort gate vs wave 4)
 ./eng/conformance.ps1 -Gate -GateBaseline benchmarks/conformance/wave4-baseline.json `
   -Baseline benchmarks/conformance/wave1-baseline.json
 ```
 
 Direct runner options are `--gate` (alias `--fail-on-regression`), `--gate-baseline <path>`,
 and `--fail-on-failure`. When `--gate-baseline` is omitted, the runner uses an explicitly
-passed `--baseline` path if any, otherwise `benchmarks/conformance/wave4-baseline.json`
-(falling back to the wave-1 baseline if the wave-2 baseline is absent). `--no-baseline`
-disables `comparison.json` only. The PowerShell wrapper keeps `-Baseline` (default wave 1) and
-`-GateBaseline` (default wave 2) as independent settings; `-GateBaseline` without `-Gate` is a
-usage error.
+passed `--baseline` path if any, otherwise `benchmarks/conformance/wave5-baseline.json`
+(falling back to wave 4 and then wave 1). `--no-baseline` disables `comparison.json` only.
+The PowerShell wrapper keeps `-Baseline` (default wave 1) and `-GateBaseline` (currently
+defaulting to wave 4 in `eng/conformance.ps1`) as independent settings; pass
+`-GateBaseline benchmarks/conformance/wave5-baseline.json` for the wave-5 pin.
+`-GateBaseline` without `-Gate` is a usage error.
 
 ## Self-checks
 
-`tscs-conformance selfcheck` (also `./eng/conformance.ps1 -Mode selfcheck`) runs 22
+`tscs-conformance selfcheck` (also `./eng/conformance.ps1 -Mode selfcheck`) runs 28
 deterministic checks without requiring the pinned upstream checkout:
 
 - check classification and shared emission-baseline attribution;
@@ -211,7 +218,12 @@ deterministic checks without requiring the pinned upstream checkout:
 - filtered scope exclusion, in-scope missing/regressed detection, and empty-scope warnings;
 - oracle discrepancy separation (new, retained, resolved) and runner-integrity failures;
 - baseline builder rejection of filtered results, JSON round-trip stability, and exit-code
-  mapping.
+  mapping;
+- wave-5 option catalog expansion for JSX variations and case-preserving string directives;
+- safe unit-materialization rules for `.tsx`/`.mts`/`.cts`/`.json`, JSON root exclusion, and
+  collision/no-source-unit pre-execution skips;
+- squiggle-duplicate `!!!` handling in expected diagnostics, multi-section map baselines,
+  and glued declaration-map section headers in official emit baselines.
 
 ## Updating the pinned baseline
 

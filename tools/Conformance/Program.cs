@@ -332,7 +332,7 @@ internal static class Program
             {
                 throw new ArgumentException(
                     "--gate requires a conformance baseline. Provide --baseline or --gate-baseline, " +
-                    "or run from the repository root so benchmarks/conformance/wave4-baseline.json is available.");
+                    "or run from the repository root so benchmarks/conformance/wave5-baseline.json is available.");
             }
         }
 
@@ -495,10 +495,13 @@ internal static class Program
 
     private static string? DefaultGateBaseline()
     {
-        var wave4 = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", "wave4-baseline.json");
-        if (File.Exists(wave4))
+        foreach (var fileName in new[] { "wave5-baseline.json", "wave4-baseline.json" })
         {
-            return wave4;
+            var path = Path.Combine(Environment.CurrentDirectory, "benchmarks", "conformance", fileName);
+            if (File.Exists(path))
+            {
+                return path;
+            }
         }
 
         return DefaultBaseline();
@@ -765,7 +768,7 @@ internal static class Program
         Console.WriteLine("  --baseline <path>       Previous result baseline for comparison.json (default benchmarks/conformance/wave1-baseline.json).");
         Console.WriteLine("  --no-baseline           Disable baseline comparison output.");
         Console.WriteLine("  --gate                  Enable regression gate; compare normalized outcomes to the pinned gate baseline.");
-        Console.WriteLine("  --gate-baseline <path>  Pinned gate baseline (default: explicit --baseline, else benchmarks/conformance/wave4-baseline.json).");
+        Console.WriteLine("  --gate-baseline <path>  Pinned gate baseline (default: explicit --baseline, else benchmarks/conformance/wave5-baseline.json, falling back to wave4/wave1).");
         Console.WriteLine("  --filter <regex>        Select manifest ids or source paths.");
         Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 15000).");
         Console.WriteLine("  --fail-on-failure       Return exit code 1 when any executed case fails.");
