@@ -36,7 +36,7 @@ public sealed class DeclarationEmitterAdvancedTests
         const string source = "type T = { x: number };\nexport interface I { f: T }\n";
 
         Assert.Equal(
-            "type T = {\n    x: number;\n};\nexport interface I {\n    f: T;\n}\n",
+            "type T = {\n    x: number;\n};\nexport interface I {\n    f: T;\n}\nexport {};\n",
             Emit(source));
     }
 
