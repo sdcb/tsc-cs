@@ -1,0 +1,13 @@
+artifacts/
+benchmark-results/
+**/bin/
+**/obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.nupkg
+*.snupkg
+.reference/
+benchmarks/fixtures/**/out/
+**/TestResults/

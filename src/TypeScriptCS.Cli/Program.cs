@@ -1,0 +1,232 @@
+using TypeScriptCS;
+using TypeScriptCS.Compilation;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
+
+if (args is ["--version"] or ["-v"])
+{
+    Console.WriteLine($"Version {CompilerVersion.Version}");
+    return 0;
+}
+
+if (args is ["--help"] or ["-h"] or ["?"])
+{
+    PrintHelp();
+    return 0;
+}
+
+if (!CommandLineOptions.TryParse(args, out var commandLine, out var parseError))
+{
+    Console.Error.WriteLine(parseError);
+    return 2;
+}
+
+CompilerProject project;
+try
+{
+    if (commandLine.Project is not null)
+    {
+        project = ProjectLoader.Load(commandLine.Project);
+    }
+    else if (commandLine.Files.Count > 0)
+    {
+        var files = commandLine.Files.Select(Path.GetFullPath).Order(StringComparer.Ordinal).ToArray();
+        project = new CompilerProject
+        {
+            ConfigPath = string.Empty,
+            Directory = Environment.CurrentDirectory,
+            SourceFiles = files,
+            Options = new CompilerOptions(),
+        };
+    }
+    else
+    {
+        project = ProjectLoader.Load(Environment.CurrentDirectory);
+    }
+}
+catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+{
+    Console.Error.WriteLine(exception.Message);
+    return 2;
+}
+
+commandLine.ApplyTo(project.Options);
+var result = Compiler.CompileProject(project);
+foreach (var diagnostic in result.Diagnostics.OrderBy(static item => item.FilePath, StringComparer.Ordinal).ThenBy(static item => item.Span.Start))
+{
+    WriteDiagnostic(diagnostic, project.Directory);
+}
+
+return result.HasErrors ? 1 : 0;
+
+static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
+{
+    var source = TypeScriptCS.Text.SourceText.FromFile(diagnostic.FilePath);
+    var position = source.GetLinePosition(diagnostic.Span.Start);
+    var displayPath = Path.GetRelativePath(projectDirectory, diagnostic.FilePath).Replace('\\', '/');
+    var severity = diagnostic.Severity == DiagnosticSeverity.Error ? "error" : "warning";
+    Console.WriteLine($"{displayPath}({position.Line + 1},{position.Character + 1}): {severity} TS{diagnostic.Code}: {diagnostic.Message}");
+}
+
+static void PrintHelp()
+{
+    Console.WriteLine("TypeScriptCS compiler");
+    Console.WriteLine();
+    Console.WriteLine("Usage: tsc-cs [options] [files...]");
+    Console.WriteLine("  -p, --project <path>  Compile a tsconfig.json project.");
+    Console.WriteLine("  --noEmit              Type-check without writing output.");
+    Console.WriteLine("  --declaration         Emit declaration files.");
+    Console.WriteLine("  --emitDeclarationOnly Emit declaration files only.");
+    Console.WriteLine("  --outDir <path>       Redirect output files to a directory.");
+    Console.WriteLine("  --rootDir <path>      Set the common source directory.");
+    Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");
+    Console.WriteLine("  --pretty <boolean>    Accepted for tsc compatibility.");
+    Console.WriteLine("  -v, --version         Print the compiler version.");
+}
+
+internal sealed class CommandLineOptions
+{
+    public string? Project { get; private set; }
+    public List<string> Files { get; } = [];
+    public bool? NoEmit { get; private set; }
+    public bool? Declaration { get; private set; }
+    public bool? EmitDeclarationOnly { get; private set; }
+    public bool? NoEmitOnError { get; private set; }
+    public bool? Strict { get; private set; }
+    public string? OutDir { get; private set; }
+    public string? RootDir { get; private set; }
+
+    public static bool TryParse(string[] args, out CommandLineOptions options, out string? error)
+    {
+        options = new CommandLineOptions();
+        error = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var argument = args[i];
+            switch (argument)
+            {
+                case "-p":
+                case "--project":
+                    if (!TryTakeValue(args, ref i, argument, out var project, out error))
+                    {
+                        return false;
+                    }
+
+                    options.Project = project;
+                    break;
+                case "--noEmit":
+                    options.NoEmit = true;
+                    break;
+                case "--declaration":
+                    options.Declaration = true;
+                    break;
+                case "--emitDeclarationOnly":
+                    options.Declaration = true;
+                    options.EmitDeclarationOnly = true;
+                    break;
+                case "--noEmitOnError":
+                    options.NoEmitOnError = true;
+                    break;
+                case "--strict":
+                    options.Strict = true;
+                    break;
+                case "--outDir":
+                    if (!TryTakeValue(args, ref i, argument, out var outDir, out error))
+                    {
+                        return false;
+                    }
+
+                    options.OutDir = outDir;
+                    break;
+                case "--rootDir":
+                    if (!TryTakeValue(args, ref i, argument, out var rootDir, out error))
+                    {
+                        return false;
+                    }
+
+                    options.RootDir = rootDir;
+                    break;
+                case "--pretty":
+                    if (!TryTakeValue(args, ref i, argument, out _, out error))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case "--checkers":
+                case "--lib":
+                case "--target":
+                case "--module":
+                    if (!TryTakeValue(args, ref i, argument, out _, out error))
+                    {
+                        return false;
+                    }
+
+                    break;
+                default:
+                    if (argument.StartsWith('-', StringComparison.Ordinal))
+                    {
+                        error = $"Unknown compiler option '{argument}'.";
+                        return false;
+                    }
+
+                    options.Files.Add(argument);
+                    break;
+            }
+        }
+
+        return true;
+    }
+
+    public void ApplyTo(CompilerOptions compilerOptions)
+    {
+        if (NoEmit is not null)
+        {
+            compilerOptions.NoEmit = NoEmit.Value;
+        }
+
+        if (Declaration is not null)
+        {
+            compilerOptions.Declaration = Declaration.Value;
+        }
+
+        if (EmitDeclarationOnly is not null)
+        {
+            compilerOptions.EmitDeclarationOnly = EmitDeclarationOnly.Value;
+        }
+
+        if (NoEmitOnError is not null)
+        {
+            compilerOptions.NoEmitOnError = NoEmitOnError.Value;
+        }
+
+        if (Strict is not null)
+        {
+            compilerOptions.Strict = Strict.Value;
+        }
+
+        if (OutDir is not null)
+        {
+            compilerOptions.OutDir = Path.GetFullPath(OutDir);
+        }
+
+        if (RootDir is not null)
+        {
+            compilerOptions.RootDir = Path.GetFullPath(RootDir);
+        }
+    }
+
+    private static bool TryTakeValue(string[] args, ref int index, string option, out string value, out string? error)
+    {
+        if (index + 1 >= args.Length)
+        {
+            value = string.Empty;
+            error = $"Compiler option '{option}' expects a value.";
+            return false;
+        }
+
+        value = args[++index];
+        error = null;
+        return true;
+    }
+}

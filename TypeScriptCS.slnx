@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
+  <Project Path="src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj" />
+  <Project Path="tests/TypeScriptCS.Tests/TypeScriptCS.Tests.csproj" />
+  <Project Path="tools/Harness/TypeScriptCS.Harness.csproj" />
+  <Project Path="tools/Generators/Diagnostics/TypeScriptCS.Generators.Diagnostics.csproj" />
+</Solution>

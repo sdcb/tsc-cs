@@ -1,0 +1,155 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace TypeScriptCS.Project;
+
+public static partial class ProjectLoader
+{
+    private static readonly JsonDocumentOptions JsonOptions = new()
+    {
+        AllowTrailingCommas = true,
+        CommentHandling = JsonCommentHandling.Skip,
+    };
+
+    public static CompilerProject Load(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var configPath = System.IO.Directory.Exists(fullPath) ? Path.Combine(fullPath, "tsconfig.json") : fullPath;
+        if (!File.Exists(configPath))
+        {
+            throw new FileNotFoundException($"Cannot find a tsconfig file at '{configPath}'.", configPath);
+        }
+
+        var projectDirectory = Path.GetDirectoryName(configPath)!;
+        using var document = JsonDocument.Parse(File.ReadAllBytes(configPath), JsonOptions);
+        var root = document.RootElement;
+        var options = ParseCompilerOptions(root, projectDirectory);
+        var include = ReadStringArray(root, "include");
+        var exclude = ReadStringArray(root, "exclude");
+        var files = ReadStringArray(root, "files");
+        var sourceFiles = files.Count > 0
+            ? files.Select(file => Path.GetFullPath(Path.Combine(projectDirectory, file))).Where(File.Exists).Order(StringComparer.Ordinal).ToArray()
+            : DiscoverSourceFiles(projectDirectory, include, exclude, options);
+
+        return new CompilerProject
+        {
+            ConfigPath = configPath,
+            Directory = projectDirectory,
+            Options = options,
+            SourceFiles = sourceFiles,
+        };
+    }
+
+    private static CompilerOptions ParseCompilerOptions(JsonElement root, string projectDirectory)
+    {
+        var options = new CompilerOptions();
+        if (!root.TryGetProperty("compilerOptions", out var compilerOptions) || compilerOptions.ValueKind != JsonValueKind.Object)
+        {
+            return options;
+        }
+
+        options.Target = ReadString(compilerOptions, "target", options.Target).ToLowerInvariant();
+        options.Module = ReadString(compilerOptions, "module", options.Module).ToLowerInvariant();
+        options.ModuleResolution = ReadString(compilerOptions, "moduleResolution", options.ModuleResolution).ToLowerInvariant();
+        options.Strict = ReadBoolean(compilerOptions, "strict", options.Strict);
+        options.SkipLibCheck = ReadBoolean(compilerOptions, "skipLibCheck", options.SkipLibCheck);
+        options.Declaration = ReadBoolean(compilerOptions, "declaration", options.Declaration);
+        options.EmitDeclarationOnly = ReadBoolean(compilerOptions, "emitDeclarationOnly", options.EmitDeclarationOnly);
+        options.NoEmit = ReadBoolean(compilerOptions, "noEmit", options.NoEmit);
+        options.NoEmitOnError = ReadBoolean(compilerOptions, "noEmitOnError", options.NoEmitOnError);
+        options.Lib = ReadStringArray(compilerOptions, "lib");
+        var rootDir = ReadOptionalString(compilerOptions, "rootDir");
+        var outDir = ReadOptionalString(compilerOptions, "outDir");
+        options.RootDir = rootDir is null ? null : Path.GetFullPath(Path.Combine(projectDirectory, rootDir));
+        options.OutDir = outDir is null ? null : Path.GetFullPath(Path.Combine(projectDirectory, outDir));
+        return options;
+    }
+
+    private static IReadOnlyList<string> DiscoverSourceFiles(string projectDirectory, IReadOnlyList<string> include, IReadOnlyList<string> exclude, CompilerOptions options)
+    {
+        var includePatterns = include.Count == 0 ? new[] { "**/*" } : include.Select(static item => item.Replace('\\', '/')).ToArray();
+        var excludePatterns = exclude.Select(static item => item.Replace('\\', '/')).ToList();
+        excludePatterns.Add("**/node_modules/**");
+        excludePatterns.Add("**/bin/**");
+        excludePatterns.Add("**/obj/**");
+        excludePatterns.Add("**/.git/**");
+        if (options.OutDir is not null && options.OutDir.StartsWith(projectDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            var relativeOut = Path.GetRelativePath(projectDirectory, options.OutDir).Replace('\\', '/').TrimEnd('/');
+            excludePatterns.Add(relativeOut + "/**");
+        }
+
+        var includes = includePatterns.Select(GlobToRegex).ToArray();
+        var excludes = excludePatterns.Select(GlobToRegex).ToArray();
+        var files = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(projectDirectory, "*", SearchOption.AllDirectories))
+        {
+            if (!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var relative = Path.GetRelativePath(projectDirectory, file).Replace('\\', '/');
+            if (includes.Any(regex => regex.IsMatch(relative)) && !excludes.Any(regex => regex.IsMatch(relative)))
+            {
+                files.Add(Path.GetFullPath(file));
+            }
+        }
+
+        files.Sort(StringComparer.Ordinal);
+        return files;
+    }
+
+    private static Regex GlobToRegex(string pattern)
+    {
+        var normalized = pattern.StartsWith("./", StringComparison.Ordinal) ? pattern[2..] : pattern.TrimStart('/');
+        var builder = new System.Text.StringBuilder("^");
+        for (var i = 0; i < normalized.Length; i++)
+        {
+            var current = normalized[i];
+            if (current == '*' && i + 1 < normalized.Length && normalized[i + 1] == '*')
+            {
+                i++;
+                if (i + 1 < normalized.Length && normalized[i + 1] == '/')
+                {
+                    i++;
+                    builder.Append("(?:.*/)?");
+                }
+                else
+                {
+                    builder.Append(".*");
+                }
+
+                continue;
+            }
+
+            builder.Append(current switch
+            {
+                '*' => "[^/]*",
+                '?' => "[^/]",
+                _ => Regex.Escape(current.ToString()),
+            });
+        }
+
+        builder.Append('$');
+        return new Regex(builder.ToString(), RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    }
+
+    private static string ReadString(JsonElement element, string property, string fallback) => ReadOptionalString(element, property) ?? fallback;
+
+    private static string? ReadOptionalString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static bool ReadBoolean(JsonElement element, string property, bool fallback) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : fallback;
+
+    private static IReadOnlyList<string> ReadStringArray(JsonElement element, string property)
+    {
+        if (!element.TryGetProperty(property, out var value) || value.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        return value.EnumerateArray().Where(static item => item.ValueKind == JsonValueKind.String).Select(static item => item.GetString()!).ToArray();
+    }
+}

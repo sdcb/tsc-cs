@@ -1,0 +1,630 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace TypeScriptCS.Harness;
+
+internal static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        if (args.Contains("--help") || args.Contains("-h"))
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        HarnessOptions options;
+        try
+        {
+            options = HarnessOptions.Parse(args);
+        }
+        catch (ArgumentException exception)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 2;
+        }
+
+        if (!File.Exists(options.OracleExecutable))
+        {
+            Console.Error.WriteLine($"Oracle executable not found: {options.OracleExecutable}");
+            return 2;
+        }
+
+        if (!File.Exists(options.CandidateExecutable))
+        {
+            Console.Error.WriteLine($"Candidate executable not found: {options.CandidateExecutable}");
+            return 2;
+        }
+
+        var workRoot = Path.GetFullPath(options.OutputDirectory);
+        Directory.CreateDirectory(workRoot);
+        var workloads = Workload.All.Where(workload => options.Filter.IsMatch(workload.Name)).ToArray();
+        if (workloads.Length == 0)
+        {
+            Console.Error.WriteLine("No workloads matched --filter.");
+            return 2;
+        }
+
+        var summaries = new List<WorkloadSummary>();
+        foreach (var workload in workloads)
+        {
+            Console.WriteLine($"Preparing {workload.Name}...");
+            var workloadDirectory = Path.Combine(workRoot, workload.Name);
+            FixtureBuilder.Prepare(workload, workloadDirectory);
+            var observations = new List<RunObservation>();
+            var totalRuns = options.Warmups + options.Samples;
+            for (var iteration = 0; iteration < totalRuns; iteration++)
+            {
+                var oracleFirst = (iteration & 1) == 0;
+                var first = oracleFirst ? "oracle" : "candidate";
+                var second = oracleFirst ? "candidate" : "oracle";
+                var firstObservation = await ExecuteAsync(
+                    workload,
+                    first,
+                    GetExecutable(options, first),
+                    Path.Combine(workloadDirectory, first),
+                    options.ServerGc);
+                var secondObservation = await ExecuteAsync(
+                    workload,
+                    second,
+                    GetExecutable(options, second),
+                    Path.Combine(workloadDirectory, second),
+                    options.ServerGc);
+                EnsureEquivalent(workload, firstObservation, secondObservation);
+                if (iteration >= options.Warmups)
+                {
+                    observations.Add(firstObservation);
+                    observations.Add(secondObservation);
+                }
+            }
+
+            var summary = Summarize(workload, observations);
+            summaries.Add(summary);
+            PrintSummary(summary);
+        }
+
+        var report = new HarnessReport
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            OracleExecutable = Path.GetFullPath(options.OracleExecutable),
+            CandidateExecutable = Path.GetFullPath(options.CandidateExecutable),
+            OracleExecutableBytes = new FileInfo(options.OracleExecutable).Length,
+            CandidateExecutableBytes = new FileInfo(options.CandidateExecutable).Length,
+            OracleExecutableSha256 = ComputeFileHash(options.OracleExecutable),
+            CandidateExecutableSha256 = ComputeFileHash(options.CandidateExecutable),
+            Samples = options.Samples,
+            Warmups = options.Warmups,
+            ServerGc = options.ServerGc,
+            Machine = new MachineInfo
+            {
+                MachineName = Environment.MachineName,
+                OperatingSystem = RuntimeInformation.OSDescription,
+                ProcessArchitecture = RuntimeInformation.ProcessArchitecture.ToString(),
+                LogicalProcessorCount = Environment.ProcessorCount,
+                DotnetVersion = Environment.Version.ToString(),
+            },
+            Workloads = summaries,
+        };
+        var reportPath = Path.Combine(workRoot, "summary.json");
+        await File.WriteAllTextAsync(
+            reportPath,
+            JsonSerializer.Serialize(report, HarnessJsonContext.Default.HarnessReport),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        Console.WriteLine();
+        Console.WriteLine($"Report: {reportPath}");
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Binary size: Go {report.OracleExecutableBytes / 1048576.0:F2} MiB, C# {report.CandidateExecutableBytes / 1048576.0:F2} MiB"));
+        return 0;
+    }
+
+    private static string GetExecutable(HarnessOptions options, string backend) => backend == "oracle" ? options.OracleExecutable : options.CandidateExecutable;
+
+    private static async Task<RunObservation> ExecuteAsync(
+        Workload workload,
+        string backend,
+        string executable,
+        string directory,
+        bool serverGc)
+    {
+        var outputDirectory = Path.Combine(directory, "out");
+        if (Directory.Exists(outputDirectory))
+        {
+            Directory.Delete(outputDirectory, recursive: true);
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executable,
+            WorkingDirectory = directory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var argument in workload.Arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        startInfo.Environment["DOTNET_gcServer"] = serverGc ? "1" : "0";
+        startInfo.Environment["COMPlus_gcServer"] = serverGc ? "1" : "0";
+        var stopwatch = Stopwatch.StartNew();
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        stopwatch.Stop();
+        var cpu = process.TotalProcessorTime;
+        long peakWorkingSet;
+        try
+        {
+            process.Refresh();
+            peakWorkingSet = OperatingSystem.IsWindows()
+                ? WindowsProcessMetrics.GetPeakWorkingSet(process.Handle)
+                : process.PeakWorkingSet64;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            peakWorkingSet = 0;
+        }
+
+        var stdout = NormalizeText(await stdoutTask, directory);
+        var stderr = NormalizeText(await stderrTask, directory);
+        var artifacts = SnapshotArtifacts(outputDirectory);
+        return new RunObservation
+        {
+            Backend = backend,
+            ExitCode = process.ExitCode,
+            ElapsedMilliseconds = stopwatch.Elapsed.TotalMilliseconds,
+            ProcessorMilliseconds = cpu.TotalMilliseconds,
+            PeakWorkingSetBytes = peakWorkingSet,
+            StandardOutput = stdout,
+            StandardError = stderr,
+            Artifacts = artifacts,
+            OutputFingerprint = ComputeFingerprint(process.ExitCode, stdout, stderr, artifacts),
+        };
+    }
+
+    private static void EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)
+    {
+        if (first.ExitCode != second.ExitCode)
+        {
+            throw new InvalidOperationException($"{workload.Name}: exit codes differ ({first.Backend}={first.ExitCode}, {second.Backend}={second.ExitCode}).");
+        }
+
+        if (!string.Equals(first.StandardOutput, second.StandardOutput, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{workload.Name}: standard output differs between {first.Backend} and {second.Backend}.\n--- {first.Backend} ---\n{first.StandardOutput}\n--- {second.Backend} ---\n{second.StandardOutput}");
+        }
+
+        if (!string.Equals(first.StandardError, second.StandardError, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{workload.Name}: standard error differs between {first.Backend} and {second.Backend}.");
+        }
+
+        if (!ArtifactsEqual(first.Artifacts, second.Artifacts))
+        {
+            var firstKeys = string.Join(", ", first.Artifacts.Keys);
+            var secondKeys = string.Join(", ", second.Artifacts.Keys);
+            var different = first.Artifacts.Keys.Concat(second.Artifacts.Keys).Distinct()
+                .Where(path => !first.Artifacts.TryGetValue(path, out var left) || !second.Artifacts.TryGetValue(path, out var right) || left != right);
+            throw new InvalidOperationException($"{workload.Name}: emitted artifacts differ ({first.Backend}: [{firstKeys}], {second.Backend}: [{secondKeys}]). Different paths: {string.Join(", ", different)}");
+        }
+    }
+
+    private static WorkloadSummary Summarize(Workload workload, IReadOnlyList<RunObservation> observations)
+    {
+        var oracle = observations.Where(static item => item.Backend == "oracle").ToArray();
+        var candidate = observations.Where(static item => item.Backend == "candidate").ToArray();
+        return new WorkloadSummary
+        {
+            Name = workload.Name,
+            OracleElapsedMs = MetricSummary.From(oracle.Select(static item => item.ElapsedMilliseconds)),
+            CandidateElapsedMs = MetricSummary.From(candidate.Select(static item => item.ElapsedMilliseconds)),
+            OracleCpuMs = MetricSummary.From(oracle.Select(static item => item.ProcessorMilliseconds)),
+            CandidateCpuMs = MetricSummary.From(candidate.Select(static item => item.ProcessorMilliseconds)),
+            OraclePeakWorkingSetBytes = MetricSummary.From(oracle.Select(static item => (double)item.PeakWorkingSetBytes)),
+            CandidatePeakWorkingSetBytes = MetricSummary.From(candidate.Select(static item => (double)item.PeakWorkingSetBytes)),
+            ElapsedRatio = MetricSummary.From(candidate.Select(static item => item.ElapsedMilliseconds)).Median /
+                            MetricSummary.From(oracle.Select(static item => item.ElapsedMilliseconds)).Median,
+            OutputFingerprint = oracle[0].OutputFingerprint,
+        };
+    }
+
+    private static void PrintSummary(WorkloadSummary summary)
+    {
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{summary.Name,-14} Go {summary.OracleElapsedMs.Median,8:F2} ms  C# {summary.CandidateElapsedMs.Median,8:F2} ms  ratio {summary.ElapsedRatio,5:F3}  RSS {summary.CandidatePeakWorkingSetBytes.Median / 1048576,6:F1} / {summary.OraclePeakWorkingSetBytes.Median / 1048576,6:F1} MiB"));
+    }
+
+    private static string NormalizeText(string text, string directory)
+    {
+        text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        var normalizedDirectory = directory.Replace('\\', '/');
+        text = text.Replace(directory, "<workspace>", StringComparison.OrdinalIgnoreCase)
+            .Replace(normalizedDirectory, "<workspace>", StringComparison.OrdinalIgnoreCase);
+        if (text.StartsWith("Version ", StringComparison.Ordinal))
+        {
+            text = "Version <compiler>" + text[(text.IndexOf('\n') is var newline && newline >= 0 ? newline : text.Length)..];
+        }
+
+        return text;
+    }
+
+    private static SortedDictionary<string, string> SnapshotArtifacts(string outputDirectory)
+    {
+        var result = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        if (!Directory.Exists(outputDirectory))
+        {
+            return result;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(outputDirectory, "*", SearchOption.AllDirectories))
+        {
+            if (file.EndsWith(".tsbuildinfo", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var relative = Path.GetRelativePath(outputDirectory, file).Replace('\\', '/');
+            result[relative] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+        }
+
+        return result;
+    }
+
+    private static bool ArtifactsEqual(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right) =>
+        left.Count == right.Count && left.All(pair => right.TryGetValue(pair.Key, out var value) && value == pair.Value);
+
+    private static string ComputeFingerprint(int exitCode, string stdout, string stderr, IReadOnlyDictionary<string, string> artifacts)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(Encoding.UTF8.GetBytes(exitCode.ToString(CultureInfo.InvariantCulture)));
+        hash.AppendData(Encoding.UTF8.GetBytes(stdout));
+        hash.AppendData(Encoding.UTF8.GetBytes(stderr));
+        foreach (var artifact in artifacts)
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(artifact.Key));
+            hash.AppendData(Encoding.UTF8.GetBytes(artifact.Value));
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private static string ComputeFileHash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+
+    private static void PrintHelp()
+    {
+        Console.WriteLine("TypeScriptCS differential performance harness");
+        Console.WriteLine();
+        Console.WriteLine("tscs-harness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("  --samples <n>   Measured paired samples (default 5).");
+        Console.WriteLine("  --warmups <n>   Unrecorded warmup pairs (default 3).");
+        Console.WriteLine("  --output <dir>  Fixture, raw artifact, and summary directory.");
+        Console.WriteLine("  --filter <re>   Workload regex (version, medium, declarations, huge-file).");
+        Console.WriteLine("  --server-gc     Request Server GC from .NET executables.");
+    }
+}
+
+internal sealed class HarnessOptions
+{
+    public required string OracleExecutable { get; init; }
+    public required string CandidateExecutable { get; init; }
+    public required string OutputDirectory { get; init; }
+    public int Samples { get; init; } = 5;
+    public int Warmups { get; init; } = 3;
+    public bool ServerGc { get; init; }
+    public Regex Filter { get; init; } = new(".*", RegexOptions.CultureInvariant);
+
+    public static HarnessOptions Parse(string[] args)
+    {
+        string? oracle = null;
+        string? candidate = null;
+        var output = Path.Combine(Environment.CurrentDirectory, "artifacts", "harness");
+        var samples = 5;
+        var warmups = 3;
+        var serverGc = false;
+        var filter = new Regex(".*", RegexOptions.CultureInvariant);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var argument = args[i];
+            switch (argument)
+            {
+                case "--oracle":
+                    oracle = TakeValue(args, ref i, argument);
+                    break;
+                case "--candidate":
+                    candidate = TakeValue(args, ref i, argument);
+                    break;
+                case "--output":
+                    output = TakeValue(args, ref i, argument);
+                    break;
+                case "--samples":
+                    samples = int.Parse(TakeValue(args, ref i, argument), CultureInfo.InvariantCulture);
+                    break;
+                case "--warmups":
+                    warmups = int.Parse(TakeValue(args, ref i, argument), CultureInfo.InvariantCulture);
+                    break;
+                case "--filter":
+                    filter = new Regex(TakeValue(args, ref i, argument), RegexOptions.CultureInvariant);
+                    break;
+                case "--server-gc":
+                    serverGc = true;
+                    break;
+                default:
+                    throw new ArgumentException($"Unknown option '{argument}'.");
+            }
+        }
+
+        if (oracle is null || candidate is null)
+        {
+            throw new ArgumentException("--oracle and --candidate are required.");
+        }
+
+        if (samples <= 0 || warmups < 0)
+        {
+            throw new ArgumentException("--samples must be positive and --warmups must be non-negative.");
+        }
+
+        return new HarnessOptions
+        {
+            OracleExecutable = oracle,
+            CandidateExecutable = candidate,
+            OutputDirectory = output,
+            Samples = samples,
+            Warmups = warmups,
+            ServerGc = serverGc,
+            Filter = filter,
+        };
+    }
+
+    private static string TakeValue(string[] args, ref int index, string option)
+    {
+        if (index + 1 >= args.Length)
+        {
+            throw new ArgumentException($"Option '{option}' expects a value.");
+        }
+
+        return args[++index];
+    }
+}
+
+internal sealed record Workload(string Name, string[] Arguments, int MediumFileCount, bool IncludeGeneric, int HugeFileLines)
+{
+    public static readonly Workload[] All =
+    [
+        new("version", ["--version"], 0, false, 0),
+        new("medium", ["--project", ".", "--pretty", "false"], 64, false, 0),
+        new("declarations", ["--project", ".", "--pretty", "false"], 64, true, 0),
+        new("huge-file", ["--project", ".", "--pretty", "false"], 0, false, 16384),
+    ];
+}
+
+internal static class FixtureBuilder
+{
+    public static void Prepare(Workload workload, string root)
+    {
+        Directory.CreateDirectory(root);
+        if (workload.Name == "version")
+        {
+            Directory.CreateDirectory(Path.Combine(root, "oracle"));
+            Directory.CreateDirectory(Path.Combine(root, "candidate"));
+            return;
+        }
+
+        foreach (var backend in new[] { "oracle", "candidate" })
+        {
+            var directory = Path.Combine(root, backend);
+            Directory.CreateDirectory(Path.Combine(directory, "src"));
+            var emitDeclarationOnly = workload.Name == "declarations";
+            var config = new FixtureConfig
+            {
+                CompilerOptions = new FixtureCompilerOptions
+                {
+                    Target = "es2022",
+                    Module = "esnext",
+                    ModuleResolution = "bundler",
+                    Lib = ["es5"],
+                    Strict = true,
+                    SkipLibCheck = true,
+                    Declaration = true,
+                    EmitDeclarationOnly = emitDeclarationOnly ? true : null,
+                    RootDir = "src",
+                    OutDir = "out",
+                },
+                Include = ["src/**/*.ts"],
+            };
+            File.WriteAllText(
+                Path.Combine(directory, "tsconfig.json"),
+                JsonSerializer.Serialize(config, FixtureJsonContext.Default.FixtureConfig),
+                new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(directory, "package.json"), "{\"private\":true,\"type\":\"module\"}", new UTF8Encoding(false));
+            if (workload.MediumFileCount > 0)
+            {
+                for (var file = 0; file < workload.MediumFileCount; file++)
+                {
+                    var builder = new StringBuilder();
+                    for (var item = 0; item < 24; item++)
+                    {
+                        builder.Append(CultureInfo.InvariantCulture, $"export interface Item{item} {{ name: string; count: number; values: readonly number[] }}\n");
+                        builder.Append(CultureInfo.InvariantCulture, $"export const value{item}: Item{item} = {{ name: '日本語😀', count: {item}, values: [1, 2, 3] }};\n");
+                    }
+
+                    File.WriteAllText(Path.Combine(directory, "src", $"f{file}.ts"), builder.ToString(), new UTF8Encoding(false));
+                }
+            }
+
+            if (workload.IncludeGeneric)
+            {
+                File.WriteAllText(
+                    Path.Combine(directory, "src", "generic.ts"),
+                    "export type Flatten<T> = T extends readonly (infer U)[] ? Flatten<U> : T;\n" +
+                    "export type Values<T> = { [K in keyof T]: { key: K; value: Flatten<T[K]> } }[keyof T];\n" +
+                    "export type Model = Values<{ a: number[]; b: string[][]; c: { x: boolean } }>;\n",
+                    new UTF8Encoding(false));
+            }
+
+            if (workload.HugeFileLines > 0)
+            {
+                var builder = new StringBuilder(workload.HugeFileLines * 120);
+                for (var index = 0; index < workload.HugeFileLines; index++)
+                {
+                    builder.Append(CultureInfo.InvariantCulture, $"export const value{index}: {{ count: number; text: string }} = {{ count: {index}, text: '日本語😀' }};\n");
+                }
+
+                File.WriteAllText(Path.Combine(directory, "src", "index.ts"), builder.ToString(), new UTF8Encoding(false));
+            }
+        }
+    }
+}
+
+internal sealed class RunObservation
+{
+    public required string Backend { get; init; }
+    public required int ExitCode { get; init; }
+    public required double ElapsedMilliseconds { get; init; }
+    public required double ProcessorMilliseconds { get; init; }
+    public required long PeakWorkingSetBytes { get; init; }
+    public required string StandardOutput { get; init; }
+    public required string StandardError { get; init; }
+    public required SortedDictionary<string, string> Artifacts { get; init; }
+    public required string OutputFingerprint { get; init; }
+}
+
+internal sealed class HarnessReport
+{
+    public required DateTimeOffset TimestampUtc { get; init; }
+    public required string OracleExecutable { get; init; }
+    public required string CandidateExecutable { get; init; }
+    public required long OracleExecutableBytes { get; init; }
+    public required long CandidateExecutableBytes { get; init; }
+    public required string OracleExecutableSha256 { get; init; }
+    public required string CandidateExecutableSha256 { get; init; }
+    public required int Samples { get; init; }
+    public required int Warmups { get; init; }
+    public required bool ServerGc { get; init; }
+    public required MachineInfo Machine { get; init; }
+    public required List<WorkloadSummary> Workloads { get; init; }
+}
+
+internal sealed class MachineInfo
+{
+    public required string MachineName { get; init; }
+    public required string OperatingSystem { get; init; }
+    public required string ProcessArchitecture { get; init; }
+    public required int LogicalProcessorCount { get; init; }
+    public required string DotnetVersion { get; init; }
+}
+
+internal sealed class WorkloadSummary
+{
+    public required string Name { get; init; }
+    public required MetricSummary OracleElapsedMs { get; init; }
+    public required MetricSummary CandidateElapsedMs { get; init; }
+    public required MetricSummary OracleCpuMs { get; init; }
+    public required MetricSummary CandidateCpuMs { get; init; }
+    public required MetricSummary OraclePeakWorkingSetBytes { get; init; }
+    public required MetricSummary CandidatePeakWorkingSetBytes { get; init; }
+    public required double ElapsedRatio { get; init; }
+    public required string OutputFingerprint { get; init; }
+}
+
+internal sealed class MetricSummary
+{
+    public required double Median { get; init; }
+    public required double Mean { get; init; }
+    public required double Min { get; init; }
+    public required double Max { get; init; }
+
+    public static MetricSummary From(IEnumerable<double> values)
+    {
+        var sorted = values.Order().ToArray();
+        if (sorted.Length == 0)
+        {
+            throw new ArgumentException("At least one value is required.", nameof(values));
+        }
+
+        var middle = sorted.Length / 2;
+        var median = (sorted.Length & 1) == 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+        return new MetricSummary
+        {
+            Median = median,
+            Mean = sorted.Average(),
+            Min = sorted[0],
+            Max = sorted[^1],
+        };
+    }
+}
+
+internal sealed class FixtureConfig
+{
+    public required FixtureCompilerOptions CompilerOptions { get; init; }
+    public required string[] Include { get; init; }
+}
+
+internal sealed class FixtureCompilerOptions
+{
+    public required string Target { get; init; }
+    public required string Module { get; init; }
+    public required string ModuleResolution { get; init; }
+    public required string[] Lib { get; init; }
+    public required bool Strict { get; init; }
+    public required bool SkipLibCheck { get; init; }
+    public required bool Declaration { get; init; }
+    public bool? EmitDeclarationOnly { get; init; }
+    public required string RootDir { get; init; }
+    public required string OutDir { get; init; }
+}
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, WriteIndented = true)]
+[JsonSerializable(typeof(HarnessReport))]
+[JsonSerializable(typeof(FixtureConfig))]
+internal sealed partial class HarnessJsonContext : JsonSerializerContext;
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(FixtureConfig))]
+internal sealed partial class FixtureJsonContext : JsonSerializerContext;
+
+internal static class WindowsProcessMetrics
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessMemoryCounters
+    {
+        public uint Size;
+        public uint PageFaultCount;
+        public nuint PeakWorkingSetSize;
+        public nuint WorkingSetSize;
+        public nuint QuotaPeakPagedPoolUsage;
+        public nuint QuotaPagedPoolUsage;
+        public nuint QuotaPeakNonPagedPoolUsage;
+        public nuint QuotaNonPagedPoolUsage;
+        public nuint PagefileUsage;
+        public nuint PeakPagefileUsage;
+    }
+
+    public static long GetPeakWorkingSet(nint processHandle)
+    {
+        var counters = new ProcessMemoryCounters { Size = (uint)Marshal.SizeOf<ProcessMemoryCounters>() };
+        if (!GetProcessMemoryInfo(processHandle, ref counters, counters.Size))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        return checked((long)counters.PeakWorkingSetSize);
+    }
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessMemoryInfo(nint process, ref ProcessMemoryCounters counters, uint size);
+}
