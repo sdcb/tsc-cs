@@ -1,0 +1,130 @@
+using TypeScriptCS.Syntax;
+
+namespace TypeScriptCS.Emit;
+
+internal abstract record DeclaredType;
+
+internal sealed record SyntaxDeclaredType(TypeSyntax Syntax) : DeclaredType;
+
+internal sealed record NamedDeclaredType(string Name) : DeclaredType;
+
+internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
+
+internal sealed record ArrayDeclaredType(DeclaredType ElementType) : DeclaredType;
+
+internal sealed record ObjectDeclaredType(IReadOnlyList<DeclaredProperty> Properties) : DeclaredType;
+
+internal sealed record UnionDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
+
+internal sealed record FunctionDeclaredType(
+    IReadOnlyList<TypeParameterSyntax> TypeParameters,
+    IReadOnlyList<ParameterSyntax> Parameters,
+    DeclaredType ReturnType) : DeclaredType;
+
+internal sealed record DeclaredProperty(string Name, bool Optional, DeclaredType Type);
+
+internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePrinter)
+{
+    public void Print(DeclaredType type, TypePrintContext? context = null)
+    {
+        switch (type)
+        {
+            case SyntaxDeclaredType syntax:
+                typePrinter.Print(syntax.Syntax, context);
+                break;
+            case NamedDeclaredType named:
+                writer.Write(named.Name);
+                break;
+            case KeywordDeclaredType keyword:
+                writer.Write(keyword.Keyword);
+                break;
+            case ArrayDeclaredType array:
+                if (array.ElementType is UnionDeclaredType or FunctionDeclaredType)
+                {
+                    writer.Write('(');
+                    Print(array.ElementType, context);
+                    writer.Write(')');
+                }
+                else
+                {
+                    Print(array.ElementType, context);
+                }
+
+                writer.Write("[]");
+                break;
+            case ObjectDeclaredType objectType:
+                PrintObject(objectType, context);
+                break;
+            case UnionDeclaredType union:
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(" | ");
+                    }
+
+                    Print(union.Types[i], context);
+                }
+
+                break;
+            case FunctionDeclaredType function:
+                var functionContext = typePrinter.PrintTypeParameters(function.TypeParameters, context);
+                writer.Write('(');
+                for (var i = 0; i < function.Parameters.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(", ");
+                    }
+
+                    var parameter = function.Parameters[i];
+                    if (parameter.IsRest)
+                    {
+                        writer.Write("...");
+                    }
+
+                    writer.WriteUtf8(parameter.Name.Source.Slice(parameter.Name.Span));
+                    if (parameter.IsOptional || parameter.Initializer is not null)
+                    {
+                        writer.Write('?');
+                    }
+
+                    writer.Write(": ");
+                    if (parameter.Type is not null)
+                    {
+                        typePrinter.Print(parameter.Type, functionContext);
+                    }
+                    else
+                    {
+                        writer.Write("any");
+                    }
+                }
+
+                writer.Write(") => ");
+                Print(function.ReturnType, functionContext);
+                break;
+        }
+    }
+
+    private void PrintObject(ObjectDeclaredType objectType, TypePrintContext? context)
+    {
+        writer.Write('{');
+        writer.WriteLine();
+        writer.Indent();
+        foreach (var property in objectType.Properties)
+        {
+            writer.Write(property.Name);
+            if (property.Optional)
+            {
+                writer.Write('?');
+            }
+
+            writer.Write(": ");
+            Print(property.Type, context);
+            writer.WriteLine(";");
+        }
+
+        writer.Unindent();
+        writer.Write('}');
+    }
+}

@@ -4,13 +4,14 @@ using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
 
-public sealed class JavaScriptEmitter
+public sealed partial class JavaScriptEmitter
 {
     private readonly CodeWriter _writer = new();
     private readonly JavaScriptEmitOptions _options;
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
     private int _sourceIndex;
+    private readonly HashSet<int> _emittedLeadingComments = [];
 
     public JavaScriptEmitter()
         : this(new JavaScriptEmitOptions())
@@ -25,21 +26,68 @@ public sealed class JavaScriptEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
+        PreAnalyzeSourceFile(sourceFile);
         var emittedRuntimeStatement = false;
-        if (sourceFile.IsExternalModule && _options.IsCommonJs)
+        var startIndex = 0;
+        var jsxRuntimeImport = _jsxAutoImport && !_options.IsCommonJs;
+        if (jsxRuntimeImport)
         {
-            _writer.WriteLine("\"use strict\";");
-            _writer.WriteLine("Object.defineProperty(exports, \"__esModule\", { value: true });");
-            emittedRuntimeStatement = true;
-        }
-        else if (!sourceFile.IsExternalModule && !HasUseStrictDirective(sourceFile))
-        {
-            _writer.WriteLine("\"use strict\";");
-            emittedRuntimeStatement = true;
+            EmitJsxRuntimeImportIfNeeded();
         }
 
-        foreach (var statement in sourceFile.Statements)
+        if (sourceFile.IsExternalModule && _options.IsCommonJs)
         {
+            if (HasUseStrictDirective(sourceFile))
+            {
+                while (startIndex < sourceFile.Statements.Count &&
+                       sourceFile.Statements[startIndex] is ExpressionStatementSyntax { Expression: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } })
+                {
+                    EmitStatement(sourceFile.Statements[startIndex]);
+                    WriteTrailingLineComment(sourceFile.Statements[startIndex]);
+                    startIndex++;
+                }
+            }
+            else
+            {
+                _writer.WriteLine("\"use strict\";");
+            }
+
+            EmitRequestedHelpers();
+            EmitCommonJsPrologue();
+            EmitJsxRuntimeRequireIfNeeded();
+            EmitHoistedTempDeclarations();
+            emittedRuntimeStatement = true;
+        }
+        else if (!sourceFile.IsExternalModule && !jsxRuntimeImport)
+        {
+            if (!HasUseStrictDirective(sourceFile))
+            {
+                _writer.WriteLine("\"use strict\";");
+            }
+            else
+            {
+                while (startIndex < sourceFile.Statements.Count &&
+                       sourceFile.Statements[startIndex] is ExpressionStatementSyntax { Expression: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } })
+                {
+                    EmitStatement(sourceFile.Statements[startIndex]);
+                    WriteTrailingLineComment(sourceFile.Statements[startIndex]);
+                    startIndex++;
+                }
+            }
+
+            EmitRequestedHelpers();
+            EmitHoistedTempDeclarations();
+            emittedRuntimeStatement = true;
+        }
+        else
+        {
+            EmitRequestedHelpers();
+            EmitHoistedTempDeclarations();
+        }
+
+        for (var statementIndex = startIndex; statementIndex < sourceFile.Statements.Count; statementIndex++)
+        {
+            var statement = sourceFile.Statements[statementIndex];
             if (statement is InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax)
             {
                 continue;
@@ -55,10 +103,34 @@ public sealed class JavaScriptEmitter
                 continue;
             }
 
+            if (ShouldSkipAmbientStatement(statement))
+            {
+                continue;
+            }
+
+            if (_hasUsingTransform && _cjsPlan?.IsActive != true && statement is VariableStatementSyntax { DeclarationList.IsUsing: true })
+            {
+                EmitStatementListFrom(sourceFile.Statements, isTopLevel: true, statementIndex, usingScratch: false);
+                emittedRuntimeStatement = true;
+                break;
+            }
+
+            if (_cjsPlan?.IsActive == true)
+            {
+                WriteLeadingLineComments(statement);
+                EmitCommonJsTopLevelStatement(statement);
+                WriteTrailingLineComment(statement);
+                emittedRuntimeStatement = true;
+                continue;
+            }
+
+            WriteLeadingLineComments(statement);
             EmitStatement(statement);
             WriteTrailingLineComment(statement);
             emittedRuntimeStatement = true;
         }
+
+        EmitCjsExportEqualsIfNeeded();
 
         if (!emittedRuntimeStatement && sourceFile.IsExternalModule && !_options.IsCommonJs)
         {
@@ -148,7 +220,35 @@ public sealed class JavaScriptEmitter
                 EmitForInOrOfStatement("in", forInStatement.InitializerDeclaration, forInStatement.InitializerExpression, forInStatement.Expression, forInStatement.Statement);
                 break;
             case ForOfStatementSyntax forOfStatement:
-                EmitForInOrOfStatement("of", forOfStatement.InitializerDeclaration, forOfStatement.InitializerExpression, forOfStatement.Expression, forOfStatement.Statement, forOfStatement.IsAwait);
+                if (_hasUsingTransform && forOfStatement.InitializerDeclaration?.IsUsing == true && !_options.IsTargetEsNext)
+                {
+                    EmitForOfUsing(forOfStatement);
+                }
+                else
+                {
+                    EmitForInOrOfStatement("of", forOfStatement.InitializerDeclaration, forOfStatement.InitializerExpression, forOfStatement.Expression, forOfStatement.Statement, forOfStatement.IsAwait);
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                EmitSwitchStatement(switchStatement);
+                break;
+            case TryStatementSyntax tryStatement:
+                EmitTryStatement(tryStatement);
+                break;
+            case LabeledStatementSyntax labeled:
+                WriteIdentifier(labeled.Label);
+                _writer.Write(": ");
+                EmitEmbeddedStatement(labeled.Statement);
+                break;
+            case WithStatementSyntax withStatement:
+                _writer.Write("with (");
+                WriteExpression(withStatement.Expression);
+                _writer.Write(") ");
+                EmitEmbeddedStatement(withStatement.Statement);
+                break;
+            case DebuggerStatementSyntax:
+                _writer.WriteLine("debugger;");
                 break;
             case DoStatementSyntax doStatement:
                 _writer.Write("do ");
@@ -188,6 +288,18 @@ public sealed class JavaScriptEmitter
             case ImportDeclarationSyntax import:
                 EmitImportDeclaration(import);
                 break;
+            case ImportEqualsDeclarationSyntax importEquals:
+                if (!importEquals.IsTypeOnly)
+                {
+                    _writer.Write("import ");
+                    if (importEquals.IsTypeOnly) _writer.Write("type ");
+                    WriteIdentifier(importEquals.Name);
+                    _writer.Write(" = ");
+                    _writer.WriteUtf8(importEquals.ModuleReference.Source.Slice(importEquals.ModuleReference.Span));
+                    _writer.WriteLine(";");
+                }
+
+                break;
             case ExportDeclarationSyntax export:
                 EmitExportDeclaration(export);
                 break;
@@ -199,9 +311,24 @@ public sealed class JavaScriptEmitter
         }
     }
 
+    private static bool ShouldSkipAmbientStatement(StatementSyntax statement) => statement switch
+    {
+        VariableStatementSyntax variable => (variable.Modifiers & SyntaxModifiers.Declare) != 0,
+        FunctionDeclarationSyntax function => (function.Modifiers & SyntaxModifiers.Declare) != 0 || function.Body is null,
+        ClassDeclarationSyntax classDeclaration => (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0,
+        EnumDeclarationSyntax enumDeclaration => (enumDeclaration.Modifiers & SyntaxModifiers.Declare) != 0,
+        ModuleDeclarationSyntax module => (module.Modifiers & SyntaxModifiers.Declare) != 0,
+        _ => false,
+    };
+
     private void EmitVariableStatement(VariableStatementSyntax variable)
     {
         EmitExportPrefix(variable.Modifiers);
+        if (variable.DeclarationList.IsAwaitUsing)
+        {
+            _writer.Write("await ");
+        }
+
         _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
         _writer.Write(" ");
         for (var i = 0; i < variable.DeclarationList.Declarations.Count; i++)
@@ -212,7 +339,7 @@ public sealed class JavaScriptEmitter
             }
 
             var declaration = variable.DeclarationList.Declarations[i];
-            WriteIdentifier(declaration.Name);
+            EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
             {
                 _writer.Write(" = ");
@@ -242,37 +369,6 @@ public sealed class JavaScriptEmitter
         return false;
     }
 
-    private void WriteClassDeclaration(ClassDeclarationSyntax declaration, bool suppressExport = false)
-    {
-        if (!suppressExport)
-        {
-            EmitExportPrefix(declaration.Modifiers);
-        }
-        _writer.Write("class");
-        if (declaration.Name is not null)
-        {
-            _writer.Write(' ');
-            WriteIdentifier(declaration.Name);
-        }
-
-        WriteHeritageClauses(declaration.HeritageClauses);
-        WriteClassBody(declaration.Members, declaration.HeritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword));
-        _writer.WriteLine();
-    }
-
-    private void WriteClassExpression(ClassExpressionSyntax expression)
-    {
-        _writer.Write("class");
-        if (expression.Name is not null)
-        {
-            _writer.Write(' ');
-            WriteIdentifier(expression.Name);
-        }
-
-        WriteHeritageClauses(expression.HeritageClauses);
-        WriteClassBody(expression.Members, expression.HeritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword));
-    }
-
     private void WriteHeritageClauses(IReadOnlyList<HeritageClauseSyntax> clauses)
     {
         foreach (var clause in clauses)
@@ -285,144 +381,6 @@ public sealed class JavaScriptEmitter
             _writer.Write(" extends ");
             WriteExpression(clause.Types[0].Expression);
         }
-    }
-
-    private void WriteClassBody(IReadOnlyList<ClassElementSyntax> members, bool isDerived)
-    {
-        _writer.WriteLine(" {");
-        _writer.Indent();
-        var fields = members.OfType<PropertyDeclarationSyntax>().Where(static member => member.Initializer is not null).ToArray();
-        var constructor = members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault(static member => member.Body is not null);
-        if (constructor is null && fields.Length > 0)
-        {
-            WriteSyntheticConstructor(fields, isDerived);
-        }
-
-        foreach (var member in members)
-        {
-            switch (member)
-            {
-                case PropertyDeclarationSyntax:
-                case SemicolonClassElementSyntax:
-                case ClassIndexSignatureSyntax:
-                    break;
-                case ConstructorDeclarationSyntax constructorDeclaration when constructorDeclaration.Body is not null:
-                    WriteConstructor(constructorDeclaration, fields, isDerived);
-                    break;
-                case MethodDeclarationSyntax method when method.Body is not null:
-                    WriteMethodDeclaration(method);
-                    break;
-                case GetAccessorDeclarationSyntax getter when getter.Body is not null:
-                    WriteAccessor(getter.Modifiers, "get", getter.Name, getter.Parameters, getter.Body);
-                    break;
-                case SetAccessorDeclarationSyntax setter when setter.Body is not null:
-                    WriteAccessor(setter.Modifiers, "set", setter.Name, setter.Parameters, setter.Body);
-                    break;
-                case ClassStaticBlockDeclarationSyntax staticBlock:
-                    _writer.Write("static ");
-                    EmitBlock(staticBlock.Body);
-                    break;
-            }
-        }
-
-        _writer.Unindent();
-        _writer.Write('}');
-    }
-
-    private void WriteSyntheticConstructor(IReadOnlyList<PropertyDeclarationSyntax> fields, bool isDerived)
-    {
-        _writer.Write("constructor(");
-        if (isDerived)
-        {
-            _writer.Write("...args");
-        }
-
-        _writer.WriteLine(") {");
-        _writer.Indent();
-        if (isDerived)
-        {
-            _writer.WriteLine("super(...args);");
-        }
-
-        foreach (var field in fields)
-        {
-            WriteFieldInitializer(field);
-        }
-
-        _writer.Unindent();
-        _writer.WriteLine("}");
-    }
-
-    private void WriteConstructor(ConstructorDeclarationSyntax constructor, IReadOnlyList<PropertyDeclarationSyntax> fields, bool isDerived)
-    {
-        _writer.Write("constructor(");
-        for (var i = 0; i < constructor.Parameters.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            EmitParameter(constructor.Parameters[i]);
-        }
-
-        _writer.WriteLine(") {");
-        _writer.Indent();
-        var body = constructor.Body!;
-        var firstStatement = body.Statements.FirstOrDefault();
-        var hasSuperCall = isDerived && firstStatement is ExpressionStatementSyntax { Expression: CallExpressionSyntax { Expression: SuperExpressionSyntax } };
-        if (hasSuperCall)
-        {
-            EmitStatement(firstStatement!);
-        }
-
-        foreach (var parameter in constructor.Parameters)
-        {
-            if ((parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) == 0)
-            {
-                continue;
-            }
-
-            _writer.Write("this.");
-            WriteIdentifier(parameter.Name);
-            _writer.Write(" = ");
-            WriteIdentifier(parameter.Name);
-            _writer.WriteLine(";");
-        }
-
-        foreach (var field in fields)
-        {
-            WriteFieldInitializer(field);
-        }
-
-        var start = hasSuperCall ? 1 : 0;
-        for (var i = start; i < body.Statements.Count; i++)
-        {
-            EmitStatement(body.Statements[i]);
-        }
-
-        _writer.Unindent();
-        _writer.WriteLine("}");
-    }
-
-    private void WriteFieldInitializer(PropertyDeclarationSyntax field)
-    {
-        _writer.Write("this");
-        if (field.Name is ComputedPropertyNameSyntax computed)
-        {
-            _writer.Write('[');
-            WriteExpression(computed.Expression);
-            _writer.Write(']');
-        }
-        else
-        {
-            _writer.Write('.');
-            WriteIdentifier(field.Name);
-        }
-
-        _writer.Write(" = ");
-        WriteExpression(field.Initializer!);
-        _writer.WriteLine(";");
     }
 
     private void WriteMethodDeclaration(MethodDeclarationSyntax method)
@@ -448,19 +406,12 @@ public sealed class JavaScriptEmitter
 
     private void WriteParameterListAndBody(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax body)
     {
-        _writer.Write('(');
-        for (var i = 0; i < parameters.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            EmitParameter(parameters[i]);
-        }
-
-        _writer.Write(") ");
-        EmitBlock(body);
+        WriteParameterListPreservingDecorators(parameters);
+        _writer.Write(' ');
+        PushCjsShadowScope(parameters);
+        EmitFunctionBody(body);
+        PopCjsShadowScope();
+        _writer.WriteLine();
     }
 
     private void WriteMemberModifiers(SyntaxModifiers modifiers)
@@ -656,6 +607,11 @@ public sealed class JavaScriptEmitter
 
     private void EmitNamespaceStatement(IdentifierNameSyntax namespaceName, StatementSyntax statement)
     {
+        if (ShouldSkipAmbientStatement(statement))
+        {
+            return;
+        }
+
         var exported = (statement switch
         {
             VariableStatementSyntax variable => variable.Modifiers,
@@ -743,7 +699,7 @@ public sealed class JavaScriptEmitter
         WriteIdentifier(memberName);
     }
 
-    private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false)
+    private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false, string? nameOverride = null)
     {
         if (!suppressExport)
         {
@@ -760,7 +716,12 @@ public sealed class JavaScriptEmitter
             _writer.Write('*');
         }
 
-        if (function.Name.Span.Length > 0)
+        if (nameOverride is not null)
+        {
+            _writer.Write(' ');
+            _writer.Write(nameOverride);
+        }
+        else if (function.Name.Span.Length > 0)
         {
             _writer.Write(' ');
             WriteIdentifier(function.Name);
@@ -770,22 +731,14 @@ public sealed class JavaScriptEmitter
             _writer.Write(' ');
         }
 
-        _writer.Write('(');
-        for (var i = 0; i < function.Parameters.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            EmitParameter(function.Parameters[i]);
-        }
-
-        _writer.Write(')');
+        WriteParameterListPreservingDecorators(function.Parameters);
         if (function.Body is not null)
         {
             _writer.Write(' ');
-            EmitBlock(function.Body);
+            PushCjsShadowScope(function.Parameters);
+            EmitFunctionBody(function.Body);
+            PopCjsShadowScope();
+            _writer.WriteLine();
         }
         else
         {
@@ -797,14 +750,256 @@ public sealed class JavaScriptEmitter
     {
         _writer.WriteLine("{");
         _writer.Indent();
+        EmitStatementList(block.Statements, isTopLevel: false);
+
+        _writer.Unindent();
+        _writer.WriteLine("}");
+    }
+
+    private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
+    {
+        if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022)) && ShouldEmitFunctionBodyOnSingleLine(block))
+        {
+            if (block.Statements.Count == 0)
+            {
+                _writer.Write("{ }");
+                return;
+            }
+
+            _writer.Write("{ ");
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (i > 0)
+                {
+                    _writer.Write(' ');
+                }
+
+                EmitSingleLineStatement(block.Statements[i]);
+            }
+
+            _writer.Write(" }");
+            return;
+        }
+
+        _writer.WriteLine("{");
+        _writer.Indent();
+        EmitStatementList(block.Statements, isTopLevel: false);
+
+        _writer.Unindent();
+        _writer.Write('}');
+    }
+
+    private bool ShouldEmitFunctionBodyOnSingleLine(BlockSyntax block)
+    {
+        if (StatementsContainUsing(block.Statements))
+        {
+            return false;
+        }
+
+        var endOffset = block.Span.Length > 0 ? block.Span.End - 1 : block.Span.Start;
+        if (block.Source.GetLinePosition(block.Span.Start).Line != block.Source.GetLinePosition(endOffset).Line)
+        {
+            return false;
+        }
+
         foreach (var statement in block.Statements)
         {
-            EmitStatement(statement);
-            WriteTrailingLineComment(statement);
+            if (statement is not (ReturnStatementSyntax or ExpressionStatementSyntax or VariableStatementSyntax or ThrowStatementSyntax or BreakStatementSyntax or ContinueStatementSyntax or EmptyStatementSyntax))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void EmitSingleLineStatement(StatementSyntax statement)
+    {
+        switch (statement)
+        {
+            case ReturnStatementSyntax returnStatement:
+                _writer.Write("return");
+                if (returnStatement.Expression is not null)
+                {
+                    _writer.Write(' ');
+                    WriteExpression(returnStatement.Expression);
+                }
+
+                _writer.Write(';');
+                break;
+            case ExpressionStatementSyntax expression:
+                WriteExpression(expression.Expression);
+                _writer.Write(';');
+                break;
+            case ThrowStatementSyntax throwStatement:
+                _writer.Write("throw ");
+                WriteExpression(throwStatement.Expression);
+                _writer.Write(';');
+                break;
+            case BreakStatementSyntax breakStatement:
+                _writer.Write("break");
+                if (breakStatement.Label is not null)
+                {
+                    _writer.Write(' ');
+                    WriteIdentifier(breakStatement.Label);
+                }
+
+                _writer.Write(';');
+                break;
+            case ContinueStatementSyntax continueStatement:
+                _writer.Write("continue");
+                if (continueStatement.Label is not null)
+                {
+                    _writer.Write(' ');
+                    WriteIdentifier(continueStatement.Label);
+                }
+
+                _writer.Write(';');
+                break;
+            case EmptyStatementSyntax:
+                _writer.Write(';');
+                break;
+            case VariableStatementSyntax variable:
+                EmitExportPrefix(variable.Modifiers);
+                _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
+                _writer.Write(' ');
+                EmitVariableDeclarationsInline(variable.DeclarationList.Declarations);
+                _writer.Write(';');
+                break;
+            default:
+                EmitStatement(statement);
+                break;
+        }
+    }
+
+    private void EmitSwitchStatement(SwitchStatementSyntax statement)
+    {
+        _writer.Write("switch (");
+        WriteExpression(statement.Expression);
+        _writer.WriteLine(") {");
+        _writer.Indent();
+        foreach (var clause in statement.Clauses)
+        {
+            if (clause is CaseClauseSyntax caseClause)
+            {
+                _writer.Write("case ");
+                WriteExpression(caseClause.Expression);
+                _writer.WriteLine(":");
+            }
+            else
+            {
+                _writer.WriteLine("default:");
+            }
+
+            _writer.Indent();
+            foreach (var child in clause.Statements)
+            {
+                WriteLeadingLineComments(child);
+                EmitStatement(child);
+                WriteTrailingLineComment(child);
+            }
+
+            _writer.Unindent();
         }
 
         _writer.Unindent();
         _writer.WriteLine("}");
+    }
+
+    private void EmitTryStatement(TryStatementSyntax statement)
+    {
+        _writer.Write("try ");
+        EmitBlock(statement.TryBlock);
+        if (statement.CatchClause is not null)
+        {
+            _writer.Write("catch");
+            if (statement.CatchClause.VariableDeclaration is not null)
+            {
+                _writer.Write(" (");
+                EmitBindingName(statement.CatchClause.VariableDeclaration.Name);
+                _writer.Write(')');
+            }
+
+            _writer.Write(' ');
+            EmitBlock(statement.CatchClause.Block);
+        }
+
+        if (statement.FinallyBlock is not null)
+        {
+            _writer.Write("finally ");
+            EmitBlock(statement.FinallyBlock);
+        }
+    }
+
+    private void EmitBindingName(NameSyntax name)
+    {
+        switch (name)
+        {
+            case ObjectBindingPatternSyntax objectPattern:
+                _writer.Write('{');
+                for (var i = 0; i < objectPattern.Elements.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        _writer.Write(", ");
+                    }
+
+                    var element = objectPattern.Elements[i];
+                    if (element.IsRest)
+                    {
+                        _writer.Write("...");
+                    }
+
+                    if (element.PropertyName is not null)
+                    {
+                        EmitBindingName(element.PropertyName);
+                        _writer.Write(": ");
+                    }
+
+                    EmitBindingName(element.Name);
+                    if (element.Initializer is not null)
+                    {
+                        _writer.Write(" = ");
+                        WriteExpression(element.Initializer);
+                    }
+                }
+
+                _writer.Write('}');
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                _writer.Write('[');
+                for (var i = 0; i < arrayPattern.Elements.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        _writer.Write(", ");
+                    }
+
+                    var element = arrayPattern.Elements[i];
+                    if (element.IsRest)
+                    {
+                        _writer.Write("...");
+                    }
+
+                    if (element.Name.Span.Length == 0 && element.PropertyName is null && element.Initializer is null)
+                    {
+                        continue;
+                    }
+
+                    EmitBindingName(element.Name);
+                    if (element.Initializer is not null)
+                    {
+                        _writer.Write(" = ");
+                        WriteExpression(element.Initializer);
+                    }
+                }
+
+                _writer.Write(']');
+                break;
+            default:
+                WriteIdentifier(name);
+                break;
+        }
     }
 
     private void EmitEmbeddedStatement(StatementSyntax statement)
@@ -896,7 +1091,7 @@ public sealed class JavaScriptEmitter
                 _writer.Write(", ");
             }
 
-            WriteIdentifier(declarations[i].Name);
+            EmitBindingName(declarations[i].Name);
             if (declarations[i].Initializer is not null)
             {
                 _writer.Write(" = ");
@@ -912,7 +1107,7 @@ public sealed class JavaScriptEmitter
             _writer.Write("...");
         }
 
-        WriteIdentifier(parameter.Name);
+        EmitBindingName(parameter.Name);
         if (parameter.Initializer is not null)
         {
             _writer.Write(" = ");
@@ -926,7 +1121,7 @@ public sealed class JavaScriptEmitter
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
-                _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+                WriteIdentifierExpression(identifier);
                 break;
             case LiteralExpressionSyntax literal:
                 _writer.WriteUtf8(literal.Source.Slice(literal.Span));
@@ -935,7 +1130,7 @@ public sealed class JavaScriptEmitter
                 _writer.WriteUtf8(regularExpression.Source.Slice(regularExpression.Span));
                 break;
             case ThisExpressionSyntax:
-                _writer.Write("this");
+                WriteThisExpression();
                 break;
             case SuperExpressionSyntax:
                 _writer.Write("super");
@@ -1012,9 +1207,13 @@ public sealed class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case PropertyAccessExpressionSyntax access:
-                WriteExpression(access.Expression);
-                _writer.Write(access.IsOptional ? "?." : ".");
-                WriteIdentifier(access.Name);
+                if (!TryWritePrivateFieldAccess(access))
+                {
+                    WriteExpression(access.Expression);
+                    _writer.Write(access.IsOptional ? "?." : ".");
+                    WriteIdentifier(access.Name);
+                }
+
                 break;
             case ElementAccessExpressionSyntax element:
                 WriteExpression(element.Expression);
@@ -1030,11 +1229,15 @@ public sealed class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case AssignmentExpressionSyntax assignment:
-                WriteExpression(assignment.Left);
-                _writer.Write(' ');
-                _writer.Write(assignment.OperatorToken.GetText());
-                _writer.Write(' ');
-                WriteExpression(assignment.Right);
+                if (!TryWritePrivateFieldAssignment(assignment))
+                {
+                    WriteExpression(assignment.Left);
+                    _writer.Write(' ');
+                    _writer.Write(assignment.OperatorToken.GetText());
+                    _writer.Write(' ');
+                    WriteExpression(assignment.Right);
+                }
+
                 break;
             case ArrowFunctionSyntax arrow:
                 if ((arrow.Modifiers & SyntaxModifiers.Async) != 0)
@@ -1042,26 +1245,31 @@ public sealed class JavaScriptEmitter
                     _writer.Write("async ");
                 }
 
-                _writer.Write('(');
-                for (var i = 0; i < arrow.Parameters.Count; i++)
+                if (ArrowParametersUseParentheses(arrow))
                 {
-                    if (i > 0)
-                    {
-                        _writer.Write(", ");
-                    }
-
-                    EmitParameter(arrow.Parameters[i]);
+                    WriteParameterListPreservingDecorators(arrow.Parameters);
+                }
+                else if (arrow.Parameters.Count == 1)
+                {
+                    EmitParameter(arrow.Parameters[0]);
+                }
+                else
+                {
+                    WriteParameterListPreservingDecorators(arrow.Parameters);
                 }
 
-                _writer.Write(") => ");
+                _writer.Write(" => ");
+                PushCjsShadowScope(arrow.Parameters);
                 if (arrow.Body is BlockSyntax body)
                 {
-                    EmitBlock(body);
+                    EmitFunctionBody(body, allowCompact: true);
                 }
                 else
                 {
                     WriteExpression((ExpressionSyntax)arrow.Body);
                 }
+
+                PopCjsShadowScope();
 
                 break;
             case AsExpressionSyntax assertion:
@@ -1084,6 +1292,25 @@ public sealed class JavaScriptEmitter
                 break;
             case FunctionExpressionSyntax functionExpression:
                 WriteFunctionExpression(functionExpression.Declaration);
+                break;
+            case JsxElementSyntax jsxElement:
+                WriteJsxElement(jsxElement);
+                break;
+            case JsxSelfClosingElementSyntax jsxSelfClosing:
+                WriteJsxSelfClosing(jsxSelfClosing);
+                break;
+            case JsxFragmentSyntax jsxFragment:
+                WriteJsxFragment(jsxFragment);
+                break;
+            case JsxExpressionSyntax jsxExpression:
+                if (jsxExpression.Expression is not null)
+                {
+                    WriteExpression(jsxExpression.Expression);
+                }
+
+                break;
+            case JsxTextSyntax jsxText:
+                _writer.WriteUtf8(jsxText.Source.Slice(jsxText.Span));
                 break;
             default:
                 _writer.Write(expression.Text);
@@ -1115,7 +1342,18 @@ public sealed class JavaScriptEmitter
                     WriteExpression(property.Initializer);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    WriteIdentifier(shorthand.Name);
+                    if (_cjsPlan?.IsActive == true && !IsCjsShadowed(shorthand.Name.Value) &&
+                        _cjsPlan.IdentifierReplacements.TryGetValue(shorthand.Name.Value, out var replacement))
+                    {
+                        _writer.Write(shorthand.Name.Value);
+                        _writer.Write(": ");
+                        _writer.Write(replacement);
+                    }
+                    else
+                    {
+                        WriteIdentifier(shorthand.Name);
+                    }
+
                     break;
                 case SpreadAssignmentSyntax spread:
                     _writer.Write("...");
@@ -1155,44 +1393,19 @@ public sealed class JavaScriptEmitter
             _writer.Write(' ');
         }
 
-        _writer.Write('(');
-        for (var i = 0; i < function.Parameters.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            EmitParameter(function.Parameters[i]);
-        }
-
-        if (function.Body is not null && function.Body.Statements is [ReturnStatementSyntax returnStatement])
-        {
-            _writer.Write(") { ");
-            _writer.Write("return");
-            if (returnStatement.Expression is not null)
-            {
-                _writer.Write(' ');
-                WriteExpression(returnStatement.Expression);
-            }
-
-            _writer.Write("; }");
-            return;
-        }
-
-        _writer.Write(") ");
-        _writer.WriteLine("{");
-        _writer.Indent();
+        WriteParameterListPreservingDecorators(function.Parameters);
+        _writer.Write(' ');
+        PushCjsShadowScope(function.Parameters);
         if (function.Body is not null)
         {
-            foreach (var statement in function.Body.Statements)
-            {
-                EmitStatement(statement);
-            }
+            EmitFunctionBody(function.Body, allowCompact: true);
+        }
+        else
+        {
+            _writer.Write("{ }");
         }
 
-        _writer.Unindent();
-        _writer.Write('}');
+        PopCjsShadowScope();
     }
 
     private void WriteExpressionList(IReadOnlyList<ExpressionSyntax> expressions)
@@ -1206,6 +1419,22 @@ public sealed class JavaScriptEmitter
 
             WriteExpression(expressions[i]);
         }
+    }
+
+    private static bool ArrowParametersUseParentheses(ArrowFunctionSyntax arrow)
+    {
+        var bytes = arrow.Source.Bytes;
+        var start = Math.Clamp(arrow.Span.Start, 0, bytes.Length);
+        if ((arrow.Modifiers & SyntaxModifiers.Async) != 0 && start + 5 <= bytes.Length)
+        {
+            start += 5;
+            while (start < bytes.Length && bytes[start] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            {
+                start++;
+            }
+        }
+
+        return start < bytes.Length && bytes[start] == (byte)'(';
     }
 
     private void EmitExportPrefix(SyntaxModifiers modifiers)
@@ -1225,6 +1454,15 @@ public sealed class JavaScriptEmitter
 
     private void EmitImportDeclaration(ImportDeclarationSyntax import)
     {
+        if (import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0)
+        {
+            _writer.Write("import ");
+            _writer.Write(import.ModuleSpecifier);
+            EmitImportAttributesSyntax(import.ImportAttributes);
+            _writer.WriteLine(";");
+            return;
+        }
+
         _writer.Write("import ");
         var hasClause = false;
         if (import.DefaultImport is not null)
@@ -1274,6 +1512,7 @@ public sealed class JavaScriptEmitter
 
         _writer.Write(" from ");
         _writer.Write(import.ModuleSpecifier);
+        EmitImportAttributesSyntax(import.ImportAttributes);
         _writer.WriteLine(";");
     }
 
@@ -1284,19 +1523,59 @@ public sealed class JavaScriptEmitter
             return;
         }
 
+        if (export.NamespaceExport is not null)
+        {
+            _writer.Write("export * as ");
+            WriteIdentifier(export.NamespaceExport);
+            if (export.ModuleSpecifier is not null)
+            {
+                _writer.Write(" from ");
+                _writer.Write(export.ModuleSpecifier);
+            }
+
+            EmitImportAttributesSyntax(export.ImportAttributes);
+            _writer.WriteLine(";");
+            return;
+        }
+
+        if (export.NamedExports.Count == 0)
+        {
+            _writer.Write(export.ModuleSpecifier is null ? "export {}" : "export * from ");
+            if (export.ModuleSpecifier is not null)
+            {
+                _writer.Write(export.ModuleSpecifier);
+            }
+
+            EmitImportAttributesSyntax(export.ImportAttributes);
+            _writer.WriteLine(";");
+            return;
+        }
+
+        var valueExports = export.NamedExports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
+        if (valueExports.Length == 0)
+        {
+            if (export.ModuleSpecifier is not null)
+            {
+                return;
+            }
+
+            _writer.WriteLine("export {};");
+            return;
+        }
+
         _writer.Write("export { ");
-        for (var i = 0; i < export.NamedExports.Count; i++)
+        for (var i = 0; i < valueExports.Length; i++)
         {
             if (i > 0)
             {
                 _writer.Write(", ");
             }
 
-            WriteIdentifier(export.NamedExports[i].LocalName);
-            if (!export.NamedExports[i].LocalName.Source.SpanEquals(export.NamedExports[i].ExportedName.Span, export.NamedExports[i].LocalName.Span))
+            WriteIdentifier(valueExports[i].LocalName);
+            if (!valueExports[i].LocalName.Source.SpanEquals(valueExports[i].ExportedName.Span, valueExports[i].LocalName.Span))
             {
                 _writer.Write(" as ");
-                WriteIdentifier(export.NamedExports[i].ExportedName);
+                WriteIdentifier(valueExports[i].ExportedName);
             }
         }
 
@@ -1307,7 +1586,32 @@ public sealed class JavaScriptEmitter
             _writer.Write(export.ModuleSpecifier);
         }
 
+        EmitImportAttributesSyntax(export.ImportAttributes);
         _writer.WriteLine(";");
+    }
+
+    private void EmitImportAttributesSyntax(ImportAttributesSyntax? attributes)
+    {
+        if (attributes is null || attributes.Attributes.Count == 0)
+        {
+            return;
+        }
+
+        _writer.Write(attributes.Keyword == SyntaxKind.AssertKeyword ? " assert { " : " with { ");
+        for (var i = 0; i < attributes.Attributes.Count; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            var attribute = attributes.Attributes[i];
+            WriteIdentifier(attribute.Name);
+            _writer.Write(": ");
+            _writer.WriteUtf8(attribute.Value.Source.Slice(attribute.Value.Span));
+        }
+
+        _writer.Write(" }");
     }
 
     private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
@@ -1350,6 +1654,73 @@ public sealed class JavaScriptEmitter
         }
 
         _writer.AppendBeforeTrailingNewLine(" " + statement.Source.ToString(position, end - position));
+    }
+
+    private void WriteLeadingLineComments(SyntaxNode node)
+    {
+        var bytes = node.Source.Bytes;
+        var cursor = Math.Clamp(node.Span.Start, 0, bytes.Length);
+        List<string>? comments = null;
+        while (cursor > 0)
+        {
+            var lineStart = cursor;
+            while (lineStart > 0 && bytes[lineStart - 1] != (byte)'\n')
+            {
+                lineStart--;
+            }
+
+            if (lineStart == 0)
+            {
+                break;
+            }
+
+            var previousEnd = lineStart - 1;
+            if (previousEnd > 0 && bytes[previousEnd - 1] == (byte)'\r')
+            {
+                previousEnd--;
+            }
+
+            var previousStart = previousEnd;
+            while (previousStart > 0 && bytes[previousStart - 1] != (byte)'\n')
+            {
+                previousStart--;
+            }
+
+            var start = previousStart;
+            var end = previousEnd;
+            while (start < end && bytes[start] is (byte)' ' or (byte)'\t')
+            {
+                start++;
+            }
+
+            while (end > start && bytes[end - 1] is (byte)' ' or (byte)'\t')
+            {
+                end--;
+            }
+
+            if (end - start < 2 || bytes[start] != (byte)'/' || bytes[start + 1] != (byte)'/')
+            {
+                break;
+            }
+
+            if (!_emittedLeadingComments.Add(start))
+            {
+                break;
+            }
+
+            (comments ??= []).Add(node.Source.ToString(start, end - start));
+            cursor = previousStart;
+        }
+
+        if (comments is null)
+        {
+            return;
+        }
+
+        for (var i = comments.Count - 1; i >= 0; i--)
+        {
+            _writer.WriteLine(comments[i]);
+        }
     }
 }
 

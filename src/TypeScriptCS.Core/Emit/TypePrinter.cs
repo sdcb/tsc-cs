@@ -2,9 +2,57 @@ using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
 
+public sealed class TypePrintContext
+{
+    public static TypePrintContext Empty { get; } = new();
+
+    public HashSet<string> ScopeNames { get; init; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, string> Renames { get; init; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, string> InferRenames { get; init; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, TypeSyntax> ValueTypeAnnotations { get; init; } = new(StringComparer.Ordinal);
+
+    public bool ResolveValueQueries { get; init; }
+
+    public TypePrintContext WithResolveValueQueries(bool resolve) => new()
+    {
+        ScopeNames = ScopeNames,
+        Renames = Renames,
+        InferRenames = InferRenames,
+        ValueTypeAnnotations = ValueTypeAnnotations,
+        ResolveValueQueries = resolve,
+    };
+
+    public TypePrintContext WithInferRenames(Dictionary<string, string> inferRenames, bool mergeIntoRenames = false)
+    {
+        var renames = Renames;
+        if (mergeIntoRenames && inferRenames.Count > 0)
+        {
+            renames = new Dictionary<string, string>(Renames, StringComparer.Ordinal);
+            foreach (var pair in inferRenames)
+            {
+                renames[pair.Key] = pair.Value;
+            }
+        }
+
+        return new TypePrintContext
+        {
+            ScopeNames = ScopeNames,
+            Renames = renames,
+            InferRenames = inferRenames,
+            ValueTypeAnnotations = ValueTypeAnnotations,
+            ResolveValueQueries = ResolveValueQueries,
+        };
+    }
+}
+
 public sealed class TypePrinter(CodeWriter writer)
 {
-    public void Print(TypeSyntax type)
+    public void Print(TypeSyntax type) => Print(type, context: null);
+
+    public void Print(TypeSyntax type, TypePrintContext? context)
     {
         switch (type)
         {
@@ -15,11 +63,11 @@ public sealed class TypePrinter(CodeWriter writer)
                 writer.WriteUtf8(literal.Literal.Source.Slice(literal.Literal.Span));
                 break;
             case TypeReferenceSyntax reference:
-                WriteIdentifier(reference.TypeName);
-                PrintTypeArguments(reference.TypeArguments);
+                WriteTypeName(reference.TypeName, context);
+                PrintTypeArguments(reference.TypeArguments, context);
                 break;
             case ArrayTypeSyntax array:
-                Print(array.ElementType);
+                Print(array.ElementType, context);
                 writer.Write("[]");
                 break;
             case TupleTypeSyntax tuple:
@@ -31,76 +79,87 @@ public sealed class TypePrinter(CodeWriter writer)
                         writer.Write(", ");
                     }
 
-                    Print(tuple.Elements[i]);
+                    Print(tuple.Elements[i], context);
                 }
 
                 writer.Write(']');
                 break;
             case UnionTypeSyntax union:
-                PrintSeparated(union.Types, " | ");
+                PrintSeparated(union.Types, " | ", context);
                 break;
             case IntersectionTypeSyntax intersection:
-                PrintSeparated(intersection.Types, " & ");
+                PrintSeparated(intersection.Types, " & ", context);
                 break;
             case ParenthesizedTypeSyntax parenthesized:
                 writer.Write('(');
-                Print(parenthesized.Type);
+                Print(parenthesized.Type, context);
                 writer.Write(')');
                 break;
             case ObjectTypeSyntax objectType:
-                PrintObjectType(objectType.Members);
+                PrintObjectType(objectType.Members, context);
                 break;
             case ConditionalTypeSyntax conditional:
-                Print(conditional.CheckType);
-                writer.Write(" extends ");
-                Print(conditional.ExtendsType);
-                writer.Write(" ? ");
-                Print(conditional.TrueType);
-                writer.Write(" : ");
-                Print(conditional.FalseType);
+                PrintConditionalType(conditional, context);
                 break;
             case InferTypeSyntax infer:
                 writer.Write("infer ");
-                WriteIdentifier(infer.Name);
+                if (context?.InferRenames.TryGetValue(infer.Name.Value, out var inferredName) == true)
+                {
+                    writer.Write(inferredName);
+                }
+                else
+                {
+                    WriteIdentifier(infer.Name);
+                }
+
                 if (infer.Constraint is not null)
                 {
                     writer.Write(" extends ");
-                    Print(infer.Constraint);
+                    Print(infer.Constraint, context);
                 }
 
                 break;
             case MappedTypeSyntax mapped:
-                PrintMappedType(mapped);
+                PrintMappedType(mapped, context);
                 break;
             case IndexedAccessTypeSyntax indexed:
-                Print(indexed.ObjectType);
+                Print(indexed.ObjectType, context);
                 writer.Write('[');
-                Print(indexed.IndexType);
+                Print(indexed.IndexType, context);
                 writer.Write(']');
                 break;
             case KeyOfTypeSyntax keyOf:
                 writer.Write("keyof ");
-                Print(keyOf.Type);
+                Print(keyOf.Type, context);
                 break;
             case TypeOperatorSyntax typeOperator:
                 writer.Write(typeOperator.OperatorToken.GetText());
                 writer.Write(' ');
-                Print(typeOperator.Type);
+                Print(typeOperator.Type, context);
                 break;
             case TypeQuerySyntax query:
-                writer.Write("typeof ");
-                WriteIdentifier(query.ExpressionName);
-                PrintTypeArguments(query.TypeArguments);
+                if (context?.ResolveValueQueries == true &&
+                    context.ValueTypeAnnotations.TryGetValue(query.ExpressionName.Value, out var resolvedType))
+                {
+                    Print(resolvedType, context.WithResolveValueQueries(false));
+                }
+                else
+                {
+                    writer.Write("typeof ");
+                    WriteIdentifier(query.ExpressionName);
+                    PrintTypeArguments(query.TypeArguments, context);
+                }
+
                 break;
             case ThisTypeSyntax:
                 writer.Write("this");
                 break;
             case RestTypeSyntax rest:
                 writer.Write("...");
-                Print(rest.Type);
+                Print(rest.Type, context);
                 break;
             case OptionalTypeSyntax optional:
-                Print(optional.Type);
+                Print(optional.Type, context);
                 writer.Write('?');
                 break;
             case NamedTupleMemberSyntax named:
@@ -116,7 +175,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 }
 
                 writer.Write(": ");
-                Print(named.Type);
+                Print(named.Type, context);
                 break;
             case TypePredicateSyntax predicate:
                 if (predicate.IsAsserts)
@@ -128,7 +187,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 if (predicate.Type is not null)
                 {
                     writer.Write(" is ");
-                    Print(predicate.Type);
+                    Print(predicate.Type, context);
                 }
 
                 break;
@@ -139,11 +198,11 @@ public sealed class TypePrinter(CodeWriter writer)
                 }
 
                 writer.Write("import(");
-                Print(importType.Argument);
+                Print(importType.Argument, context);
                 if (importType.Attributes is not null)
                 {
                     writer.Write(", ");
-                    Print(importType.Attributes);
+                    Print(importType.Attributes, context);
                 }
 
                 writer.Write(')');
@@ -153,13 +212,13 @@ public sealed class TypePrinter(CodeWriter writer)
                     WriteIdentifier(importType.Qualifier);
                 }
 
-                PrintTypeArguments(importType.TypeArguments);
+                PrintTypeArguments(importType.TypeArguments, context);
                 break;
             case TemplateLiteralTypeSyntax template:
                 writer.WriteUtf8(template.Head.Source.Slice(template.Head.Span));
                 foreach (var templateSpan in template.Spans)
                 {
-                    Print(templateSpan.Type);
+                    Print(templateSpan.Type, context);
                     writer.WriteUtf8(templateSpan.Literal.Source.Slice(templateSpan.Literal.Span));
                 }
 
@@ -170,7 +229,7 @@ public sealed class TypePrinter(CodeWriter writer)
                     writer.Write("new ");
                 }
 
-                PrintTypeParameters(function.TypeParameters);
+                var functionContext = PrintTypeParameters(function.TypeParameters, context);
                 writer.Write('(');
                 for (var i = 0; i < function.Parameters.Count; i++)
                 {
@@ -179,7 +238,7 @@ public sealed class TypePrinter(CodeWriter writer)
                         writer.Write(", ");
                     }
 
-                    PrintParameter(function.Parameters[i]);
+                    PrintParameter(function.Parameters[i], includeParameterProperties: false, functionContext);
                 }
 
                 writer.Write(") => ");
@@ -189,7 +248,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 }
                 else
                 {
-                    Print(function.ReturnType);
+                    Print(function.ReturnType, functionContext);
                 }
 
                 break;
@@ -199,11 +258,12 @@ public sealed class TypePrinter(CodeWriter writer)
         }
     }
 
-    public void PrintTypeParameters(IReadOnlyList<TypeParameterSyntax> typeParameters)
+    public TypePrintContext? PrintTypeParameters(IReadOnlyList<TypeParameterSyntax> typeParameters, TypePrintContext? context = null)
     {
+        var childContext = PushTypeParameterScope(typeParameters, context, out var printedNames);
         if (typeParameters.Count == 0)
         {
-            return;
+            return childContext;
         }
 
         writer.Write('<');
@@ -215,24 +275,25 @@ public sealed class TypePrinter(CodeWriter writer)
             }
 
             var parameter = typeParameters[i];
-            WriteIdentifier(parameter.Name);
+            writer.Write(printedNames[i]);
             if (parameter.Constraint is not null)
             {
                 writer.Write(" extends ");
-                Print(parameter.Constraint);
+                Print(parameter.Constraint, childContext);
             }
 
             if (parameter.Default is not null)
             {
                 writer.Write(" = ");
-                Print(parameter.Default);
+                Print(parameter.Default, childContext);
             }
         }
 
         writer.Write('>');
+        return childContext;
     }
 
-    public void PrintParameter(ParameterSyntax parameter, bool includeParameterProperties = false)
+    public void PrintParameter(ParameterSyntax parameter, bool includeParameterProperties = false, TypePrintContext? context = null)
     {
         if (includeParameterProperties)
         {
@@ -256,11 +317,11 @@ public sealed class TypePrinter(CodeWriter writer)
         if (parameter.Type is not null)
         {
             writer.Write(": ");
-            Print(parameter.Type);
+            Print(parameter.Type, context);
         }
     }
 
-    public void PrintTypeArguments(IReadOnlyList<TypeSyntax> typeArguments)
+    public void PrintTypeArguments(IReadOnlyList<TypeSyntax> typeArguments, TypePrintContext? context = null)
     {
         if (typeArguments.Count == 0)
         {
@@ -268,11 +329,11 @@ public sealed class TypePrinter(CodeWriter writer)
         }
 
         writer.Write('<');
-        PrintSeparated(typeArguments, ", ");
+        PrintSeparated(typeArguments, ", ", context);
         writer.Write('>');
     }
 
-    private void PrintSeparated(IReadOnlyList<TypeSyntax> types, string separator)
+    private void PrintSeparated(IReadOnlyList<TypeSyntax> types, string separator, TypePrintContext? context)
     {
         for (var i = 0; i < types.Count; i++)
         {
@@ -281,18 +342,18 @@ public sealed class TypePrinter(CodeWriter writer)
                 writer.Write(separator);
             }
 
-            Print(types[i]);
+            Print(types[i], context);
         }
     }
 
-    private void PrintObjectType(IReadOnlyList<TypeElementSyntax> members)
+    private void PrintObjectType(IReadOnlyList<TypeElementSyntax> members, TypePrintContext? context)
     {
         writer.Write('{');
         writer.WriteLine();
         writer.Indent();
         foreach (var member in members)
         {
-            PrintTypeElement(member);
+            PrintTypeElement(member, context);
             writer.WriteLine();
         }
 
@@ -300,8 +361,82 @@ public sealed class TypePrinter(CodeWriter writer)
         writer.Write('}');
     }
 
-    private void PrintMappedType(MappedTypeSyntax mapped)
+    private void PrintConditionalType(ConditionalTypeSyntax conditional, TypePrintContext? context)
     {
+        var inferRenames = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (context is not null || ContainsInferType(conditional.ExtendsType))
+        {
+            var used = context?.ScopeNames is not null
+                ? new HashSet<string>(context.ScopeNames, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            if (context is not null)
+            {
+                foreach (var renamed in context.Renames.Values)
+                {
+                    used.Add(renamed);
+                }
+
+                foreach (var renamed in context.InferRenames.Values)
+                {
+                    used.Add(renamed);
+                }
+            }
+
+            CollectInferRenames(conditional.ExtendsType, used, inferRenames);
+        }
+
+        var checkContext = context?.WithResolveValueQueries(true);
+        Print(conditional.CheckType, checkContext);
+        writer.Write(" extends ");
+        var extendsContext = context?.WithInferRenames(inferRenames);
+        Print(conditional.ExtendsType, extendsContext);
+        writer.Write(" ? ");
+        var trueContext = context?.WithInferRenames(inferRenames, mergeIntoRenames: true).WithResolveValueQueries(false);
+        Print(conditional.TrueType, trueContext);
+        writer.Write(" : ");
+        var falseContext = context?.WithResolveValueQueries(true);
+        Print(conditional.FalseType, falseContext);
+    }
+
+    private void PrintMappedType(MappedTypeSyntax mapped, TypePrintContext? context)
+    {
+        var childContext = context;
+        var typeParameterName = mapped.TypeParameterName.Value;
+        if (context is not null)
+        {
+            var used = new HashSet<string>(context.ScopeNames, StringComparer.Ordinal);
+            foreach (var renamed in context.Renames.Values)
+            {
+                used.Add(renamed);
+            }
+
+            var candidate = typeParameterName;
+            if (used.Contains(candidate))
+            {
+                var suffix = 1;
+                do
+                {
+                    candidate = typeParameterName + "_" + suffix++;
+                }
+                while (used.Contains(candidate));
+            }
+
+            used.Add(candidate);
+            var renames = new Dictionary<string, string>(context.Renames, StringComparer.Ordinal)
+            {
+                [typeParameterName] = candidate,
+            };
+            childContext = new TypePrintContext
+            {
+                ScopeNames = used,
+                Renames = renames,
+                InferRenames = context.InferRenames,
+                ValueTypeAnnotations = context.ValueTypeAnnotations,
+                ResolveValueQueries = context.ResolveValueQueries,
+            };
+            typeParameterName = candidate;
+        }
+
         writer.Write('{');
         writer.WriteLine();
         writer.Indent();
@@ -311,13 +446,13 @@ public sealed class TypePrinter(CodeWriter writer)
         }
 
         writer.Write('[');
-        WriteIdentifier(mapped.TypeParameterName);
+        writer.Write(typeParameterName);
         writer.Write(" in ");
-        Print(mapped.Constraint);
+        Print(mapped.Constraint, childContext);
         if (mapped.NameType is not null)
         {
             writer.Write(" as ");
-            Print(mapped.NameType);
+            Print(mapped.NameType, childContext);
         }
 
         writer.Write(']');
@@ -329,7 +464,7 @@ public sealed class TypePrinter(CodeWriter writer)
         if (mapped.Type is not null)
         {
             writer.Write(": ");
-            Print(mapped.Type);
+            Print(mapped.Type, childContext);
         }
 
         writer.Write(';');
@@ -338,7 +473,7 @@ public sealed class TypePrinter(CodeWriter writer)
         writer.Write('}');
     }
 
-    public void PrintTypeElement(TypeElementSyntax member)
+    public void PrintTypeElement(TypeElementSyntax member, TypePrintContext? context = null)
     {
         switch (member)
         {
@@ -357,7 +492,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 if (property.Type is not null)
                 {
                     writer.Write(": ");
-                    Print(property.Type);
+                    Print(property.Type, context);
                 }
 
                 writer.Write(';');
@@ -371,9 +506,9 @@ public sealed class TypePrinter(CodeWriter writer)
                 writer.Write('[');
                 WriteIdentifier(index.ParameterName);
                 writer.Write(": ");
-                Print(index.KeyType);
+                Print(index.KeyType, context);
                 writer.Write("]: ");
-                Print(index.ValueType);
+                Print(index.ValueType, context);
                 writer.Write(';');
                 break;
             case MethodSignatureSyntax method:
@@ -397,7 +532,7 @@ public sealed class TypePrinter(CodeWriter writer)
                     writer.Write('?');
                 }
 
-                PrintTypeParameters(method.TypeParameters);
+                var methodContext = PrintTypeParameters(method.TypeParameters, context);
                 writer.Write('(');
                 for (var i = 0; i < method.Parameters.Count; i++)
                 {
@@ -406,23 +541,23 @@ public sealed class TypePrinter(CodeWriter writer)
                         writer.Write(", ");
                     }
 
-                    PrintParameter(method.Parameters[i]);
+                    PrintParameter(method.Parameters[i], includeParameterProperties: false, methodContext);
                 }
 
                 writer.Write(')');
                 if (method.ReturnType is not null)
                 {
                     writer.Write(": ");
-                    Print(method.ReturnType);
+                    Print(method.ReturnType, methodContext);
                 }
 
                 writer.Write(';');
                 break;
             case CallSignatureSyntax call:
-                PrintSignature(call.TypeParameters, call.Parameters, call.ReturnType, isConstruct: false);
+                PrintSignature(call.TypeParameters, call.Parameters, call.ReturnType, isConstruct: false, context);
                 break;
             case ConstructSignatureSyntax construct:
-                PrintSignature(construct.TypeParameters, construct.Parameters, construct.ReturnType, isConstruct: true);
+                PrintSignature(construct.TypeParameters, construct.Parameters, construct.ReturnType, isConstruct: true, context);
                 break;
         }
     }
@@ -431,14 +566,15 @@ public sealed class TypePrinter(CodeWriter writer)
         IReadOnlyList<TypeParameterSyntax> typeParameters,
         IReadOnlyList<ParameterSyntax> parameters,
         TypeSyntax? returnType,
-        bool isConstruct)
+        bool isConstruct,
+        TypePrintContext? context)
     {
         if (isConstruct)
         {
             writer.Write("new ");
         }
 
-        PrintTypeParameters(typeParameters);
+        var signatureContext = PrintTypeParameters(typeParameters, context);
         writer.Write('(');
         for (var i = 0; i < parameters.Count; i++)
         {
@@ -447,17 +583,186 @@ public sealed class TypePrinter(CodeWriter writer)
                 writer.Write(", ");
             }
 
-            PrintParameter(parameters[i]);
+            PrintParameter(parameters[i], includeParameterProperties: false, signatureContext);
         }
 
         writer.Write(')');
         if (returnType is not null)
         {
             writer.Write(": ");
-            Print(returnType);
+            Print(returnType, signatureContext);
         }
 
         writer.Write(';');
+    }
+
+    private TypePrintContext? PushTypeParameterScope(
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        TypePrintContext? parent,
+        out IReadOnlyList<string> printedNames)
+    {
+        if (typeParameters.Count == 0)
+        {
+            printedNames = [];
+            return parent;
+        }
+
+        var used = parent?.ScopeNames is not null
+            ? new HashSet<string>(parent.ScopeNames, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        var renames = parent?.Renames is not null
+            ? new Dictionary<string, string>(parent.Renames, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        if (parent is not null)
+        {
+            foreach (var renamed in parent.Renames.Values)
+            {
+                used.Add(renamed);
+            }
+
+            foreach (var renamed in parent.InferRenames.Values)
+            {
+                used.Add(renamed);
+            }
+        }
+
+        var names = new string[typeParameters.Count];
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            var original = typeParameters[i].Name.Value;
+            var candidate = original;
+            if (used.Contains(candidate))
+            {
+                var suffix = 1;
+                do
+                {
+                    candidate = original + "_" + suffix++;
+                }
+                while (used.Contains(candidate));
+            }
+
+            used.Add(candidate);
+            renames[original] = candidate;
+            names[i] = candidate;
+        }
+
+        printedNames = names;
+        return new TypePrintContext
+        {
+            ScopeNames = used,
+            Renames = renames,
+            InferRenames = parent?.InferRenames ?? new Dictionary<string, string>(StringComparer.Ordinal),
+            ValueTypeAnnotations = parent?.ValueTypeAnnotations ?? new Dictionary<string, TypeSyntax>(StringComparer.Ordinal),
+            ResolveValueQueries = parent?.ResolveValueQueries ?? false,
+        };
+    }
+
+    private static bool ContainsInferType(TypeSyntax type) => type switch
+    {
+        InferTypeSyntax => true,
+        ArrayTypeSyntax array => ContainsInferType(array.ElementType),
+        TupleTypeSyntax tuple => tuple.Elements.Any(ContainsInferType),
+        UnionTypeSyntax union => union.Types.Any(ContainsInferType),
+        IntersectionTypeSyntax intersection => intersection.Types.Any(ContainsInferType),
+        ParenthesizedTypeSyntax parenthesized => ContainsInferType(parenthesized.Type),
+        OptionalTypeSyntax optional => ContainsInferType(optional.Type),
+        RestTypeSyntax rest => ContainsInferType(rest.Type),
+        NamedTupleMemberSyntax named => ContainsInferType(named.Type),
+        TypeOperatorSyntax typeOperator => ContainsInferType(typeOperator.Type),
+        KeyOfTypeSyntax keyOf => ContainsInferType(keyOf.Type),
+        IndexedAccessTypeSyntax indexed => ContainsInferType(indexed.ObjectType) || ContainsInferType(indexed.IndexType),
+        _ => false,
+    };
+
+    private static void CollectInferRenames(
+        TypeSyntax type,
+        HashSet<string> used,
+        Dictionary<string, string> inferRenames)
+    {
+        switch (type)
+        {
+            case InferTypeSyntax infer:
+                var original = infer.Name.Value;
+                if (!inferRenames.ContainsKey(original))
+                {
+                    var candidate = original;
+                    if (used.Contains(candidate))
+                    {
+                        var suffix = 1;
+                        do
+                        {
+                            candidate = original + "_" + suffix++;
+                        }
+                        while (used.Contains(candidate));
+                    }
+
+                    used.Add(candidate);
+                    inferRenames[original] = candidate;
+                }
+
+                if (infer.Constraint is not null)
+                {
+                    CollectInferRenames(infer.Constraint, used, inferRenames);
+                }
+
+                break;
+            case ArrayTypeSyntax array:
+                CollectInferRenames(array.ElementType, used, inferRenames);
+                break;
+            case TupleTypeSyntax tuple:
+                foreach (var element in tuple.Elements) CollectInferRenames(element, used, inferRenames);
+                break;
+            case UnionTypeSyntax union:
+                foreach (var constituent in union.Types) CollectInferRenames(constituent, used, inferRenames);
+                break;
+            case IntersectionTypeSyntax intersection:
+                foreach (var constituent in intersection.Types) CollectInferRenames(constituent, used, inferRenames);
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectInferRenames(parenthesized.Type, used, inferRenames);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectInferRenames(optional.Type, used, inferRenames);
+                break;
+            case RestTypeSyntax rest:
+                CollectInferRenames(rest.Type, used, inferRenames);
+                break;
+            case NamedTupleMemberSyntax named:
+                CollectInferRenames(named.Type, used, inferRenames);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CollectInferRenames(typeOperator.Type, used, inferRenames);
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectInferRenames(keyOf.Type, used, inferRenames);
+                break;
+            case IndexedAccessTypeSyntax indexed:
+                CollectInferRenames(indexed.ObjectType, used, inferRenames);
+                CollectInferRenames(indexed.IndexType, used, inferRenames);
+                break;
+            case TypeReferenceSyntax reference:
+                foreach (var typeArgument in reference.TypeArguments) CollectInferRenames(typeArgument, used, inferRenames);
+                break;
+        }
+    }
+
+    private void WriteTypeName(NameSyntax name, TypePrintContext? context)
+    {
+        if (name is IdentifierNameSyntax identifier && context?.Renames.TryGetValue(identifier.Value, out var renamed) == true)
+        {
+            writer.Write(renamed);
+            return;
+        }
+
+        if (name is QualifiedNameSyntax qualified)
+        {
+            WriteTypeName(qualified.Left, context: null);
+            writer.Write('.');
+            WriteIdentifier(qualified.Right);
+            return;
+        }
+
+        WriteIdentifier(name);
     }
 
     private void WriteIdentifier(SyntaxNode identifier) => writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
