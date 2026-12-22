@@ -56,3 +56,30 @@ never to claim a win from incomplete phase coverage.
 - Integrate the next semantic checker domains (generic constraints, control-flow,
   conditional/mapped types, excess properties, enum equality) with tests.
 - Keep parser/jsx/decorator syntax compile-clean; complete emit for new AST nodes.
+
+## Hour 2 checkpoint — 00:36
+
+- Expanded conformance runner/manifest committed: 83 source cases / 87 configurations.
+  Clean `ee3228c` AOT baseline: 83 executed, 13 passed, 70 failed, 4 skipped, zero
+  timeouts, identical independent rerun. Matched wave-1 cohort: 5/32 → 9/35 with zero
+  regressions; nine oracle-vs-historical-baseline differences retained.
+- Commit `b0ba52b` added ~9k lines of emit coverage and 36 tests: CommonJS transforms and
+  helpers, declaration dependency closure/type inference, class/static/private/using
+  transforms, legacy decorators, JSX preserve/classic/automatic modes, and modern statements.
+  In the combined in-progress worktree emit-filtered conformance reached 14/24 executed and
+  the full manifest reached a preliminary 44/83; clean-commit confirmation is the next gate.
+- Module resolution expanded from relative-only to `node_modules` types/typings/exports,
+  package imports subpaths, and `tsconfig` baseUrl/paths aliases, with 135 committed tests.
+- Ported the lossless JavaScript WTF-8 string codec (lone surrogate sentinels and pair
+  combination) with independent clean-worktree verification.
+- `docs/research/checker-gap-map.md` maps all 70 failures to exact behavior and proposed
+  three-wave gates. Socrates is integrating the generic/flow/checker wave and Raman is
+  integrating parser recovery; those edits remain uncommitted until compile/test review.
+- All pushed commits pass Windows/Linux tests and Windows Native AOT CI.
+
+## Hour 3 focus — through 01:36
+
+- Review, test and commit current semantic-checker and parser-recovery waves.
+- Build from a clean commit and rerun the 83-case manifest to confirm the emitter/checker
+  pass-rate jump with an exact artifact hash.
+- Use the gap map to launch the next three disjoint workstreams; keep one agent on measurement.
