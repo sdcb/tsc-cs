@@ -42,7 +42,7 @@ public static partial class ProjectLoader
 
     private static CompilerOptions ParseCompilerOptions(JsonElement root, string projectDirectory)
     {
-        var options = new CompilerOptions();
+        var options = new CompilerOptions { ConfigDirectory = projectDirectory };
         if (!root.TryGetProperty("compilerOptions", out var compilerOptions) || compilerOptions.ValueKind != JsonValueKind.Object)
         {
             return options;
@@ -64,7 +64,38 @@ public static partial class ProjectLoader
         var outDir = ReadOptionalString(compilerOptions, "outDir");
         options.RootDir = rootDir is null ? null : Path.GetFullPath(Path.Combine(projectDirectory, rootDir));
         options.OutDir = outDir is null ? null : Path.GetFullPath(Path.Combine(projectDirectory, outDir));
+        var baseUrl = ReadOptionalString(compilerOptions, "baseUrl");
+        options.BaseUrl = baseUrl is null ? null : Path.GetFullPath(Path.Combine(projectDirectory, baseUrl));
+        options.Paths = ReadPaths(compilerOptions, projectDirectory);
         return options;
+    }
+
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadPaths(JsonElement compilerOptions, string projectDirectory)
+    {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        if (!compilerOptions.TryGetProperty("paths", out var paths) || paths.ValueKind != JsonValueKind.Object)
+        {
+            return result;
+        }
+
+        foreach (var property in paths.EnumerateObject())
+        {
+            if (property.Value.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            var targets = property.Value.EnumerateArray()
+                .Where(static item => item.ValueKind == JsonValueKind.String)
+                .Select(static item => item.GetString()!)
+                .ToArray();
+            if (targets.Length > 0)
+            {
+                result[property.Name] = targets;
+            }
+        }
+
+        return result;
     }
 
     private static IReadOnlyList<string> DiscoverSourceFiles(string projectDirectory, IReadOnlyList<string> include, IReadOnlyList<string> exclude, CompilerOptions options)

@@ -49,7 +49,7 @@ public sealed class Compiler
     public static CompilationResult CompileProject(CompilerProject project, bool emit = true)
     {
         var libraries = new BundledLibraryLoader(project.Options);
-        var graph = ModuleGraph.Build(project, ModuleResolver.Default);
+        var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
         graph.Context.BindModules(libraries);
 
         var files = new List<FileCompilation>(graph.Modules.Count);

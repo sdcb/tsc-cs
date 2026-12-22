@@ -86,6 +86,24 @@ public sealed class PackageModuleResolverTests
         Assert.Empty(result.Diagnostics);
     }
 
+    [Fact]
+    public void CompilerResolvesTsconfigPathAliasesBeforePackages()
+    {
+        using var tree = new TemporaryTree();
+        tree.Write(
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"missing/*\",\"src/*\"]}},\"files\":[\"src/index.ts\"]}");
+        tree.Write("src/index.ts", "import { value } from '@/value';\nexport const result: number = value;\n");
+        tree.Write("src/value.ts", "export const value: number = 7;\n");
+
+        var project = ProjectLoader.Load(tree.Root);
+        var result = Compiler.CompileProject(project);
+
+        Assert.NotEmpty(project.Options.Paths);
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
     private sealed class TemporaryTree : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "typescriptcs-package-tests", Guid.NewGuid().ToString("N"));

@@ -28,6 +28,13 @@ public sealed class CompilerOptions
 
     public string? OutDir { get; set; }
 
+    public string? BaseUrl { get; set; }
+
+    public string? ConfigDirectory { get; set; }
+
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Paths { get; set; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+
     public IReadOnlyList<string> Lib { get; set; } = [];
 }
 

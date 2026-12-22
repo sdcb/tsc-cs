@@ -7,6 +7,7 @@ public sealed record ResolvedModule(string FilePath, bool IsDeclarationFile, boo
 /// <summary>Resolves relative and node_modules TypeScript module specifiers.</summary>
 public sealed class ModuleResolver
 {
+    private readonly CompilerOptions _options;
     private static readonly string[] TypeScriptExtensions =
     [
         ".ts",
@@ -25,6 +26,11 @@ public sealed class ModuleResolver
     };
 
     public static ModuleResolver Default { get; } = new();
+
+    public ModuleResolver(CompilerOptions? options = null)
+    {
+        _options = options ?? new CompilerOptions();
+    }
 
     public ResolvedModule? Resolve(string containingFile, string specifier)
     {
@@ -59,11 +65,16 @@ public sealed class ModuleResolver
         return TryResolvePath(basePath);
     }
 
-    private static ResolvedModule? ResolvePackage(string containingFile, string specifier)
+    private ResolvedModule? ResolvePackage(string containingFile, string specifier)
     {
         if (specifier.StartsWith("node:", StringComparison.OrdinalIgnoreCase) || specifier.Contains('\\'))
         {
             return null;
+        }
+
+        if (TryResolveConfiguredPath(specifier) is { } configured)
+        {
+            return configured;
         }
 
         var normalized = specifier;
@@ -101,6 +112,67 @@ public sealed class ModuleResolver
             }
 
             directory = parent;
+        }
+
+        return null;
+    }
+
+    private ResolvedModule? TryResolveConfiguredPath(string specifier)
+    {
+        if (_options.Paths.Count == 0)
+        {
+            return null;
+        }
+
+        var baseDirectory = _options.BaseUrl ?? _options.ConfigDirectory;
+        if (string.IsNullOrEmpty(baseDirectory))
+        {
+            return null;
+        }
+
+        foreach (var mapping in _options.Paths)
+        {
+            string? captured = null;
+            var starIndex = mapping.Key.IndexOf('*');
+            if (starIndex < 0)
+            {
+                if (!string.Equals(mapping.Key, specifier, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                var prefix = mapping.Key[..starIndex];
+                var suffix = mapping.Key[(starIndex + 1)..];
+                if (!specifier.StartsWith(prefix, StringComparison.Ordinal) ||
+                    !specifier.EndsWith(suffix, StringComparison.Ordinal) ||
+                    specifier.Length < prefix.Length + suffix.Length)
+                {
+                    continue;
+                }
+
+                captured = specifier[prefix.Length..(specifier.Length - suffix.Length)];
+            }
+
+            foreach (var targetTemplate in mapping.Value)
+            {
+                var target = captured is null ? targetTemplate : targetTemplate.Replace("*", captured, StringComparison.Ordinal);
+                string candidate;
+                try
+                {
+                    candidate = Path.GetFullPath(Path.Combine(baseDirectory, NormalizeSeparators(target)));
+                }
+                catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                if (TryResolvePath(candidate) is { } resolved)
+                {
+                    return resolved;
+                }
+            }
         }
 
         return null;
