@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using TypeScriptCS.StringUtil;
 
 namespace TypeScriptCS.Semantic;
 
@@ -2065,18 +2066,14 @@ public sealed class TypeResolver
 
     private static TsType ResolveLiteralType(ExpressionSyntax literal) => literal.Kind switch
     {
-        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(NormalizeStringLiteral(literal.Text)), PrimitiveType.String),
+        SyntaxKind.StringLiteralExpression => new LiteralType(
+            new ExpressionSyntaxValue(JsStringCodec.Quote(literal is LiteralExpressionSyntax stringLiteral ? stringLiteral.CookedValue : literal.Text)),
+            PrimitiveType.String),
         SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text), PrimitiveType.Number),
         SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
         SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean),
         _ => PrimitiveType.Null,
     };
-
-    private static string NormalizeStringLiteral(string raw)
-    {
-        var content = raw.Length >= 2 && (raw[0] == '\'' || raw[0] == '"' || raw[0] == '`') ? raw[1..^1] : raw;
-        return $"\"{content}\"";
-    }
 
     private string ResolvePropertyName(NameSyntax name)
     {
@@ -2084,7 +2081,7 @@ public sealed class TypeResolver
         {
             if (computed.Expression is LiteralExpressionSyntax literal)
             {
-                return UnquotePropertyName(literal.Text ?? string.Empty);
+                return literal.CookedValue;
             }
 
             if (computed.Expression is IdentifierExpressionSyntax identifier &&

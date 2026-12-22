@@ -1,6 +1,7 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using TypeScriptCS.StringUtil;
 using System.Collections.Immutable;
 
 namespace TypeScriptCS.Semantic;
@@ -1456,7 +1457,7 @@ public sealed partial class Checker
 
     private static TsType ResolveLiteral(LiteralExpressionSyntax literal) => literal.Kind switch
     {
-        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(NormalizeStringLiteral(literal.Text ?? string.Empty)), PrimitiveType.String),
+        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String),
         SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number),
         SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
         SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
@@ -1465,12 +1466,6 @@ public sealed partial class Checker
         SyntaxKind.NoSubstitutionTemplateLiteral => PrimitiveType.String,
         _ => PrimitiveType.Any,
     };
-
-    private static string NormalizeStringLiteral(string raw)
-    {
-        var content = raw.Length >= 2 && (raw[0] == '\'' || raw[0] == '"' || raw[0] == '`') ? raw[1..^1] : raw;
-        return $"\"{content}\"";
-    }
 
     private ObjectType CheckObjectLiteral(ObjectLiteralExpressionSyntax literal) =>
         (ObjectType)CheckObjectLiteralWithContext(literal, null).Type;
