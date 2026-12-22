@@ -51,6 +51,11 @@ internal static class Program
             return 2;
         }
 
+        var noiseControl = await RunNoiseControlAsync(options, workRoot);
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Noise control (Go vs Go): version p95 {noiseControl.Version.P95RelativeDifference * 100:F1}%, medium p95 {noiseControl.Medium.P95RelativeDifference * 100:F1}%"));
         var summaries = new List<WorkloadSummary>();
         foreach (var workload in workloads)
         {
@@ -110,6 +115,7 @@ internal static class Program
                 DotnetVersion = Environment.Version.ToString(),
             },
             Workloads = summaries,
+            NoiseControl = noiseControl,
         };
         var reportPath = Path.Combine(workRoot, "summary.json");
         await File.WriteAllTextAsync(
@@ -123,6 +129,66 @@ internal static class Program
                 CultureInfo.InvariantCulture,
                 $"Binary size: Go {report.OracleExecutableBytes / 1048576.0:F2} MiB, C# {report.CandidateExecutableBytes / 1048576.0:F2} MiB"));
         return 0;
+    }
+
+    private static async Task<NoiseControlSummary> RunNoiseControlAsync(HarnessOptions options, string workRoot)
+    {
+        var versionResult = await RunNoiseGroupAsync(
+            Workload.All.Single(static workload => workload.Name == "version"),
+            options,
+            Path.Combine(workRoot, "_noise-control", "version"));
+        var mediumResult = await RunNoiseGroupAsync(
+            Workload.All.Single(static workload => workload.Name == "medium"),
+            options,
+            Path.Combine(workRoot, "_noise-control", "medium"));
+        return new NoiseControlSummary
+        {
+            Version = versionResult,
+            Medium = mediumResult,
+        };
+    }
+
+    private static async Task<NoiseGroupSummary> RunNoiseGroupAsync(Workload workload, HarnessOptions options, string directory)
+    {
+        FixtureBuilder.Prepare(workload, directory);
+        var relativeDifferences = new List<double>();
+        var absoluteDifferences = new List<double>();
+        for (var iteration = 0; iteration < options.Warmups + options.Samples; iteration++)
+        {
+            var oracleFirst = (iteration & 1) == 0;
+            var firstLabel = oracleFirst ? "oracle" : "control";
+            var secondLabel = oracleFirst ? "control" : "oracle";
+            var first = await ExecuteAsync(workload, firstLabel, options.OracleExecutable, Path.Combine(directory, "oracle"), options.ServerGc);
+            var second = await ExecuteAsync(workload, secondLabel, options.OracleExecutable, Path.Combine(directory, "candidate"), options.ServerGc);
+            EnsureEquivalent(workload, first, second);
+            if (iteration < options.Warmups)
+            {
+                continue;
+            }
+
+            absoluteDifferences.Add(Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds));
+            relativeDifferences.Add(Math.Abs(first.ElapsedMilliseconds - second.ElapsedMilliseconds) / Math.Max(first.ElapsedMilliseconds, 0.001));
+        }
+
+        var sortedRelative = relativeDifferences.Order().ToArray();
+        var sortedAbsolute = absoluteDifferences.Order().ToArray();
+        var p95Index = Math.Clamp((int)Math.Ceiling(sortedRelative.Length * 0.95) - 1, 0, sortedRelative.Length - 1);
+        return new NoiseGroupSummary
+        {
+            Samples = sortedRelative.Length,
+            P95RelativeDifference = sortedRelative[p95Index],
+            MedianRelativeDifference = Median(sortedRelative),
+            MedianAbsoluteDifferenceMs = Median(sortedAbsolute),
+            MaxAbsoluteDifferenceMs = sortedAbsolute[^1],
+        };
+    }
+
+    private static double Median(IReadOnlyList<double> sortedValues)
+    {
+        var middle = sortedValues.Count / 2;
+        return (sortedValues.Count & 1) == 0
+            ? (sortedValues[middle - 1] + sortedValues[middle]) / 2
+            : sortedValues[middle];
     }
 
     private static string GetExecutable(HarnessOptions options, string backend) => backend == "oracle" ? options.OracleExecutable : options.CandidateExecutable;
@@ -516,6 +582,22 @@ internal sealed class HarnessReport
     public required bool ServerGc { get; init; }
     public required MachineInfo Machine { get; init; }
     public required List<WorkloadSummary> Workloads { get; init; }
+    public required NoiseControlSummary NoiseControl { get; init; }
+}
+
+internal sealed class NoiseControlSummary
+{
+    public required NoiseGroupSummary Version { get; init; }
+    public required NoiseGroupSummary Medium { get; init; }
+}
+
+internal sealed class NoiseGroupSummary
+{
+    public required int Samples { get; init; }
+    public required double P95RelativeDifference { get; init; }
+    public required double MedianRelativeDifference { get; init; }
+    public required double MedianAbsoluteDifferenceMs { get; init; }
+    public required double MaxAbsoluteDifferenceMs { get; init; }
 }
 
 internal sealed class MachineInfo
