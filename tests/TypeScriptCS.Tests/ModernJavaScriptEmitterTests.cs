@@ -1,0 +1,77 @@
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Tests;
+
+public sealed class ModernJavaScriptEmitterTests
+{
+    [Fact]
+    public void AddsUseStrictToScriptsAndNotToEsmFiles()
+    {
+        Assert.Equal("\"use strict\";\nvar v = [];\n", Emit("var v: number[] = [];\n"));
+        Assert.Equal("export const value = 1;\n", Emit("export const value: number = 1;\n"));
+    }
+
+    [Fact]
+    public void EmitsClassesFieldsMethodsAndErasesTypes()
+    {
+        const string source =
+            "export class Counter {\n" +
+            "    value: number = 0;\n" +
+            "    step: number;\n" +
+            "    constructor(start: number) { this.step = 1; }\n" +
+            "    increment(by: number = 1): void { this.value += by; }\n" +
+            "}\n";
+
+        Assert.Equal(
+            "export class Counter {\n" +
+            "    constructor(start) {\n" +
+            "        this.value = 0;\n" +
+            "        this.step = 1;\n" +
+            "    }\n" +
+            "    increment(by = 1) {\n" +
+            "        this.value += by;\n" +
+            "    }\n" +
+            "}\n",
+            Emit(source));
+    }
+
+    [Fact]
+    public void EmitsTemplatesSpreadsRegexAndForOf()
+    {
+        const string source =
+            "export function collect(items: string[]): unknown[] {\n" +
+            "    const result: unknown[] = [`a${\"b\"}`, ...items, /x+/gi];\n" +
+            "    for (const item of items) { console.log(item); }\n" +
+            "    return result;\n" +
+            "}\n";
+
+        var output = Emit(source);
+
+        Assert.Contains("const result = [`a${\"b\"}`, ...items, /x+/gi];", output);
+        Assert.Contains("for (const item of items) {\n        console.log(item);\n    }", output);
+    }
+
+    [Fact]
+    public void EmitsNumericEnumsWithReverseMappings()
+    {
+        const string source = "export enum Direction { Up, Down = 2, Left = -1 }\n";
+
+        var output = Emit(source);
+
+        Assert.Contains("export var Direction;", output);
+        Assert.Contains("Direction[Direction[\"Up\"] = 0] = \"Up\";", output);
+        Assert.Contains("Direction[Direction[\"Down\"] = 2] = \"Down\";", output);
+        Assert.Contains("Direction[Direction[\"Left\"] = -1] = \"Left\";", output);
+    }
+
+    private static string Emit(string text)
+    {
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(text, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+        return new JavaScriptEmitter().Emit(file);
+    }
+}
