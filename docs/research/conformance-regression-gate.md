@@ -14,7 +14,7 @@ separately (`--baseline benchmarks/conformance/wave1-baseline.json`, `comparison
 
 ## Pinned baseline
 
-The default gate baseline is `benchmarks/conformance/wave2-baseline.json` (schema version 2,
+The default gate baseline is `benchmarks/conformance/wave3-baseline.json` (schema version 2,
 `wave2-initial-curated`). It pins the **87 configurations** of the wave-2 manifest:
 
 - 13 overall passes, 70 overall failures, 4 skips;
@@ -186,13 +186,13 @@ passes through runner codes 0-3 and maps its own precondition/build errors to 2.
   -OutputDirectory artifacts/conformance/gate-smoke
 
 # Override either baseline independently
-./eng/conformance.ps1 -Gate -GateBaseline benchmarks/conformance/wave2-baseline.json `
+./eng/conformance.ps1 -Gate -GateBaseline benchmarks/conformance/wave3-baseline.json `
   -Baseline benchmarks/conformance/wave1-baseline.json
 ```
 
 Direct runner options are `--gate` (alias `--fail-on-regression`), `--gate-baseline <path>`,
 and `--fail-on-failure`. When `--gate-baseline` is omitted, the runner uses an explicitly
-passed `--baseline` path if any, otherwise `benchmarks/conformance/wave2-baseline.json`
+passed `--baseline` path if any, otherwise `benchmarks/conformance/wave3-baseline.json`
 (falling back to the wave-1 baseline if the wave-2 baseline is absent). `--no-baseline`
 disables `comparison.json` only. The PowerShell wrapper keeps `-Baseline` (default wave 1) and
 `-GateBaseline` (default wave 2) as independent settings; `-GateBaseline` without `-Gate` is a
