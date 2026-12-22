@@ -8,22 +8,33 @@ public sealed class Parser
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
     private readonly Scanner _scanner;
+    private readonly bool _isJsx;
     private Token _current;
     private int _lastEnd;
     private bool _inGenerator;
     private bool _disallowIn;
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
+        : this(source, diagnostics, IsJsxFilePath(source.FilePath))
+    {
+    }
+
+    public Parser(SourceText source, DiagnosticBag diagnostics, bool isJsx)
     {
         _source = source;
         _diagnostics = diagnostics;
+        _isJsx = isJsx;
         _scanner = new Scanner(source, diagnostics);
         _scanner.NextToken();
         _current = _scanner.Token;
     }
 
-    public static SourceFileSyntax ParseSourceFile(SourceText source, DiagnosticBag diagnostics) =>
-        new Parser(source, diagnostics).ParseSourceFileCore();
+    public static SourceFileSyntax ParseSourceFile(SourceText source, DiagnosticBag diagnostics, bool? isJsx = null) =>
+        new Parser(source, diagnostics, isJsx ?? IsJsxFilePath(source.FilePath)).ParseSourceFileCore();
+
+    private static bool IsJsxFilePath(string filePath) =>
+        filePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+        filePath.EndsWith(".jsx", StringComparison.OrdinalIgnoreCase);
 
     private SourceFileSyntax ParseSourceFileCore()
     {
@@ -71,6 +82,16 @@ public sealed class Parser
                 return ParseDoStatement();
             case SyntaxKind.ThrowKeyword:
                 return ParseThrowStatement();
+            case SyntaxKind.WithKeyword:
+                return ParseWithStatement();
+            case SyntaxKind.SwitchKeyword:
+                return ParseSwitchStatement();
+            case SyntaxKind.TryKeyword:
+            case SyntaxKind.CatchKeyword:
+            case SyntaxKind.FinallyKeyword:
+                return ParseTryStatement();
+            case SyntaxKind.DebuggerKeyword:
+                return ParseDebuggerStatement();
             case SyntaxKind.BreakKeyword:
                 return ParseBreakOrContinue(SyntaxKind.BreakStatement);
             case SyntaxKind.ContinueKeyword:
@@ -80,9 +101,7 @@ public sealed class Parser
                 return new EmptyStatementSyntax(_source, token.Span);
         }
 
-        var expression = ParseExpression();
-        MatchSemicolon();
-        return new ExpressionStatementSyntax(_source, SpanFrom(start), expression);
+        return ParseExpressionOrLabeledStatement();
     }
 
     // Simplified port of Parser.scanStartOfDeclaration in internal/parser/parser.go.
@@ -139,6 +158,12 @@ public sealed class Parser
                 case SyntaxKind.ImportKeyword:
                     following = PeekToken(offset + 1);
                     return following.Kind is SyntaxKind.DeferKeyword or SyntaxKind.StringLiteral or SyntaxKind.AsteriskToken or SyntaxKind.OpenBraceToken || IsIdentifierToken(following.Kind);
+                case SyntaxKind.UsingKeyword:
+                    return IsUsingDeclarationAt(offset, disallowOf: false);
+                case SyntaxKind.AwaitKeyword:
+                    return IsAwaitUsingDeclarationAt(offset, disallowOf: false);
+                case SyntaxKind.AtToken:
+                    return true;
                 case SyntaxKind.ExportKeyword:
                     following = PeekToken(offset + 1);
                     if (following.Kind is SyntaxKind.EqualsToken or SyntaxKind.AsteriskToken or SyntaxKind.OpenBraceToken or SyntaxKind.DefaultKeyword or SyntaxKind.AsKeyword)
@@ -168,11 +193,13 @@ public sealed class Parser
     private StatementSyntax ParseDeclaration()
     {
         var start = _current.Start;
-        var modifiers = ParseModifiers();
+        var parsedModifiers = ParseModifiers();
+        var modifiers = parsedModifiers.Modifiers;
+        var decorators = parsedModifiers.Decorators;
 
         if (At(SyntaxKind.ImportKeyword) && (modifiers == SyntaxModifiers.None || (modifiers & SyntaxModifiers.Export) != 0))
         {
-            return ParseImportDeclarationOrEquals(start, modifiers);
+            return WithDecorators(ParseImportDeclarationOrEquals(start, modifiers), decorators);
         }
 
         if ((modifiers & SyntaxModifiers.Export) != 0)
@@ -182,75 +209,85 @@ public sealed class Parser
                 NextToken();
                 var expression = ParseAssignmentExpression();
                 MatchSemicolon();
-                return new ExportAssignmentSyntax(_source, SpanFrom(start), expression, isExportEquals: true);
+                return WithDecorators(new ExportAssignmentSyntax(_source, SpanFrom(start), expression, isExportEquals: true), decorators);
             }
 
             if (At(SyntaxKind.AsKeyword) && PeekKind(1) == SyntaxKind.NamespaceKeyword)
             {
-                return ParseNamespaceExportDeclaration(start, modifiers);
+                return WithDecorators(ParseNamespaceExportDeclaration(start, modifiers), decorators);
             }
 
             if ((modifiers & SyntaxModifiers.Default) == 0 &&
                 (At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.AsteriskToken) ||
                  At(SyntaxKind.TypeKeyword) && PeekKind(1) is SyntaxKind.OpenBraceToken or SyntaxKind.AsteriskToken))
             {
-                return ParseExportDeclaration(start, modifiers);
+                return WithDecorators(ParseExportDeclaration(start, modifiers), decorators);
             }
 
             if ((modifiers & SyntaxModifiers.Default) != 0 && !IsDeclarationKeywordAfterModifiers(_current.Kind))
             {
                 var expression = ParseAssignmentExpression();
                 MatchSemicolon();
-                return new ExportAssignmentSyntax(_source, SpanFrom(start), expression);
+                return WithDecorators(new ExportAssignmentSyntax(_source, SpanFrom(start), expression), decorators);
             }
         }
 
         switch (_current.Kind)
         {
             case SyntaxKind.InterfaceKeyword:
-                return ParseInterfaceDeclaration(start, modifiers);
+                return WithDecorators(ParseInterfaceDeclaration(start, modifiers), decorators);
             case SyntaxKind.TypeKeyword:
-                return ParseTypeAliasDeclaration(start, modifiers);
+                return WithDecorators(ParseTypeAliasDeclaration(start, modifiers), decorators);
             case SyntaxKind.FunctionKeyword:
-                return ParseFunctionDeclaration(start, modifiers, allowAnonymous: (modifiers & SyntaxModifiers.Default) != 0);
+                return WithDecorators(ParseFunctionDeclaration(start, modifiers, allowAnonymous: (modifiers & SyntaxModifiers.Default) != 0), decorators);
             case SyntaxKind.ClassKeyword:
-                return ParseClassDeclaration(start, modifiers);
+                return WithDecorators(ParseClassDeclaration(start, modifiers), decorators);
             case SyntaxKind.EnumKeyword:
-                return ParseEnumDeclaration(start, modifiers);
+                return WithDecorators(ParseEnumDeclaration(start, modifiers), decorators);
             case SyntaxKind.ConstKeyword when PeekKind(1) == SyntaxKind.EnumKeyword:
                 NextToken();
                 modifiers |= SyntaxModifiers.Const;
-                return ParseEnumDeclaration(start, modifiers);
+                return WithDecorators(ParseEnumDeclaration(start, modifiers), decorators);
             case SyntaxKind.ConstKeyword:
             case SyntaxKind.LetKeyword:
             case SyntaxKind.VarKeyword:
-                return ParseVariableStatement(start, modifiers, consumeSemicolon: true);
+            case SyntaxKind.UsingKeyword:
+                return WithDecorators(ParseVariableStatement(start, modifiers, consumeSemicolon: true), decorators);
+            case SyntaxKind.AwaitKeyword when IsAwaitUsingDeclarationAt(0, disallowOf: false):
+                return WithDecorators(ParseVariableStatement(start, modifiers, consumeSemicolon: true), decorators);
             case SyntaxKind.NamespaceKeyword:
             case SyntaxKind.ModuleKeyword:
             case SyntaxKind.GlobalKeyword:
-                return ParseModuleDeclaration(start, modifiers);
+                return WithDecorators(ParseModuleDeclaration(start, modifiers), decorators);
         }
 
-        if (modifiers != SyntaxModifiers.None)
+        if (modifiers != SyntaxModifiers.None || decorators.Count != 0)
         {
             _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1003, "Declaration expected.");
-            return new MissingDeclarationSyntax(_source, SpanFrom(start), modifiers);
+            return WithDecorators(new MissingDeclarationSyntax(_source, SpanFrom(start), modifiers), decorators);
         }
 
         var fallback = ParseExpression();
         MatchSemicolon();
-        return new ExpressionStatementSyntax(_source, SpanFrom(start), fallback);
+        return WithDecorators(new ExpressionStatementSyntax(_source, SpanFrom(start), fallback), decorators);
     }
 
     private static bool IsDeclarationKeywordAfterModifiers(SyntaxKind kind) => kind is
         SyntaxKind.ClassKeyword or SyntaxKind.FunctionKeyword or SyntaxKind.InterfaceKeyword or SyntaxKind.EnumKeyword or
         SyntaxKind.AbstractKeyword or SyntaxKind.AsyncKeyword;
 
-    private SyntaxModifiers ParseModifiers()
+    private ModifierParseResult ParseModifiers()
     {
         var modifiers = SyntaxModifiers.None;
+        List<DecoratorSyntax>? decorators = null;
         while (true)
         {
+            if (At(SyntaxKind.AtToken))
+            {
+                (decorators ??= []).Add(ParseDecorator());
+                continue;
+            }
+
             var modifier = _current.Kind switch
             {
                 SyntaxKind.ExportKeyword => SyntaxModifiers.Export,
@@ -276,7 +313,26 @@ public sealed class Parser
             modifiers |= ConsumeModifier(modifier);
         }
 
-        return modifiers;
+        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
+    }
+
+    private DecoratorSyntax ParseDecorator()
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.AtToken, 1005, "'@' expected.");
+        var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
+        return new DecoratorSyntax(_source, SpanFrom(start), expression);
+    }
+
+    private static T WithDecorators<T>(T node, IReadOnlyList<DecoratorSyntax> decorators)
+        where T : SyntaxNode
+    {
+        if (decorators.Count != 0)
+        {
+            node.Decorators = decorators;
+        }
+
+        return node;
     }
 
     private SyntaxModifiers ConsumeModifier(SyntaxModifiers modifier)
@@ -449,7 +505,8 @@ public sealed class Parser
     private ParameterSyntax ParseParameter()
     {
         var start = _current.Start;
-        var modifiers = ParseParameterModifiers();
+        var parsedModifiers = ParseParameterModifiers();
+        var modifiers = parsedModifiers.Modifiers;
         var isRest = Take(SyntaxKind.DotDotDotToken);
         var name = At(SyntaxKind.ThisKeyword)
             ? new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true)
@@ -467,7 +524,9 @@ public sealed class Parser
             initializer = ParseAssignmentExpression();
         }
 
-        return new ParameterSyntax(_source, SpanFrom(start), modifiers, isRest, name, isOptional, type, initializer);
+        return WithDecorators(
+            new ParameterSyntax(_source, SpanFrom(start), modifiers, isRest, name, isOptional, type, initializer),
+            parsedModifiers.Decorators);
     }
 
     private ClassDeclarationSyntax ParseClassDeclaration(int start, SyntaxModifiers modifiers)
@@ -492,7 +551,7 @@ public sealed class Parser
         return new ClassDeclarationSyntax(_source, SpanFrom(start), modifiers, name, typeParameters, heritageClauses, members);
     }
 
-    private ClassExpressionSyntax ParseClassExpression()
+    private ClassExpressionSyntax ParseClassExpression(SyntaxModifiers modifiers = SyntaxModifiers.None)
     {
         var start = _current.Start;
         Expect(SyntaxKind.ClassKeyword, 1005, "'class' expected.");
@@ -505,7 +564,7 @@ public sealed class Parser
         var typeParameters = ParseTypeParameters();
         var heritageClauses = ParseHeritageClauses();
         var members = ParseClassMembers();
-        return new ClassExpressionSyntax(_source, SpanFrom(start), name, typeParameters, heritageClauses, members);
+        return new ClassExpressionSyntax(_source, SpanFrom(start), name, typeParameters, heritageClauses, members, modifiers);
     }
 
     private IReadOnlyList<HeritageClauseSyntax> ParseHeritageClauses()
@@ -566,13 +625,15 @@ public sealed class Parser
             return new SemicolonClassElementSyntax(_source, token.Span);
         }
 
-        var modifiers = ParseClassMemberModifiers();
+        var parsedModifiers = ParseClassMemberModifiers();
+        var modifiers = parsedModifiers.Modifiers;
+        var decorators = parsedModifiers.Decorators;
 
         if (At(SyntaxKind.StaticKeyword) && PeekKind(1) == SyntaxKind.OpenBraceToken)
         {
             NextToken();
             var body = ParseFunctionBlock(isGenerator: false)!;
-            return new ClassStaticBlockDeclarationSyntax(_source, SpanFrom(start), modifiers, body);
+            return WithDecorators(new ClassStaticBlockDeclarationSyntax(_source, SpanFrom(start), modifiers, body), decorators);
         }
 
         if ((At(SyntaxKind.GetKeyword) || At(SyntaxKind.SetKeyword)) && LooksLikeAccessorDeclaration())
@@ -588,9 +649,10 @@ public sealed class Parser
             }
 
             var body = ParseClassFunctionBody(isGenerator: false);
-            return accessorKind == SyntaxKind.GetKeyword
+            ClassElementSyntax accessor = accessorKind == SyntaxKind.GetKeyword
                 ? new GetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body)
                 : new SetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body);
+            return WithDecorators(accessor, decorators);
         }
 
         if (IsConstructorDeclarationStart())
@@ -605,7 +667,7 @@ public sealed class Parser
             }
 
             var body = ParseClassFunctionBody(isGenerator: false);
-            return new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body);
+            return WithDecorators(new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body), decorators);
         }
 
         if (At(SyntaxKind.OpenBracketToken) && LooksLikeIndexSignature())
@@ -618,7 +680,7 @@ public sealed class Parser
             Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
             var valueType = ParseType();
             ConsumeMemberTerminator();
-            return new ClassIndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType);
+            return WithDecorators(new ClassIndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators);
         }
 
         var isGenerator = Take(SyntaxKind.AsteriskToken);
@@ -636,7 +698,7 @@ public sealed class Parser
             }
 
             var body = ParseClassFunctionBody(isGenerator);
-            return new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body);
+            return WithDecorators(new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body), decorators);
         }
 
         TypeSyntax? type = null;
@@ -652,7 +714,7 @@ public sealed class Parser
         }
 
         ConsumeMemberTerminator();
-        return new PropertyDeclarationSyntax(_source, SpanFrom(start), modifiers, memberName, isOptional, hasExclamation, type, initializer);
+        return WithDecorators(new PropertyDeclarationSyntax(_source, SpanFrom(start), modifiers, memberName, isOptional, hasExclamation, type, initializer), decorators);
     }
 
     private BlockSyntax? ParseClassFunctionBody(bool isGenerator)
@@ -676,11 +738,18 @@ public sealed class Parser
         _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
     }
 
-    private SyntaxModifiers ParseClassMemberModifiers()
+    private ModifierParseResult ParseClassMemberModifiers()
     {
         var modifiers = SyntaxModifiers.None;
+        List<DecoratorSyntax>? decorators = null;
         while (true)
         {
+            if (At(SyntaxKind.AtToken))
+            {
+                (decorators ??= []).Add(ParseDecorator());
+                continue;
+            }
+
             var modifier = _current.Kind switch
             {
                 SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
@@ -714,14 +783,21 @@ public sealed class Parser
             modifiers |= ConsumeModifier(modifier);
         }
 
-        return modifiers;
+        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
     }
 
-    private SyntaxModifiers ParseParameterModifiers()
+    private ModifierParseResult ParseParameterModifiers()
     {
         var modifiers = SyntaxModifiers.None;
+        List<DecoratorSyntax>? decorators = null;
         while (true)
         {
+            if (At(SyntaxKind.AtToken))
+            {
+                (decorators ??= []).Add(ParseDecorator());
+                continue;
+            }
+
             var modifier = _current.Kind switch
             {
                 SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
@@ -740,7 +816,7 @@ public sealed class Parser
             modifiers |= ConsumeModifier(modifier);
         }
 
-        return modifiers;
+        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
     }
 
     private static bool CanFollowModifier(Token next)
@@ -784,7 +860,7 @@ public sealed class Parser
                 NextToken();
             }
 
-            return At(SyntaxKind.OpenParenToken);
+            return At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken);
         }
         finally
         {
@@ -1008,30 +1084,47 @@ public sealed class Parser
     {
         var start = _current.Start;
         var declarationKind = _current.Kind;
-        NextToken();
+        var isAwaitUsing = false;
+        if (At(SyntaxKind.AwaitKeyword))
+        {
+            NextToken();
+            Expect(SyntaxKind.UsingKeyword, 1005, "'using' expected.");
+            declarationKind = SyntaxKind.UsingKeyword;
+            isAwaitUsing = true;
+        }
+        else
+        {
+            NextToken();
+        }
+
         var declarations = new List<VariableDeclarationSyntax>();
         do
         {
-            var declStart = _current.Start;
-            var name = ParseBindingNameOrPattern("variable name");
-            var hasExclamation = name is IdentifierNameSyntax && Take(SyntaxKind.ExclamationToken);
-            TypeSyntax? type = null;
-            ExpressionSyntax? initializer = null;
-            if (Take(SyntaxKind.ColonToken))
-            {
-                type = ParseType();
-            }
-
-            if (Take(SyntaxKind.EqualsToken))
-            {
-                initializer = ParseAssignmentExpression();
-            }
-
-            declarations.Add(new VariableDeclarationSyntax(_source, SpanFrom(declStart), name, hasExclamation, type, initializer));
+            declarations.Add(ParseVariableDeclaration(allowExclamation: true));
         }
         while (Take(SyntaxKind.CommaToken));
 
-        return new VariableDeclarationListSyntax(_source, SpanFrom(start), declarationKind, declarations);
+        return new VariableDeclarationListSyntax(_source, SpanFrom(start), declarationKind, declarations, isAwaitUsing);
+    }
+
+    private VariableDeclarationSyntax ParseVariableDeclaration(bool allowExclamation)
+    {
+        var declarationStart = _current.Start;
+        var name = ParseBindingNameOrPattern("variable name");
+        var hasExclamation = allowExclamation && name is IdentifierNameSyntax && Take(SyntaxKind.ExclamationToken);
+        TypeSyntax? type = null;
+        ExpressionSyntax? initializer = null;
+        if (Take(SyntaxKind.ColonToken))
+        {
+            type = ParseType();
+        }
+
+        if (Take(SyntaxKind.EqualsToken))
+        {
+            initializer = ParseAssignmentExpression();
+        }
+
+        return new VariableDeclarationSyntax(_source, SpanFrom(declarationStart), name, hasExclamation, type, initializer);
     }
 
     private BlockSyntax ParseBlock()
@@ -1050,7 +1143,14 @@ public sealed class Parser
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
-        return new BlockSyntax(_source, SpanFrom(start), statements);
+        var block = new BlockSyntax(_source, SpanFrom(start), statements);
+        if (At(SyntaxKind.EqualsToken))
+        {
+            _diagnostics.ReportError(_source, _current.Span, 2809, DiagnosticMessages.Format(2809));
+            NextToken();
+        }
+
+        return block;
     }
 
     private ReturnStatementSyntax ParseReturnStatement()
@@ -1106,7 +1206,9 @@ public sealed class Parser
         _disallowIn = true;
         try
         {
-            if (At(SyntaxKind.ConstKeyword) || At(SyntaxKind.LetKeyword) || At(SyntaxKind.VarKeyword))
+            if (At(SyntaxKind.ConstKeyword) || At(SyntaxKind.LetKeyword) || At(SyntaxKind.VarKeyword) ||
+                At(SyntaxKind.UsingKeyword) && IsUsingDeclarationAt(0, disallowOf: true) ||
+                At(SyntaxKind.AwaitKeyword) && IsAwaitUsingDeclarationAt(0, disallowOf: true))
             {
                 initializerDeclaration = ParseVariableDeclarationList();
             }
@@ -1187,6 +1289,176 @@ public sealed class Parser
         return kind == SyntaxKind.BreakStatement
             ? new BreakStatementSyntax(_source, span, label)
             : new ContinueStatementSyntax(_source, span, label);
+    }
+
+    private WithStatementSyntax ParseWithStatement()
+    {
+        var start = _current.Start;
+        NextToken();
+        Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
+        var expression = ParseExpression();
+        Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+        return new WithStatementSyntax(_source, SpanFrom(start), expression, ParseStatement());
+    }
+
+    private SwitchStatementSyntax ParseSwitchStatement()
+    {
+        var start = _current.Start;
+        NextToken();
+        Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
+        var expression = ParseExpression();
+        Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+        return new SwitchStatementSyntax(_source, SpanFrom(start), expression, ParseCaseBlock());
+    }
+
+    private CaseBlockSyntax ParseCaseBlock()
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+        var clauses = new List<CaseOrDefaultClauseSyntax>();
+        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        {
+            var before = _current.Start;
+            if (At(SyntaxKind.CaseKeyword))
+            {
+                clauses.Add(ParseCaseClause());
+            }
+            else if (At(SyntaxKind.DefaultKeyword))
+            {
+                clauses.Add(ParseDefaultClause());
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1130, DiagnosticMessages.Format(1130));
+                while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
+                       !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
+            }
+
+            if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            {
+                NextToken();
+            }
+        }
+
+        Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
+        return new CaseBlockSyntax(_source, SpanFrom(start), clauses);
+    }
+
+    private CaseClauseSyntax ParseCaseClause()
+    {
+        var start = _current.Start;
+        NextToken();
+        var expression = ParseExpression();
+        Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+        var statements = ParseSwitchClauseStatements();
+        return new CaseClauseSyntax(_source, SpanFrom(start), expression, statements);
+    }
+
+    private DefaultClauseSyntax ParseDefaultClause()
+    {
+        var start = _current.Start;
+        NextToken();
+        Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+        var statements = ParseSwitchClauseStatements();
+        return new DefaultClauseSyntax(_source, SpanFrom(start), statements);
+    }
+
+    private IReadOnlyList<StatementSyntax> ParseSwitchClauseStatements()
+    {
+        var statements = new List<StatementSyntax>();
+        while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
+               !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        {
+            var before = _current.Start;
+            statements.Add(ParseStatement());
+            if (_current.Start == before && !At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
+                !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            {
+                NextToken();
+            }
+        }
+
+        return statements;
+    }
+
+    private TryStatementSyntax ParseTryStatement()
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.TryKeyword, 1005, "'try' expected.");
+        var tryBlock = ParseRequiredBlock();
+        CatchClauseSyntax? catchClause = null;
+        if (At(SyntaxKind.CatchKeyword))
+        {
+            catchClause = ParseCatchClause();
+        }
+
+        BlockSyntax? finallyBlock = null;
+        if (catchClause is null || At(SyntaxKind.FinallyKeyword))
+        {
+            if (!At(SyntaxKind.FinallyKeyword))
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1472, DiagnosticMessages.Format(1472));
+            }
+            else
+            {
+                NextToken();
+            }
+
+            finallyBlock = ParseRequiredBlock();
+        }
+
+        return new TryStatementSyntax(_source, SpanFrom(start), tryBlock, catchClause, finallyBlock);
+    }
+
+    private CatchClauseSyntax ParseCatchClause()
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.CatchKeyword, 1005, "'catch' expected.");
+        VariableDeclarationSyntax? variableDeclaration = null;
+        if (Take(SyntaxKind.OpenParenToken))
+        {
+            variableDeclaration = ParseVariableDeclaration(allowExclamation: false);
+            Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+        }
+
+        return new CatchClauseSyntax(_source, SpanFrom(start), variableDeclaration, ParseRequiredBlock());
+    }
+
+    private BlockSyntax ParseRequiredBlock()
+    {
+        if (At(SyntaxKind.OpenBraceToken))
+        {
+            return ParseBlock();
+        }
+
+        var position = _current.Start;
+        Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+        return new BlockSyntax(_source, new TextSpan(position, 0), []);
+    }
+
+    private DebuggerStatementSyntax ParseDebuggerStatement()
+    {
+        var start = _current.Start;
+        NextToken();
+        MatchSemicolon();
+        return new DebuggerStatementSyntax(_source, SpanFrom(start));
+    }
+
+    private StatementSyntax ParseExpressionOrLabeledStatement()
+    {
+        var start = _current.Start;
+        var expression = ParseExpression();
+        if (expression is IdentifierExpressionSyntax identifier && Take(SyntaxKind.ColonToken))
+        {
+            var label = new IdentifierNameSyntax(_source, identifier.Span);
+            return new LabeledStatementSyntax(_source, SpanFrom(start), label, ParseStatement());
+        }
+
+        MatchSemicolon();
+        return new ExpressionStatementSyntax(_source, SpanFrom(start), expression);
     }
 
     private StatementSyntax ParseImportDeclarationOrEquals(int start, SyntaxModifiers modifiers)
@@ -1924,6 +2196,11 @@ public sealed class Parser
 
     private TemplateLiteralTypeSyntax ParseTemplateLiteralType(int start)
     {
+        if (_current.ContainsInvalidEscape)
+        {
+            ReScanTemplateToken(isTaggedTemplate: false);
+        }
+
         var head = CreateTemplateLiteralToken(ConsumeToken());
         var spans = new List<TemplateLiteralTypeSpanSyntax>();
         while (!At(SyntaxKind.EndOfFileToken))
@@ -2035,7 +2312,9 @@ public sealed class Parser
             }
 
             var start = _current.Start;
-            var modifiers = ParseClassMemberModifiers();
+            var parsedModifiers = ParseClassMemberModifiers();
+            var modifiers = parsedModifiers.Modifiers;
+            var decorators = parsedModifiers.Decorators;
             if (At(SyntaxKind.OpenBracketToken) && LooksLikeIndexSignature())
             {
                 NextToken();
@@ -2046,7 +2325,7 @@ public sealed class Parser
                 Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
                 var valueType = ParseType();
                 ConsumeTypeMemberTerminator(closeToken);
-                members.Add(new IndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType));
+                members.Add(WithDecorators(new IndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
             }
@@ -2063,7 +2342,7 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
-                members.Add(new ConstructSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType));
+                members.Add(WithDecorators(new ConstructSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
             }
@@ -2079,7 +2358,7 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
-                members.Add(new CallSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType));
+                members.Add(WithDecorators(new CallSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
             }
@@ -2097,7 +2376,7 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
-                members.Add(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, accessorName, false, accessorKind, [], parameters, returnType));
+                members.Add(WithDecorators(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, accessorName, false, accessorKind, [], parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
             }
@@ -2116,7 +2395,7 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
-                members.Add(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, AccessorKind.None, typeParameters, parameters, returnType));
+                members.Add(WithDecorators(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, AccessorKind.None, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
             }
@@ -2128,7 +2407,7 @@ public sealed class Parser
             }
 
             ConsumeTypeMemberTerminator(closeToken);
-            members.Add(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type));
+            members.Add(WithDecorators(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type), decorators));
             EnsureTypeMemberProgress(start);
         }
 
@@ -2166,7 +2445,7 @@ public sealed class Parser
         {
             var start = _current.Start;
             NextToken();
-            var expression = ParseAssignmentExpression();
+            var expression = ParseExpression();
             Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
             return new ComputedPropertyNameSyntax(_source, SpanFrom(start), expression);
         }
@@ -2521,7 +2800,7 @@ public sealed class Parser
     private ExpressionSyntax ParseUnaryExpression()
     {
         var start = _current.Start;
-        if (At(SyntaxKind.LessThanToken))
+        if (At(SyntaxKind.LessThanToken) && !(_isJsx && LooksLikeJsxElementStart()))
         {
             NextToken();
             var type = ParseType();
@@ -2604,6 +2883,11 @@ public sealed class Parser
 
             if (At(SyntaxKind.NoSubstitutionTemplateLiteral) || At(SyntaxKind.TemplateHead))
             {
+                if (At(SyntaxKind.NoSubstitutionTemplateLiteral) && _current.ContainsInvalidEscape)
+                {
+                    ReScanTemplateToken(isTaggedTemplate: true);
+                }
+
                 ExpressionSyntax template = At(SyntaxKind.NoSubstitutionTemplateLiteral)
                     ? ParseLiteralExpression(allowNull: false)
                     : ParseTemplateExpression(isTaggedTemplate: true);
@@ -2661,6 +2945,14 @@ public sealed class Parser
     private ExpressionSyntax ParsePrimaryExpression()
     {
         var start = _current.Start;
+        if (_isJsx && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
+        {
+            return ParseJsxElementOrSelfClosingElementOrFragment(
+                inExpressionContext: true,
+                openingTag: null,
+                mustBeUnary: false);
+        }
+
         if (IsIdentifierToken(_current.Kind))
         {
             var token = ConsumeToken();
@@ -2692,6 +2984,11 @@ public sealed class Parser
         if (At(SyntaxKind.StringLiteral) || At(SyntaxKind.NumericLiteral) || At(SyntaxKind.BigIntLiteral) || At(SyntaxKind.NoSubstitutionTemplateLiteral) ||
             At(SyntaxKind.TrueKeyword) || At(SyntaxKind.FalseKeyword) || At(SyntaxKind.NullKeyword))
         {
+            if (At(SyntaxKind.NoSubstitutionTemplateLiteral) && _current.ContainsInvalidEscape)
+            {
+                ReScanTemplateToken(isTaggedTemplate: false);
+            }
+
             return ParseLiteralExpression(allowNull: true);
         }
 
@@ -2740,6 +3037,11 @@ public sealed class Parser
         if (At(SyntaxKind.ClassKeyword))
         {
             return ParseClassExpression();
+        }
+
+        if (At(SyntaxKind.AtToken))
+        {
+            return ParseDecoratedExpression();
         }
 
         var missing = AddMissingToken(SyntaxKind.Identifier, "Expression expected.");
@@ -2830,11 +3132,68 @@ public sealed class Parser
             }
             else
             {
+                var parsedModifiers = ParseClassMemberModifiers();
+                var modifiers = parsedModifiers.Modifiers;
+                var decorators = parsedModifiers.Decorators;
+
+                if ((At(SyntaxKind.GetKeyword) || At(SyntaxKind.SetKeyword)) && LooksLikeAccessorDeclaration())
+                {
+                    var accessorKind = _current.Kind;
+                    NextToken();
+                    var accessorName = ParsePropertyName();
+                    var parameters = ParseParameters();
+                    TypeSyntax? returnType = null;
+                    if (Take(SyntaxKind.ColonToken))
+                    {
+                        returnType = ParseReturnType();
+                    }
+
+                    var accessorBody = ParseClassFunctionBody(isGenerator: false);
+                    ObjectLiteralElementSyntax accessor = accessorKind == SyntaxKind.GetKeyword
+                        ? new GetAccessorDeclarationSyntax(_source, SpanFrom(propertyStart), modifiers, accessorName, parameters, returnType, accessorBody)
+                        : new SetAccessorDeclarationSyntax(_source, SpanFrom(propertyStart), modifiers, accessorName, parameters, returnType, accessorBody);
+                    properties.Add(WithDecorators(accessor, decorators));
+                    goto MemberParsed;
+                }
+
+                var isGenerator = Take(SyntaxKind.AsteriskToken);
                 var name = ParsePropertyName();
+                var isOptional = Take(SyntaxKind.QuestionToken);
+                if (!isOptional && !_current.PrecedingLineBreak)
+                {
+                    Take(SyntaxKind.ExclamationToken);
+                }
+
+                if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
+                {
+                    var typeParameters = ParseTypeParameters();
+                    var parameters = ParseParameters();
+                    TypeSyntax? returnType = null;
+                    if (Take(SyntaxKind.ColonToken))
+                    {
+                        returnType = ParseReturnType();
+                    }
+
+                    var body = ParseClassFunctionBody(isGenerator);
+                    var method = new MethodDeclarationSyntax(
+                        _source,
+                        SpanFrom(propertyStart),
+                        modifiers,
+                        isGenerator,
+                        name,
+                        isOptional,
+                        typeParameters,
+                        parameters,
+                        returnType,
+                        body);
+                    properties.Add(WithDecorators(method, decorators));
+                    goto MemberParsed;
+                }
+
                 if (Take(SyntaxKind.ColonToken))
                 {
-                    var initializer = ParseAssignmentExpression();
-                    properties.Add(new PropertyAssignmentSyntax(_source, SpanFrom(propertyStart), name, initializer));
+                    var initializer = ParseAssignmentExpressionAllowIn();
+                    properties.Add(WithDecorators(new PropertyAssignmentSyntax(_source, SpanFrom(propertyStart), name, initializer), decorators));
                 }
                 else
                 {
@@ -2845,10 +3204,20 @@ public sealed class Parser
                         identifier = new IdentifierNameSyntax(_source, name.Span);
                     }
 
-                    properties.Add(new ShorthandPropertyAssignmentSyntax(_source, SpanFrom(propertyStart), identifier));
+                    ExpressionSyntax? initializer = null;
+                    var hasEquals = Take(SyntaxKind.EqualsToken);
+                    if (hasEquals)
+                    {
+                        initializer = ParseAssignmentExpressionAllowIn();
+                    }
+
+                    properties.Add(WithDecorators(
+                        new ShorthandPropertyAssignmentSyntax(_source, SpanFrom(propertyStart), identifier, initializer, hasEquals),
+                        decorators));
                 }
             }
 
+        MemberParsed:
             if (!Take(SyntaxKind.CommaToken))
             {
                 if (At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken))
@@ -2868,6 +3237,20 @@ public sealed class Parser
         return new ObjectLiteralExpressionSyntax(_source, SpanFrom(start), properties);
     }
 
+    private ExpressionSyntax ParseAssignmentExpressionAllowIn()
+    {
+        var previousDisallowIn = _disallowIn;
+        _disallowIn = false;
+        try
+        {
+            return ParseAssignmentExpression();
+        }
+        finally
+        {
+            _disallowIn = previousDisallowIn;
+        }
+    }
+
     private ExpressionSyntax ParseFunctionExpression()
     {
         var start = _current.Start;
@@ -2879,6 +3262,18 @@ public sealed class Parser
 
         var declaration = ParseFunctionDeclaration(start, modifiers, allowAnonymous: true);
         return new FunctionExpressionSyntax(_source, declaration.Span, declaration);
+    }
+
+    private ExpressionSyntax ParseDecoratedExpression()
+    {
+        var parsedModifiers = ParseModifiers();
+        if (At(SyntaxKind.ClassKeyword))
+        {
+            return WithDecorators(ParseClassExpression(parsedModifiers.Modifiers), parsedModifiers.Decorators);
+        }
+
+        _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1109, DiagnosticMessages.Format(1109));
+        return new IdentifierExpressionSyntax(_source, new TextSpan(_current.Start, 0));
     }
 
     private IReadOnlyList<ExpressionSyntax> ParseArguments()
@@ -3050,6 +3445,501 @@ public sealed class Parser
         return new ArrayBindingPatternSyntax(_source, SpanFrom(start), elements);
     }
 
+    private bool LooksLikeJsxElementStart()
+    {
+        if (!At(SyntaxKind.LessThanToken))
+        {
+            return false;
+        }
+
+        var next = PeekKind(1);
+        return next == SyntaxKind.GreaterThanToken || next == SyntaxKind.Identifier || next.IsKeyword();
+    }
+
+    private ExpressionSyntax ParseJsxElementOrSelfClosingElementOrFragment(
+        bool inExpressionContext,
+        JsxOpeningElementSyntax? openingTag,
+        bool mustBeUnary)
+    {
+        var start = _current.Start;
+        var opening = ParseJsxOpeningOrSelfClosingElementOrOpeningFragment(inExpressionContext);
+        ExpressionSyntax result;
+        if (opening is JsxOpeningElementSyntax openingElement)
+        {
+            var children = ParseJsxChildren(openingElement);
+            JsxClosingElementSyntax closingElement;
+            if (children.Count > 0 &&
+                children[^1] is JsxElementSyntax lastElement &&
+                !JsxTagNamesAreEquivalent(lastElement.OpeningElement.TagName, lastElement.ClosingElement.TagName) &&
+                JsxTagNamesAreEquivalent(openingElement.TagName, lastElement.ClosingElement.TagName))
+            {
+                var end = lastElement.Children.Count > 0
+                    ? lastElement.Children[^1].Span.End
+                    : lastElement.OpeningElement.Span.End;
+                var missingTagName = new IdentifierNameSyntax(_source, new TextSpan(end, 0));
+                var missingClosing = new JsxClosingElementSyntax(_source, new TextSpan(end, 0), missingTagName);
+                var repairedLastElement = new JsxElementSyntax(
+                    _source,
+                    TextSpan.FromBounds(lastElement.OpeningElement.Span.Start, end),
+                    lastElement.OpeningElement,
+                    lastElement.Children,
+                    missingClosing);
+                var repairedChildren = new List<ExpressionSyntax>(children);
+                repairedChildren[^1] = repairedLastElement;
+                children = repairedChildren;
+                closingElement = lastElement.ClosingElement;
+            }
+            else
+            {
+                closingElement = ParseJsxClosingElement(openingElement, openingTag, inExpressionContext);
+            }
+
+            result = new JsxElementSyntax(_source, SpanFrom(start), openingElement, children, closingElement);
+        }
+        else if (opening is JsxOpeningFragmentSyntax openingFragment)
+        {
+            var children = ParseJsxChildren(openingTag: null);
+            var closingFragment = ParseJsxClosingFragment(inExpressionContext);
+            result = new JsxFragmentSyntax(_source, SpanFrom(start), openingFragment, children, closingFragment);
+        }
+        else
+        {
+            result = opening;
+        }
+
+        if (!mustBeUnary && inExpressionContext && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
+        {
+            var invalidElement = ParseJsxElementOrSelfClosingElementOrFragment(
+                inExpressionContext: true,
+                openingTag: null,
+                mustBeUnary: false);
+            var span = TextSpan.FromBounds(result.Span.Start, invalidElement.Span.End);
+            _diagnostics.ReportError(_source, span, 2657, DiagnosticMessages.Format(2657));
+            result = new BinaryExpressionSyntax(_source, span, result, SyntaxKind.CommaToken, invalidElement);
+        }
+
+        return result;
+    }
+
+    private ExpressionSyntax ParseJsxOpeningOrSelfClosingElementOrOpeningFragment(bool inExpressionContext)
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.LessThanToken, 1005, "'<' expected.");
+        if (At(SyntaxKind.GreaterThanToken))
+        {
+            ConsumeTokenAndScanJsxToken();
+            return new JsxOpeningFragmentSyntax(_source, SpanFrom(start));
+        }
+
+        var tagName = ParseJsxElementName();
+        IReadOnlyList<TypeSyntax> typeArguments = At(SyntaxKind.LessThanToken) ? ParseTypeArguments() : [];
+        var attributes = ParseJsxAttributes();
+        if (At(SyntaxKind.GreaterThanToken))
+        {
+            ConsumeTokenAndScanJsxToken();
+            return new JsxOpeningElementSyntax(_source, SpanFrom(start), tagName, typeArguments, attributes);
+        }
+
+        if (At(SyntaxKind.SlashToken))
+        {
+            NextToken();
+        }
+        else
+        {
+            Expect(SyntaxKind.SlashToken, 1005, "'/' expected.");
+        }
+
+        if (At(SyntaxKind.GreaterThanToken))
+        {
+            if (inExpressionContext)
+            {
+                ConsumeToken();
+            }
+            else
+            {
+                ConsumeTokenAndScanJsxToken();
+            }
+        }
+        else
+        {
+            Expect(SyntaxKind.GreaterThanToken, 1005, "'>' expected.");
+        }
+
+        return new JsxSelfClosingElementSyntax(_source, SpanFrom(start), tagName, typeArguments, attributes);
+    }
+
+    private JsxClosingElementSyntax ParseJsxClosingElement(
+        JsxOpeningElementSyntax openingElement,
+        JsxOpeningElementSyntax? parentOpeningElement,
+        bool inExpressionContext)
+    {
+        var start = _current.Start;
+        ConsumeJsxClosingTagStart();
+        var tagName = ParseJsxElementName();
+        var namesMatch = JsxTagNamesAreEquivalent(openingElement.TagName, tagName);
+        if (At(SyntaxKind.GreaterThanToken))
+        {
+            if (inExpressionContext || !namesMatch)
+            {
+                ConsumeToken();
+            }
+            else
+            {
+                ConsumeTokenAndScanJsxToken();
+            }
+        }
+        else
+        {
+            Expect(SyntaxKind.GreaterThanToken, 1005, "'>' expected.");
+        }
+
+        if (!namesMatch)
+        {
+            var expectedTag = GetJsxTagNameText(openingElement.TagName);
+            if (parentOpeningElement is not null && JsxTagNamesAreEquivalent(tagName, parentOpeningElement.TagName))
+            {
+                _diagnostics.ReportError(_source, openingElement.TagName.Span, 17008, DiagnosticMessages.Format(17008, expectedTag));
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, tagName.Span, 17002, DiagnosticMessages.Format(17002, expectedTag));
+            }
+        }
+
+        return new JsxClosingElementSyntax(_source, SpanFrom(start), tagName);
+    }
+
+    private JsxClosingFragmentSyntax ParseJsxClosingFragment(bool inExpressionContext)
+    {
+        var start = _current.Start;
+        ConsumeJsxClosingTagStart();
+        if (At(SyntaxKind.GreaterThanToken))
+        {
+            if (inExpressionContext)
+            {
+                ConsumeToken();
+            }
+            else
+            {
+                ConsumeTokenAndScanJsxToken();
+            }
+        }
+        else
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 17015, DiagnosticMessages.Format(17015));
+        }
+
+        return new JsxClosingFragmentSyntax(_source, SpanFrom(start));
+    }
+
+    private void ConsumeJsxClosingTagStart()
+    {
+        if (At(SyntaxKind.LessThanSlashToken))
+        {
+            NextToken();
+            return;
+        }
+
+        if (At(SyntaxKind.LessThanToken) && PeekKind(1) == SyntaxKind.SlashToken)
+        {
+            NextToken();
+            NextToken();
+            return;
+        }
+
+        Expect(SyntaxKind.LessThanSlashToken, 1005, "'</' expected.");
+    }
+
+    private IReadOnlyList<ExpressionSyntax> ParseJsxChildren(JsxOpeningElementSyntax? openingTag)
+    {
+        var children = new List<ExpressionSyntax>();
+        while (true)
+        {
+            if (!At(SyntaxKind.EndOfFileToken))
+            {
+                _scanner.ReScanJsxToken();
+                _current = _scanner.Token;
+            }
+
+            if (At(SyntaxKind.EndOfFileToken) || At(SyntaxKind.LessThanSlashToken))
+            {
+                break;
+            }
+
+            var before = _current.Start;
+            switch (_current.Kind)
+            {
+                case SyntaxKind.JsxText:
+                case SyntaxKind.JsxTextAllWhiteSpaces:
+                {
+                    var textToken = _current;
+                    _lastEnd = textToken.End;
+                    _scanner.ScanJsxToken();
+                    _current = _scanner.Token;
+                    children.Add(new JsxTextSyntax(_source, textToken.Span, textToken.Kind == SyntaxKind.JsxTextAllWhiteSpaces));
+                    break;
+                }
+                case SyntaxKind.OpenBraceToken:
+                    children.Add(ParseJsxExpression(inExpressionContext: false));
+                    break;
+                case SyntaxKind.LessThanToken:
+                    children.Add(ParseJsxElementOrSelfClosingElementOrFragment(
+                        inExpressionContext: false,
+                        openingTag,
+                        mustBeUnary: false));
+                    break;
+                default:
+                    _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1003, DiagnosticMessages.Format(1003));
+                    ConsumeTokenAndScanJsxToken();
+                    break;
+            }
+
+            if (_current.Start == before && !At(SyntaxKind.EndOfFileToken) && !At(SyntaxKind.LessThanSlashToken))
+            {
+                NextToken();
+            }
+
+            if (openingTag is not null && children.Count > 0 &&
+                children[^1] is JsxElementSyntax childElement &&
+                !JsxTagNamesAreEquivalent(childElement.OpeningElement.TagName, childElement.ClosingElement.TagName) &&
+                JsxTagNamesAreEquivalent(openingTag.TagName, childElement.ClosingElement.TagName))
+            {
+                break;
+            }
+        }
+
+        if (At(SyntaxKind.EndOfFileToken))
+        {
+            if (openingTag is null)
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 17014, DiagnosticMessages.Format(17014));
+            }
+            else
+            {
+                var tag = GetJsxTagNameText(openingTag.TagName);
+                _diagnostics.ReportError(_source, openingTag.TagName.Span, 17008, DiagnosticMessages.Format(17008, tag));
+            }
+        }
+
+        return children;
+    }
+
+    private JsxExpressionSyntax ParseJsxExpression(bool inExpressionContext)
+    {
+        var start = _current.Start;
+        if (At(SyntaxKind.OpenBraceToken))
+        {
+            NextToken();
+        }
+        else
+        {
+            Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+        }
+
+        var isSpread = false;
+        ExpressionSyntax? expression = null;
+        if (!At(SyntaxKind.CloseBraceToken))
+        {
+            if (!inExpressionContext)
+            {
+                isSpread = Take(SyntaxKind.DotDotDotToken);
+            }
+
+            if (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            {
+                expression = ParseExpression();
+            }
+        }
+
+        if (inExpressionContext)
+        {
+            Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
+        }
+        else if (At(SyntaxKind.CloseBraceToken))
+        {
+            ConsumeTokenAndScanJsxToken();
+        }
+        else
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, DiagnosticMessages.Format(1005, "}"));
+        }
+
+        return new JsxExpressionSyntax(_source, SpanFrom(start), isSpread, expression);
+    }
+
+    private JsxAttributesSyntax ParseJsxAttributes()
+    {
+        var start = _current.Start;
+        var properties = new List<ObjectLiteralElementSyntax>();
+        while (!At(SyntaxKind.GreaterThanToken) && !At(SyntaxKind.SlashToken) && !At(SyntaxKind.EndOfFileToken))
+        {
+            var before = _current.Start;
+            if (At(SyntaxKind.OpenBraceToken))
+            {
+                properties.Add(ParseJsxSpreadAttribute());
+            }
+            else
+            {
+                properties.Add(ParseJsxAttribute());
+            }
+
+            if (_current.Start == before && !At(SyntaxKind.GreaterThanToken) &&
+                !At(SyntaxKind.SlashToken) && !At(SyntaxKind.EndOfFileToken))
+            {
+                NextToken();
+            }
+        }
+
+        return new JsxAttributesSyntax(_source, SpanFrom(start), properties);
+    }
+
+    private JsxAttributeSyntax ParseJsxAttribute()
+    {
+        var start = _current.Start;
+        var name = ParseJsxAttributeName();
+        ExpressionSyntax? initializer = null;
+        if (At(SyntaxKind.EqualsToken))
+        {
+            ConsumeTokenAndScanJsxAttributeValue();
+            if (At(SyntaxKind.StringLiteral))
+            {
+                initializer = ParseLiteralExpression(allowNull: false);
+            }
+            else if (At(SyntaxKind.OpenBraceToken))
+            {
+                initializer = ParseJsxExpression(inExpressionContext: true);
+            }
+            else if (At(SyntaxKind.LessThanToken))
+            {
+                initializer = ParseJsxElementOrSelfClosingElementOrFragment(
+                    inExpressionContext: true,
+                    openingTag: null,
+                    mustBeUnary: false);
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1145, DiagnosticMessages.Format(1145));
+            }
+        }
+
+        return new JsxAttributeSyntax(_source, SpanFrom(start), name, initializer);
+    }
+
+    private JsxSpreadAttributeSyntax ParseJsxSpreadAttribute()
+    {
+        var start = _current.Start;
+        Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+        Expect(SyntaxKind.DotDotDotToken, 1005, "'...' expected.");
+        var expression = ParseExpression();
+        Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
+        return new JsxSpreadAttributeSyntax(_source, SpanFrom(start), expression);
+    }
+
+    private NameSyntax ParseJsxAttributeName()
+    {
+        var start = _current.Start;
+        ScanCurrentJsxIdentifier();
+        var first = ParseJsxIdentifierName();
+        if (Take(SyntaxKind.ColonToken))
+        {
+            ScanCurrentJsxIdentifier();
+            var second = ParseJsxIdentifierName();
+            return new JsxNamespacedNameSyntax(_source, SpanFrom(start), first, second);
+        }
+
+        return first;
+    }
+
+    private ExpressionSyntax ParseJsxElementName()
+    {
+        var start = _current.Start;
+        var expression = ParseJsxTagName();
+        if (expression is JsxNamespacedNameSyntax)
+        {
+            return expression;
+        }
+
+        while (Take(SyntaxKind.DotToken))
+        {
+            ScanCurrentJsxIdentifier();
+            var right = ParseJsxIdentifierName();
+            expression = new PropertyAccessExpressionSyntax(_source, SpanFrom(start), expression, right);
+        }
+
+        return expression;
+    }
+
+    private ExpressionSyntax ParseJsxTagName()
+    {
+        var start = _current.Start;
+        ScanCurrentJsxIdentifier();
+        if (At(SyntaxKind.ThisKeyword))
+        {
+            return new ThisExpressionSyntax(_source, ConsumeToken().Span);
+        }
+
+        var first = ParseJsxIdentifierName();
+        if (Take(SyntaxKind.ColonToken))
+        {
+            ScanCurrentJsxIdentifier();
+            var second = ParseJsxIdentifierName();
+            return new JsxNamespacedNameSyntax(_source, SpanFrom(start), first, second);
+        }
+
+        return first;
+    }
+
+    private IdentifierNameSyntax ParseJsxIdentifierName()
+    {
+        if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
+        {
+            var token = ConsumeToken();
+            return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
+        }
+
+        return MissingIdentifier("identifier");
+    }
+
+    private void ScanCurrentJsxIdentifier()
+    {
+        if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
+        {
+            _scanner.ScanJsxIdentifier();
+            _current = _scanner.Token;
+        }
+    }
+
+    private static bool JsxTagNamesAreEquivalent(ExpressionSyntax left, ExpressionSyntax right) =>
+        string.Equals(GetJsxTagNameText(left), GetJsxTagNameText(right), StringComparison.Ordinal);
+
+    private static string GetJsxTagNameText(ExpressionSyntax expression) => expression switch
+    {
+        IdentifierNameSyntax name => name.Value,
+        IdentifierExpressionSyntax name => name.Value,
+        JsxNamespacedNameSyntax namespaced => $"{namespaced.Namespace.Value}:{namespaced.Name.Value}",
+        PropertyAccessExpressionSyntax access => $"{GetJsxTagNameText(access.Expression)}.{access.Name.Value}",
+        ThisExpressionSyntax => "this",
+        _ => expression.Text,
+    };
+
+    private Token ConsumeTokenAndScanJsxToken()
+    {
+        var token = _current;
+        _lastEnd = token.End;
+        _scanner.ScanJsxToken();
+        _current = _scanner.Token;
+        return token;
+    }
+
+    private Token ConsumeTokenAndScanJsxAttributeValue()
+    {
+        var token = _current;
+        _lastEnd = token.End;
+        _scanner.ScanJsxAttributeValue();
+        _current = _scanner.Token;
+        return token;
+    }
+
     private IdentifierNameSyntax ParsePrivateIdentifierName()
     {
         if (At(SyntaxKind.PrivateIdentifier))
@@ -3157,6 +4047,36 @@ public sealed class Parser
 
     private static bool IsIdentifierToken(SyntaxKind kind) => kind.IsIdentifierKind();
 
+    // Mirrors the pinned parser's isUsingDeclaration / isAwaitUsingDeclaration
+    // lookahead. A bare 'using' remains an identifier unless a binding identifier
+    // or object binding pattern follows on the same line.
+    private bool IsUsingDeclarationAt(int offset, bool disallowOf)
+    {
+        if (PeekKind(offset) != SyntaxKind.UsingKeyword)
+        {
+            return false;
+        }
+
+        var next = PeekToken(offset + 1);
+        if (next.PrecedingLineBreak)
+        {
+            return false;
+        }
+
+        if (disallowOf && next.Kind == SyntaxKind.OfKeyword)
+        {
+            var afterOf = PeekToken(offset + 2);
+            return afterOf.Kind is SyntaxKind.EqualsToken or SyntaxKind.SemicolonToken or SyntaxKind.ColonToken;
+        }
+
+        return IsIdentifierToken(next.Kind) || next.Kind == SyntaxKind.OpenBraceToken;
+    }
+
+    private bool IsAwaitUsingDeclarationAt(int offset, bool disallowOf) =>
+        PeekKind(offset) == SyntaxKind.AwaitKeyword &&
+        PeekKind(offset + 1) == SyntaxKind.UsingKeyword &&
+        IsUsingDeclarationAt(offset + 1, disallowOf);
+
     private static bool IsPropertyNameStart(SyntaxKind kind) => kind == SyntaxKind.Identifier ||
         kind == SyntaxKind.PrivateIdentifier || kind is SyntaxKind.StringLiteral or SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral ||
         kind == SyntaxKind.OpenBracketToken || kind.IsKeyword();
@@ -3232,6 +4152,11 @@ public sealed class Parser
 
     private TemplateExpressionSyntax ParseTemplateExpression(bool isTaggedTemplate)
     {
+        if (!isTaggedTemplate && _current.ContainsInvalidEscape)
+        {
+            ReScanTemplateToken(isTaggedTemplate: false);
+        }
+
         var start = _current.Start;
         var head = CreateTemplateLiteralToken(ConsumeToken());
         var spans = new List<TemplateSpanSyntax>();
@@ -3321,6 +4246,10 @@ public sealed class Parser
     };
 
     private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd);
+
+    private readonly record struct ModifierParseResult(
+        SyntaxModifiers Modifiers,
+        IReadOnlyList<DecoratorSyntax> Decorators);
 
 }
 

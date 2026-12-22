@@ -46,12 +46,19 @@ public abstract class SyntaxNode
     public TextSpan Span { get; }
 
     public virtual string Text => Source.ToString(Span);
+
+    // Decorators are kept separate from SyntaxModifiers so existing consumers can
+    // keep using the compact modifier flags while syntax consumers still get the
+    // full decorator expressions in source order.
+    public IReadOnlyList<DecoratorSyntax> Decorators { get; internal set; } = [];
+
+    public bool HasDecorators => Decorators.Count != 0;
 }
 
 public abstract class NameSyntax(SyntaxKind kind, SourceText source, TextSpan span)
-    : SyntaxNode(kind, source, span)
+    : ExpressionSyntax(kind, source, span)
 {
-    public virtual string Value => Text;
+    public override string Value => Text;
 }
 
 public sealed class IdentifierNameSyntax(SourceText source, TextSpan span, bool isKeyword = false)
@@ -92,6 +99,12 @@ public sealed class QualifiedNameSyntax(SourceText source, TextSpan span, NameSy
     public IdentifierNameSyntax Right { get; } = right;
     public override string Text => Value;
     public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class DecoratorSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : SyntaxNode(SyntaxKind.Decorator, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
 }
 
 public sealed class BindingElementSyntax(
@@ -139,7 +152,10 @@ public abstract class StatementSyntax(SyntaxKind kind, SourceText source, TextSp
     : SyntaxNode(kind, source, span);
 
 public abstract class ExpressionSyntax(SyntaxKind kind, SourceText source, TextSpan span)
-    : SyntaxNode(kind, source, span);
+    : SyntaxNode(kind, source, span)
+{
+    public virtual string Value => Text;
+}
 
 public abstract class TypeSyntax(SyntaxKind kind, SourceText source, TextSpan span)
     : SyntaxNode(kind, source, span);
@@ -221,11 +237,14 @@ public sealed class VariableDeclarationListSyntax(
     SourceText source,
     TextSpan span,
     SyntaxKind declarationKind,
-    IReadOnlyList<VariableDeclarationSyntax> declarations)
+    IReadOnlyList<VariableDeclarationSyntax> declarations,
+    bool isAwaitUsing = false)
     : SyntaxNode(SyntaxKind.VariableDeclarationList, source, span)
 {
     public SyntaxKind DeclarationKind { get; } = declarationKind;
     public IReadOnlyList<VariableDeclarationSyntax> Declarations { get; } = declarations;
+    public bool IsAwaitUsing { get; } = isAwaitUsing;
+    public bool IsUsing => DeclarationKind == SyntaxKind.UsingKeyword;
 }
 
 public sealed class VariableDeclarationSyntax(
@@ -389,6 +408,85 @@ public sealed class ContinueStatementSyntax(SourceText source, TextSpan span, Id
 {
     public IdentifierNameSyntax? Label { get; } = label;
 }
+
+public sealed class LabeledStatementSyntax(SourceText source, TextSpan span, IdentifierNameSyntax label, StatementSyntax statement)
+    : StatementSyntax(SyntaxKind.LabeledStatement, source, span)
+{
+    public IdentifierNameSyntax Label { get; } = label;
+    public StatementSyntax Statement { get; } = statement;
+}
+
+public sealed class WithStatementSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, StatementSyntax statement)
+    : StatementSyntax(SyntaxKind.WithStatement, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public StatementSyntax Statement { get; } = statement;
+}
+
+public sealed class SwitchStatementSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, CaseBlockSyntax caseBlock)
+    : StatementSyntax(SyntaxKind.SwitchStatement, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public CaseBlockSyntax CaseBlock { get; } = caseBlock;
+    public IReadOnlyList<CaseOrDefaultClauseSyntax> Clauses => CaseBlock.Clauses;
+}
+
+public sealed class CaseBlockSyntax(SourceText source, TextSpan span, IReadOnlyList<CaseOrDefaultClauseSyntax> clauses)
+    : SyntaxNode(SyntaxKind.CaseBlock, source, span)
+{
+    public IReadOnlyList<CaseOrDefaultClauseSyntax> Clauses { get; } = clauses;
+}
+
+public abstract class CaseOrDefaultClauseSyntax(SyntaxKind kind, SourceText source, TextSpan span)
+    : SyntaxNode(kind, source, span)
+{
+    public abstract IReadOnlyList<StatementSyntax> Statements { get; }
+}
+
+public sealed class CaseClauseSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax expression,
+    IReadOnlyList<StatementSyntax> statements)
+    : CaseOrDefaultClauseSyntax(SyntaxKind.CaseClause, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public override IReadOnlyList<StatementSyntax> Statements { get; } = statements;
+}
+
+public sealed class DefaultClauseSyntax(SourceText source, TextSpan span, IReadOnlyList<StatementSyntax> statements)
+    : CaseOrDefaultClauseSyntax(SyntaxKind.DefaultClause, source, span)
+{
+    public override IReadOnlyList<StatementSyntax> Statements { get; } = statements;
+}
+
+public sealed class TryStatementSyntax(
+    SourceText source,
+    TextSpan span,
+    BlockSyntax tryBlock,
+    CatchClauseSyntax? catchClause,
+    BlockSyntax? finallyBlock)
+    : StatementSyntax(SyntaxKind.TryStatement, source, span)
+{
+    public BlockSyntax TryBlock { get; } = tryBlock;
+    public CatchClauseSyntax? CatchClause { get; } = catchClause;
+    public BlockSyntax? FinallyBlock { get; } = finallyBlock;
+}
+
+public sealed class CatchClauseSyntax(
+    SourceText source,
+    TextSpan span,
+    VariableDeclarationSyntax? variableDeclaration,
+    BlockSyntax block)
+    : SyntaxNode(SyntaxKind.CatchClause, source, span)
+{
+    public VariableDeclarationSyntax? VariableDeclaration { get; } = variableDeclaration;
+    public VariableDeclarationSyntax? Variable => VariableDeclaration;
+    public BlockSyntax Block { get; } = block;
+}
+
+public sealed class DebuggerStatementSyntax(SourceText source, TextSpan span)
+    : StatementSyntax(SyntaxKind.DebuggerStatement, source, span);
 
 public sealed class EmptyStatementSyntax(SourceText source, TextSpan span)
     : StatementSyntax(SyntaxKind.EmptyStatement, source, span);
@@ -570,7 +668,7 @@ public sealed class HeritageClauseSyntax(
 }
 
 public abstract class ClassElementSyntax(SyntaxKind kind, SourceText source, TextSpan span)
-    : SyntaxNode(kind, source, span);
+    : ObjectLiteralElementSyntax(kind, source, span);
 
 public sealed class SemicolonClassElementSyntax(SourceText source, TextSpan span)
     : ClassElementSyntax(SyntaxKind.SemicolonClassElement, source, span);
@@ -713,9 +811,11 @@ public sealed class ClassExpressionSyntax(
     IdentifierNameSyntax? name,
     IReadOnlyList<TypeParameterSyntax> typeParameters,
     IReadOnlyList<HeritageClauseSyntax> heritageClauses,
-    IReadOnlyList<ClassElementSyntax> members)
+    IReadOnlyList<ClassElementSyntax> members,
+    SyntaxModifiers modifiers = SyntaxModifiers.None)
     : ExpressionSyntax(SyntaxKind.ClassExpression, source, span)
 {
+    public SyntaxModifiers Modifiers { get; } = modifiers;
     public IdentifierNameSyntax? Name { get; } = name;
     public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
     public IReadOnlyList<HeritageClauseSyntax> HeritageClauses { get; } = heritageClauses;
@@ -1092,7 +1192,7 @@ public sealed class IdentifierExpressionSyntax(SourceText source, TextSpan span)
     private string? _decodedText;
 
     public override string Text => Value;
-    public string Value => _decodedText ??= Source.ToString(Span);
+    public override string Value => _decodedText ??= Source.ToString(Span);
 }
 
 public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, SyntaxKind kind, string? value = null)
@@ -1102,7 +1202,7 @@ public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, Sy
     private string? _decodedText;
 
     public override string Text => _decodedText ??= Source.ToString(Span);
-    public string Value => _value ?? Text;
+    public override string Value => _value ?? Text;
 }
 
 public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)
@@ -1181,10 +1281,18 @@ public sealed class PropertyAssignmentSyntax(SourceText source, TextSpan span, N
     public ExpressionSyntax Initializer { get; } = initializer;
 }
 
-public sealed class ShorthandPropertyAssignmentSyntax(SourceText source, TextSpan span, IdentifierNameSyntax name)
+public sealed class ShorthandPropertyAssignmentSyntax(
+    SourceText source,
+    TextSpan span,
+    IdentifierNameSyntax name,
+    ExpressionSyntax? initializer = null,
+    bool hasEqualsToken = false)
     : ObjectLiteralElementSyntax(SyntaxKind.ShorthandPropertyAssignment, source, span)
 {
     public IdentifierNameSyntax Name { get; } = name;
+    public ExpressionSyntax? Initializer { get; } = initializer;
+    public ExpressionSyntax? ObjectAssignmentInitializer => Initializer;
+    public bool HasEqualsToken { get; } = hasEqualsToken;
 }
 
 public sealed class SpreadAssignmentSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
@@ -1206,6 +1314,139 @@ public sealed class ObjectLiteralExpressionSyntax(SourceText source, TextSpan sp
     : ExpressionSyntax(SyntaxKind.ObjectLiteralExpression, source, span)
 {
     public IReadOnlyList<ObjectLiteralElementSyntax> Properties { get; } = properties;
+}
+
+// JSX syntax. The shapes mirror the pinned typescript-go AST while keeping the
+// repository's public Syntax suffix and expression/name split.
+public sealed class JsxTextSyntax(
+    SourceText source,
+    TextSpan span,
+    bool containsOnlyTriviaWhiteSpaces)
+    : ExpressionSyntax(containsOnlyTriviaWhiteSpaces ? SyntaxKind.JsxTextAllWhiteSpaces : SyntaxKind.JsxText, source, span)
+{
+    public override string Value => Text;
+    public string RawText => Text;
+    public bool ContainsOnlyTriviaWhiteSpaces { get; } = containsOnlyTriviaWhiteSpaces;
+    public bool IsAllWhiteSpaces => ContainsOnlyTriviaWhiteSpaces;
+}
+
+public sealed class JsxNamespacedNameSyntax(
+    SourceText source,
+    TextSpan span,
+    IdentifierNameSyntax @namespace,
+    IdentifierNameSyntax name)
+    : NameSyntax(SyntaxKind.JsxNamespacedName, source, span)
+{
+    private string? _decodedText;
+
+    public IdentifierNameSyntax Namespace { get; } = @namespace;
+    public IdentifierNameSyntax Name { get; } = name;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class JsxAttributesSyntax(
+    SourceText source,
+    TextSpan span,
+    IReadOnlyList<ObjectLiteralElementSyntax> properties)
+    : ExpressionSyntax(SyntaxKind.JsxAttributes, source, span)
+{
+    public IReadOnlyList<ObjectLiteralElementSyntax> Properties { get; } = properties;
+    public IReadOnlyList<ObjectLiteralElementSyntax> Attributes => Properties;
+}
+
+public sealed class JsxAttributeSyntax(
+    SourceText source,
+    TextSpan span,
+    NameSyntax name,
+    ExpressionSyntax? initializer)
+    : ObjectLiteralElementSyntax(SyntaxKind.JsxAttribute, source, span)
+{
+    public NameSyntax Name { get; } = name;
+    public ExpressionSyntax? Initializer { get; } = initializer;
+}
+
+public sealed class JsxSpreadAttributeSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : ObjectLiteralElementSyntax(SyntaxKind.JsxSpreadAttribute, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+}
+
+public sealed class JsxOpeningElementSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax tagName,
+    IReadOnlyList<TypeSyntax> typeArguments,
+    JsxAttributesSyntax attributes)
+    : ExpressionSyntax(SyntaxKind.JsxOpeningElement, source, span)
+{
+    public ExpressionSyntax TagName { get; } = tagName;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+    public JsxAttributesSyntax Attributes { get; } = attributes;
+}
+
+public sealed class JsxSelfClosingElementSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax tagName,
+    IReadOnlyList<TypeSyntax> typeArguments,
+    JsxAttributesSyntax attributes)
+    : ExpressionSyntax(SyntaxKind.JsxSelfClosingElement, source, span)
+{
+    public ExpressionSyntax TagName { get; } = tagName;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+    public JsxAttributesSyntax Attributes { get; } = attributes;
+}
+
+public sealed class JsxClosingElementSyntax(SourceText source, TextSpan span, ExpressionSyntax tagName)
+    : ExpressionSyntax(SyntaxKind.JsxClosingElement, source, span)
+{
+    public ExpressionSyntax TagName { get; } = tagName;
+}
+
+public sealed class JsxOpeningFragmentSyntax(SourceText source, TextSpan span)
+    : ExpressionSyntax(SyntaxKind.JsxOpeningFragment, source, span);
+
+public sealed class JsxClosingFragmentSyntax(SourceText source, TextSpan span)
+    : ExpressionSyntax(SyntaxKind.JsxClosingFragment, source, span);
+
+public sealed class JsxElementSyntax(
+    SourceText source,
+    TextSpan span,
+    JsxOpeningElementSyntax openingElement,
+    IReadOnlyList<ExpressionSyntax> children,
+    JsxClosingElementSyntax closingElement)
+    : ExpressionSyntax(SyntaxKind.JsxElement, source, span)
+{
+    public JsxOpeningElementSyntax OpeningElement { get; } = openingElement;
+    public JsxOpeningElementSyntax OpeningTag => OpeningElement;
+    public IReadOnlyList<ExpressionSyntax> Children { get; } = children;
+    public JsxClosingElementSyntax ClosingElement { get; } = closingElement;
+    public ExpressionSyntax TagName => OpeningElement.TagName;
+}
+
+public sealed class JsxFragmentSyntax(
+    SourceText source,
+    TextSpan span,
+    JsxOpeningFragmentSyntax openingFragment,
+    IReadOnlyList<ExpressionSyntax> children,
+    JsxClosingFragmentSyntax closingFragment)
+    : ExpressionSyntax(SyntaxKind.JsxFragment, source, span)
+{
+    public JsxOpeningFragmentSyntax OpeningFragment { get; } = openingFragment;
+    public IReadOnlyList<ExpressionSyntax> Children { get; } = children;
+    public JsxClosingFragmentSyntax ClosingFragment { get; } = closingFragment;
+}
+
+public sealed class JsxExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    bool isSpread,
+    ExpressionSyntax? expression)
+    : ExpressionSyntax(SyntaxKind.JsxExpression, source, span)
+{
+    public bool IsSpread { get; } = isSpread;
+    public ExpressionSyntax? Expression { get; } = expression;
 }
 
 public sealed class ArrayLiteralExpressionSyntax(SourceText source, TextSpan span, IReadOnlyList<ExpressionSyntax> elements, bool hasTrailingComma = false)
