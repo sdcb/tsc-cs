@@ -83,3 +83,35 @@ never to claim a win from incomplete phase coverage.
 - Build from a clean commit and rerun the 83-case manifest to confirm the emitter/checker
   pass-rate jump with an exact artifact hash.
 - Use the gap map to launch the next three disjoint workstreams; keep one agent on measurement.
+
+## Hour 3 checkpoint — 01:36
+
+- Clean commit `d0b59ca` reached **candidate-oracle parity on all 83/83 executed curated
+  configurations**: 74 runner passes, 9 retained oracle-vs-historical-baseline diagnostics,
+  4 explicit skips. `dotnet test` passed 237/237 and the conformance regression gate passed
+  with zero regressions.
+- Clean commit `2a47ae0` independently verified 231 tests and byte-identical JS, JS map,
+  declaration and declaration-map outputs for both `class-static-block-maps-declarations`
+  targets; map builder coalescing, inlineSources rules and option flow were added.
+- TSX discovery and JSX option flow landed in `289e60b`, with 10 pipeline tests; eight real
+  pinned `.tsx` sources were exercised against the oracle. JSX emitter precision and CLI
+  flags remain active work.
+- The conformance regression gate landed with 22 self-checks, schema-2 baselines, filtered
+  scope handling, candidate-regression/new-skip/missing-case detection, and oracle
+  discrepancies retained separately. Wave-4 baseline became the default and CI/nightly
+  verification entrypoints include self-checks.
+- Coverage expansion (`41bd411`) grew the curated manifest from 83 to **159 source
+  cases / 209 configurations** across TSX, maps, module edges, library augmentation and
+  options. Clean `d0b59ca` scores 81/206 executed runner passes and 91/206 candidate-oracle
+  parity on this harder expanded slice; the regression gate passes with 122 added cases and
+  zero regressions.
+- Root work added package `exports`/`imports`/`paths`, WTF-8 string codecs, cooked literals
+  and templates, contextual Unicode handling and reproducible CoreCLR profiling.
+- Active Herschel performance wave is profiling Syntax scanner/parser and testing complete
+  hot-path changes; output-gated timing remains pending clean integration.
+
+## Hour 4 focus — through 02:36
+
+- Commit and clean-verify the Syntax performance wave only if output hashes and tests pass.
+- Drive the expanded 159-case manifest upward with coherent parser/checker/emit fixes.
+- Add real-project correctness and performance workloads, then revisit AOT/CoreCLR tuning.
