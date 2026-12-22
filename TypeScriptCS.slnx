@@ -4,4 +4,5 @@
   <Project Path="tests/TypeScriptCS.Tests/TypeScriptCS.Tests.csproj" />
   <Project Path="tools/Harness/TypeScriptCS.Harness.csproj" />
   <Project Path="tools/Generators/Diagnostics/TypeScriptCS.Generators.Diagnostics.csproj" />
+  <Project Path="tools/Conformance/TypeScriptCS.Conformance.csproj" />
 </Solution>
