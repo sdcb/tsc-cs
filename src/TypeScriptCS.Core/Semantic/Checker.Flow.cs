@@ -103,16 +103,41 @@ public sealed partial class Checker
             {
                 var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
                 var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
-                if (hasLeft && hasRight && leftType!.DisplayName == rightType!.DisplayName)
+                if (hasLeft && hasRight && FlowTypesMatch(leftType!, rightType!))
                 {
-                    merged.Narrowed[symbol] = leftType;
+                    merged.Narrowed[symbol] = leftType!;
+                    continue;
+                }
+
+                if (hasLeft && hasRight &&
+                    TypeRelations.Materialize(leftType!) is TypeParameterType leftParameter &&
+                    TypeRelations.Materialize(rightType!) is TypeParameterType rightParameter &&
+                    ReferenceEquals(leftParameter.Identity, rightParameter.Identity))
+                {
+                    if (leftParameter.Constraint is not null && rightParameter.Constraint is not null)
+                    {
+                        var combined = new UnionType([leftParameter.Constraint, rightParameter.Constraint]);
+                        if (FlowTypesMatch(combined, symbol.Type))
+                        {
+                            merged.Narrowed.Remove(symbol);
+                        }
+                        else
+                        {
+                            merged.Narrowed[symbol] = leftParameter.Narrow(combined);
+                        }
+                    }
+                    else
+                    {
+                        merged.Narrowed.Remove(symbol);
+                    }
+
                     continue;
                 }
 
                 if (hasLeft && hasRight && symbol.Type is not PrimitiveType { IsAny: true })
                 {
                     var union = new UnionType([leftType!, rightType!]);
-                    if (union.DisplayName != symbol.Type.DisplayName)
+                    if (!FlowTypesMatch(union, symbol.Type))
                     {
                         merged.Narrowed[symbol] = union;
                     }
@@ -163,7 +188,7 @@ public sealed partial class Checker
             return;
         }
 
-        if (type.DisplayName == symbol.Type.DisplayName)
+        if (FlowTypesMatch(type, symbol.Type))
         {
             state.Narrowed.Remove(symbol);
         }
@@ -171,6 +196,33 @@ public sealed partial class Checker
         {
             state.Narrowed[symbol] = type;
         }
+    }
+
+    private static bool FlowTypesMatch(TsType left, TsType right)
+    {
+        left = TypeRelations.Materialize(left);
+        right = TypeRelations.Materialize(right);
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is TypeParameterType leftParameter && right is TypeParameterType rightParameter)
+        {
+            if (!ReferenceEquals(leftParameter.Identity, rightParameter.Identity))
+            {
+                return false;
+            }
+
+            if (leftParameter.Constraint is null || rightParameter.Constraint is null)
+            {
+                return leftParameter.Constraint is null && rightParameter.Constraint is null;
+            }
+
+            return FlowTypesMatch(leftParameter.Constraint, rightParameter.Constraint);
+        }
+
+        return left.DisplayName == right.DisplayName;
     }
 
     private FlowState NarrowState(FlowState state, ExpressionSyntax condition, bool whenTrue)
@@ -224,6 +276,17 @@ public sealed partial class Checker
         if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
         {
             ApplyNarrowing(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (condition is CallExpressionSyntax predicateCall &&
+            TryGetTypePredicateCall(predicateCall, out var predicateArgument, out var assertedType))
+        {
+            if (TryGetFlowPath(predicateArgument, out var predicatePath) && predicatePath.Root is not null)
+            {
+                NarrowFlowPath(state, predicatePath, type => NarrowTypeForTypePredicate(type, assertedType, whenTrue));
+            }
+
             return;
         }
 
@@ -399,7 +462,13 @@ public sealed partial class Checker
         }
 
         var rootType = state.Narrowed.TryGetValue(path.Root, out var narrowedRoot) ? narrowedRoot : path.Root.Type;
-        if (rootType is UnionType rootUnion)
+        var effectiveRootType = TypeRelations.Materialize(rootType);
+        if (effectiveRootType is TypeParameterType { Constraint: not null } parameterRoot)
+        {
+            effectiveRootType = TypeRelations.Materialize(parameterRoot.Constraint);
+        }
+
+        if (effectiveRootType is UnionType rootUnion)
         {
             var kept = new List<TsType>();
             foreach (var constituent in rootUnion.Types)
@@ -482,6 +551,8 @@ public sealed partial class Checker
 
                 exists = false;
                 return PrimitiveType.Undefined;
+            case TypeParameterType { Constraint: not null } parameter:
+                return GetPropertyTypeForNarrowing(parameter.Constraint, propertyName, out exists);
             case ArrayType array when propertyName == "length":
                 exists = true;
                 return PrimitiveType.Number;
@@ -491,6 +562,16 @@ public sealed partial class Checker
             case TupleType tuple when propertyName == "length":
                 exists = true;
                 return PrimitiveType.Number;
+            case TupleType tuple:
+                if (int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var position) &&
+                    position >= 0 && position < tuple.ElementTypes.Count)
+                {
+                    exists = true;
+                    return tuple.ElementTypes[position];
+                }
+
+                exists = true;
+                return tuple.ElementTypes.Count == 0 ? PrimitiveType.Undefined : new UnionType(tuple.ElementTypes);
             case PrimitiveType { IsAny: true }:
                 exists = true;
                 return PrimitiveType.Any;
@@ -539,6 +620,12 @@ public sealed partial class Checker
         }
 
         var rootType = state.Narrowed.TryGetValue(rootPath.Root, out var narrowedRoot) ? narrowedRoot : rootPath.Root.Type;
+        rootType = TypeRelations.Materialize(rootType);
+        if (rootType is TypeParameterType { Constraint: not null } parameterRoot)
+        {
+            rootType = TypeRelations.Materialize(parameterRoot.Constraint);
+        }
+
         if (rootType is not UnionType union)
         {
             return;
@@ -552,6 +639,85 @@ public sealed partial class Checker
             return whenTrue ? hasProperty : !hasProperty;
         }).ToArray();
         SetFlowType(state, rootPath.Root, kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept));
+    }
+
+    private bool TryGetTypePredicateCall(CallExpressionSyntax call, out ExpressionSyntax argument, out TsType assertedType)
+    {
+        argument = null!;
+        assertedType = null!;
+        if (call.Arguments.Count == 0)
+        {
+            return false;
+        }
+
+        if (call.Expression is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            return false;
+        }
+
+        if (!symbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(symbol, topLevel: false);
+        }
+
+        if (TypeRelations.Materialize(symbol.Type) is not FunctionType { TypePredicate: { } predicate })
+        {
+            return false;
+        }
+
+        argument = call.Arguments[0];
+        assertedType = TypeRelations.Materialize(predicate.AssertedType);
+        return true;
+    }
+
+    private static TsType NarrowTypeForTypePredicate(TsType type, TsType assertedType, bool whenTrue)
+    {
+        type = TypeRelations.Materialize(type);
+        assertedType = TypeRelations.Materialize(assertedType);
+        if (whenTrue)
+        {
+            if (type is TypeParameterType)
+            {
+                return assertedType;
+            }
+
+            if (type is UnionType union)
+            {
+                var kept = union.Types.Where(member => TypeRelations.IsAssignableTo(member, assertedType)).ToArray();
+                return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+            }
+
+            return assertedType;
+        }
+
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            var remaining = ExcludeAssignable(parameter.Constraint, assertedType);
+            return remaining is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(remaining);
+        }
+
+        return ExcludeAssignable(type, assertedType);
+    }
+
+    private static TsType ExcludeAssignable(TsType type, TsType excluded)
+    {
+        type = TypeRelations.Materialize(type);
+        excluded = TypeRelations.Materialize(excluded);
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            return ExcludeAssignable(parameter.Constraint, excluded);
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = union.Types
+                .Where(member => !TypeRelations.IsAssignableTo(member, excluded))
+                .ToArray();
+            return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        return TypeRelations.IsAssignableTo(type, excluded) ? PrimitiveType.Never : type;
     }
 
     private bool TryEvalPropertyKey(ExpressionSyntax expression, out string name)
@@ -590,7 +756,7 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowed = NarrowTypeForTypeof(parameter.Constraint, kind, keep);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.WithConstraint(narrowed);
+            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
         }
 
         var matches = MatchesTypeofKind(type, kind);
@@ -641,7 +807,7 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowed = NarrowTypeForTruthy(parameter.Constraint, truthy);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.WithConstraint(narrowed);
+            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
         }
 
         if (truthy)
@@ -712,6 +878,14 @@ public sealed partial class Checker
             return kept.Count == 0 ? PrimitiveType.Never : kept.Count == 1 ? kept[0] : new UnionType(kept);
         }
 
+        if (type is TypeParameterType { Constraint: not null } constrainedParameter)
+        {
+            var narrowedConstraint = NarrowTypeForEquality(constrainedParameter.Constraint, literal, equal, loose);
+            return narrowedConstraint is PrimitiveType { IsNever: true }
+                ? PrimitiveType.Never
+                : constrainedParameter.Narrow(narrowedConstraint);
+        }
+
         var looseNullish = loose && literal is PrimitiveType { DisplayName: "null" or "undefined" };
         var strictNullish = IsNullishType(literal);
         if (type is PrimitiveType { DisplayName: "null" or "undefined" } nullishType)
@@ -742,14 +916,6 @@ public sealed partial class Checker
                 typeLiteral.BaseType.DisplayName == other.BaseType.DisplayName &&
                 typeLiteral.Value == other.Value;
             return matches == equal ? type : PrimitiveType.Never;
-        }
-
-        if (type is TypeParameterType parameter && parameter.Constraint is not null)
-        {
-            var narrowedConstraint = NarrowTypeForEquality(parameter.Constraint, literal, equal, loose);
-            return narrowedConstraint is PrimitiveType { IsNever: true }
-                ? PrimitiveType.Never
-                : parameter.WithConstraint(narrowedConstraint);
         }
 
         var comparable = IsComparableForNarrowing(type, literal);

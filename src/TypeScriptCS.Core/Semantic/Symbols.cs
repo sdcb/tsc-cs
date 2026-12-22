@@ -70,6 +70,9 @@ public sealed class TypeAliasSymbol : TypeSymbol
     [ThreadStatic]
     private static HashSet<string>? t_activeInstantiations;
 
+    [ThreadStatic]
+    private static List<TypeAliasSymbol>? t_resolutionStack;
+
     public TypeAliasSymbol(TypeAliasDeclarationSyntax declaration, TypeResolver resolver)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
@@ -78,6 +81,15 @@ public sealed class TypeAliasSymbol : TypeSymbol
     }
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
+
+    internal static IReadOnlyList<TypeAliasSymbol> ResolutionStack =>
+        t_resolutionStack is null ? [] : t_resolutionStack;
+
+    internal bool IsResolving => _resolving;
+
+    internal bool IsCircular { get; set; }
+
+    internal bool CircularityReported { get; set; }
 
     public override TsType Type
     {
@@ -94,6 +106,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
             }
 
             _resolving = true;
+            var stack = t_resolutionStack ??= [];
+            stack.Add(this);
             try
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
@@ -108,6 +122,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     {
                         mappedType.AliasDisplayName = Name;
                     }
+                    else if (resolved is UnionType { AliasDisplayName: null } unionType)
+                    {
+                        unionType.AliasDisplayName = Name;
+                    }
                 }
 
                 _type = resolved;
@@ -115,6 +133,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             }
             finally
             {
+                stack.RemoveAt(stack.Count - 1);
                 _resolving = false;
             }
         }
@@ -149,7 +168,12 @@ public sealed class TypeAliasSymbol : TypeSymbol
         var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this)}:{string.Join(",", arguments.Select(static argument => argument.DisplayName))}";
         if (active.Contains(key))
         {
-            return new OpaqueType(aliasDisplayName);
+            if (!_resolver.TryReportCircularMappedProperty())
+            {
+                _resolver.ReportExcessiveInstantiation();
+            }
+
+            return ErrorType.Instance;
         }
 
         if (_instantiationDepth > 0)
@@ -159,6 +183,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
         active.Add(key);
         _instantiationDepth++;
+        var stack = t_resolutionStack ??= [];
+        stack.Add(this);
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
@@ -182,12 +208,17 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 {
                     mappedType.AliasDisplayName = aliasDisplayName;
                 }
+                else if (result is UnionType { AliasDisplayName: null } unionType)
+                {
+                    unionType.AliasDisplayName = aliasDisplayName;
+                }
             }
 
             return result;
         }
         finally
         {
+            stack.RemoveAt(stack.Count - 1);
             _instantiationDepth--;
             active.Remove(key);
         }
@@ -383,6 +414,8 @@ public sealed class EnumSymbol : TypeSymbol
 
 public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 {
+    private List<FunctionDeclarationSyntax>? _functionDeclarations;
+
     public TsType Type { get; set; } = PrimitiveType.Any;
 
     public SyntaxModifiers Modifiers { get; init; }
@@ -394,6 +427,25 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     public VariableDeclarationSyntax? VariableDeclaration { get; init; }
 
     public FunctionDeclarationSyntax? FunctionDeclaration { get; set; }
+
+    public IReadOnlyList<FunctionDeclarationSyntax> FunctionDeclarations =>
+        _functionDeclarations is not null
+            ? _functionDeclarations
+            : FunctionDeclaration is null ? [] : [FunctionDeclaration];
+
+    internal void AddFunctionDeclaration(FunctionDeclarationSyntax declaration)
+    {
+        if (_functionDeclarations is null)
+        {
+            _functionDeclarations = [];
+            if (FunctionDeclaration is not null)
+            {
+                _functionDeclarations.Add(FunctionDeclaration);
+            }
+        }
+
+        _functionDeclarations.Add(declaration);
+    }
 
     public ExpressionSyntax? ExportExpressionDeclaration { get; init; }
 

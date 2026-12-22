@@ -45,6 +45,10 @@ public sealed class TypeResolver
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
+    private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
+    private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
+    private TextSpan? _currentTypeReferenceSpan;
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
@@ -195,14 +199,24 @@ public sealed class TypeResolver
         }
     }
 
-    public IReadOnlyDictionary<string, TsType> CreateTypeArgumentMap(IReadOnlyList<TypeParameterSyntax> parameters)
+    public IReadOnlyDictionary<string, TsType> CreateTypeArgumentMap(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
     {
-        if (parameters.Count == 0)
+        if (parameters.Count == 0 && (outerEnvironment is null || outerEnvironment.Count == 0))
         {
             return EmptyEnvironment;
         }
 
         var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+        if (outerEnvironment is not null)
+        {
+            foreach (var pair in outerEnvironment)
+            {
+                builder[pair.Key] = pair.Value;
+            }
+        }
+
         foreach (var parameter in parameters)
         {
             var placeholder = new TypeParameterType(parameter.Name.Value);
@@ -215,7 +229,7 @@ public sealed class TypeResolver
             var placeholder = (TypeParameterType)builder[parameter.Name.Value];
             builder[parameter.Name.Value] = parameter.Constraint is null
                 ? placeholder
-                : placeholder.WithConstraint(ResolveType(parameter.Constraint, builder));
+                : placeholder.WithDeclaredConstraint(ResolveType(parameter.Constraint, builder));
         }
 
         return builder.ToImmutable();
@@ -542,8 +556,216 @@ public sealed class TypeResolver
             }
         }
 
-        return PrimitiveType.Any;
+        var active = t_inferringFunctions ??= new HashSet<FunctionDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(declaration))
+        {
+            return PrimitiveType.Any;
+        }
+
+        try
+        {
+            var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+            foreach (var pair in environment)
+            {
+                builder[pair.Key] = pair.Value;
+            }
+
+            foreach (var parameter in declaration.Parameters)
+            {
+                if (parameter.Name is IdentifierNameSyntax parameterName && !builder.ContainsKey(parameterName.Value))
+                {
+                    builder[parameterName.Value] = parameter.Type is null
+                        ? PrimitiveType.Any
+                        : ResolveType(parameter.Type, environment);
+                }
+            }
+
+            var inferenceEnvironment = builder.ToImmutable();
+            TsType? inferred = null;
+            foreach (var returnStatement in EnumerateReturnStatements(declaration.Body))
+            {
+                if (returnStatement.Expression is not { } returnExpression)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                var returnType = InferSimpleReturnExpressionType(returnExpression, inferenceEnvironment);
+                if (returnType.IsAny)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
+            }
+
+            return inferred ?? PrimitiveType.Any;
+        }
+        finally
+        {
+            active.Remove(declaration);
+        }
     }
+
+    [ThreadStatic]
+    private static HashSet<FunctionDeclarationSyntax>? t_inferringFunctions;
+
+    private TsType InferSimpleReturnExpressionType(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                return literal.Kind switch
+                {
+                    SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
+                    SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => PrimitiveType.String,
+                    SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => PrimitiveType.Boolean,
+                    SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
+                    SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
+                    _ => PrimitiveType.Any,
+                };
+            case IdentifierExpressionSyntax identifier:
+                if (environment.TryGetValue(identifier.Value, out var environmentType))
+                {
+                    return environmentType;
+                }
+
+                if (_values.TryGetValue(identifier.Value, out var valueSymbol))
+                {
+                    if (!valueSymbol.IsTypeResolved && _resolveValueType is not null)
+                    {
+                        valueSymbol.IsTypeResolved = true;
+                        _resolveValueType(valueSymbol);
+                    }
+
+                    return valueSymbol.Type;
+                }
+
+                if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
+                {
+                    return libraryValue.Type;
+                }
+
+                return PrimitiveType.Any;
+            case PropertyAccessExpressionSyntax access:
+                var baseType = TypeRelations.Materialize(InferSimpleReturnExpressionType(access.Expression, environment));
+                return InferSimplePropertyType(baseType, access.Name.Value);
+            case PrefixUnaryExpressionSyntax prefix:
+                return prefix.OperatorToken switch
+                {
+                    SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
+                    SyntaxKind.TypeOfKeyword => PrimitiveType.String,
+                    SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
+                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken => PrimitiveType.Number,
+                    _ => PrimitiveType.Any,
+                };
+            case BinaryExpressionSyntax binary:
+                var left = InferSimpleReturnExpressionType(binary.Left, environment);
+                var right = InferSimpleReturnExpressionType(binary.Right, environment);
+                return binary.OperatorToken switch
+                {
+                    SyntaxKind.PlusToken when IsStringLike(left) || IsStringLike(right) => PrimitiveType.String,
+                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
+                        SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or
+                        SyntaxKind.BarToken or SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or
+                        SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanGreaterThanToken => PrimitiveType.Number,
+                    SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or SyntaxKind.EqualsEqualsEqualsToken or
+                        SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
+                        SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken or SyntaxKind.InKeyword or
+                        SyntaxKind.InstanceOfKeyword => PrimitiveType.Boolean,
+                    _ => PrimitiveType.Any,
+                };
+            case NonNullExpressionSyntax nonNull:
+                var nonNullType = TypeRelations.Materialize(InferSimpleReturnExpressionType(nonNull.Expression, environment));
+                return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
+            case AsExpressionSyntax assertion:
+                return ResolveType(assertion.Type, environment);
+            case TypeAssertionExpressionSyntax typeAssertion:
+                return ResolveType(typeAssertion.Type, environment);
+            case CallExpressionSyntax call:
+                return InferSimpleCallReturnType(call, environment);
+            default:
+                return PrimitiveType.Any;
+        }
+    }
+
+    private TsType InferSimpleCallReturnType(CallExpressionSyntax call, IReadOnlyDictionary<string, TsType> environment)
+    {
+        TsType callee;
+        if (call.Expression is IdentifierExpressionSyntax identifier)
+        {
+            if (environment.TryGetValue(identifier.Value, out var envType))
+            {
+                callee = envType;
+            }
+            else if (_values.TryGetValue(identifier.Value, out var valueSymbol))
+            {
+                if (!valueSymbol.IsTypeResolved && _resolveValueType is not null)
+                {
+                    valueSymbol.IsTypeResolved = true;
+                    _resolveValueType(valueSymbol);
+                }
+
+                callee = valueSymbol.Type;
+            }
+            else if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
+            {
+                callee = libraryValue.Type;
+            }
+            else
+            {
+                return PrimitiveType.Any;
+            }
+        }
+        else
+        {
+            callee = InferSimpleReturnExpressionType(call.Expression, environment);
+        }
+
+        callee = TypeRelations.Materialize(callee);
+        return callee switch
+        {
+            FunctionType function => function.ReturnType,
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures[^1].ReturnType,
+            _ => PrimitiveType.Any,
+        };
+    }
+
+    private static TsType InferSimplePropertyType(TsType type, string propertyName)
+    {
+        type = TypeRelations.Materialize(type);
+        switch (type)
+        {
+            case ObjectType objectType:
+                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                if (property is not null)
+                {
+                    return property.IsOptional
+                        ? new UnionType([property.Type, PrimitiveType.Undefined])
+                        : property.Type;
+                }
+
+                return objectType.GetIndexValueType(PrimitiveType.String) ?? PrimitiveType.Any;
+            case ArrayType or TupleType:
+                return propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
+            case PrimitiveType { DisplayName: "string" }:
+                return propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
+            case TypeParameterType { Constraint: not null } parameter:
+                return InferSimplePropertyType(parameter.Constraint, propertyName);
+            case LiteralType literal:
+                return InferSimplePropertyType(literal.BaseType, propertyName);
+            default:
+                return PrimitiveType.Any;
+        }
+    }
+
+    private static bool IsStringLike(TsType type) =>
+        TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "string" } ||
+        TypeRelations.Materialize(type) is LiteralType { BaseType.DisplayName: "string" };
 
     private static IEnumerable<ReturnStatementSyntax> EnumerateReturnStatements(StatementSyntax statement)
     {
@@ -707,6 +929,64 @@ public sealed class TypeResolver
     }
 
     private TsType ResolveTypeReference(TypeReferenceSyntax reference, IReadOnlyDictionary<string, TsType> environment)
+    {
+        var previousSpan = _currentTypeReferenceSpan;
+        _currentTypeReferenceSpan ??= reference.Span;
+        try
+        {
+            return ResolveTypeReferenceCore(reference, environment);
+        }
+        finally
+        {
+            _currentTypeReferenceSpan = previousSpan;
+        }
+    }
+
+    internal void ReportExcessiveInstantiation()
+    {
+        var span = _currentTypeReferenceSpan ?? default;
+        _diagnostics.ReportError(_source, span, 2589, DiagnosticMessages.Format(2589));
+    }
+
+    internal bool TryReportCircularMappedProperty()
+    {
+        if (_resolvingPropertySignatures.Count == 0 || TypeOperations.ActiveMapped is not { } mapped)
+        {
+            return false;
+        }
+
+        var property = _resolvingPropertySignatures.Peek();
+        if (property.Type is null)
+        {
+            return false;
+        }
+
+        var nameSpan = property.Name.Span;
+        var typeSpan = property.Type.Span;
+        var diagnosticContext = SemanticDiagnosticContext.Current;
+        if (diagnosticContext is not null)
+        {
+            if (!diagnosticContext.TryRecordMappedCycle(nameSpan.Start, typeSpan.Start))
+            {
+                return true;
+            }
+        }
+        else if (!_reportedCircularPropertyAnnotations.Add((nameSpan.Start, typeSpan.Start)))
+        {
+            return true;
+        }
+
+        var displayName = property.Name is LiteralNameSyntax ? property.Name.Value : ResolvePropertyName(property.Name);
+        _diagnostics.ReportError(_source, nameSpan, 2502, DiagnosticMessages.Format(2502, displayName));
+        _diagnostics.ReportError(
+            _source,
+            typeSpan,
+            2615,
+            DiagnosticMessages.Format(2615, displayName, TypeOperations.FormatMappedType(mapped)));
+        return true;
+    }
+
+    private TsType ResolveTypeReferenceCore(TypeReferenceSyntax reference, IReadOnlyDictionary<string, TsType> environment)
     {
         var name = reference.TypeName.Value;
         if (environment.TryGetValue(name, out var environmentType) && reference.TypeArguments.Count == 0)
@@ -1048,7 +1328,25 @@ public sealed class TypeResolver
 
     private TsType ResolveMappedType(MappedTypeSyntax mapped, IReadOnlyDictionary<string, TsType> environment)
     {
+        TypeAliasSymbol? referencedAlias = null;
+        if (mapped.Constraint is KeyOfTypeSyntax { Type: TypeReferenceSyntax keyReference } &&
+            keyReference.TypeArguments.Count == 0 &&
+            _types.TryGetValue(keyReference.TypeName.Value, out var keySymbol))
+        {
+            referencedAlias = keySymbol as TypeAliasSymbol;
+        }
+
+        if (referencedAlias is not null && referencedAlias.IsResolving)
+        {
+            MarkCircularTypeAliases(referencedAlias);
+        }
+
         var constraint = ResolveType(mapped.Constraint, environment);
+        if (referencedAlias is not null && (referencedAlias.IsCircular || referencedAlias.IsResolving))
+        {
+            ReportCircularMappedConstraint(mapped);
+        }
+
         TypeParameterType? homomorphicSource = null;
         TsType? homomorphicConstraint = null;
         if (mapped.Constraint is KeyOfTypeSyntax { Type: TypeReferenceSyntax keyTarget } &&
@@ -1094,6 +1392,58 @@ public sealed class TypeResolver
             homomorphicSource,
             homomorphicConstraint,
             mapped.Text);
+    }
+
+    private void MarkCircularTypeAliases(TypeAliasSymbol referencedAlias)
+    {
+        var stack = TypeAliasSymbol.ResolutionStack;
+        var startIndex = -1;
+        for (var i = stack.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(stack[i], referencedAlias))
+            {
+                startIndex = i;
+                break;
+            }
+        }
+
+        if (startIndex >= 0)
+        {
+            for (var i = startIndex; i < stack.Count; i++)
+            {
+                ReportCircularTypeAlias(stack[i]);
+            }
+        }
+        else
+        {
+            ReportCircularTypeAlias(referencedAlias);
+        }
+    }
+
+    private void ReportCircularTypeAlias(TypeAliasSymbol alias)
+    {
+        alias.IsCircular = true;
+        if (alias.CircularityReported)
+        {
+            return;
+        }
+
+        alias.CircularityReported = true;
+        _diagnostics.ReportError(_source, alias.Declaration.Name.Span, 2456, DiagnosticMessages.Format(2456, alias.Name));
+    }
+
+    private void ReportCircularMappedConstraint(MappedTypeSyntax mapped)
+    {
+        if (!_reportedCircularMappedConstraints.Add(mapped))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(
+            _source,
+            mapped.Constraint.Span,
+            2313,
+            DiagnosticMessages.Format(2313, mapped.TypeParameterName.Value));
     }
 
     private TsType ResolveConditionalType(ConditionalTypeSyntax conditional, IReadOnlyDictionary<string, TsType> environment)
@@ -1171,6 +1521,86 @@ public sealed class TypeResolver
             case TypeOperatorSyntax typeOperator:
                 CollectInferTypes(typeOperator.Type, inferTypes);
                 break;
+            case MappedTypeSyntax mapped:
+                CollectInferTypes(mapped.Constraint, inferTypes);
+                if (mapped.NameType is not null)
+                {
+                    CollectInferTypes(mapped.NameType, inferTypes);
+                }
+
+                if (mapped.Type is not null)
+                {
+                    CollectInferTypes(mapped.Type, inferTypes);
+                }
+
+                break;
+            case ObjectTypeSyntax objectType:
+                foreach (var member in objectType.Members)
+                {
+                    switch (member)
+                    {
+                        case PropertySignatureSyntax property when property.Type is not null:
+                            CollectInferTypes(property.Type, inferTypes);
+                            break;
+                        case IndexSignatureSyntax indexSignature:
+                            CollectInferTypes(indexSignature.KeyType, inferTypes);
+                            CollectInferTypes(indexSignature.ValueType, inferTypes);
+                            break;
+                        case MethodSignatureSyntax method:
+                            foreach (var parameter in method.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectInferTypes(parameter.Type, inferTypes);
+                                }
+                            }
+
+                            if (method.ReturnType is not null)
+                            {
+                                CollectInferTypes(method.ReturnType, inferTypes);
+                            }
+
+                            break;
+                        case CallSignatureSyntax callSignature:
+                            foreach (var parameter in callSignature.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectInferTypes(parameter.Type, inferTypes);
+                                }
+                            }
+
+                            if (callSignature.ReturnType is not null)
+                            {
+                                CollectInferTypes(callSignature.ReturnType, inferTypes);
+                            }
+
+                            break;
+                        case ConstructSignatureSyntax constructSignature:
+                            foreach (var parameter in constructSignature.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectInferTypes(parameter.Type, inferTypes);
+                                }
+                            }
+
+                            if (constructSignature.ReturnType is not null)
+                            {
+                                CollectInferTypes(constructSignature.ReturnType, inferTypes);
+                            }
+
+                            break;
+                    }
+                }
+
+                break;
+            case ConditionalTypeSyntax conditional:
+                CollectInferTypes(conditional.CheckType, inferTypes);
+                CollectInferTypes(conditional.ExtendsType, inferTypes);
+                CollectInferTypes(conditional.TrueType, inferTypes);
+                CollectInferTypes(conditional.FalseType, inferTypes);
+                break;
             case TypeReferenceSyntax reference:
                 foreach (var argument in reference.TypeArguments)
                 {
@@ -1207,8 +1637,34 @@ public sealed class TypeResolver
             switch (member)
             {
                 case PropertySignatureSyntax property:
-                    var propertyType = property.Type is null ? PrimitiveType.Any : ResolveType(property.Type, environment);
-                    properties.Add(new TsProperty(ResolvePropertyName(property.Name), propertyType, property.IsOptional, (property.Modifiers & SyntaxModifiers.Readonly) != 0));
+                    TsType propertyType;
+                    if (property.Type is null)
+                    {
+                        propertyType = PrimitiveType.Any;
+                    }
+                    else
+                    {
+                        _resolvingPropertySignatures.Push(property);
+                        try
+                        {
+                            propertyType = ResolveType(property.Type, environment);
+                        }
+                        finally
+                        {
+                            _resolvingPropertySignatures.Pop();
+                        }
+                    }
+
+                    var resolvedName = ResolvePropertyName(property.Name);
+                    var declaredName = property.Name is LiteralNameSyntax ? property.Name.Value : resolvedName;
+                    properties.Add(new TsProperty(
+                        resolvedName,
+                        propertyType,
+                        property.IsOptional,
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        declaredName,
+                        property.Name.Span,
+                        property.Type?.Span));
                     break;
                 case MethodSignatureSyntax method:
                     if (method.AccessorKind == AccessorKind.Get)
@@ -1434,7 +1890,7 @@ public sealed class TypeResolver
             var placeholder = (TypeParameterType)builder[parameter.Name.Value];
             builder[parameter.Name.Value] = parameter.Constraint is null
                 ? placeholder
-                : placeholder.WithConstraint(ResolveType(parameter.Constraint, builder));
+                : placeholder.WithDeclaredConstraint(ResolveType(parameter.Constraint, builder));
         }
 
         return builder.ToImmutable();
@@ -1528,7 +1984,7 @@ public sealed class TypeResolver
         {
             if (syntax.Constraint is not null)
             {
-                values[name] = placeholder.WithConstraint(ResolveType(syntax.Constraint, values));
+                values[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, values));
             }
         }
 
@@ -1574,7 +2030,7 @@ public sealed class TypeResolver
         {
             if (syntax.Constraint is not null)
             {
-                values[name] = placeholder.WithConstraint(ResolveType(syntax.Constraint, values));
+                values[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, values));
             }
         }
 

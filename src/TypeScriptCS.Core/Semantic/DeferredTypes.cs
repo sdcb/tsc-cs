@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using TypeScriptCS.Diagnostics;
 
 namespace TypeScriptCS.Semantic;
 
@@ -130,7 +131,24 @@ internal sealed class MappedType(
 
     public override string DisplayName => AliasDisplayName ?? DisplayText;
 
-    internal override TsType Materialize() => TypeOperations.ResolveMapped(this) ?? this;
+    private TsType? _materialized;
+
+    internal override TsType Materialize()
+    {
+        if (_materialized is not null)
+        {
+            return _materialized;
+        }
+
+        var resolved = TypeOperations.ResolveMapped(this);
+        if (resolved is not null)
+        {
+            _materialized = resolved;
+            return resolved;
+        }
+
+        return this;
+    }
 
     internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping)
     {
@@ -155,6 +173,14 @@ internal sealed class MappedType(
 
 internal static class TypeOperations
 {
+    private sealed record MappedPropertyContext(ObjectType Source, TsProperty Property, MappedType Mapped);
+
+    [ThreadStatic]
+    private static List<MappedType>? t_activeMapped;
+
+    [ThreadStatic]
+    private static List<MappedPropertyContext>? t_mappedPropertyContexts;
+
     public static TsType? ResolveKeyOf(KeyOfType keyOf)
     {
         var target = TypeRelations.Materialize(keyOf.Target);
@@ -467,6 +493,25 @@ internal static class TypeOperations
 
     public static TsType? ResolveMapped(MappedType mapped)
     {
+        var active = t_activeMapped ??= [];
+        if (active.Any(item => ReferenceEquals(item, mapped)))
+        {
+            return HandleMappedMaterializationCycle();
+        }
+
+        active.Add(mapped);
+        try
+        {
+            return ResolveMappedCore(mapped);
+        }
+        finally
+        {
+            active.RemoveAt(active.Count - 1);
+        }
+    }
+
+    private static TsType? ResolveMappedCore(MappedType mapped)
+    {
         if (mapped.Constraint is KeyOfType keyOf)
         {
             var source = TypeRelations.Materialize(keyOf.Target);
@@ -526,6 +571,52 @@ internal static class TypeOperations
         return new ObjectType(null, () => properties);
     }
 
+    private static TsType HandleMappedMaterializationCycle()
+    {
+        var contexts = t_mappedPropertyContexts;
+        if (contexts is { Count: > 0 })
+        {
+            var context = contexts[^1];
+            var property = context.Property;
+            var diagnosticContext = SemanticDiagnosticContext.Current;
+            if (diagnosticContext is not null &&
+                property.NameSpan is { } nameSpan &&
+                property.TypeSpan is { } typeSpan &&
+                diagnosticContext.TryRecordMappedCycle(nameSpan.Start, typeSpan.Start))
+            {
+                var displayName = property.DeclarationName ?? property.Name;
+                diagnosticContext.ReportError(nameSpan, 2502, DiagnosticMessages.Format(2502, displayName));
+                diagnosticContext.ReportError(
+                    typeSpan,
+                    2615,
+                    DiagnosticMessages.Format(2615, displayName, FormatMappedType(context.Mapped)));
+            }
+        }
+
+        return ErrorType.Instance;
+    }
+
+    internal static MappedType? ActiveMapped =>
+        t_activeMapped is { Count: > 0 } active ? active[^1] : null;
+
+    internal static string FormatMappedType(MappedType mapped)
+    {
+        var constraint = mapped.Constraint.DisplayName;
+        var value = mapped.ValueType?.DisplayName ?? "any";
+        return $"{{ [{mapped.Parameter.Name} in {constraint}]: {value}; }}";
+    }
+
+    private static void PushMappedPropertyContext(ObjectType source, TsProperty property, MappedType mapped) =>
+        (t_mappedPropertyContexts ??= []).Add(new MappedPropertyContext(source, property, mapped));
+
+    private static void PopMappedPropertyContext()
+    {
+        if (t_mappedPropertyContexts is { Count: > 0 } contexts)
+        {
+            contexts.RemoveAt(contexts.Count - 1);
+        }
+    }
+
     private static TsType ResolveIndexMapped(MappedType mapped, TsType indexKey, string? aliasDisplayName)
     {
         var value = SubstituteMappedParameter(mapped, indexKey);
@@ -577,11 +668,21 @@ internal static class TypeOperations
             foreach (var property in obj.Properties)
             {
                 var keyType = StringLiteral(property.Name);
-                var mappedProperty = ResolveMappedProperty(
-                    mapped,
-                    keyType,
-                    isOptional: mapped.RemoveOptional ? false : mapped.IsOptional || property.IsOptional,
-                    isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly);
+                PushMappedPropertyContext(obj, property, mapped);
+                TsProperty? mappedProperty;
+                try
+                {
+                    mappedProperty = ResolveMappedProperty(
+                        mapped,
+                        keyType,
+                        isOptional: mapped.RemoveOptional ? false : mapped.IsOptional || property.IsOptional,
+                        isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly);
+                }
+                finally
+                {
+                    PopMappedPropertyContext();
+                }
+
                 if (mappedProperty is not null)
                 {
                     properties.Add(mappedProperty with

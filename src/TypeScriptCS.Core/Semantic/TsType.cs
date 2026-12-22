@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Semantic;
 
@@ -131,7 +132,9 @@ public sealed class UnionType : TsType
 
     public IReadOnlyList<TsType> Types { get; }
 
-    public override string DisplayName => string.Join(" | ", Types.Select(static type => type.DisplayName));
+    public string? AliasDisplayName { get; internal set; }
+
+    public override string DisplayName => AliasDisplayName ?? string.Join(" | ", Types.Select(static type => type.DisplayName));
 
     private static double GetUnionRank(TsType type) => type switch
     {
@@ -168,7 +171,14 @@ public sealed class IntersectionType(IReadOnlyList<TsType> types) : TsType
     public override bool IsObjectLike => Types.Any(static type => type.IsObjectLike);
 }
 
-public sealed record TsProperty(string Name, TsType Type, bool IsOptional, bool IsReadonly);
+public sealed record TsProperty(
+    string Name,
+    TsType Type,
+    bool IsOptional,
+    bool IsReadonly,
+    string? DeclarationName = null,
+    TextSpan? NameSpan = null,
+    TextSpan? TypeSpan = null);
 
 public sealed record IndexSignatureType(TsType KeyType, TsType ValueType);
 
@@ -335,12 +345,15 @@ public sealed class ObjectType : TsType
     }
 }
 
+public sealed record TypePredicateInfo(string ParameterName, TsType AssertedType);
+
 public sealed class FunctionType(
     IReadOnlyList<ParameterType> parameters,
     TsType returnType,
     string? name = null,
     IReadOnlyList<string>? typeParameterNames = null,
-    IReadOnlyList<TypeParameterType>? typeParameters = null) : TsType
+    IReadOnlyList<TypeParameterType>? typeParameters = null,
+    TypePredicateInfo? typePredicate = null) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
 
@@ -353,6 +366,8 @@ public sealed class FunctionType(
 
     public IReadOnlyList<string>? TypeParameterNames { get; } = typeParameterNames ??
         (typeParameters is null ? null : typeParameters.Select(static parameter => parameter.Name).ToArray());
+
+    public TypePredicateInfo? TypePredicate { get; } = typePredicate;
 
     public override bool IsObjectLike => true;
 
@@ -394,7 +409,12 @@ public sealed class ConstructorType(
     public override string DisplayName => $"new {Name ?? "anonymous"}({string.Join(", ", Parameters.Select(static parameter => $"{parameter.Name}: {parameter.Type.DisplayName}"))}) => {InstanceType.DisplayName}";
 }
 
-public sealed class TypeParameterType(string name, TsType? constraint = null, object? identity = null) : TsType
+public sealed class TypeParameterType(
+    string name,
+    TsType? constraint = null,
+    object? identity = null,
+    bool displayConstraint = false,
+    TsType? declaredConstraint = null) : TsType
 {
     public string Name { get; } = name;
 
@@ -402,9 +422,25 @@ public sealed class TypeParameterType(string name, TsType? constraint = null, ob
 
     public object Identity { get; } = identity ?? new object();
 
-    public override string DisplayName => Name;
+    public bool DisplayConstraint { get; } = displayConstraint;
 
-    public TypeParameterType WithConstraint(TsType? constraint) => new(Name, constraint, Identity);
+    public TsType? DeclaredConstraint { get; } = declaredConstraint ?? constraint;
+
+    public override string DisplayName => DisplayConstraint && Constraint is not null ? Constraint.DisplayName : Name;
+
+    public TypeParameterType WithDeclaredConstraint(TsType? constraint) =>
+        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint);
+
+    public TypeParameterType WithConstraint(TsType? constraint) =>
+        new(
+            Name,
+            constraint,
+            Identity,
+            DisplayConstraint && constraint is not null,
+            DisplayConstraint ? DeclaredConstraint : constraint);
+
+    public TypeParameterType Narrow(TsType constraint) =>
+        new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: DeclaredConstraint);
 }
 
 /// <summary>
@@ -625,6 +661,11 @@ public static class TypeRelations
 
         if (target is LiteralType)
         {
+            if (source is TypeParameterType { Constraint: not null } constrainedSource)
+            {
+                return IsAssignableTo(constrainedSource.Constraint, target, active, out failure);
+            }
+
             if (source is EnumType sourceEnum && target is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
                 TryParseNumber(numberLiteral.Value, out var literalValue) && !sourceEnum.HasUnknownValues &&
                 sourceEnum.KnownNumericValues.Count > 0 && sourceEnum.KnownNumericValues.All(v => Math.Abs(v - literalValue) < double.Epsilon))
@@ -1524,7 +1565,10 @@ public static class TypeRelations
             returnType,
             function.Name,
             typeParameterNames: typeParameters.Select(static parameter => parameter.Name).ToArray(),
-            typeParameters: typeParameters);
+            typeParameters: typeParameters,
+            typePredicate: function.TypePredicate is null
+                ? null
+                : new TypePredicateInfo(function.TypePredicate.ParameterName, Substitute(function.TypePredicate.AssertedType, mapping)));
     }
 
     internal static TsType Substitute(TsType type, IReadOnlyDictionary<object, TsType> mapping)
@@ -1628,7 +1672,10 @@ public static class TypeRelations
                 Apply(function.ReturnType),
                 function.Name,
                 typeParameterNames: typeParameters.Select(static parameter => parameter.Name).ToArray(),
-                typeParameters: typeParameters);
+                typeParameters: typeParameters,
+                typePredicate: function.TypePredicate is null
+                    ? null
+                    : new TypePredicateInfo(function.TypePredicate.ParameterName, Apply(function.TypePredicate.AssertedType)));
             _functions[function] = result;
             return result;
         }

@@ -181,6 +181,8 @@ internal sealed class ImportedValueSymbol(
     public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
 
     public ImportedValueIssue Issue { get; set; }
+
+    public bool UseSyntheticDefault { get; set; }
 }
 
 internal sealed class NamespaceValueSymbol(

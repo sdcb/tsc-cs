@@ -14,6 +14,7 @@ internal enum ValueResolutionStatus
     OnlyType,
     ExportedTypeOnly,
     Circular,
+    SyntheticDefault,
 }
 
 internal sealed record ValueResolution(
@@ -109,6 +110,13 @@ internal sealed class ModuleLinkContext
             var result = LookupExport(current.Target, current.ExportName);
             if (result.Status != ExportLookupStatus.Found || result.Binding is not { } binding)
             {
+                if (result.Status != ExportLookupStatus.Circular &&
+                    current.UseSyntheticDefault &&
+                    current.Target.CanHaveSyntheticDefault())
+                {
+                    return new ValueResolution(ValueResolutionStatus.SyntheticDefault, current.Target);
+                }
+
                 var status = result.Status == ExportLookupStatus.Circular
                     ? ValueResolutionStatus.Circular
                     : ValueResolutionStatus.Missing;
@@ -393,10 +401,10 @@ internal sealed class ModuleBinder
             var validateTarget = target.Syntax.IsExternalModule;
             if (import.DefaultImport is { } defaultImport)
             {
-                BindAlias(defaultImport.Value, defaultImport.Span, "default", import.IsTypeOnly, targetBinder);
+                var defaultValueAlias = BindAlias(defaultImport.Value, defaultImport.Span, "default", import.IsTypeOnly, targetBinder);
                 if (validateTarget)
                 {
-                    _importValidations.Add(new ImportValidation(edge, target, "default", defaultImport.Span, IsDefault: true));
+                    _importValidations.Add(new ImportValidation(edge, target, "default", defaultImport.Span, IsDefault: true, defaultValueAlias));
                 }
             }
 
@@ -579,6 +587,16 @@ internal sealed class ModuleBinder
 
             if (validation.IsDefault)
             {
+                if (validation.Target.Binder.CanHaveSyntheticDefault())
+                {
+                    if (validation.ValueAlias is not null)
+                    {
+                        validation.ValueAlias.UseSyntheticDefault = true;
+                    }
+
+                    continue;
+                }
+
                 var namedExports = targetBinder.GetNamedExportNames();
                 var moduleId = Quote(validation.Target.ModuleId);
                 if (namedExports.Count == 1)
@@ -845,11 +863,24 @@ internal sealed class ModuleBinder
         return null;
     }
 
-    private void BindAlias(string localName, TextSpan span, string importedName, bool isTypeOnly, ModuleBinder? target)
+    private ImportedValueSymbol BindAlias(string localName, TextSpan span, string importedName, bool isTypeOnly, ModuleBinder? target)
     {
-        RegisterImportedAlias(
-            new ImportedTypeSymbol(this, target, importedName, localName, span, isTypeOnly),
-            new ImportedValueSymbol(this, target, importedName, localName, span, isTypeOnly));
+        var typeSymbol = new ImportedTypeSymbol(this, target, importedName, localName, span, isTypeOnly);
+        var valueSymbol = new ImportedValueSymbol(this, target, importedName, localName, span, isTypeOnly);
+        RegisterImportedAlias(typeSymbol, valueSymbol);
+        return valueSymbol;
+    }
+
+    internal bool CanHaveSyntheticDefault()
+    {
+        if (_module.IsDeclarationFile)
+        {
+            return ResolveExportCore("__esModule", new HashSet<ExportLookupKey>()).Status != ExportLookupStatus.Found;
+        }
+
+        return _module.Syntax.Statements
+            .OfType<ExportAssignmentSyntax>()
+            .Any(static assignment => assignment.IsExportEquals);
     }
 
     private void BindMissingModuleImports(ImportDeclarationSyntax import)
@@ -953,6 +984,7 @@ internal sealed class ModuleBinder
             if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
                 symbol is { IsFunction: true, FunctionDeclaration: not null })
             {
+                existing.AddFunctionDeclaration(symbol.FunctionDeclaration);
                 if (existing.FunctionDeclaration.Body is null && symbol.FunctionDeclaration.Body is not null)
                 {
                     existing.FunctionDeclaration = symbol.FunctionDeclaration;
@@ -1055,7 +1087,8 @@ internal sealed class ModuleBinder
         SourceModule Target,
         string ImportedName,
         TextSpan Span,
-        bool IsDefault);
+        bool IsDefault,
+        ImportedValueSymbol? ValueAlias = null);
 
     private sealed record StarExportDirective(ModuleBinder Target, string RawSpecifier, TextSpan StatementSpan, bool IsTypeOnly);
 

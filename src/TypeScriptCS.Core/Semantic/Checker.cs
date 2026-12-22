@@ -51,6 +51,7 @@ public sealed partial class Checker
     private FlowState _flow = new();
     private TsType? _currentThisType;
     private int _iifeCallDepth;
+    private int _diagnosticSuppressionDepth;
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
     {
@@ -102,24 +103,32 @@ public sealed partial class Checker
 
     public SemanticModel Check()
     {
-        if (_module is null)
+        var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
+        try
         {
-            RegisterTypeDeclarations();
-            RegisterValueDeclarations();
-        }
+            if (_module is null)
+            {
+                RegisterTypeDeclarations();
+                RegisterValueDeclarations();
+            }
 
-        var isBundledLibrary = _sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
-        if (!isBundledLibrary)
+            var isBundledLibrary = _sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
+            if (!isBundledLibrary)
+            {
+                ResolveTopLevelTypeAliases();
+                ResolveTopLevelValueTypes();
+                ResolveTopLevelInterfaces();
+                CheckClassDeclarations();
+                InitializeTopLevelFlow();
+                CheckTopLevelStatements();
+            }
+
+            return new SemanticModel(_sourceFile, _types, _values, _diagnostics, _module?.Imports);
+        }
+        finally
         {
-            ResolveTopLevelTypeAliases();
-            ResolveTopLevelValueTypes();
-            ResolveTopLevelInterfaces();
-            CheckClassDeclarations();
-            InitializeTopLevelFlow();
-            CheckTopLevelStatements();
+            SemanticDiagnosticContext.Restore(previousContext);
         }
-
-        return new SemanticModel(_sourceFile, _types, _values, _diagnostics, _module?.Imports);
     }
 
     private void RegisterTypeDeclarations()
@@ -322,6 +331,7 @@ public sealed partial class Checker
             if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
                 symbol is { IsFunction: true, FunctionDeclaration: not null })
             {
+                existing.AddFunctionDeclaration(symbol.FunctionDeclaration);
                 if (existing.FunctionDeclaration.Body is null && symbol.FunctionDeclaration.Body is not null)
                 {
                     existing.FunctionDeclaration = symbol.FunctionDeclaration;
@@ -451,7 +461,7 @@ public sealed partial class Checker
 
         if (symbol.FunctionDeclaration is { } function)
         {
-            symbol.Type = ResolveFunctionSignature(function, out _);
+            symbol.Type = ResolveValueFunctionType(symbol, function);
             return;
         }
 
@@ -501,6 +511,9 @@ public sealed partial class Checker
                 resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
                 imported.Type = resolution.Symbol.Type;
                 break;
+            case ValueResolutionStatus.SyntheticDefault when resolution.Owner is not null:
+                imported.Type = new ModuleNamespaceType(resolution.Owner, imported.IsTypeOnlyImport);
+                break;
             case ValueResolutionStatus.OnlyType:
                 imported.Issue = ImportedValueIssue.OnlyType;
                 imported.Type = ErrorType.Instance;
@@ -539,9 +552,12 @@ public sealed partial class Checker
         return symbol.Type;
     }
 
-    private FunctionType ResolveFunctionSignature(FunctionDeclarationSyntax declaration, out IReadOnlyDictionary<string, TsType> environment)
+    private FunctionType ResolveFunctionSignature(
+        FunctionDeclarationSyntax declaration,
+        out IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
     {
-        var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, outerEnvironment);
         environment = resolvedEnvironment;
         var parameters = declaration.Parameters
             .Select(parameter => new ParameterType(
@@ -550,20 +566,49 @@ public sealed partial class Checker
                 parameter.IsOptional || parameter.Initializer is not null,
                 parameter.IsRest))
             .ToArray();
-        var returnType = declaration.ReturnType is null
-            ? _resolver.InferFunctionReturnType(declaration, resolvedEnvironment)
-            : _resolver.ResolveType(declaration.ReturnType, resolvedEnvironment);
+        TypePredicateInfo? typePredicate = null;
+        TsType returnType;
+        if (declaration.ReturnType is TypePredicateSyntax predicate)
+        {
+            typePredicate = new TypePredicateInfo(
+                predicate.ParameterName.Value,
+                predicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(predicate.Type, resolvedEnvironment));
+            returnType = PrimitiveType.Boolean;
+        }
+        else
+        {
+            returnType = declaration.ReturnType is null
+                ? _resolver.InferFunctionReturnType(declaration, resolvedEnvironment)
+                : _resolver.ResolveType(declaration.ReturnType, resolvedEnvironment);
+        }
+
         return new FunctionType(
             parameters,
             returnType,
             declaration.Name.Value,
-            typeParameters: TypeResolver.GetTypeParameters(resolvedEnvironment, declaration.TypeParameters));
+            typeParameters: TypeResolver.GetTypeParameters(resolvedEnvironment, declaration.TypeParameters),
+            typePredicate: typePredicate);
     }
 
     private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression)
     {
         CheckFunctionDeclaration(expression.Declaration);
         return ResolveFunctionSignature(expression.Declaration, out _);
+    }
+
+    private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
+    {
+        var declarations = symbol.FunctionDeclarations;
+        var overloads = declarations.Where(static declaration => declaration.Body is null).ToArray();
+        if (overloads.Length > 1 || overloads.Length == 1 && declarations.Count > 1)
+        {
+            var signatures = overloads
+                .Select(declaration => ResolveFunctionSignature(declaration, out _))
+                .ToArray();
+            return new ObjectType(symbol.Name, callSignatures: signatures);
+        }
+
+        return ResolveFunctionSignature(function, out _);
     }
 
     private void CheckTopLevelStatements()
@@ -595,14 +640,16 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckFunctionDeclaration(FunctionDeclarationSyntax declaration)
+    private void CheckFunctionDeclaration(
+        FunctionDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
     {
         if (declaration.Body is null)
         {
             return;
         }
 
-        var parameters = ResolveFunctionSignature(declaration, out var environment);
+        var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment);
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var functionScope = _localScopes.Peek();
         var functionFlow = new FlowState();
@@ -856,7 +903,8 @@ public sealed partial class Checker
 
     private FlowResult CheckWhileStatement(WhileStatementSyntax whileStatement)
     {
-        _flow = _flow.Clone();
+        var loopEntry = ComputeWhileLoopEntry(_flow.Clone(), whileStatement);
+        _flow = loopEntry.Clone();
         CheckExpression(whileStatement.Condition);
         var afterCondition = _flow.Clone();
         _flow = NarrowState(afterCondition, whileStatement.Condition, true);
@@ -876,6 +924,114 @@ public sealed partial class Checker
         result.Normals.Add(NarrowState(afterCondition, whileStatement.Condition, false));
         _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
         return result;
+    }
+
+    private FlowState ComputeWhileLoopEntry(FlowState entryState, WhileStatementSyntax whileStatement)
+    {
+        var probeEntry = entryState.Clone();
+        var savedFlow = _flow;
+        var savedHasReturnValue = _hasReturnValue;
+        var savedReturnType = _currentReturnType;
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            for (var iteration = 0; iteration < 8; iteration++)
+            {
+                _flow = probeEntry.Clone();
+                CheckExpression(whileStatement.Condition);
+                var afterCondition = _flow.Clone();
+                _flow = NarrowState(afterCondition, whileStatement.Condition, true);
+                var bodyResult = CheckStatement(whileStatement.Statement);
+                var backStates = bodyResult.Normals
+                    .Concat(bodyResult.Continues)
+                    .Where(static state => !state.IsUnreachable)
+                    .ToArray();
+                if (backStates.Length == 0)
+                {
+                    break;
+                }
+
+                var nextEntry = JoinLoopFlowStates(probeEntry, backStates);
+                var converged = FlowStatesEquivalent(probeEntry, nextEntry);
+                probeEntry = nextEntry;
+                if (converged)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _flow = savedFlow;
+            _hasReturnValue = savedHasReturnValue;
+            _currentReturnType = savedReturnType;
+            _diagnosticSuppressionDepth--;
+        }
+
+        return probeEntry;
+    }
+
+    private static FlowState JoinLoopFlowStates(FlowState entry, IReadOnlyList<FlowState> backStates)
+    {
+        var joined = entry.Clone();
+        var symbols = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        foreach (var symbol in entry.Narrowed.Keys)
+        {
+            symbols.Add(symbol);
+        }
+
+        foreach (var backState in backStates)
+        {
+            foreach (var symbol in backState.Narrowed.Keys)
+            {
+                symbols.Add(symbol);
+            }
+        }
+
+        foreach (var symbol in symbols)
+        {
+            var types = new List<TsType> { GetFlowTypeForState(entry, symbol) };
+            foreach (var backState in backStates)
+            {
+                types.Add(GetFlowTypeForState(backState, symbol));
+            }
+
+            TsType union = types.Any(static type => type.IsAny)
+                ? PrimitiveType.Any
+                : new UnionType(types);
+            if (FlowTypesMatch(union, symbol.Type))
+            {
+                joined.Narrowed.Remove(symbol);
+            }
+            else
+            {
+                joined.Narrowed[symbol] = TypeRelations.Materialize(union);
+            }
+        }
+
+        return joined;
+    }
+
+    private static TsType GetFlowTypeForState(FlowState state, ValueSymbol symbol) =>
+        state.Narrowed.TryGetValue(symbol, out var narrowed) ? narrowed : symbol.Type;
+
+    private static bool FlowStatesEquivalent(FlowState left, FlowState right)
+    {
+        if (left.Narrowed.Count != right.Narrowed.Count)
+        {
+            return false;
+        }
+
+        foreach (var pair in left.Narrowed)
+        {
+            if (!right.Narrowed.TryGetValue(pair.Key, out var rightType) ||
+                !FlowTypesMatch(pair.Value, rightType))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private FlowResult CheckDoStatement(DoStatementSyntax doStatement)
@@ -1631,6 +1787,11 @@ public sealed partial class Checker
         IReadOnlyList<TsType> explicitTypeArguments,
         int mismatchCode)
     {
+        if (TryInvokeTupleRestFunction(function, argumentTypes, explicitTypeArguments, out var tupleRestReturnType))
+        {
+            return tupleRestReturnType;
+        }
+
         var parameters = function.Parameters;
         var returnType = function.ReturnType;
         if (function.TypeParameters.Count > 0)
@@ -1645,6 +1806,96 @@ public sealed partial class Checker
 
         CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode);
         return returnType;
+    }
+
+    private static bool TryInvokeTupleRestFunction(
+        FunctionType function,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        out TsType returnType)
+    {
+        returnType = PrimitiveType.Any;
+        if (function.Parameters.Count != 1 || !function.Parameters[0].IsRest)
+        {
+            return false;
+        }
+
+        var restType = TypeRelations.Materialize(function.Parameters[0].Type);
+        TupleType[] candidates;
+        if (restType is TupleType tuple)
+        {
+            candidates = [tuple];
+        }
+        else if (restType is UnionType union)
+        {
+            var tuples = new List<TupleType>();
+            foreach (var member in union.Types)
+            {
+                if (TypeRelations.Materialize(member) is TupleType memberTuple)
+                {
+                    tuples.Add(memberTuple);
+                }
+            }
+
+            candidates = tuples.ToArray();
+        }
+        else
+        {
+            return false;
+        }
+
+        if (candidates.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (argumentTypes.Count != candidate.ElementTypes.Count)
+            {
+                continue;
+            }
+
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < function.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
+            {
+                mapping[function.TypeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+
+            for (var i = 0; i < argumentTypes.Count; i++)
+            {
+                InferTypeArguments(candidate.ElementTypes[i], argumentTypes[i], mapping);
+            }
+
+            foreach (var typeParameter in function.TypeParameters)
+            {
+                if (!mapping.ContainsKey(typeParameter.Identity))
+                {
+                    mapping[typeParameter.Identity] = typeParameter.Constraint is null
+                        ? PrimitiveType.Unknown
+                        : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+                }
+            }
+
+            var matches = true;
+            for (var i = 0; i < argumentTypes.Count; i++)
+            {
+                var target = TypeRelations.Materialize(TypeRelations.Substitute(candidate.ElementTypes[i], mapping));
+                if (!TypeRelations.IsAssignableTo(argumentTypes[i], target))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+
+            if (matches)
+            {
+                returnType = TypeRelations.Materialize(TypeRelations.Substitute(function.ReturnType, mapping));
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private TsType InvokeConstructor(
@@ -1692,7 +1943,65 @@ public sealed partial class Checker
             }
         }
 
+        if (signatures.Count > 1)
+        {
+            var last = signatures[^1];
+            if (TryMatchSignature(last.TypeParameters, last.Parameters, argumentTypes, explicitTypeArguments, out var mapping, out var substitutedParameters))
+            {
+                var returnType = mapping is null
+                    ? TypeRelations.Materialize(last.ReturnType)
+                    : TypeRelations.Materialize(TypeRelations.Substitute(last.ReturnType, mapping));
+                ReportLastOverloadFailure(substitutedParameters, argumentTypes, argumentExpressions);
+                return returnType;
+            }
+        }
+
         return InvokeFunction(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+    }
+
+    private void ReportLastOverloadFailure(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<ExpressionSyntax> argumentExpressions)
+    {
+        var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        for (var i = 0; i < argumentTypes.Count; i++)
+        {
+            var parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
+            if (parameter is null)
+            {
+                return;
+            }
+
+            var target = TypeRelations.Materialize(parameter.IsRest && parameter.Type is ArrayType array
+                ? array.ElementType
+                : parameter.Type);
+            if (TypeRelations.IsAssignableTo(argumentTypes[i], target))
+            {
+                continue;
+            }
+
+            var displayedSource = argumentTypes[i] is LiteralType && !ShouldPreserveLiteral(target)
+                ? WidenType(argumentTypes[i])
+                : argumentTypes[i];
+            if (TypeRelations.TryCheckAssignable(displayedSource, target, out var failure))
+            {
+                continue;
+            }
+
+            var inner = DiagnosticMessages.Format(2345, displayedSource.DisplayName, target.DisplayName);
+            if (failure.Chain.Count > 0)
+            {
+                inner += "\n" + string.Join("\n", failure.Chain);
+            }
+
+            var indented = string.Join("\n", inner.Split('\n').Select(static line => "    " + line));
+            var message = DiagnosticMessages.Format(2769) +
+                "\n  " + DiagnosticMessages.Format(2770) +
+                "\n" + indented;
+            Report(argumentExpressions[i].Span, 2769, message);
+            return;
+        }
     }
 
     private TsType InvokeConstructOverloads(
@@ -1804,6 +2113,25 @@ public sealed partial class Checker
     {
         parameterType = TypeRelations.Materialize(parameterType);
         argumentType = TypeRelations.Materialize(argumentType);
+        if (parameterType is not TypeParameterType)
+        {
+            if (argumentType is TypeParameterType argumentParameter && argumentParameter.DeclaredConstraint is { } declaredConstraint)
+            {
+                InferTypeArguments(parameterType, TypeRelations.Materialize(declaredConstraint), mapping);
+                return;
+            }
+
+            if (argumentType is UnionType argumentUnion)
+            {
+                foreach (var member in argumentUnion.Types)
+                {
+                    InferTypeArguments(parameterType, member, mapping);
+                }
+
+                return;
+            }
+        }
+
         switch (parameterType)
         {
             case TypeParameterType typeParameter:
@@ -2075,46 +2403,16 @@ public sealed partial class Checker
 
         if (type is UnionType union)
         {
-            var nullishMembers = union.Types.Where(static member => member is PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
-            var nonNullishMembers = union.Types.Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
-            if (nonNullishMembers.Length == 0)
+            return ResolvePropertyAccessOnUnion(union, propertyName, nameSpan, expressionSpan, targetDisplayName);
+        }
+
+        if (type is TypeParameterType { Constraint: not null } parameterType)
+        {
+            var constraint = TypeRelations.Materialize(parameterType.Constraint);
+            if (constraint is UnionType constraintUnion)
             {
-                if (Strict)
-                {
-                    var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
-                    Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
-                }
-
-                return ErrorType.Instance;
+                return ResolvePropertyAccessOnUnion(constraintUnion, propertyName, nameSpan, expressionSpan, targetDisplayName);
             }
-
-            var propertyTypes = new List<TsType>();
-            var allHaveProperty = true;
-            foreach (var member in nonNullishMembers)
-            {
-                if (!TryGetPropertyType(member, propertyName, out var memberPropertyType))
-                {
-                    allHaveProperty = false;
-                    break;
-                }
-
-                propertyTypes.Add(memberPropertyType);
-            }
-
-            if (allHaveProperty && Strict && nullishMembers.Length > 0)
-            {
-                var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
-                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
-                return ErrorType.Instance;
-            }
-
-            if (!allHaveProperty)
-            {
-                Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, type.DisplayName));
-                return ErrorType.Instance;
-            }
-
-            return propertyTypes.Count == 1 ? propertyTypes[0] : new UnionType(propertyTypes);
         }
 
         if (TryGetPropertyType(type, propertyName, out var propertyType))
@@ -2124,6 +2422,61 @@ public sealed partial class Checker
 
         Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, type.DisplayName));
         return ErrorType.Instance;
+    }
+
+    private TsType ResolvePropertyAccessOnUnion(
+        UnionType union,
+        string propertyName,
+        TextSpan nameSpan,
+        TextSpan expressionSpan,
+        string targetDisplayName)
+    {
+        var nullishMembers = union.Types.Where(static member => member is PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
+        var nonNullishMembers = union.Types.Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
+        if (nonNullishMembers.Length == 0)
+        {
+            if (Strict)
+            {
+                var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
+                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
+            }
+
+            return ErrorType.Instance;
+        }
+
+        var propertyTypes = new List<TsType>();
+        var missingMembers = new List<TsType>();
+        foreach (var member in nonNullishMembers)
+        {
+            if (!TryGetPropertyType(member, propertyName, out var memberPropertyType))
+            {
+                missingMembers.Add(member);
+                continue;
+            }
+
+            propertyTypes.Add(memberPropertyType);
+        }
+
+        if (missingMembers.Count == 0 && Strict && nullishMembers.Length > 0)
+        {
+            var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
+            Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
+            return ErrorType.Instance;
+        }
+
+        if (missingMembers.Count > 0)
+        {
+            var message = DiagnosticMessages.Format(2339, propertyName, union.DisplayName);
+            foreach (var missing in missingMembers)
+            {
+                message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missing.DisplayName);
+            }
+
+            Report(nameSpan, 2339, message);
+            return ErrorType.Instance;
+        }
+
+        return propertyTypes.Count == 1 ? propertyTypes[0] : new UnionType(propertyTypes);
     }
 
     private static bool TryGetPropertyType(TsType rawType, string propertyName, out TsType propertyType)
@@ -2255,7 +2608,56 @@ public sealed partial class Checker
             return narrowedPathType;
         }
 
+        if (Strict && TryGetPossiblyNullishAccessCode(expressionType, out var nullishCode))
+        {
+            Report(
+                access.Expression.Span,
+                nullishCode,
+                DiagnosticMessages.Format(nullishCode, GetExpressionDisplayName(access.Expression)));
+            return ErrorType.Instance;
+        }
+
         return ResolveElementAccessType(expressionType, indexType);
+    }
+
+    private static bool TryGetPossiblyNullishAccessCode(TsType rawType, out int code)
+    {
+        code = 0;
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            type = TypeRelations.Materialize(parameter.Constraint);
+        }
+
+        var hasUndefined = false;
+        var hasNull = false;
+        var members = type is UnionType union ? union.Types : [type];
+        foreach (var member in members)
+        {
+            var materialized = TypeRelations.Materialize(member);
+            if (materialized is PrimitiveType { DisplayName: "undefined" })
+            {
+                hasUndefined = true;
+            }
+            else if (materialized is PrimitiveType { DisplayName: "null" })
+            {
+                hasNull = true;
+            }
+        }
+
+        if (hasUndefined)
+        {
+            code = 18048;
+            return true;
+        }
+
+        if (hasNull)
+        {
+            code = 18047;
+            return true;
+        }
+
+        return false;
     }
 
     private static TsType ResolveElementAccessType(TsType rawExpressionType, TsType indexType)
@@ -2592,7 +2994,7 @@ public sealed partial class Checker
                     explicitReturnType != PrimitiveType.Undefined &&
                     !_hasReturnValue)
                 {
-                    Report(arrow.Span, 2355, DiagnosticMessages.Format(2355));
+                    Report(arrow.ReturnType?.Span ?? arrow.Span, 2355, DiagnosticMessages.Format(2355));
                 }
 
                 returnType = explicitReturnType ?? PrimitiveType.Any;
@@ -2847,7 +3249,15 @@ public sealed partial class Checker
         Report(span, 2322, DiagnosticMessages.Format(2322, source.DisplayName, target.DisplayName));
     }
 
-    private void Report(TextSpan span, int code, string message) => _diagnostics.ReportError(_sourceFile.Source, span, code, message);
+    private void Report(TextSpan span, int code, string message)
+    {
+        if (_diagnosticSuppressionDepth > 0)
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(_sourceFile.Source, span, code, message);
+    }
 
     private static bool IsStringLike(TsType type) => type is PrimitiveType { DisplayName: "string" } ||
         type is LiteralType { BaseType.DisplayName: "string" } ||
@@ -2873,7 +3283,7 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowed = RemoveNullish(parameter.Constraint);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.WithConstraint(narrowed);
+            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
         }
 
         return type;

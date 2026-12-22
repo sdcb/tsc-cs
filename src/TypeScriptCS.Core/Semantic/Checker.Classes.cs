@@ -80,6 +80,30 @@ public sealed partial class Checker
         }
 
         CheckAbstractMemberImplementations(declaration);
+
+        foreach (var method in declaration.Members.OfType<MethodDeclarationSyntax>())
+        {
+            if (method.Body is null ||
+                (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+            {
+                continue;
+            }
+
+            var methodName = method.Name is IdentifierNameSyntax identifierName
+                ? identifierName
+                : new IdentifierNameSyntax(method.Source, method.Name.Span);
+            var function = new FunctionDeclarationSyntax(
+                method.Source,
+                method.Span,
+                method.Modifiers,
+                method.IsGenerator,
+                methodName,
+                method.TypeParameters,
+                method.Parameters,
+                method.ReturnType,
+                method.Body);
+            CheckFunctionDeclaration(function, typeEnvironment);
+        }
     }
 
     private void CheckAbstractMemberImplementations(ClassDeclarationSyntax declaration)
