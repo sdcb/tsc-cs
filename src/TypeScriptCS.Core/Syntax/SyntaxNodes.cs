@@ -16,6 +16,18 @@ public enum SyntaxModifiers
     Protected = 1 << 7,
     Readonly = 1 << 8,
     Static = 1 << 9,
+    Const = 1 << 10,
+    Override = 1 << 11,
+    Accessor = 1 << 12,
+    In = 1 << 13,
+    Out = 1 << 14,
+}
+
+public enum AccessorKind
+{
+    None,
+    Get,
+    Set,
 }
 
 public abstract class SyntaxNode
@@ -33,14 +45,94 @@ public abstract class SyntaxNode
 
     public TextSpan Span { get; }
 
-    public string Text => Source.ToString(Span);
+    public virtual string Text => Source.ToString(Span);
+}
+
+public abstract class NameSyntax(SyntaxKind kind, SourceText source, TextSpan span)
+    : SyntaxNode(kind, source, span)
+{
+    public virtual string Value => Text;
 }
 
 public sealed class IdentifierNameSyntax(SourceText source, TextSpan span, bool isKeyword = false)
-    : SyntaxNode(SyntaxKind.IdentifierName, source, span)
+    : NameSyntax(SyntaxKind.Identifier, source, span)
 {
+    private string? _decodedText;
+
     public bool IsKeyword { get; } = isKeyword;
-    public string Value => Text;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class LiteralNameSyntax(SourceText source, TextSpan span, SyntaxKind kind)
+    : NameSyntax(kind, source, span)
+{
+    private string? _decodedText;
+
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class ComputedPropertyNameSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : NameSyntax(SyntaxKind.ComputedPropertyName, source, span)
+{
+    private string? _decodedText;
+
+    public ExpressionSyntax Expression { get; } = expression;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class QualifiedNameSyntax(SourceText source, TextSpan span, NameSyntax left, IdentifierNameSyntax right)
+    : NameSyntax(SyntaxKind.QualifiedName, source, span)
+{
+    private string? _decodedText;
+
+    public NameSyntax Left { get; } = left;
+    public IdentifierNameSyntax Right { get; } = right;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class BindingElementSyntax(
+    SourceText source,
+    TextSpan span,
+    NameSyntax? propertyName,
+    NameSyntax name,
+    bool isRest,
+    ExpressionSyntax? initializer)
+    : SyntaxNode(SyntaxKind.BindingElement, source, span)
+{
+    public NameSyntax? PropertyName { get; } = propertyName;
+    public NameSyntax Name { get; } = name;
+    public bool IsRest { get; } = isRest;
+    public ExpressionSyntax? Initializer { get; } = initializer;
+}
+
+public sealed class ObjectBindingPatternSyntax(
+    SourceText source,
+    TextSpan span,
+    IReadOnlyList<BindingElementSyntax> elements)
+    : NameSyntax(SyntaxKind.ObjectBindingPattern, source, span)
+{
+    private string? _decodedText;
+
+    public IReadOnlyList<BindingElementSyntax> Elements { get; } = elements;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
+}
+
+public sealed class ArrayBindingPatternSyntax(
+    SourceText source,
+    TextSpan span,
+    IReadOnlyList<BindingElementSyntax> elements)
+    : NameSyntax(SyntaxKind.ArrayBindingPattern, source, span)
+{
+    private string? _decodedText;
+
+    public IReadOnlyList<BindingElementSyntax> Elements { get; } = elements;
+    public override string Text => Value;
+    public override string Value => _decodedText ??= Source.ToString(Span);
 }
 
 public abstract class StatementSyntax(SyntaxKind kind, SourceText source, TextSpan span)
@@ -70,11 +162,13 @@ public sealed class SourceFileSyntax(
 public sealed class TypeParameterSyntax(
     SourceText source,
     TextSpan span,
+    SyntaxModifiers modifiers,
     IdentifierNameSyntax name,
     TypeSyntax? constraint,
     TypeSyntax? @default)
     : SyntaxNode(SyntaxKind.TypeParameter, source, span)
 {
+    public SyntaxModifiers Modifiers { get; } = modifiers;
     public IdentifierNameSyntax Name { get; } = name;
     public TypeSyntax? Constraint { get; } = constraint;
     public TypeSyntax? Default { get; } = @default;
@@ -137,13 +231,13 @@ public sealed class VariableDeclarationListSyntax(
 public sealed class VariableDeclarationSyntax(
     SourceText source,
     TextSpan span,
-    IdentifierNameSyntax name,
+    NameSyntax name,
     bool hasExclamation,
     TypeSyntax? type,
     ExpressionSyntax? initializer)
     : SyntaxNode(SyntaxKind.VariableDeclaration, source, span)
 {
-    public IdentifierNameSyntax Name { get; } = name;
+    public NameSyntax Name { get; } = name;
     public bool HasExclamation { get; } = hasExclamation;
     public TypeSyntax? Type { get; } = type;
     public ExpressionSyntax? Initializer { get; } = initializer;
@@ -154,7 +248,7 @@ public sealed class ParameterSyntax(
     TextSpan span,
     SyntaxModifiers modifiers,
     bool isRest,
-    IdentifierNameSyntax name,
+    NameSyntax name,
     bool isOptional,
     TypeSyntax? type,
     ExpressionSyntax? initializer)
@@ -162,7 +256,7 @@ public sealed class ParameterSyntax(
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
     public bool IsRest { get; } = isRest;
-    public IdentifierNameSyntax Name { get; } = name;
+    public NameSyntax Name { get; } = name;
     public bool IsOptional { get; } = isOptional;
     public TypeSyntax? Type { get; } = type;
     public ExpressionSyntax? Initializer { get; } = initializer;
@@ -239,6 +333,38 @@ public sealed class ForStatementSyntax(
     public StatementSyntax Statement { get; } = statement;
 }
 
+public sealed class ForInStatementSyntax(
+    SourceText source,
+    TextSpan span,
+    VariableDeclarationListSyntax? initializerDeclaration,
+    ExpressionSyntax? initializerExpression,
+    ExpressionSyntax expression,
+    StatementSyntax statement)
+    : StatementSyntax(SyntaxKind.ForInStatement, source, span)
+{
+    public VariableDeclarationListSyntax? InitializerDeclaration { get; } = initializerDeclaration;
+    public ExpressionSyntax? InitializerExpression { get; } = initializerExpression;
+    public ExpressionSyntax Expression { get; } = expression;
+    public StatementSyntax Statement { get; } = statement;
+}
+
+public sealed class ForOfStatementSyntax(
+    SourceText source,
+    TextSpan span,
+    bool isAwait,
+    VariableDeclarationListSyntax? initializerDeclaration,
+    ExpressionSyntax? initializerExpression,
+    ExpressionSyntax expression,
+    StatementSyntax statement)
+    : StatementSyntax(SyntaxKind.ForOfStatement, source, span)
+{
+    public bool IsAwait { get; } = isAwait;
+    public VariableDeclarationListSyntax? InitializerDeclaration { get; } = initializerDeclaration;
+    public ExpressionSyntax? InitializerExpression { get; } = initializerExpression;
+    public ExpressionSyntax Expression { get; } = expression;
+    public StatementSyntax Statement { get; } = statement;
+}
+
 public sealed class DoStatementSyntax(SourceText source, TextSpan span, StatementSyntax statement, ExpressionSyntax condition)
     : StatementSyntax(SyntaxKind.DoStatement, source, span)
 {
@@ -267,11 +393,11 @@ public sealed class ContinueStatementSyntax(SourceText source, TextSpan span, Id
 public sealed class EmptyStatementSyntax(SourceText source, TextSpan span)
     : StatementSyntax(SyntaxKind.EmptyStatement, source, span);
 
-public sealed class ImportSpecifierSyntax(SourceText source, TextSpan span, bool isTypeOnly, IdentifierNameSyntax importedName, IdentifierNameSyntax localName)
+public sealed class ImportSpecifierSyntax(SourceText source, TextSpan span, bool isTypeOnly, NameSyntax importedName, IdentifierNameSyntax localName)
     : SyntaxNode(SyntaxKind.ImportSpecifier, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
-    public IdentifierNameSyntax ImportedName { get; } = importedName;
+    public NameSyntax ImportedName { get; } = importedName;
     public IdentifierNameSyntax LocalName { get; } = localName;
 }
 
@@ -282,7 +408,8 @@ public sealed class ImportDeclarationSyntax(
     IReadOnlyList<ImportSpecifierSyntax> namedImports,
     IdentifierNameSyntax? defaultImport,
     IdentifierNameSyntax? namespaceImport,
-    string moduleSpecifier)
+    string moduleSpecifier,
+    ImportAttributesSyntax? importAttributes = null)
     : StatementSyntax(SyntaxKind.ImportDeclaration, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
@@ -290,13 +417,15 @@ public sealed class ImportDeclarationSyntax(
     public IdentifierNameSyntax? DefaultImport { get; } = defaultImport;
     public IdentifierNameSyntax? NamespaceImport { get; } = namespaceImport;
     public string ModuleSpecifier { get; } = moduleSpecifier;
+    public ImportAttributesSyntax? ImportAttributes { get; } = importAttributes;
 }
 
-public sealed class ExportSpecifierSyntax(SourceText source, TextSpan span, IdentifierNameSyntax localName, IdentifierNameSyntax exportedName)
+public sealed class ExportSpecifierSyntax(SourceText source, TextSpan span, NameSyntax localName, NameSyntax exportedName, bool isTypeOnly = false)
     : SyntaxNode(SyntaxKind.ExportSpecifier, source, span)
 {
-    public IdentifierNameSyntax LocalName { get; } = localName;
-    public IdentifierNameSyntax ExportedName { get; } = exportedName;
+    public NameSyntax LocalName { get; } = localName;
+    public NameSyntax ExportedName { get; } = exportedName;
+    public bool IsTypeOnly { get; } = isTypeOnly;
 }
 
 public sealed class ExportDeclarationSyntax(
@@ -304,18 +433,293 @@ public sealed class ExportDeclarationSyntax(
     TextSpan span,
     bool isTypeOnly,
     IReadOnlyList<ExportSpecifierSyntax> namedExports,
-    string? moduleSpecifier)
+    string? moduleSpecifier,
+    NameSyntax? namespaceExport = null,
+    ImportAttributesSyntax? importAttributes = null)
     : StatementSyntax(SyntaxKind.ExportDeclaration, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
     public IReadOnlyList<ExportSpecifierSyntax> NamedExports { get; } = namedExports;
     public string? ModuleSpecifier { get; } = moduleSpecifier;
+    public NameSyntax? NamespaceExport { get; } = namespaceExport;
+    public ImportAttributesSyntax? ImportAttributes { get; } = importAttributes;
 }
 
-public sealed class ExportAssignmentSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+public sealed class ExportAssignmentSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, bool isExportEquals = false)
     : StatementSyntax(SyntaxKind.ExportAssignment, source, span)
 {
     public ExpressionSyntax Expression { get; } = expression;
+    public bool IsExportEquals { get; } = isExportEquals;
+}
+
+public sealed class ImportAttributeSyntax(SourceText source, TextSpan span, NameSyntax name, ExpressionSyntax value)
+    : SyntaxNode(SyntaxKind.ImportAttribute, source, span)
+{
+    public NameSyntax Name { get; } = name;
+    public ExpressionSyntax Value { get; } = value;
+}
+
+public sealed class ImportAttributesSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxKind keyword,
+    IReadOnlyList<ImportAttributeSyntax> attributes)
+    : SyntaxNode(SyntaxKind.ImportAttributes, source, span)
+{
+    public SyntaxKind Keyword { get; } = keyword;
+    public IReadOnlyList<ImportAttributeSyntax> Attributes { get; } = attributes;
+}
+
+public sealed class ExternalModuleReferenceSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : SyntaxNode(SyntaxKind.ExternalModuleReference, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+}
+
+public sealed class ImportEqualsDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    bool isTypeOnly,
+    IdentifierNameSyntax name,
+    SyntaxNode moduleReference)
+    : StatementSyntax(SyntaxKind.ImportEqualsDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public bool IsTypeOnly { get; } = isTypeOnly;
+    public IdentifierNameSyntax Name { get; } = name;
+    public SyntaxNode ModuleReference { get; } = moduleReference;
+}
+
+public sealed class NamespaceExportDeclarationSyntax(SourceText source, TextSpan span, SyntaxModifiers modifiers, IdentifierNameSyntax name)
+    : StatementSyntax(SyntaxKind.NamespaceExportDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IdentifierNameSyntax Name { get; } = name;
+}
+
+public sealed class MissingDeclarationSyntax(SourceText source, TextSpan span, SyntaxModifiers modifiers)
+    : StatementSyntax(SyntaxKind.MissingDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+}
+
+public sealed class ModuleBlockSyntax(SourceText source, TextSpan span, IReadOnlyList<StatementSyntax> statements)
+    : SyntaxNode(SyntaxKind.ModuleBlock, source, span)
+{
+    public IReadOnlyList<StatementSyntax> Statements { get; } = statements;
+}
+
+public sealed class ModuleDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    SyntaxKind keyword,
+    SyntaxNode name,
+    SyntaxNode? body)
+    : StatementSyntax(SyntaxKind.ModuleDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public SyntaxKind Keyword { get; } = keyword;
+    public SyntaxNode Name { get; } = name;
+    public SyntaxNode? Body { get; } = body;
+    public string NameText => Name.Text;
+    public ModuleBlockSyntax? ModuleBlock => Body as ModuleBlockSyntax;
+}
+
+public sealed class EnumMemberSyntax(SourceText source, TextSpan span, NameSyntax name, ExpressionSyntax? initializer)
+    : SyntaxNode(SyntaxKind.EnumMember, source, span)
+{
+    public NameSyntax Name { get; } = name;
+    public ExpressionSyntax? Initializer { get; } = initializer;
+}
+
+public sealed class EnumDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IdentifierNameSyntax name,
+    IReadOnlyList<EnumMemberSyntax> members)
+    : StatementSyntax(SyntaxKind.EnumDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IdentifierNameSyntax Name { get; } = name;
+    public IReadOnlyList<EnumMemberSyntax> Members { get; } = members;
+}
+
+public sealed class ExpressionWithTypeArgumentsSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax expression,
+    IReadOnlyList<TypeSyntax> typeArguments)
+    : SyntaxNode(SyntaxKind.ExpressionWithTypeArguments, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+}
+
+public sealed class HeritageClauseSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxKind token,
+    IReadOnlyList<ExpressionWithTypeArgumentsSyntax> types)
+    : SyntaxNode(SyntaxKind.HeritageClause, source, span)
+{
+    public SyntaxKind Token { get; } = token;
+    public IReadOnlyList<ExpressionWithTypeArgumentsSyntax> Types { get; } = types;
+}
+
+public abstract class ClassElementSyntax(SyntaxKind kind, SourceText source, TextSpan span)
+    : SyntaxNode(kind, source, span);
+
+public sealed class SemicolonClassElementSyntax(SourceText source, TextSpan span)
+    : ClassElementSyntax(SyntaxKind.SemicolonClassElement, source, span);
+
+public sealed class ClassStaticBlockDeclarationSyntax(SourceText source, TextSpan span, SyntaxModifiers modifiers, BlockSyntax body)
+    : ClassElementSyntax(SyntaxKind.ClassStaticBlockDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public BlockSyntax Body { get; } = body;
+}
+
+public sealed class ConstructorDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType,
+    BlockSyntax? body)
+    : ClassElementSyntax(SyntaxKind.Constructor, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+    public BlockSyntax? Body { get; } = body;
+}
+
+public sealed class PropertyDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    NameSyntax name,
+    bool isOptional,
+    bool hasExclamation,
+    TypeSyntax? type,
+    ExpressionSyntax? initializer)
+    : ClassElementSyntax(SyntaxKind.PropertyDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public NameSyntax Name { get; } = name;
+    public bool IsOptional { get; } = isOptional;
+    public bool HasExclamation { get; } = hasExclamation;
+    public TypeSyntax? Type { get; } = type;
+    public ExpressionSyntax? Initializer { get; } = initializer;
+}
+
+public sealed class MethodDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    bool isGenerator,
+    NameSyntax name,
+    bool isOptional,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType,
+    BlockSyntax? body)
+    : ClassElementSyntax(SyntaxKind.MethodDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public bool IsGenerator { get; } = isGenerator;
+    public NameSyntax Name { get; } = name;
+    public bool IsOptional { get; } = isOptional;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+    public BlockSyntax? Body { get; } = body;
+}
+
+public sealed class GetAccessorDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    NameSyntax name,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType,
+    BlockSyntax? body)
+    : ClassElementSyntax(SyntaxKind.GetAccessor, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public NameSyntax Name { get; } = name;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+    public BlockSyntax? Body { get; } = body;
+}
+
+public sealed class SetAccessorDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    NameSyntax name,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType,
+    BlockSyntax? body)
+    : ClassElementSyntax(SyntaxKind.SetAccessor, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public NameSyntax Name { get; } = name;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+    public BlockSyntax? Body { get; } = body;
+}
+
+public sealed class ClassIndexSignatureSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IdentifierNameSyntax parameterName,
+    TypeSyntax keyType,
+    TypeSyntax valueType)
+    : ClassElementSyntax(SyntaxKind.IndexSignature, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IdentifierNameSyntax ParameterName { get; } = parameterName;
+    public TypeSyntax KeyType { get; } = keyType;
+    public TypeSyntax ValueType { get; } = valueType;
+}
+
+public sealed class ClassDeclarationSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IdentifierNameSyntax? name,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+    IReadOnlyList<ClassElementSyntax> members)
+    : StatementSyntax(SyntaxKind.ClassDeclaration, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IdentifierNameSyntax? Name { get; } = name;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<HeritageClauseSyntax> HeritageClauses { get; } = heritageClauses;
+    public IReadOnlyList<ClassElementSyntax> Members { get; } = members;
+}
+
+public sealed class ClassExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    IdentifierNameSyntax? name,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+    IReadOnlyList<ClassElementSyntax> members)
+    : ExpressionSyntax(SyntaxKind.ClassExpression, source, span)
+{
+    public IdentifierNameSyntax? Name { get; } = name;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<HeritageClauseSyntax> HeritageClauses { get; } = heritageClauses;
+    public IReadOnlyList<ClassElementSyntax> Members { get; } = members;
 }
 
 // Type syntax.
@@ -358,10 +762,10 @@ public sealed class KeywordTypeSyntax(SourceText source, TextSpan span, SyntaxKi
     };
 }
 
-public sealed class TypeReferenceSyntax(SourceText source, TextSpan span, IdentifierNameSyntax typeName, IReadOnlyList<TypeSyntax> typeArguments)
+public sealed class TypeReferenceSyntax(SourceText source, TextSpan span, NameSyntax typeName, IReadOnlyList<TypeSyntax> typeArguments)
     : TypeSyntax(SyntaxKind.TypeReference, source, span)
 {
-    public IdentifierNameSyntax TypeName { get; } = typeName;
+    public NameSyntax TypeName { get; } = typeName;
     public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
 }
 
@@ -405,7 +809,7 @@ public sealed class LiteralTypeSyntax(SourceText source, TextSpan span, Expressi
 }
 
 public sealed class ObjectTypeSyntax(SourceText source, TextSpan span, IReadOnlyList<TypeElementSyntax> members)
-    : TypeSyntax(SyntaxKind.ObjectType, source, span)
+    : TypeSyntax(SyntaxKind.TypeLiteral, source, span)
 {
     public IReadOnlyList<TypeElementSyntax> Members { get; } = members;
 }
@@ -414,15 +818,66 @@ public sealed class PropertySignatureSyntax(
     SourceText source,
     TextSpan span,
     SyntaxModifiers modifiers,
-    IdentifierNameSyntax name,
+    NameSyntax name,
     bool isOptional,
     TypeSyntax? type)
     : TypeElementSyntax(SyntaxKind.PropertySignature, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
-    public IdentifierNameSyntax Name { get; } = name;
+    public NameSyntax Name { get; } = name;
     public bool IsOptional { get; } = isOptional;
     public TypeSyntax? Type { get; } = type;
+}
+
+public sealed class MethodSignatureSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    NameSyntax name,
+    bool isOptional,
+    AccessorKind accessorKind,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType)
+    : TypeElementSyntax(SyntaxKind.MethodSignature, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public NameSyntax Name { get; } = name;
+    public bool IsOptional { get; } = isOptional;
+    public AccessorKind AccessorKind { get; } = accessorKind;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+}
+
+public sealed class CallSignatureSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType)
+    : TypeElementSyntax(SyntaxKind.CallSignature, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
+}
+
+public sealed class ConstructSignatureSyntax(
+    SourceText source,
+    TextSpan span,
+    SyntaxModifiers modifiers,
+    IReadOnlyList<TypeParameterSyntax> typeParameters,
+    IReadOnlyList<ParameterSyntax> parameters,
+    TypeSyntax? returnType)
+    : TypeElementSyntax(SyntaxKind.ConstructSignature, source, span)
+{
+    public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
+    public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
+    public TypeSyntax? ReturnType { get; } = returnType;
 }
 
 public sealed class IndexSignatureSyntax(
@@ -495,26 +950,46 @@ public sealed class TypeOperatorSyntax(SourceText source, TextSpan span, SyntaxK
     public TypeSyntax Type { get; } = type;
 }
 
-public sealed class TypeQuerySyntax(SourceText source, TextSpan span, IdentifierNameSyntax expressionName)
+public sealed class TypeQuerySyntax(
+    SourceText source,
+    TextSpan span,
+    NameSyntax expressionName,
+    IReadOnlyList<TypeSyntax>? typeArguments = null)
     : TypeSyntax(SyntaxKind.TypeQuery, source, span)
 {
-    public IdentifierNameSyntax ExpressionName { get; } = expressionName;
+    public NameSyntax ExpressionName { get; } = expressionName;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments ?? [];
 }
 
 public sealed class ThisTypeSyntax(SourceText source, TextSpan span)
     : TypeSyntax(SyntaxKind.ThisType, source, span);
+
+public sealed class TypePredicateSyntax(
+    SourceText source,
+    TextSpan span,
+    bool isAsserts,
+    IdentifierNameSyntax parameterName,
+    TypeSyntax? type)
+    : TypeSyntax(SyntaxKind.TypePredicate, source, span)
+{
+    public bool IsAsserts { get; } = isAsserts;
+    public IdentifierNameSyntax ParameterName { get; } = parameterName;
+    public TypeSyntax? Type { get; } = type;
+}
 
 public sealed class FunctionTypeSyntax(
     SourceText source,
     TextSpan span,
     IReadOnlyList<TypeParameterSyntax> typeParameters,
     IReadOnlyList<ParameterSyntax> parameters,
-    TypeSyntax? returnType)
-    : TypeSyntax(SyntaxKind.FunctionType, source, span)
+    TypeSyntax? returnType,
+    bool isConstructor = false)
+    : TypeSyntax(isConstructor ? SyntaxKind.ConstructorType : SyntaxKind.FunctionType, source, span)
 {
     public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters;
     public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
     public TypeSyntax? ReturnType { get; } = returnType;
+    public bool IsConstructor { get; } = isConstructor;
 }
 
 public sealed class RestTypeSyntax(SourceText source, TextSpan span, TypeSyntax type)
@@ -529,33 +1004,180 @@ public sealed class OptionalTypeSyntax(SourceText source, TextSpan span, TypeSyn
     public TypeSyntax Type { get; } = type;
 }
 
+public sealed class NamedTupleMemberSyntax(
+    SourceText source,
+    TextSpan span,
+    bool isRest,
+    IdentifierNameSyntax name,
+    bool isOptional,
+    TypeSyntax type)
+    : TypeSyntax(SyntaxKind.NamedTupleMember, source, span)
+{
+    public bool IsRest { get; } = isRest;
+    public IdentifierNameSyntax Name { get; } = name;
+    public bool IsOptional { get; } = isOptional;
+    public TypeSyntax Type { get; } = type;
+}
+
+public sealed class ImportTypeSyntax(
+    SourceText source,
+    TextSpan span,
+    TypeSyntax argument,
+    TypeSyntax? attributes,
+    NameSyntax? qualifier,
+    IReadOnlyList<TypeSyntax> typeArguments,
+    bool isTypeOf = false)
+    : TypeSyntax(SyntaxKind.ImportType, source, span)
+{
+    public TypeSyntax Argument { get; } = argument;
+    public TypeSyntax? Attributes { get; } = attributes;
+    public NameSyntax? Qualifier { get; } = qualifier;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+    public bool IsTypeOf { get; } = isTypeOf;
+}
+
+public class TemplateLiteralTokenSyntax(SourceText source, TextSpan span, SyntaxKind kind)
+    : SyntaxNode(kind, source, span)
+{
+    private string? _rawText;
+
+    public string RawText => _rawText ??= ComputeRawText();
+
+    private string ComputeRawText()
+    {
+        var endLength = Kind switch
+        {
+            SyntaxKind.TemplateHead or SyntaxKind.TemplateMiddle => 2,
+            SyntaxKind.TemplateTail or SyntaxKind.NoSubstitutionTemplateLiteral => 1,
+            _ => 0,
+        };
+
+        var text = Text;
+        if (endLength != 0 && text.Length >= 1 + endLength && text[^endLength..] == (endLength == 2 ? "${" : "`"))
+        {
+            return text[1..^endLength];
+        }
+
+        return text.Length >= 1 ? text[1..] : string.Empty;
+    }
+}
+
+public sealed class TemplateLiteralTypeSpanSyntax(
+    SourceText source,
+    TextSpan span,
+    TypeSyntax type,
+    TemplateLiteralTokenSyntax literal)
+    : SyntaxNode(SyntaxKind.TemplateLiteralTypeSpan, source, span)
+{
+    public TypeSyntax Type { get; } = type;
+    public TemplateLiteralTokenSyntax Literal { get; } = literal;
+}
+
+public sealed class TemplateLiteralTypeSyntax(
+    SourceText source,
+    TextSpan span,
+    TemplateLiteralTokenSyntax head,
+    IReadOnlyList<TemplateLiteralTypeSpanSyntax> spans)
+    : TypeSyntax(SyntaxKind.TemplateLiteralType, source, span)
+{
+    public TemplateLiteralTokenSyntax Head { get; } = head;
+    public IReadOnlyList<TemplateLiteralTypeSpanSyntax> Spans { get; } = spans;
+}
+
 // Expression syntax.
 
 public sealed class IdentifierExpressionSyntax(SourceText source, TextSpan span)
-    : ExpressionSyntax(SyntaxKind.IdentifierName, source, span)
+    : ExpressionSyntax(SyntaxKind.Identifier, source, span)
 {
-    public string Value => Text;
+    private string? _decodedText;
+
+    public override string Text => Value;
+    public string Value => _decodedText ??= Source.ToString(Span);
 }
 
 public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, SyntaxKind kind, string? value = null)
     : ExpressionSyntax(kind, source, span)
 {
-    public string? Value { get; } = value;
+    private readonly string? _value = value;
+    private string? _decodedText;
+
+    public override string Text => _decodedText ??= Source.ToString(Span);
+    public string Value => _value ?? Text;
 }
 
 public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)
-    : ExpressionSyntax(SyntaxKind.ThisExpression, source, span);
+    : ExpressionSyntax(SyntaxKind.ThisKeyword, source, span);
 
 public sealed class SuperExpressionSyntax(SourceText source, TextSpan span)
-    : ExpressionSyntax(SyntaxKind.SuperExpression, source, span);
+    : ExpressionSyntax(SyntaxKind.SuperKeyword, source, span);
+
+public sealed class RegularExpressionLiteralSyntax : ExpressionSyntax
+{
+    private string? _pattern;
+    private string? _flags;
+
+    public RegularExpressionLiteralSyntax(SourceText source, TextSpan span)
+        : base(SyntaxKind.RegularExpressionLiteral, source, span)
+    {
+    }
+
+    public string Pattern => _pattern ?? Split().Pattern;
+    public string Flags => _flags ?? Split().Flags;
+
+    private (string Pattern, string Flags) Split()
+    {
+        var text = Text;
+        if (text.Length < 2 || text[0] != '/')
+        {
+            _pattern = string.Empty;
+            _flags = string.Empty;
+            return (_pattern, _flags);
+        }
+
+        var inEscape = false;
+        var inClass = false;
+        for (var i = 1; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (inEscape)
+            {
+                inEscape = false;
+                continue;
+            }
+
+            if (ch == '\\')
+            {
+                inEscape = true;
+            }
+            else if (ch == '[')
+            {
+                inClass = true;
+            }
+            else if (ch == ']')
+            {
+                inClass = false;
+            }
+            else if (ch == '/' && !inClass)
+            {
+                _pattern = text[1..i];
+                _flags = text[(i + 1)..];
+                return (_pattern, _flags);
+            }
+        }
+
+        _pattern = text[1..];
+        _flags = string.Empty;
+        return (_pattern, _flags);
+    }
+}
 
 public abstract class ObjectLiteralElementSyntax(SyntaxKind kind, SourceText source, TextSpan span)
     : SyntaxNode(kind, source, span);
 
-public sealed class PropertyAssignmentSyntax(SourceText source, TextSpan span, IdentifierNameSyntax name, ExpressionSyntax initializer)
+public sealed class PropertyAssignmentSyntax(SourceText source, TextSpan span, NameSyntax name, ExpressionSyntax initializer)
     : ObjectLiteralElementSyntax(SyntaxKind.PropertyAssignment, source, span)
 {
-    public IdentifierNameSyntax Name { get; } = name;
+    public NameSyntax Name { get; } = name;
     public ExpressionSyntax Initializer { get; } = initializer;
 }
 
@@ -564,6 +1186,21 @@ public sealed class ShorthandPropertyAssignmentSyntax(SourceText source, TextSpa
 {
     public IdentifierNameSyntax Name { get; } = name;
 }
+
+public sealed class SpreadAssignmentSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : ObjectLiteralElementSyntax(SyntaxKind.SpreadAssignment, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+}
+
+public sealed class SpreadElementSyntax(SourceText source, TextSpan span, ExpressionSyntax expression)
+    : ExpressionSyntax(SyntaxKind.SpreadElement, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+}
+
+public sealed class OmittedExpressionSyntax(SourceText source, TextSpan span)
+    : ExpressionSyntax(SyntaxKind.OmittedExpression, source, span);
 
 public sealed class ObjectLiteralExpressionSyntax(SourceText source, TextSpan span, IReadOnlyList<ObjectLiteralElementSyntax> properties)
     : ExpressionSyntax(SyntaxKind.ObjectLiteralExpression, source, span)
@@ -614,12 +1251,13 @@ public sealed class ConditionalExpressionSyntax(SourceText source, TextSpan span
     public ExpressionSyntax WhenFalse { get; } = whenFalse;
 }
 
-public sealed class CallExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IReadOnlyList<TypeSyntax> typeArguments, IReadOnlyList<ExpressionSyntax> arguments)
+public sealed class CallExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IReadOnlyList<TypeSyntax> typeArguments, IReadOnlyList<ExpressionSyntax> arguments, bool isOptional = false)
     : ExpressionSyntax(SyntaxKind.CallExpression, source, span)
 {
     public ExpressionSyntax Expression { get; } = expression;
     public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
     public IReadOnlyList<ExpressionSyntax> Arguments { get; } = arguments;
+    public bool IsOptional { get; } = isOptional;
 }
 
 public sealed class PropertyAccessExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IdentifierNameSyntax name, bool isOptional = false)
@@ -647,11 +1285,46 @@ public sealed class NewExpressionSyntax(SourceText source, TextSpan span, Expres
 }
 
 public sealed class AssignmentExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax left, SyntaxKind operatorToken, ExpressionSyntax right)
-    : ExpressionSyntax(SyntaxKind.AssignmentExpression, source, span)
+    : ExpressionSyntax(SyntaxKind.BinaryExpression, source, span)
 {
     public ExpressionSyntax Left { get; } = left;
     public SyntaxKind OperatorToken { get; } = operatorToken;
     public ExpressionSyntax Right { get; } = right;
+}
+
+public sealed class TemplateSpanSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax expression,
+    TemplateLiteralTokenSyntax literal)
+    : SyntaxNode(SyntaxKind.TemplateSpan, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public TemplateLiteralTokenSyntax Literal { get; } = literal;
+}
+
+public sealed class TemplateExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    TemplateLiteralTokenSyntax head,
+    IReadOnlyList<TemplateSpanSyntax> spans)
+    : ExpressionSyntax(SyntaxKind.TemplateExpression, source, span)
+{
+    public TemplateLiteralTokenSyntax Head { get; } = head;
+    public IReadOnlyList<TemplateSpanSyntax> Spans { get; } = spans;
+}
+
+public sealed class TaggedTemplateExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax tag,
+    IReadOnlyList<TypeSyntax> typeArguments,
+    ExpressionSyntax template)
+    : ExpressionSyntax(SyntaxKind.TaggedTemplateExpression, source, span)
+{
+    public ExpressionSyntax Tag { get; } = tag;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+    public ExpressionSyntax Template { get; } = template;
 }
 
 public sealed class ArrowFunctionSyntax(
@@ -660,10 +1333,12 @@ public sealed class ArrowFunctionSyntax(
     SyntaxModifiers modifiers,
     IReadOnlyList<ParameterSyntax> parameters,
     TypeSyntax? returnType,
-    SyntaxNode body)
+    SyntaxNode body,
+    IReadOnlyList<TypeParameterSyntax>? typeParameters = null)
     : ExpressionSyntax(SyntaxKind.ArrowFunction, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; } = typeParameters ?? [];
     public IReadOnlyList<ParameterSyntax> Parameters { get; } = parameters;
     public TypeSyntax? ReturnType { get; } = returnType;
     public SyntaxNode Body { get; } = body;
@@ -682,8 +1357,22 @@ public sealed class NonNullExpressionSyntax(SourceText source, TextSpan span, Ex
     public ExpressionSyntax Expression { get; } = expression;
 }
 
+public sealed class TypeAssertionExpressionSyntax(SourceText source, TextSpan span, TypeSyntax type, ExpressionSyntax expression)
+    : ExpressionSyntax(SyntaxKind.TypeAssertionExpression, source, span)
+{
+    public TypeSyntax Type { get; } = type;
+    public ExpressionSyntax Expression { get; } = expression;
+}
+
+public sealed class YieldExpressionSyntax(SourceText source, TextSpan span, bool isStar, ExpressionSyntax? expression)
+    : ExpressionSyntax(SyntaxKind.YieldExpression, source, span)
+{
+    public bool IsStar { get; } = isStar;
+    public ExpressionSyntax? Expression { get; } = expression;
+}
+
 public sealed class FunctionExpressionSyntax(SourceText source, TextSpan span, FunctionDeclarationSyntax declaration)
-    : ExpressionSyntax(SyntaxKind.FunctionDeclaration, source, span)
+    : ExpressionSyntax(SyntaxKind.FunctionExpression, source, span)
 {
     public FunctionDeclarationSyntax Declaration { get; } = declaration;
 }

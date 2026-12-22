@@ -9,6 +9,10 @@ namespace TypeScriptCS.Syntax;
 
 public sealed class Scanner
 {
+    // Positions remain UTF-8 byte offsets to match the pinned Go oracle's scanner/AST ranges.
+    // Unicode classification is rune-aware, and public line/column conversion stays in UTF-16
+    // code units (SourceText.GetLinePosition). A future UTF-16 scanner path would need a
+    // coordinated PositionMap-style span migration rather than mixing offset units mid-tree.
     private static readonly FrozenDictionary<ulong, SyntaxKind> Keywords = CreateKeywordTable();
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
@@ -51,6 +55,235 @@ public sealed class Scanner
         Token = state.Token;
     }
 
+    // Mirrors internal/scanner/scanner.go ReScanGreaterThanToken against the pinned
+    // typescript-go scanner. A lone '>' is rescanned into its compound operator form.
+    public SyntaxKind ReScanGreaterThanToken()
+    {
+        if (Token.Kind != SyntaxKind.GreaterThanToken)
+        {
+            return Token.Kind;
+        }
+
+        var token = Token;
+        var position = token.Start + 1;
+        var kind = SyntaxKind.GreaterThanToken;
+        if (position < _bytes.Length)
+        {
+            if (PeekAt(position) == '>')
+            {
+                if (PeekAt(position + 1) == '>')
+                {
+                    if (PeekAt(position + 2) == '=')
+                    {
+                        position += 3;
+                        kind = SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken;
+                    }
+                    else
+                    {
+                        position += 2;
+                        kind = SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
+                    }
+                }
+                else if (PeekAt(position + 1) == '=')
+                {
+                    position += 2;
+                    kind = SyntaxKind.GreaterThanGreaterThanEqualsToken;
+                }
+                else
+                {
+                    position += 1;
+                    kind = SyntaxKind.GreaterThanGreaterThanToken;
+                }
+            }
+            else if (PeekAt(position) == '=')
+            {
+                position += 1;
+                kind = SyntaxKind.GreaterThanEqualsToken;
+            }
+        }
+
+        _position = position;
+        Token = new Token(kind, token.FullStart, token.Start, position, token.PrecedingLineBreak);
+        return kind;
+    }
+
+    // Mirrors internal/scanner/scanner.go ReScanLessThanToken.
+    public SyntaxKind ReScanLessThanToken()
+    {
+        if (Token.Kind != SyntaxKind.LessThanLessThanToken)
+        {
+            return Token.Kind;
+        }
+
+        var token = Token;
+        _position = token.Start + 1;
+        Token = new Token(SyntaxKind.LessThanToken, token.FullStart, token.Start, _position, token.PrecedingLineBreak);
+        return SyntaxKind.LessThanToken;
+    }
+
+    // Mirrors internal/scanner/scanner.go ReScanSlashToken, including the recovery
+    // scan for an unterminated literal. Slash tokens become regex literals only when
+    // the parser asks for them in a primary-expression position.
+    public SyntaxKind ReScanSlashToken(bool reportErrors = false)
+    {
+        if (Token.Kind is not (SyntaxKind.SlashToken or SyntaxKind.SlashEqualsToken))
+        {
+            return Token.Kind;
+        }
+
+        var token = Token;
+        var start = token.Start;
+        var bodyStart = start + 1;
+        var position = bodyStart;
+        var inEscape = false;
+        var inCharacterClass = false;
+        var terminated = false;
+        while (position < _bytes.Length)
+        {
+            if (IsLineBreakAt(position))
+            {
+                break;
+            }
+
+            var b = _bytes.Span[position];
+            if (inEscape)
+            {
+                inEscape = false;
+                position++;
+                continue;
+            }
+
+            if (b == '\\')
+            {
+                inEscape = true;
+                position++;
+                continue;
+            }
+
+            if (b == '[')
+            {
+                inCharacterClass = true;
+                position++;
+                continue;
+            }
+
+            if (b == ']')
+            {
+                inCharacterClass = false;
+                position++;
+                continue;
+            }
+
+            if (b == '/' && !inCharacterClass)
+            {
+                terminated = true;
+                break;
+            }
+
+            position++;
+        }
+
+        if (terminated)
+        {
+            position++;
+            var flagsStart = position;
+            while (position < _bytes.Length && IsRegularExpressionFlagPartAt(position, out var size))
+            {
+                position += size;
+            }
+
+            if (reportErrors)
+            {
+                ValidateRegularExpressionFlags(flagsStart, position);
+            }
+        }
+        else
+        {
+            var end = position;
+            position = bodyStart;
+            inEscape = false;
+            var characterClassDepth = 0;
+            var inDecimalQuantifier = false;
+            var groupDepth = 0;
+            while (position < end)
+            {
+                var b = _bytes.Span[position];
+                if (inEscape)
+                {
+                    inEscape = false;
+                }
+                else if (b == '\\')
+                {
+                    inEscape = true;
+                }
+                else if (b == '[')
+                {
+                    characterClassDepth++;
+                }
+                else if (b == ']' && characterClassDepth != 0)
+                {
+                    characterClassDepth--;
+                }
+                else if (characterClassDepth == 0)
+                {
+                    if (b == '{')
+                    {
+                        inDecimalQuantifier = true;
+                    }
+                    else if (b == '}' && inDecimalQuantifier)
+                    {
+                        inDecimalQuantifier = false;
+                    }
+                    else if (!inDecimalQuantifier)
+                    {
+                        if (b == '(')
+                        {
+                            groupDepth++;
+                        }
+                        else if (b == ')' && groupDepth != 0)
+                        {
+                            groupDepth--;
+                        }
+                        else if (b is (byte)')' or (byte)']' or (byte)'}')
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                position++;
+            }
+
+            while (position > bodyStart && (_bytes.Span[position - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)';'))
+            {
+                position--;
+            }
+
+            ReportError(1161, TextSpan.FromBounds(start, position), DiagnosticMessages.Format(1161));
+        }
+
+        _position = position;
+        Token = new Token(SyntaxKind.RegularExpressionLiteral, token.FullStart, token.Start, position, token.PrecedingLineBreak);
+        return SyntaxKind.RegularExpressionLiteral;
+    }
+
+    // Mirrors internal/scanner/scanner.go ReScanTemplateToken. The parser calls this
+    // while positioned on the '}' that closes a template substitution.
+    public SyntaxKind ReScanTemplateToken(bool isTaggedTemplate = false)
+    {
+        _ = isTaggedTemplate;
+        if (Token.Kind != SyntaxKind.CloseBraceToken)
+        {
+            return Token.Kind;
+        }
+
+        var token = Token;
+        _position = token.Start;
+        var kind = ScanTemplateLiteral();
+        Token = new Token(kind, token.FullStart, token.Start, _position, token.PrecedingLineBreak);
+        return kind;
+    }
+
     private SyntaxKind ScanToken()
     {
         if (AtEnd)
@@ -59,7 +292,7 @@ public sealed class Scanner
         }
 
         var b = Current;
-        if (IsIdentifierStart(b))
+        if (IsAsciiIdentifierStart(b) || b >= 0x80 && IsUnicodeIdentifierStartAt(_position))
         {
             return ScanIdentifierOrKeyword();
         }
@@ -78,13 +311,13 @@ public sealed class Scanner
                 return ScanTemplateLiteral();
             case (byte)'#':
                 _position++;
-                if (!AtEnd && IsIdentifierStart(Current))
+                if (!AtEnd && (IsAsciiIdentifierStart(Current) || Current >= 0x80 && IsUnicodeIdentifierStartAt(_position)))
                 {
                     ScanIdentifierCharacters();
                     return SyntaxKind.PrivateIdentifier;
                 }
 
-                ReportInvalidCharacter(b);
+                ReportInvalidCharacterAtCurrent();
                 return SyntaxKind.Unknown;
             case (byte)'{':
                 _position++;
@@ -207,36 +440,8 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.LessThanToken;
             case (byte)'>':
-                if (Match(">>>="))
-                {
-                    _position += 4;
-                    return SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken;
-                }
-
-                if (Match(">>>"))
-                {
-                    _position += 3;
-                    return SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
-                }
-
-                if (Match(">>="))
-                {
-                    _position += 3;
-                    return SyntaxKind.GreaterThanGreaterThanEqualsToken;
-                }
-
-                if (Match(">>"))
-                {
-                    _position += 2;
-                    return SyntaxKind.GreaterThanGreaterThanToken;
-                }
-
-                if (Match(">="))
-                {
-                    _position += 2;
-                    return SyntaxKind.GreaterThanEqualsToken;
-                }
-
+                // Like internal/scanner/scanner.go, scan a lone '>' token here. The
+                // parser merges >>, >>>, >=, >>=, and >>>= only in expression context.
                 _position++;
                 return SyntaxKind.GreaterThanToken;
             case (byte)'+':
@@ -360,8 +565,7 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.CaretToken;
             default:
-                ReportInvalidCharacter(b);
-                _position++;
+                ReportInvalidCharacterAtCurrent();
                 return SyntaxKind.Unknown;
         }
     }
@@ -371,7 +575,12 @@ public sealed class Scanner
         var start = _position;
         ScanIdentifierCharacters();
         var hash = HashBytes(_bytes.Span[start.._position]) << 8 | (uint)(_position - start);
-        return Keywords.TryGetValue(hash, out var keyword) ? keyword : SyntaxKind.Identifier;
+        if (Keywords.TryGetValue(hash, out var keyword) && MatchesKeyword(start, keyword))
+        {
+            return keyword;
+        }
+
+        return SyntaxKind.Identifier;
     }
 
     private void ScanIdentifierCharacters()
@@ -543,7 +752,7 @@ public sealed class Scanner
                 continue;
             }
 
-            if (IsLineBreakByte(current))
+            if (IsLineBreakAt(_position))
             {
                 break;
             }
@@ -557,34 +766,48 @@ public sealed class Scanner
 
     private SyntaxKind ScanTemplateLiteral()
     {
-        var tokenStart = _position++;
+        var tokenStart = _position;
+        var startedWithBacktick = Current == (byte)'`';
+        _position++;
         while (!AtEnd)
         {
             var current = Current;
             if (current == '`')
             {
                 _position++;
-                return SyntaxKind.NoSubstitutionTemplateLiteral;
+                return startedWithBacktick ? SyntaxKind.NoSubstitutionTemplateLiteral : SyntaxKind.TemplateTail;
             }
 
             if (current == '\\')
             {
-                _position += Math.Min(2, _bytes.Length - _position);
+                _position++;
+                if (!AtEnd)
+                {
+                    if (Current == '\r' && Peek(1) == '\n')
+                    {
+                        _position += 2;
+                    }
+                    else
+                    {
+                        var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out _, out var consumed);
+                        _position += status == OperationStatus.Done ? consumed : 1;
+                    }
+                }
+
                 continue;
             }
 
             if (current == '$' && Peek(1) == '{')
             {
                 _position += 2;
-                ReportError(0, TextSpan.FromBounds(tokenStart, _position), "Template substitutions are not supported by this compiler slice yet.");
-                return SyntaxKind.TemplateHead;
+                return startedWithBacktick ? SyntaxKind.TemplateHead : SyntaxKind.TemplateMiddle;
             }
 
             _position++;
         }
 
         ReportError(1160, TextSpan.FromBounds(tokenStart, _position), DiagnosticMessages.Format(1160));
-        return SyntaxKind.NoSubstitutionTemplateLiteral;
+        return startedWithBacktick ? SyntaxKind.NoSubstitutionTemplateLiteral : SyntaxKind.TemplateTail;
     }
 
     private bool SkipTrivia()
@@ -630,7 +853,7 @@ public sealed class Scanner
                 _position += 2;
                 while (!AtEnd && !(Current == '*' && Peek(1) == '/'))
                 {
-                    if (IsLineBreakByte(Current))
+                    if (IsLineBreakAt(_position))
                     {
                         sawLineBreak = true;
                     }
@@ -663,6 +886,16 @@ public sealed class Scanner
                 continue;
             }
 
+            if (b >= 0x80)
+            {
+                var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out var rune, out var consumed);
+                if (status == OperationStatus.Done && Rune.GetUnicodeCategory(rune) == UnicodeCategory.SpaceSeparator)
+                {
+                    _position += consumed;
+                    continue;
+                }
+            }
+
             break;
         }
 
@@ -671,7 +904,7 @@ public sealed class Scanner
 
     private void SkipSingleLineComment()
     {
-        while (!AtEnd && !IsLineBreakByte(Current))
+        while (!AtEnd && !IsLineBreakAt(_position))
         {
             _position++;
         }
@@ -697,6 +930,89 @@ public sealed class Scanner
         return true;
     }
 
+    private bool MatchesKeyword(int start, SyntaxKind kind)
+    {
+        var text = kind.GetText();
+        if (_position - start != text.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (_bytes.Span[start + i] != (byte)text[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private byte PeekAt(int position) => (uint)position < (uint)_bytes.Length ? _bytes.Span[position] : (byte)0;
+
+    private bool IsLineBreakAt(int position)
+    {
+        if (position >= _bytes.Length)
+        {
+            return false;
+        }
+
+        var b = _bytes.Span[position];
+        return b is (byte)'\r' or (byte)'\n' ||
+            b == 0xE2 && PeekAt(position + 1) == 0x80 && PeekAt(position + 2) is 0xA8 or 0xA9;
+    }
+
+    private bool IsRegularExpressionFlagPartAt(int position, out int size)
+    {
+        size = 0;
+        if (position >= _bytes.Length)
+        {
+            return false;
+        }
+
+        var b = _bytes.Span[position];
+        if (b < 0x80)
+        {
+            if (!IsAsciiIdentifierPart(b))
+            {
+                return false;
+            }
+
+            size = 1;
+            return true;
+        }
+
+        var status = Rune.DecodeFromUtf8(_bytes.Span[position..], out var rune, out size);
+        return status == OperationStatus.Done && IsUnicodeIdentifierPart(rune);
+    }
+
+    private void ValidateRegularExpressionFlags(int start, int end)
+    {
+        const string knownFlags = "dgimsuvy";
+        var seen = 0;
+        var position = start;
+        while (position < end)
+        {
+            Rune.DecodeFromUtf8(_bytes.Span[position..end], out var rune, out var size);
+            var index = rune.IsAscii ? knownFlags.IndexOf((char)rune.Value) : -1;
+            if (index < 0)
+            {
+                ReportError(1499, new TextSpan(position, size), DiagnosticMessages.Format(1499));
+            }
+            else if ((seen & (1 << index)) != 0)
+            {
+                ReportError(1500, new TextSpan(position, size), DiagnosticMessages.Format(1500));
+            }
+            else
+            {
+                seen |= 1 << index;
+            }
+
+            position += size;
+        }
+    }
+
     private byte Current => _bytes.Span[_position];
 
     private byte Peek(int offset)
@@ -707,12 +1023,22 @@ public sealed class Scanner
 
     private bool AtEnd => _position >= _bytes.Length;
 
-    private void ReportInvalidCharacter(byte value)
+    private void ReportInvalidCharacterAtCurrent()
     {
+        if (AtEnd)
+        {
+            return;
+        }
+
+        var start = _position;
+        var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out var rune, out var consumed);
+        var size = status == OperationStatus.Done ? consumed : 1;
+        var value = status == OperationStatus.Done ? rune.Value : _bytes.Span[_position];
+        _position += size;
         var display = value >= 0x20 && value < 0x7F
             ? ((char)value).ToString()
-            : string.Create(CultureInfo.InvariantCulture, $"U+{value:X2}");
-        ReportError(1127, new TextSpan(_position, 1), $"Invalid character '{display}'.");
+            : string.Create(CultureInfo.InvariantCulture, $"U+{value:X4}");
+        ReportError(1127, new TextSpan(start, size), $"Invalid character '{display}'.");
     }
 
     private void ReportError(int code, TextSpan span, string message) => _diagnostics.ReportError(_source, span, code, message);
@@ -720,7 +1046,7 @@ public sealed class Scanner
     private static FrozenDictionary<ulong, SyntaxKind> CreateKeywordTable()
     {
         var result = new Dictionary<ulong, SyntaxKind>();
-        for (var kind = SyntaxKind.AbstractKeyword; kind <= SyntaxKind.YieldKeyword; kind++)
+        for (var kind = SyntaxFacts.FirstKeyword; kind <= SyntaxFacts.LastKeyword; kind++)
         {
             var text = kind.GetText();
             if (text.Length == 0 || text.Any(static c => c > 0x7F))
@@ -749,7 +1075,21 @@ public sealed class Scanner
         return hash;
     }
 
-    private static bool IsIdentifierStart(byte b) => b >= 0x80 || IsAsciiIdentifierStart(b);
+    private bool IsUnicodeIdentifierStartAt(int position)
+    {
+        if (position >= _bytes.Length)
+        {
+            return false;
+        }
+
+        var status = Rune.DecodeFromUtf8(_bytes.Span[position..], out var rune, out _);
+        return status == OperationStatus.Done && IsUnicodeIdentifierStart(rune);
+    }
+
+    private static bool IsUnicodeIdentifierStart(Rune rune) => Rune.GetUnicodeCategory(rune) is
+        UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter or
+        UnicodeCategory.ModifierLetter or UnicodeCategory.OtherLetter or UnicodeCategory.LetterNumber ||
+        rune.Value is 0x1885 or 0x1886 or 0x2118 or 0x212E or 0x309B or 0x309C;
 
     private static bool IsAsciiIdentifierStart(byte b) => b is >= (byte)'a' and <= (byte)'z' or >= (byte)'A' and <= (byte)'Z' or (byte)'_' or (byte)'$';
 
@@ -767,9 +1107,10 @@ public sealed class Scanner
 
     private static bool IsWhiteSpaceByte(byte b) => b is (byte)' ' or (byte)'\t' or 0x0B or 0x0C;
 
-    private static bool IsLineBreakByte(byte b) => b is (byte)'\r' or (byte)'\n';
-
-    private static bool IsUnicodeIdentifierPart(Rune rune) => Rune.IsLetterOrDigit(rune) || Rune.GetUnicodeCategory(rune) is UnicodeCategory.LetterNumber or UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.ConnectorPunctuation or UnicodeCategory.Format || rune.Value is 0x200C or 0x200D;
+    private static bool IsUnicodeIdentifierPart(Rune rune) => IsUnicodeIdentifierStart(rune) ||
+        Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or
+            UnicodeCategory.DecimalDigitNumber or UnicodeCategory.ConnectorPunctuation ||
+        rune.Value is 0x00B7 or 0x0387 or 0x19DA or 0x200C or 0x200D || rune.Value is >= 0x1369 and <= 0x1371;
 }
 
 public readonly record struct ScannerState(int Position, Token Token);
