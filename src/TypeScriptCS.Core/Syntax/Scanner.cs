@@ -1,6 +1,8 @@
-using System.Collections.Frozen;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Text;
@@ -9,14 +11,106 @@ namespace TypeScriptCS.Syntax;
 
 public sealed class Scanner
 {
+    private const byte AsciiIdentifierStart = 1;
+    private const byte AsciiIdentifierPart = 2;
+    private const byte AsciiDigit = 4;
+    private const byte AsciiWhitespace = 8;
+    private const byte AsciiLineBreak = 16;
+
+    private static ReadOnlySpan<byte> AsciiCharacterTable =>
+    [
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  8, 16,  8,  8, 16,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         8,  0,  0,  0,  3,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+        38, 38, 38, 38, 38, 38, 38, 38, 38, 38,  0,  0,  0,  0,  0,  0,
+         0, 35, 35, 35, 35, 35, 35,  3,  3,  3,  3,  3,  3,  3,  3,  3,
+         3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  0,  0,  0,  0,  3,
+         0, 35, 35, 35, 35, 35, 35,  3,  3,  3,  3,  3,  3,  3,  3,  3,
+         3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    ];
+
     // Positions remain UTF-8 byte offsets to match the pinned Go oracle's scanner/AST ranges.
     // Unicode classification is rune-aware, and public line/column conversion stays in UTF-16
     // code units (SourceText.GetLinePosition). A future UTF-16 scanner path would need a
     // coordinated PositionMap-style span migration rather than mixing offset units mid-tree.
-    private static readonly FrozenDictionary<ulong, SyntaxKind> Keywords = CreateKeywordTable();
+    private const ulong KeywordHashMultiplier = 0xCEA19AA30195551FUL;
+
+    // The 85 ASCII keywords are contiguous from BreakKeyword through DeferKeyword.
+    // A multiplicative perfect hash maps their (length, first-four-bytes) key into
+    // a compact slot table without per-process dictionary construction.
+    private static ReadOnlySpan<byte> KeywordSlots =>
+    [
+         0, 75, 0, 0, 0, 0, 0, 32, 0, 39, 0, 0, 0, 0, 0, 0,
+        54, 0, 0, 71, 0, 37, 0, 0, 0, 0, 52, 0, 15, 0, 9, 0,
+        0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 56, 0, 0, 67, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 59, 0, 0, 0, 19, 0,
+        0, 0, 0, 0, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 0, 0, 0, 0, 7,
+        0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 43, 0, 0, 0, 27, 0, 0, 0, 0, 3, 17,
+        0, 0, 0, 0, 77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 6, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 33, 61, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 0, 0, 0, 0,
+        34, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 74, 0, 0, 0, 0, 0, 82, 0,
+        11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 79,
+        0, 0, 46, 0, 66, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 68, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0,
+        78, 0, 0, 0, 0, 30, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0,
+        38, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 76, 36, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 72, 0, 0, 24, 26, 0, 5, 0, 0, 0,
+        0, 0, 0, 0, 0, 14, 0, 31, 50, 0, 0, 49, 0, 0, 0, 55,
+        18, 0, 0, 0, 0, 0, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 45, 0, 0, 0, 0, 58, 0, 0, 80, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 81, 0, 73, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 0, 0, 51, 0,
+        0, 0, 0, 0, 29, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 53, 0, 0, 48, 0, 60,
+        0, 0, 0, 0, 0, 0, 0, 0, 62, 69, 35, 20, 0, 0, 4, 0,
+        0, 0, 2, 0, 0, 0, 47, 0, 0, 28, 0, 0, 0, 0, 0, 0,
+        41, 0, 0, 0, 0, 0, 0, 57, 0, 0, 0, 63, 0, 84, 0, 0,
+    ];
+
+    private static ReadOnlySpan<ulong> KeywordKeys =>
+    [
+        0x0000000561657262UL, 0x0000000465736163UL, 0x0000000563746163UL, 0x0000000573616C63UL,
+        0x00000005736E6F63UL, 0x00000008746E6F63UL, 0x0000000875626564UL, 0x0000000761666564UL,
+        0x00000006656C6564UL, 0x0000000200006F64UL, 0x0000000465736C65UL, 0x000000046D756E65UL,
+        0x000000066F707865UL, 0x0000000765747865UL, 0x00000005736C6166UL, 0x00000007616E6966UL,
+        0x0000000300726F66UL, 0x00000008636E7566UL, 0x0000000200006669UL, 0x000000066F706D69UL,
+        0x0000000200006E69UL, 0x0000000A74736E69UL, 0x000000030077656EUL, 0x000000046C6C756EUL,
+        0x0000000675746572UL, 0x0000000565707573UL, 0x0000000674697773UL, 0x0000000473696874UL,
+        0x000000056F726874UL, 0x0000000465757274UL, 0x0000000300797274UL, 0x0000000665707974UL,
+        0x0000000300726176UL, 0x0000000464696F76UL, 0x000000056C696877UL, 0x0000000468746977UL,
+        0x0000000A6C706D69UL, 0x0000000965746E69UL, 0x000000030074656CUL, 0x000000076B636170UL,
+        0x0000000776697270UL, 0x00000009746F7270UL, 0x000000066C627570UL, 0x0000000674617473UL,
+        0x000000056C656979UL, 0x0000000874736261UL, 0x0000000865636361UL, 0x0000000200007361UL,
+        0x0000000765737361UL, 0x0000000665737361UL, 0x0000000300796E61UL, 0x000000056E797361UL,
+        0x0000000569617761UL, 0x000000076C6F6F62UL, 0x0000000B736E6F63UL, 0x000000076C636564UL,
+        0x0000000300746567UL, 0x00000009656D6D69UL, 0x0000000565666E69UL, 0x0000000972746E69UL,
+        0x0000000200007369UL, 0x000000056F79656BUL, 0x0000000675646F6DUL, 0x00000009656D616EUL,
+        0x000000056576656EUL, 0x000000030074756FUL, 0x0000000864616572UL, 0x0000000775716572UL,
+        0x00000006626D756EUL, 0x00000006656A626FUL, 0x0000000969746173UL, 0x0000000300746573UL,
+        0x0000000669727473UL, 0x00000006626D7973UL, 0x0000000465707974UL, 0x0000000965646E75UL,
+        0x0000000671696E75UL, 0x000000076E6B6E75UL, 0x000000056E697375UL, 0x000000046D6F7266UL,
+        0x00000006626F6C67UL, 0x0000000669676962UL, 0x000000087265766FUL, 0x000000020000666FUL,
+        0x0000000565666564UL,
+    ];
+
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
-    private readonly ReadOnlyMemory<byte> _bytes;
+    private readonly byte[] _bytes;
     private Action<int, TextSpan, string>? _reportError;
     private int _position;
     private bool _tokenContainsInvalidEscape;
@@ -26,7 +120,13 @@ public sealed class Scanner
     {
         _source = source;
         _diagnostics = diagnostics;
-        _bytes = source.Memory;
+        if (!MemoryMarshal.TryGetArray(source.Memory, out var segment) ||
+            segment.Array is null || segment.Offset != 0 || segment.Count != segment.Array.Length)
+        {
+            throw new InvalidOperationException("Scanner requires a whole-array backed SourceText.");
+        }
+
+        _bytes = segment.Array;
         _position = Math.Clamp(start, 0, _bytes.Length);
         Token = new Token(SyntaxKind.Unknown, start, start, start, false);
     }
@@ -40,16 +140,34 @@ public sealed class Scanner
     public void NextToken()
     {
         var fullStart = _position;
-        var precedingLineBreak = SkipTrivia();
+        var precedingLineBreak = false;
+        if (fullStart == 0 || fullStart == _bytes.Length)
+        {
+            precedingLineBreak = SkipTrivia();
+        }
+        else if ((uint)fullStart < (uint)_bytes.Length)
+        {
+            var firstByte = _bytes[fullStart];
+            if (firstByte >= 0x80 || firstByte == '/' ||
+                (AsciiCharacterTable[firstByte] & (AsciiWhitespace | AsciiLineBreak)) != 0)
+            {
+                precedingLineBreak = SkipTrivia();
+            }
+        }
+
         var start = _position;
         _tokenContainsInvalidEscape = false;
         _tokenUnterminated = false;
         var kind = ScanToken();
-        Token = new Token(kind, fullStart, start, _position, precedingLineBreak)
-        {
-            ContainsInvalidEscape = _tokenContainsInvalidEscape,
-            Unterminated = _tokenUnterminated,
-        };
+
+        Token = new Token(
+            kind,
+            fullStart,
+            start,
+            _position,
+            precedingLineBreak,
+            _tokenContainsInvalidEscape,
+            _tokenUnterminated);
     }
 
     public void ResetTo(int start)
@@ -58,8 +176,10 @@ public sealed class Scanner
         NextToken();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ScannerState CaptureState() => new(_position, Token);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RestoreState(ScannerState state)
     {
         _position = state.Position;
@@ -156,7 +276,7 @@ public sealed class Scanner
                 break;
             }
 
-            var b = _bytes.Span[position];
+            var b = _bytes[position];
             if (inEscape)
             {
                 inEscape = false;
@@ -218,7 +338,7 @@ public sealed class Scanner
             var groupDepth = 0;
             while (position < end)
             {
-                var b = _bytes.Span[position];
+                var b = _bytes[position];
                 if (inEscape)
                 {
                     inEscape = false;
@@ -265,7 +385,7 @@ public sealed class Scanner
                 position++;
             }
 
-            while (position > bodyStart && (_bytes.Span[position - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)';'))
+            while (position > bodyStart && (_bytes[position - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)';'))
             {
                 position--;
             }
@@ -402,7 +522,7 @@ public sealed class Scanner
         var sawDash = false;
         while (position < _bytes.Length)
         {
-            var current = _bytes.Span[position];
+            var current = _bytes[position];
             if (current == '-')
             {
                 sawDash = true;
@@ -496,12 +616,13 @@ public sealed class Scanner
         }
 
         var b = Current;
-        if (IsAsciiIdentifierStart(b) || b >= 0x80 && IsUnicodeIdentifierStartAt(_position))
+        var asciiClass = AsciiCharacterTable[b];
+        if ((asciiClass & AsciiIdentifierStart) != 0 || b >= 0x80 && IsUnicodeIdentifierStartAt(_position))
         {
             return ScanIdentifierOrKeyword();
         }
 
-        if (IsAsciiDigit(b) || b == '.' && IsAsciiDigit(Peek(1)))
+        if ((asciiClass & AsciiDigit) != 0 || b == '.' && IsAsciiDigit(Peek(1)))
         {
             return ScanNumber();
         }
@@ -572,7 +693,7 @@ public sealed class Scanner
                     return SyntaxKind.QuestionDotToken;
                 }
 
-                if (Match("??="))
+                if (Match("??="u8))
                 {
                     _position += 3;
                     return SyntaxKind.QuestionQuestionEqualsToken;
@@ -649,13 +770,13 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.GreaterThanToken;
             case (byte)'+':
-                if (Match("++"))
+                if (Match("++"u8))
                 {
                     _position += 2;
                     return SyntaxKind.PlusPlusToken;
                 }
 
-                if (Match("+="))
+                if (Match("+="u8))
                 {
                     _position += 2;
                     return SyntaxKind.PlusEqualsToken;
@@ -664,13 +785,13 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.PlusToken;
             case (byte)'-':
-                if (Match("--"))
+                if (Match("--"u8))
                 {
                     _position += 2;
                     return SyntaxKind.MinusMinusToken;
                 }
 
-                if (Match("-="))
+                if (Match("-="u8))
                 {
                     _position += 2;
                     return SyntaxKind.MinusEqualsToken;
@@ -679,19 +800,19 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.MinusToken;
             case (byte)'*':
-                if (Match("**="))
+                if (Match("**="u8))
                 {
                     _position += 3;
                     return SyntaxKind.AsteriskAsteriskEqualsToken;
                 }
 
-                if (Match("**"))
+                if (Match("**"u8))
                 {
                     _position += 2;
                     return SyntaxKind.AsteriskAsteriskToken;
                 }
 
-                if (Match("*="))
+                if (Match("*="u8))
                 {
                     _position += 2;
                     return SyntaxKind.AsteriskEqualsToken;
@@ -700,7 +821,7 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.AsteriskToken;
             case (byte)'/':
-                if (Match("/="))
+                if (Match("/="u8))
                 {
                     _position += 2;
                     return SyntaxKind.SlashEqualsToken;
@@ -709,7 +830,7 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.SlashToken;
             case (byte)'%':
-                if (Match("%="))
+                if (Match("%="u8))
                 {
                     _position += 2;
                     return SyntaxKind.PercentEqualsToken;
@@ -718,19 +839,19 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.PercentToken;
             case (byte)'&':
-                if (Match("&&="))
+                if (Match("&&="u8))
                 {
                     _position += 3;
                     return SyntaxKind.AmpersandAmpersandEqualsToken;
                 }
 
-                if (Match("&&"))
+                if (Match("&&"u8))
                 {
                     _position += 2;
                     return SyntaxKind.AmpersandAmpersandToken;
                 }
 
-                if (Match("&="))
+                if (Match("&="u8))
                 {
                     _position += 2;
                     return SyntaxKind.AmpersandEqualsToken;
@@ -739,19 +860,19 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.AmpersandToken;
             case (byte)'|':
-                if (Match("||="))
+                if (Match("||="u8))
                 {
                     _position += 3;
                     return SyntaxKind.BarBarEqualsToken;
                 }
 
-                if (Match("||"))
+                if (Match("||"u8))
                 {
                     _position += 2;
                     return SyntaxKind.BarBarToken;
                 }
 
-                if (Match("|="))
+                if (Match("|="u8))
                 {
                     _position += 2;
                     return SyntaxKind.BarEqualsToken;
@@ -760,7 +881,7 @@ public sealed class Scanner
                 _position++;
                 return SyntaxKind.BarToken;
             case (byte)'^':
-                if (Match("^="))
+                if (Match("^="u8))
                 {
                     _position += 2;
                     return SyntaxKind.CaretEqualsToken;
@@ -778,10 +899,35 @@ public sealed class Scanner
     {
         var start = _position;
         ScanIdentifierCharacters();
-        var hash = HashBytes(_bytes.Span[start.._position]) << 8 | (uint)(_position - start);
-        if (Keywords.TryGetValue(hash, out var keyword) && MatchesKeyword(start, keyword))
+        var length = _position - start;
+        if ((uint)(length - 2) > 9)
         {
-            return keyword;
+            return SyntaxKind.Identifier;
+        }
+
+        uint prefix;
+        if (length >= 4)
+        {
+            prefix = BinaryPrimitives.ReadUInt32LittleEndian(_bytes.AsSpan(start, 4));
+        }
+        else
+        {
+            prefix = (uint)(_bytes[start] | _bytes[start + 1] << 8);
+            if (length == 3)
+            {
+                prefix |= (uint)_bytes[start + 2] << 16;
+            }
+        }
+
+        var key = ((ulong)(uint)length << 32) | prefix;
+        var slot = KeywordSlots[(int)((key * KeywordHashMultiplier) >> 55)];
+        if (slot != 0 && KeywordKeys[slot - 1] == key)
+        {
+            var keyword = (SyntaxKind)((int)SyntaxFacts.FirstKeyword + slot - 1);
+            if (MatchesKeyword(start, keyword))
+            {
+                return keyword;
+            }
         }
 
         return SyntaxKind.Identifier;
@@ -789,30 +935,37 @@ public sealed class Scanner
 
     private void ScanIdentifierCharacters()
     {
-        if (IsAsciiIdentifierStart(Current))
+        var bytes = _bytes;
+        var length = bytes.Length;
+        var position = _position;
+        var table = AsciiCharacterTable;
+        if (position < length && (table[bytes[position]] & AsciiIdentifierStart) != 0)
         {
-            _position++;
-            while (!AtEnd && IsAsciiIdentifierPart(Current))
+            position++;
+            while (position < length && (table[bytes[position]] & AsciiIdentifierPart) != 0)
             {
-                _position++;
+                position++;
             }
         }
 
-        if (AtEnd || Current < 0x80)
+        if (position >= length || bytes[position] < 0x80)
         {
+            _position = position;
             return;
         }
 
-        while (!AtEnd)
+        while (position < length)
         {
-            var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out var rune, out var consumed);
+            var status = Rune.DecodeFromUtf8(bytes.AsSpan(position), out var rune, out var consumed);
             if (status != OperationStatus.Done || !IsUnicodeIdentifierPart(rune))
             {
                 break;
             }
 
-            _position += consumed;
+            position += consumed;
         }
+
+        _position = position;
     }
 
     private SyntaxKind ScanNumber()
@@ -999,23 +1152,27 @@ public sealed class Scanner
 
     private void ScanNumberFragment()
     {
+        var bytes = _bytes;
+        var length = bytes.Length;
+        var position = _position;
+        var table = AsciiCharacterTable;
         var allowSeparator = false;
         var isPreviousTokenSeparator = false;
-        while (!AtEnd)
+        while (position < length)
         {
-            var before = _position;
-            while (!AtEnd && IsAsciiDigit(Current))
+            var before = position;
+            while (position < length && (table[bytes[position]] & AsciiDigit) != 0)
             {
-                _position++;
+                position++;
             }
 
-            if (_position > before)
+            if (position > before)
             {
                 allowSeparator = true;
                 isPreviousTokenSeparator = false;
             }
 
-            if (!AtEnd && Current == '_')
+            if (position < length && bytes[position] == '_')
             {
                 if (allowSeparator)
                 {
@@ -1024,14 +1181,14 @@ public sealed class Scanner
                 }
                 else if (isPreviousTokenSeparator)
                 {
-                    ReportError(6189, new TextSpan(_position, 1), DiagnosticMessages.Format(6189));
+                    ReportError(6189, new TextSpan(position, 1), DiagnosticMessages.Format(6189));
                 }
                 else
                 {
-                    ReportError(6188, new TextSpan(_position, 1), DiagnosticMessages.Format(6188));
+                    ReportError(6188, new TextSpan(position, 1), DiagnosticMessages.Format(6188));
                 }
 
-                _position++;
+                position++;
                 continue;
             }
 
@@ -1040,8 +1197,10 @@ public sealed class Scanner
 
         if (isPreviousTokenSeparator)
         {
-            ReportError(6188, new TextSpan(_position - 1, 1), DiagnosticMessages.Format(6188));
+            ReportError(6188, new TextSpan(position - 1, 1), DiagnosticMessages.Format(6188));
         }
+
+        _position = position;
     }
 
     private void ScanTrailingIdentifierAfterNumber()
@@ -1065,64 +1224,76 @@ public sealed class Scanner
 
     private SyntaxKind ScanString()
     {
-        var quote = Current;
-        var tokenStart = _position++;
-        while (!AtEnd)
+        var bytes = _bytes;
+        var length = bytes.Length;
+        var tokenStart = _position;
+        var position = tokenStart + 1;
+        var quote = bytes[tokenStart];
+        while (position < length)
         {
-            var current = Current;
+            var current = bytes[position];
             if (current == quote)
             {
-                _position++;
+                _position = position + 1;
                 return SyntaxKind.StringLiteral;
             }
 
             if (current == '\\')
             {
+                _position = position;
                 ScanEscapeSequence(reportErrors: true);
+                position = _position;
                 continue;
             }
 
-            if (IsLineBreakAt(_position))
+            if (current is (byte)'\r' or (byte)'\n' ||
+                current == 0xE2 && position + 2 < length && bytes[position + 1] == 0x80 && bytes[position + 2] is 0xA8 or 0xA9)
             {
                 break;
             }
 
-            _position++;
+            position++;
         }
 
+        _position = position;
         ReportError(1002, TextSpan.FromBounds(tokenStart, _position), DiagnosticMessages.Format(1002));
         return SyntaxKind.StringLiteral;
     }
 
     private SyntaxKind ScanTemplateLiteral(bool reportErrors)
     {
+        var bytes = _bytes;
+        var length = bytes.Length;
         var tokenStart = _position;
-        var startedWithBacktick = Current == (byte)'`';
-        _position++;
-        while (!AtEnd)
+        var startedWithBacktick = bytes[_position] == (byte)'`';
+        var position = _position + 1;
+        while (position < length)
         {
-            var current = Current;
+            var current = bytes[position];
             if (current == '`')
             {
-                _position++;
+                _position = position + 1;
                 return startedWithBacktick ? SyntaxKind.NoSubstitutionTemplateLiteral : SyntaxKind.TemplateTail;
             }
 
             if (current == '\\')
             {
+                _position = position;
                 ScanEscapeSequence(reportErrors);
+                position = _position;
                 continue;
             }
 
-            if (current == '$' && Peek(1) == '{')
+            if (current == '$' && position + 1 < length && bytes[position + 1] == '{')
             {
-                _position += 2;
+                _position = position + 2;
                 return startedWithBacktick ? SyntaxKind.TemplateHead : SyntaxKind.TemplateMiddle;
             }
 
-            _position++;
+            position++;
         }
 
+        _position = position;
         _tokenUnterminated = true;
         ReportError(1160, TextSpan.FromBounds(tokenStart, _position), DiagnosticMessages.Format(1160));
         return startedWithBacktick ? SyntaxKind.NoSubstitutionTemplateLiteral : SyntaxKind.TemplateTail;
@@ -1332,86 +1503,89 @@ public sealed class Scanner
 
     private bool SkipTrivia()
     {
+        var bytes = _bytes;
+        var length = bytes.Length;
+        var position = _position;
+        var table = AsciiCharacterTable;
         var sawLineBreak = false;
-        if (_position == 0 && Match("#!"))
+        if (position == 0 && length >= 2 && bytes[0] == '#' && bytes[1] == '!')
         {
-            SkipSingleLineComment();
+            position = SkipSingleLineComment(bytes, position, length);
         }
 
-        while (!AtEnd)
+        while (position < length)
         {
-            var b = Current;
-            if (IsWhiteSpaceByte(b))
+            var b = bytes[position];
+            if ((table[b] & AsciiWhitespace) != 0)
             {
-                _position++;
+                position++;
                 continue;
             }
 
-            if (b == '\r')
+            if ((table[b] & AsciiLineBreak) != 0)
             {
-                _position += Peek(1) == '\n' ? 2 : 1;
+                position += b == '\r' && position + 1 < length && bytes[position + 1] == '\n' ? 2 : 1;
                 sawLineBreak = true;
                 continue;
             }
 
-            if (b == '\n')
+            if (b == '/' && position + 1 < length)
             {
-                _position++;
-                sawLineBreak = true;
-                continue;
-            }
-
-            if (b == '/' && Peek(1) == '/')
-            {
-                SkipSingleLineComment();
-                continue;
-            }
-
-            if (b == '/' && Peek(1) == '*')
-            {
-                var start = _position;
-                _position += 2;
-                while (!AtEnd && !(Current == '*' && Peek(1) == '/'))
+                var next = bytes[position + 1];
+                if (next == '/')
                 {
-                    if (IsLineBreakAt(_position))
+                    position = SkipSingleLineComment(bytes, position + 2, length);
+                    continue;
+                }
+
+                if (next == '*')
+                {
+                    position += 2;
+                    while (position < length && !(bytes[position] == '*' && position + 1 < length && bytes[position + 1] == '/'))
                     {
-                        sawLineBreak = true;
+                        var current = bytes[position];
+                        if (current is (byte)'\r' or (byte)'\n' ||
+                            current == 0xE2 && position + 2 < length && bytes[position + 1] == 0x80 && bytes[position + 2] is 0xA8 or 0xA9)
+                        {
+                            sawLineBreak = true;
+                        }
+
+                        position++;
                     }
 
-                    _position++;
-                }
+                    if (position >= length)
+                    {
+                        _position = position;
+                        ReportError(1010, new TextSpan(position, 0), DiagnosticMessages.Format(1010, "*/"));
+                    }
+                    else
+                    {
+                        position += 2;
+                    }
 
-                if (AtEnd)
-                {
-                    ReportError(1010, new TextSpan(_position, 0), DiagnosticMessages.Format(1010, "*/"));
+                    continue;
                 }
-                else
-                {
-                    _position += 2;
-                }
+            }
 
+            if (b == 0xEF && position + 2 < length && bytes[position + 1] == 0xBB && bytes[position + 2] == 0xBF)
+            {
+                position += 3;
                 continue;
             }
 
-            if (b == 0xEF && Peek(1) == 0xBB && Peek(2) == 0xBF)
+            if (b == 0xE2 && position + 2 < length && bytes[position + 1] == 0x80 && bytes[position + 2] is 0xA8 or 0xA9)
             {
-                _position += 3;
-                continue;
-            }
-
-            if (b == 0xE2 && Peek(1) == 0x80 && Peek(2) is 0xA8 or 0xA9)
-            {
-                _position += 3;
+                position += 3;
                 sawLineBreak = true;
                 continue;
             }
 
             if (b >= 0x80)
             {
-                var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out var rune, out var consumed);
+                var status = Rune.DecodeFromUtf8(bytes.AsSpan(position), out var rune, out var consumed);
                 if (status == OperationStatus.Done && Rune.GetUnicodeCategory(rune) == UnicodeCategory.SpaceSeparator)
                 {
-                    _position += consumed;
+                    position += consumed;
                     continue;
                 }
             }
@@ -1419,36 +1593,28 @@ public sealed class Scanner
             break;
         }
 
+        _position = position;
         return sawLineBreak;
     }
 
-    private void SkipSingleLineComment()
+    private int SkipSingleLineComment(byte[] bytes, int position, int length)
     {
-        while (!AtEnd && !IsLineBreakAt(_position))
+        while (position < length)
         {
-            _position++;
-        }
-    }
-
-    private bool Match(ReadOnlySpan<byte> text) => _bytes.Span[_position..].StartsWith(text);
-
-    private bool Match(string asciiText)
-    {
-        if (_bytes.Length - _position < asciiText.Length)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < asciiText.Length; i++)
-        {
-            if (asciiText[i] > 0x7F || _bytes.Span[_position + i] != (byte)asciiText[i])
+            var current = bytes[position];
+            if (current is (byte)'\r' or (byte)'\n' ||
+                current == 0xE2 && position + 2 < length && bytes[position + 1] == 0x80 && bytes[position + 2] is 0xA8 or 0xA9)
             {
-                return false;
+                break;
             }
+
+            position++;
         }
 
-        return true;
+        return position;
     }
+
+    private bool Match(ReadOnlySpan<byte> text) => _bytes.AsSpan(_position).StartsWith(text);
 
     private bool MatchesKeyword(int start, SyntaxKind kind)
     {
@@ -1460,7 +1626,7 @@ public sealed class Scanner
 
         for (var i = 0; i < text.Length; i++)
         {
-            if (_bytes.Span[start + i] != (byte)text[i])
+            if (_bytes[start + i] != (byte)text[i])
             {
                 return false;
             }
@@ -1469,18 +1635,19 @@ public sealed class Scanner
         return true;
     }
 
-    private byte PeekAt(int position) => (uint)position < (uint)_bytes.Length ? _bytes.Span[position] : (byte)0;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private byte PeekAt(int position) => (uint)position < (uint)_bytes.Length ? _bytes[position] : (byte)0;
 
     private Rune DecodeRuneAt(int position, out int size)
     {
-        var status = Rune.DecodeFromUtf8(_bytes.Span[position..], out var rune, out size);
+        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(position), out var rune, out size);
         if (status == OperationStatus.Done)
         {
             return rune;
         }
 
         size = 1;
-        return new Rune(_bytes.Span[position]);
+        return new Rune(_bytes[position]);
     }
 
     private static bool IsIdentifierPartRune(Rune rune) => rune.IsAscii
@@ -1498,7 +1665,7 @@ public sealed class Scanner
             return false;
         }
 
-        var b = _bytes.Span[position];
+        var b = _bytes[position];
         return b is (byte)'\r' or (byte)'\n' ||
             b == 0xE2 && PeekAt(position + 1) == 0x80 && PeekAt(position + 2) is 0xA8 or 0xA9;
     }
@@ -1511,7 +1678,7 @@ public sealed class Scanner
             return false;
         }
 
-        var b = _bytes.Span[position];
+        var b = _bytes[position];
         if (b < 0x80)
         {
             if (!IsAsciiIdentifierPart(b))
@@ -1523,7 +1690,7 @@ public sealed class Scanner
             return true;
         }
 
-        var status = Rune.DecodeFromUtf8(_bytes.Span[position..], out var rune, out size);
+        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(position), out var rune, out size);
         return status == OperationStatus.Done && IsUnicodeIdentifierPart(rune);
     }
 
@@ -1534,7 +1701,7 @@ public sealed class Scanner
         var position = start;
         while (position < end)
         {
-            Rune.DecodeFromUtf8(_bytes.Span[position..end], out var rune, out var size);
+            Rune.DecodeFromUtf8(_bytes.AsSpan(position, end - position), out var rune, out var size);
             var index = rune.IsAscii ? knownFlags.IndexOf((char)rune.Value) : -1;
             if (index < 0)
             {
@@ -1553,12 +1720,13 @@ public sealed class Scanner
         }
     }
 
-    private byte Current => _bytes.Span[_position];
+    private byte Current => _bytes[_position];
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private byte Peek(int offset)
     {
         var index = _position + offset;
-        return (uint)index < (uint)_bytes.Length ? _bytes.Span[index] : (byte)0;
+        return (uint)index < (uint)_bytes.Length ? _bytes[index] : (byte)0;
     }
 
     private bool AtEnd => _position >= _bytes.Length;
@@ -1571,9 +1739,9 @@ public sealed class Scanner
         }
 
         var start = _position;
-        var status = Rune.DecodeFromUtf8(_bytes.Span[_position..], out var rune, out var consumed);
+        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(_position), out var rune, out var consumed);
         var size = status == OperationStatus.Done ? consumed : 1;
-        var value = status == OperationStatus.Done ? rune.Value : _bytes.Span[_position];
+        var value = status == OperationStatus.Done ? rune.Value : _bytes[_position];
         _position += size;
         var display = value >= 0x20 && value < 0x7F
             ? ((char)value).ToString()
@@ -1592,38 +1760,6 @@ public sealed class Scanner
         _diagnostics.ReportError(_source, span, code, message);
     }
 
-    private static FrozenDictionary<ulong, SyntaxKind> CreateKeywordTable()
-    {
-        var result = new Dictionary<ulong, SyntaxKind>();
-        for (var kind = SyntaxFacts.FirstKeyword; kind <= SyntaxFacts.LastKeyword; kind++)
-        {
-            var text = kind.GetText();
-            if (text.Length == 0 || text.Any(static c => c > 0x7F))
-            {
-                continue;
-            }
-
-            var bytes = Encoding.UTF8.GetBytes(text);
-            result[HashBytes(bytes) << 8 | (uint)bytes.Length] = kind;
-        }
-
-        return result.ToFrozenDictionary();
-    }
-
-    private static ulong HashBytes(ReadOnlySpan<byte> bytes)
-    {
-        const ulong offset = 14695981039346656037UL;
-        const ulong prime = 1099511628211UL;
-        var hash = offset;
-        foreach (var b in bytes)
-        {
-            hash ^= b;
-            hash *= prime;
-        }
-
-        return hash;
-    }
-
     private bool IsUnicodeIdentifierStartAt(int position)
     {
         if (position >= _bytes.Length)
@@ -1631,7 +1767,7 @@ public sealed class Scanner
             return false;
         }
 
-        var status = Rune.DecodeFromUtf8(_bytes.Span[position..], out var rune, out _);
+        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(position), out var rune, out _);
         return status == OperationStatus.Done && IsUnicodeIdentifierStart(rune);
     }
 
@@ -1644,6 +1780,7 @@ public sealed class Scanner
 
     private static bool IsAsciiIdentifierPart(byte b) => IsAsciiIdentifierStart(b) || IsAsciiDigit(b);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsAsciiDigit(byte b) => b is >= (byte)'0' and <= (byte)'9';
 
     private static bool IsOctalDigit(byte b) => b is >= (byte)'0' and <= (byte)'7';

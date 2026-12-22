@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Text;
 
@@ -33,6 +34,13 @@ public enum AccessorKind
 
 public abstract class SyntaxNode
 {
+    private const byte HasDecoratorsFlag = 1 << 0;
+    private static readonly ConditionalWeakTable<SyntaxNode, IReadOnlyList<DecoratorSyntax>> DecoratorLists = new();
+    private byte _flags;
+
+    protected const byte DerivedFlag1 = 1 << 1;
+    protected const byte DerivedFlag2 = 1 << 2;
+
     protected SyntaxNode(SyntaxKind kind, SourceText source, TextSpan span)
     {
         Kind = kind;
@@ -48,12 +56,34 @@ public abstract class SyntaxNode
 
     public virtual string Text => Source.ToString(Span);
 
-    // Decorators are kept separate from SyntaxModifiers so existing consumers can
-    // keep using the compact modifier flags while syntax consumers still get the
-    // full decorator expressions in source order.
-    public IReadOnlyList<DecoratorSyntax> Decorators { get; internal set; } = [];
+    // Decorators are kept separate from SyntaxModifiers because almost every node has
+    // none. Keeping the rare list out of the node shrinks every syntax allocation; the
+    // flag keeps the common HasDecorators check allocation- and lookup-free.
+    public IReadOnlyList<DecoratorSyntax> Decorators
+    {
+        get => HasFlag(HasDecoratorsFlag) && DecoratorLists.TryGetValue(this, out var decorators)
+            ? decorators
+            : [];
+        internal set
+        {
+            if (value.Count == 0)
+            {
+                SetFlag(HasDecoratorsFlag, false);
+                return;
+            }
 
-    public bool HasDecorators => Decorators.Count != 0;
+            DecoratorLists.AddOrUpdate(this, value);
+            SetFlag(HasDecoratorsFlag, true);
+        }
+    }
+
+    public bool HasDecorators => HasFlag(HasDecoratorsFlag);
+
+    protected bool HasFlag(byte flag) => (_flags & flag) != 0;
+
+    protected void SetFlag(byte flag, bool enabled) => _flags = enabled
+        ? (byte)(_flags | flag)
+        : (byte)(_flags & ~flag);
 }
 
 public abstract class NameSyntax(SyntaxKind kind, SourceText source, TextSpan span)
@@ -62,12 +92,17 @@ public abstract class NameSyntax(SyntaxKind kind, SourceText source, TextSpan sp
     public override string Value => Text;
 }
 
-public sealed class IdentifierNameSyntax(SourceText source, TextSpan span, bool isKeyword = false)
-    : NameSyntax(SyntaxKind.Identifier, source, span)
+public sealed class IdentifierNameSyntax : NameSyntax
 {
     private string? _decodedText;
 
-    public bool IsKeyword { get; } = isKeyword;
+    public IdentifierNameSyntax(SourceText source, TextSpan span, bool isKeyword = false)
+        : base(SyntaxKind.Identifier, source, span)
+    {
+        SetFlag(DerivedFlag1, isKeyword);
+    }
+
+    public bool IsKeyword => HasFlag(DerivedFlag1);
     public override string Text => Value;
     public override string Value => _decodedText ??= Source.ToString(Span);
 }
@@ -248,19 +283,27 @@ public sealed class VariableDeclarationListSyntax(
     public bool IsUsing => DeclarationKind == SyntaxKind.UsingKeyword;
 }
 
-public sealed class VariableDeclarationSyntax(
-    SourceText source,
-    TextSpan span,
-    NameSyntax name,
-    bool hasExclamation,
-    TypeSyntax? type,
-    ExpressionSyntax? initializer)
-    : SyntaxNode(SyntaxKind.VariableDeclaration, source, span)
+public sealed class VariableDeclarationSyntax : SyntaxNode
 {
-    public NameSyntax Name { get; } = name;
-    public bool HasExclamation { get; } = hasExclamation;
-    public TypeSyntax? Type { get; } = type;
-    public ExpressionSyntax? Initializer { get; } = initializer;
+    public VariableDeclarationSyntax(
+        SourceText source,
+        TextSpan span,
+        NameSyntax name,
+        bool hasExclamation,
+        TypeSyntax? type,
+        ExpressionSyntax? initializer)
+        : base(SyntaxKind.VariableDeclaration, source, span)
+    {
+        Name = name;
+        Type = type;
+        Initializer = initializer;
+        SetFlag(DerivedFlag2, hasExclamation);
+    }
+
+    public NameSyntax Name { get; }
+    public bool HasExclamation => HasFlag(DerivedFlag2);
+    public TypeSyntax? Type { get; }
+    public ExpressionSyntax? Initializer { get; }
 }
 
 public sealed class ParameterSyntax(
