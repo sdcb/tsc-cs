@@ -6,6 +6,7 @@ public sealed class SourceText
 {
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
     private readonly byte[] _bytes;
+    private int[]? _lineStarts;
 
     private SourceText(string filePath, byte[] bytes)
     {
@@ -31,6 +32,12 @@ public sealed class SourceText
         return new SourceText(filePath, Utf8.GetBytes(text));
     }
 
+    public static SourceText FromUtf8(ReadOnlySpan<byte> bytes, string filePath = "") => new(filePath, bytes.ToArray());
+
+    internal static SourceText FromOwnedUtf8(byte[] bytes, string filePath = "") => new(filePath, bytes);
+
+    public int LineCount => LineStarts.Length;
+
     public ReadOnlySpan<byte> Slice(TextSpan span) => _bytes.AsSpan(span.Start, span.Length);
 
     public ReadOnlySpan<byte> Slice(int start, int length) => _bytes.AsSpan(start, length);
@@ -42,21 +49,81 @@ public sealed class SourceText
     public LinePosition GetLinePosition(int byteOffset)
     {
         byteOffset = Math.Clamp(byteOffset, 0, _bytes.Length);
-        var line = 0;
-        var lineStart = 0;
-        for (var i = 0; i < byteOffset; i++)
-        {
-            if (_bytes[i] != (byte)'\n')
-            {
-                continue;
-            }
-
-            line++;
-            lineStart = i + 1;
-        }
-
+        var lineStarts = LineStarts;
+        var line = FindLine(lineStarts, byteOffset);
+        var lineStart = lineStarts[line];
         var character = Utf8.GetCharCount(_bytes, lineStart, byteOffset - lineStart);
         return new LinePosition(line, character);
+    }
+
+    public int GetLineStart(int line)
+    {
+        var lineStarts = LineStarts;
+        if ((uint)line >= (uint)lineStarts.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(line));
+        }
+
+        return lineStarts[line];
+    }
+
+    private int[] LineStarts
+    {
+        get
+        {
+            var existing = Volatile.Read(ref _lineStarts);
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            var starts = new List<int> { 0 };
+            for (var i = 0; i < _bytes.Length; i++)
+            {
+                var current = _bytes[i];
+                if (current == '\r')
+                {
+                    if (i + 1 < _bytes.Length && _bytes[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+
+                    starts.Add(i + 1);
+                }
+                else if (current == '\n')
+                {
+                    starts.Add(i + 1);
+                }
+                else if (current == 0xE2 && i + 2 < _bytes.Length && _bytes[i + 1] == 0x80 && _bytes[i + 2] is 0xA8 or 0xA9)
+                {
+                    i += 2;
+                    starts.Add(i + 1);
+                }
+            }
+
+            var computed = starts.ToArray();
+            return Interlocked.CompareExchange(ref _lineStarts, computed, null) ?? computed;
+        }
+    }
+
+    private static int FindLine(int[] lineStarts, int byteOffset)
+    {
+        var low = 0;
+        var high = lineStarts.Length - 1;
+        while (low <= high)
+        {
+            var middle = low + ((high - low) >> 1);
+            if (lineStarts[middle] <= byteOffset)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+
+        return Math.Max(0, high);
     }
 }
 

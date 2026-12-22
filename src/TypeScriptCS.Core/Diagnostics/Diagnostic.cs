@@ -25,6 +25,10 @@ public sealed class DiagnosticBag
 
     public bool HasErrors => _diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
 
+    public bool HasWarnings => _diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Warning);
+
+    public int Count => _diagnostics.Count;
+
     public void Report(SourceText source, TextSpan span, DiagnosticSeverity severity, int code, string message)
     {
         _diagnostics.Add(new Diagnostic(source.FilePath, span, severity, code, message));
@@ -45,7 +49,46 @@ public sealed class DiagnosticBag
         _diagnostics.Sort(static (left, right) =>
         {
             var fileComparison = string.CompareOrdinal(left.FilePath, right.FilePath);
-            return fileComparison != 0 ? fileComparison : left.Span.Start.CompareTo(right.Span.Start);
+            if (fileComparison != 0)
+            {
+                return fileComparison;
+            }
+
+            var startComparison = left.Span.Start.CompareTo(right.Span.Start);
+            if (startComparison != 0)
+            {
+                return startComparison;
+            }
+
+            var lengthComparison = left.Span.Length.CompareTo(right.Span.Length);
+            if (lengthComparison != 0)
+            {
+                return lengthComparison;
+            }
+
+            var codeComparison = left.Code.CompareTo(right.Code);
+            return codeComparison != 0 ? codeComparison : string.CompareOrdinal(left.Message, right.Message);
         });
+
+        if (_diagnostics.Count < 2)
+        {
+            return;
+        }
+
+        var writeIndex = 1;
+        for (var readIndex = 1; readIndex < _diagnostics.Count; readIndex++)
+        {
+            if (_diagnostics[readIndex] == _diagnostics[writeIndex - 1])
+            {
+                continue;
+            }
+
+            _diagnostics[writeIndex++] = _diagnostics[readIndex];
+        }
+
+        if (writeIndex < _diagnostics.Count)
+        {
+            _diagnostics.RemoveRange(writeIndex, _diagnostics.Count - writeIndex);
+        }
     }
 }

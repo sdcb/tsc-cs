@@ -33,7 +33,7 @@ public static class BundledLibs
         return memory.ToArray();
     }
 
-    public static SourceText GetSourceText(string fileName) => SourceText.FromString(System.Text.Encoding.UTF8.GetString(GetBytes(fileName)), $"<bundled>/{Normalize(fileName)}");
+    public static SourceText GetSourceText(string fileName) => SourceText.FromOwnedUtf8(GetBytes(fileName), $"<bundled>/{Normalize(fileName)}");
 
     private static string Normalize(string fileName)
     {
