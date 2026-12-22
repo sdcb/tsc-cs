@@ -134,6 +134,8 @@ internal sealed class OracleDiscrepancyInfo
     public required int OracleDiagnosticCount { get; init; }
     public required List<DiagnosticCodeCount> MissingOracleDiagnosticCodes { get; init; }
     public required List<DiagnosticCodeCount> UnexpectedOracleDiagnosticCodes { get; init; }
+    public string? DiagnosticsExpected { get; init; }
+    public string? DiagnosticsActual { get; init; }
     public string? EmitSummary { get; init; }
 }
 
@@ -295,6 +297,7 @@ internal sealed class ComparisonChange
 {
     public required string Id { get; init; }
     public string? ManifestId { get; init; }
+    public string? ManifestCluster { get; init; }
     public required string BaselineStatus { get; init; }
     public string? BaselineSkipCode { get; init; }
     public required string CurrentStatus { get; init; }
@@ -302,6 +305,13 @@ internal sealed class ComparisonChange
     public required List<string> CurrentFailedChecks { get; init; }
     public required List<string> BaselineFailedChecks { get; init; }
     public string? TriageCluster { get; init; }
+}
+
+internal sealed class ComparisonClusterCounts
+{
+    public required string Cluster { get; init; }
+    public required int Count { get; init; }
+    public required List<string> CaseIds { get; init; }
 }
 
 internal sealed class ComparisonReport
@@ -315,10 +325,12 @@ internal sealed class ComparisonReport
     public required bool Filtered { get; init; }
     public required ComparisonCohort Baseline { get; init; }
     public required ComparisonCohort Current { get; init; }
+    public required ComparisonCohort MatchedBaseline { get; init; }
     public required ComparisonCohort BaselineCohortInCurrent { get; init; }
     public required ComparisonCohort NewCohortInCurrent { get; init; }
     public required int AddedConfigurationCount { get; init; }
     public int? RemovedConfigurationCount { get; init; }
+    public required List<string> RemovedConfigurationIds { get; init; }
     public required List<ComparisonChange> NewlyFixed { get; init; }
     public required List<ComparisonChange> NewlyPassingAfterSkip { get; init; }
     public required List<ComparisonChange> NewlyExecuted { get; init; }
@@ -332,15 +344,33 @@ internal sealed class ComparisonSummary
     public required string BaselineName { get; init; }
     public required string BaselinePath { get; init; }
     public required bool Filtered { get; init; }
+    public required ComparisonCohort Baseline { get; init; }
+    public required ComparisonCohort Current { get; init; }
+    public required ComparisonCohort MatchedBaseline { get; init; }
+    public required ComparisonCohort BaselineCohortInCurrent { get; init; }
+    public required ComparisonCohort NewCohortInCurrent { get; init; }
+    public required int AddedConfigurationCount { get; init; }
+    public int? RemovedConfigurationCount { get; init; }
     public required double? BaselineExecutedPassRate { get; init; }
     public required double? CurrentExecutedPassRate { get; init; }
     public required double? BaselineCohortExecutedPassRate { get; init; }
     public required double? NewCohortExecutedPassRate { get; init; }
+    public required double? MatchedBaselineExecutedPassRate { get; init; }
     public required double? ExecutedPassRateDeltaPoints { get; init; }
+    public required double? CohortExecutedPassRateDeltaPoints { get; init; }
     public required int NewlyFixedCount { get; init; }
     public required int NewlyPassingAfterSkipCount { get; init; }
     public required int NewlyExecutedCount { get; init; }
     public required int RegressionCount { get; init; }
     public required int NewlySkippedCount { get; init; }
+    public required List<string> NewlyFixedIds { get; init; }
+    public required List<string> NewlyPassingAfterSkipIds { get; init; }
+    public required List<string> NewlyExecutedIds { get; init; }
+    public required List<string> RegressionIds { get; init; }
+    public required List<string> NewlySkippedIds { get; init; }
+    public required List<ComparisonClusterCounts> NewlyPassedClusters { get; init; }
+    public required List<ComparisonClusterCounts> NewlyExecutedClusters { get; init; }
+    public required List<ComparisonClusterCounts> RegressionClusters { get; init; }
+    public required List<ComparisonClusterCounts> RegressionTriageClusters { get; init; }
     public required string ReportPath { get; init; }
 }

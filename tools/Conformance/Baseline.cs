@@ -116,7 +116,7 @@ internal static class DiagnosticTextParser
                 column,
                 category,
                 code,
-                message.ToString().TrimEnd()));
+                NormalizeProjectReferences(message.ToString().TrimEnd(), projectDirectory)));
             file = null;
             line = null;
             column = null;
@@ -215,15 +215,22 @@ internal static class DiagnosticTextParser
 
     private static string NormalizeUnparsedLine(string line, string? projectDirectory)
     {
-        if (string.IsNullOrEmpty(projectDirectory))
+        return NormalizeProjectReferences(line, projectDirectory).TrimEnd();
+    }
+
+    private static string NormalizeProjectReferences(string text, string? projectDirectory)
+    {
+        if (string.IsNullOrEmpty(projectDirectory) || text.Length == 0)
         {
-            return line.TrimEnd();
+            return text;
         }
 
+        // The oracle and candidate run in separate sandboxes. Replace both path spellings
+        // so diagnostic messages mentioning the project path stay comparable and reproducible.
         var fullRoot = Path.GetFullPath(projectDirectory).TrimEnd('\\', '/');
-        var result = line.Replace(fullRoot, "<project>", StringComparison.OrdinalIgnoreCase);
+        var result = text.Replace(fullRoot, "<project>", StringComparison.OrdinalIgnoreCase);
         result = result.Replace(fullRoot.Replace('\\', '/'), "<project>", StringComparison.OrdinalIgnoreCase);
-        return result.TrimEnd();
+        return result;
     }
 }
 

@@ -1,0 +1,483 @@
+{
+  "schemaVersion": 1,
+  "kind": "typescriptcs-conformance-wave-summary",
+  "name": "wave2-expanded-curated",
+  "measuredAtUtc": "2026-12-22T16:03:15.0734409+00:00",
+  "candidate": {
+    "commit": "ee3228c0271e5d5a476f7046d56ac09a8e91af0f",
+    "commitShort": "ee3228c",
+    "version": "Version 0.1.0-dev",
+    "runtime": "Native AOT win-x64",
+    "path": "artifacts/publish/win-x64-aot-ee3228c/tsc-cs.exe",
+    "sizeBytes": 8374272,
+    "sha256": "6768FED02CD83B6863C09A9FCBF895D29CDFFBCD2FB7B05D68692C2863B766A7",
+    "buildSource": "clean git archive of commit ee3228c under artifacts/staging/ee3228c (shared worktree held concurrent uncommitted compiler edits)"
+  },
+  "oracle": {
+    "commit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "version": "Version 7.1.0-dev",
+    "path": "artifacts/tools/tsgo.exe",
+    "sizeBytes": 29468672,
+    "sha256": "28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5"
+  },
+  "typescriptSubmodule": {
+    "commit": "5848bc5157b22ff7f4e3369f4645a514a433b15f"
+  },
+  "provenance": {
+    "gitVerified": true,
+    "lockMatches": true,
+    "officialExpectationsModified": false
+  },
+  "manifest": {
+    "name": "wave2-expanded-curated",
+    "path": "benchmarks/conformance/manifest.json",
+    "sha256": "CC0CB250E732E98B6919F475FA846ED8819162663423CAD599419F9A05EBC1C5",
+    "sourceCases": 83,
+    "expandedConfigurations": 87
+  },
+  "inventory": {
+    "officialCases": 12444,
+    "bySuite": {
+      "compiler": 6537,
+      "conformance": 5907
+    },
+    "byExtension": {
+      ".ts": 12114,
+      ".tsx": 330
+    },
+    "staticClassification": {
+      "candidateReadySingleFileStatic": 8242,
+      "containsRemovedOracleOption": 1118,
+      "multiFileUnits": 2590,
+      "structuralLayoutDirective": 70,
+      "tsx": 330,
+      "unsupportedDirective": 94
+    },
+    "manifestCasesFound": 83,
+    "manifestCasesMissing": 0
+  },
+  "baseline": {
+    "name": "wave1-initial-curated",
+    "path": "benchmarks/conformance/wave1-baseline.json",
+    "sha256": "307504C09751B24AA34A1A7161F314AAE6782F7DA4B720F636087AB19D404A61",
+    "sourceCases": 36,
+    "configurations": 37,
+    "executed": 32,
+    "passed": 5,
+    "failed": 27,
+    "skipped": 5,
+    "passRateOfExecuted": 0.15625
+  },
+  "current": {
+    "configurations": 87,
+    "executed": 83,
+    "passed": 13,
+    "failed": 70,
+    "skipped": 4,
+    "passRateOfExecuted": 0.156627,
+    "passRateOfSelectedConfigurations": 0.149425,
+    "byMode": {
+      "check": { "passed": 10, "failed": 48, "skipped": 2 },
+      "official": { "passed": 3, "failed": 22, "skipped": 2 }
+    },
+    "byCluster": [
+      { "cluster": "classes-emit", "passed": 3, "failed": 18, "skipped": 0, "executed": 21, "passRateOfExecuted": 0.142857 },
+      { "cluster": "control-flow", "passed": 1, "failed": 11, "skipped": 0, "executed": 12, "passRateOfExecuted": 0.083333 },
+      { "cluster": "directive-and-layout-probes", "passed": 0, "failed": 1, "skipped": 4, "executed": 1, "passRateOfExecuted": 0.0 },
+      { "cluster": "generics", "passed": 1, "failed": 14, "skipped": 0, "executed": 15, "passRateOfExecuted": 0.066667 },
+      { "cluster": "multi-file-modules", "passed": 1, "failed": 5, "skipped": 0, "executed": 6, "passRateOfExecuted": 0.166667 },
+      { "cluster": "parser-recovery", "passed": 5, "failed": 12, "skipped": 0, "executed": 17, "passRateOfExecuted": 0.294118 },
+      { "cluster": "type-checking", "passed": 2, "failed": 9, "skipped": 0, "executed": 11, "passRateOfExecuted": 0.181818 }
+    ],
+    "skipReasons": {
+      "oracle-option-removed": 1,
+      "tsx-not-supported": 1,
+      "unsupported-current-directory": 1,
+      "unsupported-symlink-fixture": 1
+    },
+    "failedChecks": {
+      "candidate-diagnostics-match-oracle": 59,
+      "candidate-emissions-match-baseline": 16,
+      "candidate-emissions-match-oracle": 16,
+      "candidate-exit-code-matches-oracle": 20,
+      "oracle-diagnostics-match-baseline": 9
+    },
+    "passedIds": [
+      "check/any-assignable-to-object",
+      "check/any-assignable-to-void",
+      "check/assertion-function-wildcard-imports",
+      "check/control-flow-for-of",
+      "check/generic-constraint-base-reference",
+      "emit/ambient-module-declaration",
+      "emit/array-literal-script",
+      "emit/class-fields-es2015",
+      "parser/additive-expression",
+      "parser/keyword-property-names",
+      "parser/numeric-separators-binary",
+      "parser/optional-type-members",
+      "parser/recovery-object-literal"
+    ],
+    "skippedIds": [
+      { "id": "emit/es5-es2015-date-api(target=es5)", "skipCode": "oracle-option-removed" },
+      { "id": "probe/current-directory-layout", "skipCode": "unsupported-current-directory" },
+      { "id": "probe/symlink-module-resolution", "skipCode": "unsupported-symlink-fixture" },
+      { "id": "skip/tsx-dynamic-tag", "skipCode": "tsx-not-supported" }
+    ],
+    "failureClusters": [
+      {
+        "cluster": "diagnostics/mixed-diagnostics",
+        "count": 36,
+        "caseIds": [
+          "check/control-flow-do-while",
+          "check/control-flow-generic-types",
+          "check/control-flow-iteration-errors",
+          "check/control-flow-nullish-coalesce",
+          "check/generic-array-assignability-errors",
+          "check/generic-call-signature-assignability",
+          "check/generic-destructuring-parameter",
+          "check/generic-interface-assignability",
+          "check/generic-null-return",
+          "check/generic-recursive-overload-return",
+          "check/generic-stricter-constraint",
+          "check/mapped-type-any",
+          "check/multifile-alias-usage-generic",
+          "check/nonprimitive-function",
+          "check/nonprimitive-type-variables",
+          "check/optional-function-argument",
+          "check/readonly-array-assignability",
+          "check/recursive-mapped-type",
+          "check/satisfies-excess-property",
+          "check/strict-object-spread-accessor",
+          "emit/class-interface-same-name",
+          "emit/clodule-split-across-files",
+          "emit/es5-es2015-date-api(target=es2015)",
+          "emit/no-emit-on-error-sourcemap",
+          "emit/nonprimitive-property-declaration",
+          "parser/empty-parenthesized-expression",
+          "parser/multifile-numeric-separator-errors",
+          "parser/object-creation-array-literal",
+          "parser/recovery-argument-list",
+          "parser/recovery-block",
+          "parser/recovery-class-element",
+          "parser/recovery-extends-or-implements",
+          "parser/recovery-if-statement",
+          "parser/recovery-switch-statement",
+          "parser/recovery-variable-list",
+          "parser/unterminated-comment"
+        ]
+      },
+      {
+        "cluster": "candidate-emit-mismatch",
+        "count": 10,
+        "caseIds": [
+          "emit/class-modifier-member-declaration",
+          "emit/class-static-block-es2015-false-fields",
+          "emit/class-static-block-maps-declarations(target=es2022)",
+          "emit/class-static-block-maps-declarations(target=esnext)",
+          "emit/class-static-block-strict-es2015",
+          "emit/class-static-block-use-define-fields(target=es2015)",
+          "emit/class-static-block-use-define-fields(target=es2022)",
+          "emit/class-static-block-use-define-fields(target=esnext)",
+          "emit/declaration-module-commonjs",
+          "emit/variable-declarations"
+        ]
+      },
+      {
+        "cluster": "diagnostics/extra-candidate-diagnostics",
+        "count": 9,
+        "caseIds": [
+          "check/conditional-type-relaxing",
+          "check/control-flow-assignment-expression",
+          "check/control-flow-binding-element",
+          "check/control-flow-element-access-strict",
+          "check/control-flow-in-operator",
+          "check/non-null-constraint-string",
+          "check/optional-methods-strict-null",
+          "check/transferable-array-buffer-noemit",
+          "parser/unterminated-generic"
+        ]
+      },
+      {
+        "cluster": "diagnostics/missing-oracle-diagnostics",
+        "count": 8,
+        "caseIds": [
+          "check/control-flow-binary-and",
+          "check/control-flow-conditional",
+          "check/control-flow-delete-strict-null",
+          "check/enum-equality",
+          "check/generic-base-class-property",
+          "check/generic-cyclic-instantiation",
+          "check/generic-inherited-signature",
+          "check/generic-type-parameter-base"
+        ]
+      },
+      {
+        "cluster": "candidate-diagnostics-and-emit",
+        "count": 6,
+        "caseIds": [
+          "emit/alias-assignments-multifile",
+          "emit/allow-synthetic-default-imports",
+          "emit/class-abstract-generic",
+          "emit/class-expression-basic",
+          "emit/class-expression-in-function",
+          "emit/generic-nested-declaration"
+        ]
+      },
+      {
+        "cluster": "oracle-baseline-discrepancy",
+        "count": 1,
+        "caseIds": ["parser/recovery-parameter-list"]
+      }
+    ]
+  },
+  "comparison": {
+    "filtered": false,
+    "addedConfigurationCount": 50,
+    "removedConfigurationCount": 0,
+    "matchedBaseline": {
+      "configurations": 37,
+      "executed": 32,
+      "passed": 5,
+      "failed": 27,
+      "skipped": 5,
+      "passRateOfExecuted": 0.15625
+    },
+    "baselineCohortInCurrent": {
+      "configurations": 37,
+      "executed": 35,
+      "passed": 9,
+      "failed": 26,
+      "skipped": 2,
+      "passRateOfExecuted": 0.257143
+    },
+    "newCohortInCurrent": {
+      "configurations": 50,
+      "executed": 48,
+      "passed": 4,
+      "failed": 44,
+      "skipped": 2,
+      "passRateOfExecuted": 0.083333
+    },
+    "cohortExecutedPassRateDeltaPoints": 10.09,
+    "allCurrentVsBaselineExecutedPassRateDeltaPoints": 0.04,
+    "newlyFixed": [
+      {
+        "id": "emit/ambient-module-declaration",
+        "manifestCluster": "classes-emit",
+        "baselineFailedChecks": ["candidate-diagnostics-match-oracle", "candidate-exit-code-matches-oracle", "candidate-emissions-match-oracle", "candidate-emissions-match-baseline"]
+      },
+      {
+        "id": "emit/array-literal-script",
+        "manifestCluster": "classes-emit",
+        "baselineFailedChecks": ["candidate-emissions-match-oracle", "candidate-emissions-match-baseline"]
+      },
+      {
+        "id": "emit/class-fields-es2015",
+        "manifestCluster": "classes-emit",
+        "baselineFailedChecks": ["candidate-diagnostics-match-oracle", "candidate-exit-code-matches-oracle", "candidate-emissions-match-oracle", "candidate-emissions-match-baseline"]
+      },
+      {
+        "id": "parser/additive-expression",
+        "manifestCluster": "parser-recovery",
+        "baselineFailedChecks": ["candidate-exit-code-matches-oracle"]
+      }
+    ],
+    "newlyFixedClusters": [
+      { "cluster": "classes-emit", "count": 3, "caseIds": ["emit/ambient-module-declaration", "emit/array-literal-script", "emit/class-fields-es2015"] },
+      { "cluster": "parser-recovery", "count": 1, "caseIds": ["parser/additive-expression"] }
+    ],
+    "newlyPassingAfterSkip": [],
+    "newlyExecuted": [
+      {
+        "id": "check/optional-methods-strict-null",
+        "manifestCluster": "classes-emit",
+        "baselineSkipCode": "unsupported-directive",
+        "currentStatus": "fail",
+        "triageCluster": "diagnostics/extra-candidate-diagnostics",
+        "currentFailedChecks": ["candidate-diagnostics-match-oracle", "candidate-exit-code-matches-oracle"]
+      },
+      {
+        "id": "emit/no-emit-on-error-sourcemap",
+        "manifestCluster": "classes-emit",
+        "baselineSkipCode": "unsupported-directive",
+        "currentStatus": "fail",
+        "triageCluster": "diagnostics/mixed-diagnostics",
+        "currentFailedChecks": ["candidate-diagnostics-match-oracle"]
+      },
+      {
+        "id": "parser/multifile-numeric-separator-errors",
+        "manifestCluster": "multi-file-modules",
+        "baselineSkipCode": "multi-file-or-structural-directive",
+        "currentStatus": "fail",
+        "triageCluster": "diagnostics/mixed-diagnostics",
+        "currentFailedChecks": ["oracle-diagnostics-match-baseline", "candidate-diagnostics-match-oracle"]
+      }
+    ],
+    "newlyExecutedClusters": [
+      { "cluster": "classes-emit", "count": 2, "caseIds": ["check/optional-methods-strict-null", "emit/no-emit-on-error-sourcemap"] },
+      { "cluster": "multi-file-modules", "count": 1, "caseIds": ["parser/multifile-numeric-separator-errors"] }
+    ],
+    "regressions": [],
+    "newlySkipped": [],
+    "stillFailingCount": 23,
+    "stillFailing": [
+      "check/conditional-type-relaxing",
+      "check/control-flow-binary-and",
+      "check/control-flow-conditional",
+      "check/control-flow-nullish-coalesce",
+      "check/enum-equality",
+      "check/generic-null-return",
+      "check/generic-stricter-constraint",
+      "check/mapped-type-any",
+      "check/non-null-constraint-string",
+      "check/nonprimitive-function",
+      "check/nonprimitive-type-variables",
+      "check/optional-function-argument",
+      "check/readonly-array-assignability",
+      "check/recursive-mapped-type",
+      "check/satisfies-excess-property",
+      "check/strict-object-spread-accessor",
+      "check/transferable-array-buffer-noemit",
+      "emit/declaration-module-commonjs",
+      "emit/es5-es2015-date-api(target=es2015)",
+      "emit/nonprimitive-property-declaration",
+      "emit/variable-declarations",
+      "parser/object-creation-array-literal",
+      "parser/unterminated-comment"
+    ],
+    "newCohortPassed": [
+      { "id": "check/assertion-function-wildcard-imports", "manifestCluster": "multi-file-modules" },
+      { "id": "check/control-flow-for-of", "manifestCluster": "control-flow" },
+      { "id": "check/generic-constraint-base-reference", "manifestCluster": "generics" },
+      { "id": "parser/recovery-object-literal", "manifestCluster": "parser-recovery" }
+    ]
+  },
+  "oracleDiscrepancies": [
+    {
+      "id": "check/control-flow-iteration-errors",
+      "cause": "oracle-overload-message-format",
+      "expectedDiagnosticCount": 4,
+      "oracleDiagnosticCount": 4,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2769", "count": 2 }],
+      "unexpectedOracleDiagnosticCodes": [{ "code": "TS2769", "count": 2 }],
+      "note": "Pinned tsgo reports only the last overload; the historical baseline lists both overloads."
+    },
+    {
+      "id": "emit/alias-assignments-multifile",
+      "cause": "oracle-cli-absolute-module-path",
+      "expectedDiagnosticCount": 3,
+      "oracleDiagnosticCount": 3,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2322", "count": 2 }],
+      "unexpectedOracleDiagnosticCodes": [{ "code": "TS2322", "count": 2 }],
+      "note": "Pinned tsgo prints an absolute sandbox path in typeof import(...); baseline records the module name. Sandbox roots are normalized to <project> for runner comparison, not rewritten to expected output."
+    },
+    {
+      "id": "parser/multifile-numeric-separator-errors",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 10,
+      "oracleDiagnosticCount": 9,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2304", "count": 1 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/object-creation-array-literal",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 2,
+      "oracleDiagnosticCount": 1,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2304", "count": 1 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/recovery-argument-list",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 3,
+      "oracleDiagnosticCount": 1,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2304", "count": 2 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/recovery-parameter-list",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 3,
+      "oracleDiagnosticCount": 2,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2391", "count": 1 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/recovery-switch-statement",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 3,
+      "oracleDiagnosticCount": 2,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2304", "count": 1 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/unterminated-comment",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 2,
+      "oracleDiagnosticCount": 1,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2304", "count": 1 }],
+      "unexpectedOracleDiagnosticCodes": []
+    },
+    {
+      "id": "parser/unterminated-generic",
+      "cause": "oracle-omits-semantic-diagnostics-with-parse-errors",
+      "expectedDiagnosticCount": 3,
+      "oracleDiagnosticCount": 1,
+      "missingOracleDiagnosticCodes": [{ "code": "TS2552", "count": 2 }],
+      "unexpectedOracleDiagnosticCodes": []
+    }
+  ],
+  "dataQuality": {
+    "timeoutMs": 15000,
+    "oracleProcessCompleted": 83,
+    "candidateProcessCompleted": 83,
+    "timeouts": 0,
+    "startFailures": 0,
+    "nullExitCodes": 0,
+    "expectedDiagnosticsBaselineValid": 83,
+    "oracleExitCodeConsistent": 83,
+    "oracleEmissionsMatchBaseline": 83,
+    "oracleDiagnosticsMatchBaseline": 74,
+    "candidateOutputMatchesOracle": 83,
+    "candidateDiagnosticsMatchOracle": 24,
+    "candidateExitCodeMatchesOracle": 63,
+    "candidateEmissionsMatchOracle": 67,
+    "candidateEmissionsMatchBaseline": 67,
+    "officialExecutedConfigurations": 25,
+    "officialEmittingConfigurations": 23,
+    "officialEmittingConfigurationsWithMatchingCandidateEmit": 7,
+    "candidateDurationMs": { "min": 19.5, "median": 21.5, "p95": 72.8, "max": 95.3 },
+    "oracleDurationMs": { "min": 26.5, "median": 49.8, "p95": 53.8, "max": 58.1 },
+    "rerunStatusAndReasonMismatches": 0,
+    "rerunNormalizedDiagnosticMismatches": 0,
+    "reportPathsExist": true,
+    "inventoryTotalsConsistent": true,
+    "upstreamCheckoutsClean": true
+  },
+  "limitations": [
+    "Curated slice only: 83 selected source cases / 87 configurations out of 12,444 official compiler/conformance cases; this is not a general TypeScript conformance percentage.",
+    "The wave-1 baseline is the committed initial wave-1 run (36 source cases, 37 configurations, 32 executed, 5 passed). The later targeted wave-1 checkpoint mentioned in experiment 0004 is not used as the baseline.",
+    "Mode check forces noEmit to isolate diagnostics; only 25 official-mode configurations (23 emitting) validate emit.",
+    "Four configurations are explicitly skipped: removed target=es5, TSX, @currentdirectory virtual root, and @symlink.",
+    "Nine configurations have pinned-oracle-vs-historical-baseline discrepancies (seven parser semantic-after-parse-error cases, one overload diagnostic message format, one absolute module path display); official baselines were not edited.",
+    "Conformance run timings are single samples per configuration and are not a performance benchmark claim.",
+    "Multi-file cases materialize @filename units; embedded tsconfig fixtures, custom /.lib fixtures, non-dot @currentdirectory, and symlink fixtures remain outside this slice."
+  ],
+  "commands": [
+    "git archive --format=zip -o artifacts/staging/ee3228c.zip ee3228c",
+    "Expand-Archive -LiteralPath artifacts/staging/ee3228c.zip -DestinationPath artifacts/staging/ee3228c",
+    "dotnet publish artifacts/staging/ee3228c/src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj -c Release -r win-x64 -p:PublishAot=true --self-contained true -o artifacts/publish/win-x64-aot-ee3228c --nologo",
+    "./eng/conformance.ps1 -Mode inventory -OutputDirectory artifacts/conformance/wave2-ee3228c-inventory -NoBuild",
+    "./eng/conformance.ps1 -NoBuild -Candidate artifacts/publish/win-x64-aot-ee3228c/tsc-cs.exe -OutputDirectory artifacts/conformance/wave2-ee3228c -Baseline benchmarks/conformance/wave1-baseline.json -TimeoutMs 15000",
+    "./eng/conformance.ps1 -NoBuild -Candidate artifacts/publish/win-x64-aot-ee3228c/tsc-cs.exe -OutputDirectory artifacts/conformance/wave2-ee3228c-rerun -Baseline benchmarks/conformance/wave1-baseline.json -TimeoutMs 15000"
+  ],
+  "reports": {
+    "summary": "artifacts/conformance/wave2-ee3228c/summary.json",
+    "comparison": "artifacts/conformance/wave2-ee3228c/comparison.json",
+    "results": "artifacts/conformance/wave2-ee3228c/results.json",
+    "inventory": "artifacts/conformance/wave2-ee3228c/inventory.json",
+    "standaloneInventory": "artifacts/conformance/wave2-ee3228c-inventory/inventory.json",
+    "rerunSummary": "artifacts/conformance/wave2-ee3228c-rerun/summary.json"
+  }
+}

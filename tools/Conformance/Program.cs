@@ -348,19 +348,44 @@ internal static class Program
         if (summary.Comparison is not null)
         {
             var comparison = summary.Comparison;
+            static string Rate(double? rate) => rate is null ? "n/a" : rate.Value.ToString("P1", CultureInfo.InvariantCulture);
+            static string Delta(double? delta) => delta is null
+                ? "n/a"
+                : delta.Value.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + " pp";
+            Console.WriteLine($"Baseline comparison ({comparison.BaselineName}{(comparison.Filtered ? "; filtered selection" : string.Empty)}):");
             Console.WriteLine(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Baseline comparison ({comparison.BaselineName}{(comparison.Filtered ? "; filtered selection" : string.Empty)}): executed pass rate " +
-                    $"{(comparison.BaselineExecutedPassRate is null ? "n/a" : comparison.BaselineExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))} -> " +
-                    $"{(comparison.CurrentExecutedPassRate is null ? "n/a" : comparison.CurrentExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))} " +
-                    $"({(comparison.ExecutedPassRateDeltaPoints is null ? "n/a" : comparison.ExecutedPassRateDeltaPoints.Value.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + " pp")}); " +
-                    $"wave-1 cohort pass rate {(comparison.BaselineCohortExecutedPassRate is null ? "n/a" : comparison.BaselineCohortExecutedPassRate.Value.ToString("P1", CultureInfo.InvariantCulture))}; " +
-                    $"newly fixed {comparison.NewlyFixedCount}, newly passing after skip {comparison.NewlyPassingAfterSkipCount}, " +
-                    $"newly executed {comparison.NewlyExecutedCount}, regressions {comparison.RegressionCount}"));
+                $"  baseline: {comparison.Baseline.Passed} passed, {comparison.Baseline.Failed} failed, {comparison.Baseline.Skipped} skipped " +
+                $"({comparison.Baseline.Executed}/{comparison.Baseline.Configurations} executed; {Rate(comparison.BaselineExecutedPassRate)} of executed)");
+            Console.WriteLine(
+                $"  current:  {comparison.Current.Passed} passed, {comparison.Current.Failed} failed, {comparison.Current.Skipped} skipped " +
+                $"({comparison.Current.Executed}/{comparison.Current.Configurations} executed; {Rate(comparison.CurrentExecutedPassRate)} of executed)");
+            Console.WriteLine(
+                $"  wave-1 cohort in current: {comparison.BaselineCohortInCurrent.Passed} passed, {comparison.BaselineCohortInCurrent.Failed} failed, {comparison.BaselineCohortInCurrent.Skipped} skipped " +
+                $"({comparison.BaselineCohortInCurrent.Executed}/{comparison.BaselineCohortInCurrent.Configurations} executed; {Rate(comparison.BaselineCohortExecutedPassRate)} of executed) vs " +
+                $"matched baseline {comparison.MatchedBaseline.Passed}/{comparison.MatchedBaseline.Executed} executed passed ({Rate(comparison.MatchedBaselineExecutedPassRate)}); delta {Delta(comparison.CohortExecutedPassRateDeltaPoints)}");
+            Console.WriteLine(
+                $"  new cohort in current: {comparison.NewCohortInCurrent.Passed} passed, {comparison.NewCohortInCurrent.Failed} failed, {comparison.NewCohortInCurrent.Skipped} skipped " +
+                $"({comparison.NewCohortInCurrent.Executed}/{comparison.NewCohortInCurrent.Configurations} executed; {Rate(comparison.NewCohortExecutedPassRate)} of executed); " +
+                $"added {comparison.AddedConfigurationCount}, removed {(comparison.RemovedConfigurationCount?.ToString(CultureInfo.InvariantCulture) ?? "n/a")}");
+            Console.WriteLine(
+                $"  changes: newly fixed {comparison.NewlyFixedCount}, newly passing after skip {comparison.NewlyPassingAfterSkipCount}, " +
+                $"newly executed {comparison.NewlyExecutedCount}, regressions {comparison.RegressionCount}, newly skipped {comparison.NewlySkippedCount}");
+            if (comparison.NewlyPassedClusters.Count > 0)
+            {
+                Console.WriteLine("  newly passed clusters: " + string.Join(", ", comparison.NewlyPassedClusters.Select(cluster => $"{cluster.Cluster}={cluster.Count}")));
+            }
+
+            if (comparison.RegressionClusters.Count > 0)
+            {
+                Console.WriteLine("  regression clusters: " + string.Join(", ", comparison.RegressionClusters.Select(cluster => $"{cluster.Cluster}={cluster.Count}")));
+            }
         }
 
         Console.WriteLine($"Reports: {summary.Reports.Summary}");
+        if (summary.Reports.Comparison is not null)
+        {
+            Console.WriteLine($"Comparison: {summary.Reports.Comparison}");
+        }
     }
 
     private static void PrintInventory(InventoryReport report, string path)

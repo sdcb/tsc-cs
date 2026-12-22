@@ -125,9 +125,14 @@ internal static class InventoryBuilder
             return "tsx";
         }
 
-        if (directives.Any(static directive => OptionCatalog.StructuralDirectiveNames.Contains(directive.Name)))
+        if (directives.Any(static directive => OptionCatalog.LayoutDirectiveNames.Contains(directive.Name)))
         {
-            return "multiFileOrStructuralDirective";
+            return "structuralLayoutDirective";
+        }
+
+        if (directives.Any(static directive => directive.Name == "filename"))
+        {
+            return "multiFileUnits";
         }
 
         if (directives.Any(static directive => !OptionCatalog.KnownDirectiveNames.Contains(directive.Name)))

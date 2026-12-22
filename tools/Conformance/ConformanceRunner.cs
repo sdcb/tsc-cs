@@ -168,18 +168,46 @@ internal sealed class ConformanceRunner
                 BaselineName = comparison.BaselineName,
                 BaselinePath = comparison.BaselinePath,
                 Filtered = comparison.Filtered,
+                Baseline = comparison.Baseline,
+                Current = comparison.Current,
+                MatchedBaseline = comparison.MatchedBaseline,
+                BaselineCohortInCurrent = comparison.BaselineCohortInCurrent,
+                NewCohortInCurrent = comparison.NewCohortInCurrent,
+                AddedConfigurationCount = comparison.AddedConfigurationCount,
+                RemovedConfigurationCount = comparison.RemovedConfigurationCount,
                 BaselineExecutedPassRate = comparison.Baseline.PassRateOfExecuted,
                 CurrentExecutedPassRate = comparison.Current.PassRateOfExecuted,
                 BaselineCohortExecutedPassRate = comparison.BaselineCohortInCurrent.PassRateOfExecuted,
                 NewCohortExecutedPassRate = comparison.NewCohortInCurrent.PassRateOfExecuted,
+                MatchedBaselineExecutedPassRate = comparison.MatchedBaseline.PassRateOfExecuted,
                 ExecutedPassRateDeltaPoints = DeltaPoints(
                     comparison.Current.PassRateOfExecuted,
                     comparison.Baseline.PassRateOfExecuted),
+                CohortExecutedPassRateDeltaPoints = DeltaPoints(
+                    comparison.BaselineCohortInCurrent.PassRateOfExecuted,
+                    comparison.MatchedBaseline.PassRateOfExecuted),
                 NewlyFixedCount = comparison.NewlyFixed.Count,
                 NewlyPassingAfterSkipCount = comparison.NewlyPassingAfterSkip.Count,
                 NewlyExecutedCount = comparison.NewlyExecuted.Count,
                 RegressionCount = comparison.Regressions.Count,
                 NewlySkippedCount = comparison.NewlySkipped.Count,
+                NewlyFixedIds = comparison.NewlyFixed.Select(static item => item.Id).ToList(),
+                NewlyPassingAfterSkipIds = comparison.NewlyPassingAfterSkip.Select(static item => item.Id).ToList(),
+                NewlyExecutedIds = comparison.NewlyExecuted.Select(static item => item.Id).ToList(),
+                RegressionIds = comparison.Regressions.Select(static item => item.Id).ToList(),
+                NewlySkippedIds = comparison.NewlySkipped.Select(static item => item.Id).ToList(),
+                NewlyPassedClusters = BuildChangeClusters(
+                    comparison.NewlyFixed.Concat(comparison.NewlyPassingAfterSkip),
+                    static change => change.ManifestCluster),
+                NewlyExecutedClusters = BuildChangeClusters(
+                    comparison.NewlyExecuted,
+                    static change => change.ManifestCluster),
+                RegressionClusters = BuildChangeClusters(
+                    comparison.Regressions,
+                    static change => change.ManifestCluster),
+                RegressionTriageClusters = BuildChangeClusters(
+                    comparison.Regressions,
+                    static change => change.TriageCluster ?? "unclassified"),
                 ReportPath = PathUtil.ToSlash(comparisonPath),
             };
         }
@@ -1128,16 +1156,18 @@ internal sealed class ConformanceRunner
             run.StandardOutput,
             run.StandardError,
             projectDirectory);
+        var normalizedStdout = NormalizeProcessLog(run.StandardOutput, projectDirectory);
+        var normalizedStderr = NormalizeProcessLog(run.StandardError, projectDirectory);
         return new ProcessInfo
         {
             ExitCode = run.ExitCode,
             TimedOut = run.TimedOut,
             DurationMs = run.DurationMs,
             StartError = run.StartError,
-            StandardOutput = NormalizeProcessLog(run.StandardOutput, projectDirectory),
-            StandardError = NormalizeProcessLog(run.StandardError, projectDirectory),
-            StandardOutputSha256 = PathUtil.Sha256Hex(run.StandardOutput),
-            StandardErrorSha256 = PathUtil.Sha256Hex(run.StandardError),
+            StandardOutput = normalizedStdout,
+            StandardError = normalizedStderr,
+            StandardOutputSha256 = PathUtil.Sha256Hex(normalizedStdout),
+            StandardErrorSha256 = PathUtil.Sha256Hex(normalizedStderr),
             Diagnostics = DiagnosticTextParser.SortCanonical(parsed.Diagnostics),
             UnparsedOutput = parsed.UnparsedOutput,
             Artifacts = artifacts,
@@ -1541,30 +1571,31 @@ internal sealed class ConformanceRunner
         var oracleBaselineMismatch = failed.Contains("oracle-diagnostics-match-baseline") ||
                                      failed.Contains("oracle-emissions-match-baseline") ||
                                      failed.Contains("oracle-exit-code-consistent");
+        var oracleDiagnosticsMismatch = failed.Contains("oracle-diagnostics-match-baseline");
         var candidateCompleted = !failed.Contains("candidate-process-completed");
         var diagnosticsFailed = failed.Contains("candidate-diagnostics-match-oracle");
-        var emissionsFailed = failed.Contains("candidate-emissions-match-oracle") ||
-                              failed.Contains("candidate-emissions-match-baseline");
+        var emissionsOracleFailed = failed.Contains("candidate-emissions-match-oracle");
+        var exitCodeFailed = failed.Contains("candidate-exit-code-matches-oracle");
+        var outputFailed = failed.Contains("candidate-output-matches-oracle");
         var oracleExpectedDiff = DiffDiagnosticSets(expectedDiagnostics, oracleDiagnostics);
         var candidateDiff = DiffDiagnosticSets(oracleDiagnostics, candidateDiagnostics);
         var emitSummary = differences
             .FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-oracle")?.Summary ??
             differences.FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-baseline")?.Summary;
 
+        // Prioritize candidate gaps relative to the pinned oracle. An oracle-vs-official
+        // baseline discrepancy is the primary cluster only when the candidate itself matches
+        // the oracle across diagnostics, exit status, emissions, and non-diagnostic output.
         string cluster;
-        if (oracleBaselineMismatch)
-        {
-            cluster = "oracle-baseline-discrepancy";
-        }
-        else if (!candidateCompleted)
+        if (!candidateCompleted)
         {
             cluster = "candidate-timeout-or-start-failure";
         }
-        else if (failed.Contains("candidate-output-matches-oracle"))
+        else if (outputFailed)
         {
             cluster = "candidate-output-mismatch";
         }
-        else if (diagnosticsFailed && emissionsFailed)
+        else if (diagnosticsFailed && emissionsOracleFailed)
         {
             cluster = "candidate-diagnostics-and-emit";
         }
@@ -1578,17 +1609,21 @@ internal sealed class ConformanceRunner
                 _ => "diagnostics/other-mismatch",
             };
         }
-        else if (emissionsFailed)
+        else if (emissionsOracleFailed)
         {
             cluster = "candidate-emit-mismatch";
         }
-        else if (failed.Contains("candidate-exit-code-matches-oracle"))
+        else if (exitCodeFailed)
         {
             cluster = "candidate-exit-code-only";
         }
         else if (failed.Contains("expected-diagnostics-baseline-valid"))
         {
             cluster = "baseline-parse-error";
+        }
+        else if (oracleBaselineMismatch)
+        {
+            cluster = "oracle-baseline-discrepancy";
         }
         else
         {
@@ -1600,7 +1635,7 @@ internal sealed class ConformanceRunner
         int missingCount;
         int unexpectedCount;
         int matchedCount;
-        if (oracleBaselineMismatch && failed.Contains("oracle-diagnostics-match-baseline"))
+        if (!diagnosticsFailed && oracleBaselineMismatch && oracleDiagnosticsMismatch)
         {
             missingCodes = oracleExpectedDiff.MissingCodes;
             unexpectedCodes = oracleExpectedDiff.UnexpectedCodes;
@@ -1776,6 +1811,8 @@ internal sealed class ConformanceRunner
             var expectedDiagnostics = result.Expected?.Diagnostics ?? [];
             var oracleDiagnostics = result.Oracle?.Diagnostics ?? [];
             var diff = DiffDiagnosticSets(expectedDiagnostics, oracleDiagnostics);
+            var diagnosticsDifference = result.Differences
+                .FirstOrDefault(static difference => difference.Check == "oracle-diagnostics-match-baseline");
             var emitSummary = result.Differences
                 .FirstOrDefault(static difference => difference.Check == "oracle-emissions-match-baseline")?.Summary;
             discrepancies.Add(new OracleDiscrepancyInfo
@@ -1786,6 +1823,8 @@ internal sealed class ConformanceRunner
                 OracleDiagnosticCount = oracleDiagnostics.Count,
                 MissingOracleDiagnosticCodes = diff.MissingCodes,
                 UnexpectedOracleDiagnosticCodes = diff.UnexpectedCodes,
+                DiagnosticsExpected = diagnosticsDifference?.Expected,
+                DiagnosticsActual = diagnosticsDifference?.Actual,
                 EmitSummary = emitSummary,
             });
         }
@@ -1901,8 +1940,16 @@ internal sealed class ConformanceRunner
 
         var baselineCohort = BuildComparisonCohort(baseline.Cases.Select(static item => item.Status));
         var currentCohort = BuildComparisonCohort(results.Select(static item => item.Status));
+        var matchedBaselineIds = commonResults.Select(static item => item.Id).ToHashSet(StringComparer.Ordinal);
+        var matchedBaselineCohort = BuildComparisonCohort(
+            baseline.Cases.Where(item => matchedBaselineIds.Contains(item.Id)).Select(static item => item.Status));
         var baselineCohortInCurrent = BuildComparisonCohort(commonResults.Select(static item => item.Status));
         var newCohortInCurrent = BuildComparisonCohort(newResults.Select(static item => item.Status));
+        var removedIds = baseline.Cases
+            .Where(item => !currentById.ContainsKey(item.Id))
+            .Select(static item => item.Id)
+            .Order(StringComparer.Ordinal)
+            .ToList();
         return new ComparisonReport
         {
             GeneratedAtUtc = generatedAt,
@@ -1912,12 +1959,12 @@ internal sealed class ConformanceRunner
             Filtered = filtered,
             Baseline = baselineCohort,
             Current = currentCohort,
+            MatchedBaseline = matchedBaselineCohort,
             BaselineCohortInCurrent = baselineCohortInCurrent,
             NewCohortInCurrent = newCohortInCurrent,
             AddedConfigurationCount = newResults.Count,
-            RemovedConfigurationCount = filtered
-                ? null
-                : baseline.Cases.Count(item => !currentById.ContainsKey(item.Id)),
+            RemovedConfigurationCount = filtered ? null : removedIds.Count,
+            RemovedConfigurationIds = filtered ? [] : removedIds,
             NewlyFixed = newlyFixed,
             NewlyPassingAfterSkip = newlyPassingAfterSkip,
             NewlyExecuted = newlyExecuted,
@@ -1931,6 +1978,7 @@ internal sealed class ConformanceRunner
     {
         Id = current.Id,
         ManifestId = current.ManifestId,
+        ManifestCluster = current.Cluster,
         BaselineStatus = previous.Status,
         BaselineSkipCode = previous.SkipCode,
         CurrentStatus = current.Status,
@@ -1974,6 +2022,21 @@ internal sealed class ConformanceRunner
             PassRateOfSelectedConfigurations = configurations == 0 ? 0 : Math.Round((double)passed / configurations, 6),
         };
     }
+
+    private static List<ComparisonClusterCounts> BuildChangeClusters(
+        IEnumerable<ComparisonChange> changes,
+        Func<ComparisonChange, string?> clusterSelector) =>
+        changes
+            .GroupBy(change => clusterSelector(change) ?? "unclassified", StringComparer.Ordinal)
+            .Select(group => new ComparisonClusterCounts
+            {
+                Cluster = group.Key,
+                Count = group.Count(),
+                CaseIds = group.Select(static change => change.Id).Order(StringComparer.Ordinal).ToList(),
+            })
+            .OrderByDescending(static group => group.Count)
+            .ThenBy(static group => group.Cluster, StringComparer.Ordinal)
+            .ToList();
 
     private static double? DeltaPoints(double? current, double? baseline) =>
         current is null || baseline is null
