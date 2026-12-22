@@ -18,6 +18,24 @@ public sealed class CodeWriter
 
     public void EnsureCapacity(int capacity) => _builder.EnsureCapacity(capacity);
 
+    public void AppendBeforeTrailingNewLine(string text)
+    {
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        if (_builder.Length > 0 && _builder[^1] == '\n')
+        {
+            _builder.Length--;
+            _builder.Append(text);
+            _builder.Append('\n');
+            return;
+        }
+
+        Write(text);
+    }
+
     public void Write(string text)
     {
         Write(text.AsSpan());

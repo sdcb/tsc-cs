@@ -91,6 +91,14 @@ public sealed class ModernJavaScriptEmitterTests
         Assert.Equal("export const ok = items.every(function (val) { return val.ok; });\n", output);
     }
 
+    [Fact]
+    public void PreservesTrailingLineCommentsOnStatements()
+    {
+        Assert.Equal(
+            "\"use strict\";\nvar b = { foo: \"bar\" }; // expect error\n",
+            Emit("var b = { foo: \"bar\" }; // expect error\n"));
+    }
+
     private static string Emit(string text, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();

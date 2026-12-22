@@ -56,6 +56,7 @@ public sealed class JavaScriptEmitter
             }
 
             EmitStatement(statement);
+            WriteTrailingLineComment(statement);
             emittedRuntimeStatement = true;
         }
 
@@ -655,6 +656,7 @@ public sealed class JavaScriptEmitter
         foreach (var statement in block.Statements)
         {
             EmitStatement(statement);
+            WriteTrailingLineComment(statement);
         }
 
         _writer.Unindent();
@@ -1181,6 +1183,29 @@ public sealed class JavaScriptEmitter
             position.Line,
             position.Character,
             name);
+    }
+
+    private void WriteTrailingLineComment(StatementSyntax statement)
+    {
+        var bytes = statement.Source.Bytes;
+        var position = statement.Span.End;
+        while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
+        {
+            position++;
+        }
+
+        if (position + 1 >= bytes.Length || bytes[position] != '/' || bytes[position + 1] != '/')
+        {
+            return;
+        }
+
+        var end = position + 2;
+        while (end < bytes.Length && bytes[end] is not (byte)'\r' and not (byte)'\n')
+        {
+            end++;
+        }
+
+        _writer.AppendBeforeTrailingNewLine(" " + statement.Source.ToString(position, end - position));
     }
 }
 
