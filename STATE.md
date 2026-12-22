@@ -1,6 +1,6 @@
 # Project state
 
-Updated: 2026-12-22
+Updated: 2026-12-23
 
 ## Phase
 
@@ -24,39 +24,42 @@ upstream-tracking commitment.
 - scanner and typed parser for modern TypeScript declarations and expressions; all 108
   bundled libraries parse with zero syntax diagnostics
 - multi-file module graph/binder, relative resolution, re-exports, lazy links and cycle guards
+- bare `node_modules` package resolution (`types`, `typings`, `exports` conditions, `imports`
+  subpaths) and `tsconfig` `baseUrl`/`paths` aliases
 - on-demand bundled-library loading plus structural, generic, class, and module checking
 - JavaScript, CommonJS prologue, declaration, and V3 source-map emit
 - `tsgo 7.1` CLI exit conventions: 0 success, 2 diagnostics, 1 suppressed `noEmitOnError`
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 115 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
+- 135 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
   all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
-- manifest-driven conformance runner over pinned official compiler cases; initial curated
-  run passed 5/32 executed, and the semantic integration checkpoint already passed 7/32
-  with exit-code mismatches reduced from 25 to 6; further emit fixes are being remeasured
+- manifest-driven conformance runner over pinned official compiler cases. Wave 2 expanded
+  to 83 source cases / 87 configurations: 83 executed, 13 passed, 70 failed, 4 skipped,
+  with zero timeouts and a deterministic rerun. On the matched wave-1 cohort the candidate
+  moved from 5/32 to 9/35 with zero regressions
 - GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
 
 ## Known limitations
 
 The implementation is still far from full TypeScript conformance. Missing areas include
-switch/try/decorators/JSX syntax, complete parser recovery and cooked escapes, full generic
-and conditional/mapped type evaluation, control-flow narrowing, class/static semantics,
-bare-package and `node_modules` resolution, ambient/global library merging, CommonJS
-import/export transforms and namespaces, comment-preserving printing, declaration-emit
-closure, incremental/watch/build, LSP, and API. Confirmed benchmark speedups are therefore
-not full-compiler claims.
+complete parser recovery and cooked escapes, full generic and conditional/mapped type
+evaluation, control-flow narrowing, class/static semantics, JSX emit and type-checking
+semantics, ambient/global library merging, full CommonJS import/export transforms, some
+namespace/declaration closure paths, comment-preserving printing, incremental/watch/build,
+LSP, and API. Confirmed benchmark speedups are therefore not full-compiler claims.
 
 ## Next work queue
 
-1. Finish remaining statement/expression/JSX/decorator syntax and exact recovery.
+1. Finish exact recovery, cooked escapes, JSX/decorator sema and emit integration.
 2. Close the measured control-flow, generic, conditional/mapped, excess-property, and
    nonprimitive checker clusters.
-3. Expand conformance runner to multi-file and option variations; drive pass rate by case.
+3. Drive the expanded 83-case conformance pass count up case by case; retain skips and
+   oracle discrepancies explicitly.
 4. Complete CommonJS/ESM transforms, namespaces, comment printing, and declaration closure.
-5. Add bare-package/module resolution and full ambient/library merging.
+5. Complete package/import edge cases and full ambient/library merging.
 6. Profile equal-coverage paths; then test layout, GC, PGO, parallelism, and runtime modes.
 
 ## Recovery commands

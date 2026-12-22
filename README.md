@@ -15,7 +15,8 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
   namespaces, ambient modules, binding patterns, and most declarations; all 108 bundled
   libraries parse with zero syntax diagnostics
 - multi-file module graph and binder with relative `.js`-to-`.ts` mapping, imports,
-  re-exports, cycles, and on-demand bundled-library loading
+  re-exports, cycles, `node_modules` package `types`/`typings`/`exports`/`imports`,
+  `tsconfig` `paths` aliases, and on-demand bundled-library loading
 - evolving structural checker for interfaces, classes, aliases, generic constraints,
   control-flow diagnostics, and `tsgo 7.1` exit-code conventions
 - JavaScript, CommonJS prologue, declaration, and V3 source-map emission
@@ -74,6 +75,7 @@ See:
 - [`docs/architecture/phase-one.md`](docs/architecture/phase-one.md)
 - [`docs/research/benchmark-design.md`](docs/research/benchmark-design.md)
 - [`docs/research/conformance-runner.md`](docs/research/conformance-runner.md)
+- [`docs/experiments/0005-official-conformance-wave2.md`](docs/experiments/0005-official-conformance-wave2.md)
 - [`docs/architecture/text-model-decision.md`](docs/architecture/text-model-decision.md)
 - [`STATE.md`](STATE.md)
 
