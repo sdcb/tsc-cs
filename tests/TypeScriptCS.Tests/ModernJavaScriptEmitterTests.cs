@@ -67,11 +67,27 @@ public sealed class ModernJavaScriptEmitterTests
         Assert.Contains("Direction[Direction[\"Left\"] = -1] = \"Left\";", output);
     }
 
-    private static string Emit(string text)
+    [Fact]
+    public void EmitsCommonJsModulePrologueWithoutEsmExportMarker()
+    {
+        var output = Emit("export interface I { value: number }\n", new JavaScriptEmitOptions("commonjs", "es2015"));
+
+        Assert.Equal(
+            "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\n",
+            output);
+    }
+
+    [Fact]
+    public void SkipsAmbientModuleDeclarationsInJavaScript()
+    {
+        Assert.Equal("\"use strict\";\n", Emit("declare module \"foo\";\n"));
+    }
+
+    private static string Emit(string text, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();
         var file = Parser.ParseSourceFile(SourceText.FromString(text, "index.ts"), diagnostics);
         Assert.Empty(diagnostics.Diagnostics);
-        return new JavaScriptEmitter().Emit(file);
+        return options is null ? new JavaScriptEmitter().Emit(file) : new JavaScriptEmitter(options).Emit(file);
     }
 }

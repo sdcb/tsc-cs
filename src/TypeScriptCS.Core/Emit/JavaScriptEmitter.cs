@@ -7,15 +7,32 @@ namespace TypeScriptCS.Emit;
 public sealed class JavaScriptEmitter
 {
     private readonly CodeWriter _writer = new();
+    private readonly JavaScriptEmitOptions _options;
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
     private int _sourceIndex;
+
+    public JavaScriptEmitter()
+        : this(new JavaScriptEmitOptions())
+    {
+    }
+
+    public JavaScriptEmitter(JavaScriptEmitOptions options)
+    {
+        _options = options;
+    }
 
     public string Emit(SourceFileSyntax sourceFile)
     {
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         var emittedRuntimeStatement = false;
-        if (!sourceFile.IsExternalModule && !HasUseStrictDirective(sourceFile))
+        if (sourceFile.IsExternalModule && _options.IsCommonJs)
+        {
+            _writer.WriteLine("\"use strict\";");
+            _writer.WriteLine("Object.defineProperty(exports, \"__esModule\", { value: true });");
+            emittedRuntimeStatement = true;
+        }
+        else if (!sourceFile.IsExternalModule && !HasUseStrictDirective(sourceFile))
         {
             _writer.WriteLine("\"use strict\";");
             emittedRuntimeStatement = true;
@@ -42,7 +59,7 @@ public sealed class JavaScriptEmitter
             emittedRuntimeStatement = true;
         }
 
-        if (!emittedRuntimeStatement && sourceFile.IsExternalModule)
+        if (!emittedRuntimeStatement && sourceFile.IsExternalModule && !_options.IsCommonJs)
         {
             _writer.WriteLine("export {};");
         }
@@ -86,6 +103,8 @@ public sealed class JavaScriptEmitter
                 break;
             case EnumDeclarationSyntax enumDeclaration:
                 WriteEnumDeclaration(enumDeclaration);
+                break;
+            case ModuleDeclarationSyntax moduleDeclaration:
                 break;
             case ExpressionStatementSyntax expression:
                 _writer.Write(string.Empty);
