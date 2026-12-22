@@ -1,6 +1,10 @@
 using System.Text;
 using System.Text.Json;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
 using TypeScriptCS.Emit.SourceMap;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Tests;
 
@@ -51,5 +55,31 @@ public sealed class SourceMapTests
 
         Assert.Equal("EAAC;;AACD", map.EncodeMappings());
         Assert.Equal(map.ToJson("a.js"), map.ToJson("a.js"));
+    }
+
+    [Fact]
+    public void EmitsValidV3MapForGeneratedJavaScript()
+    {
+        const string text = "export const answer: number = 42;\nexport function twice(x: number): number {\n    return x * 2;\n}\n";
+        var diagnostics = new DiagnosticBag();
+        var source = SourceText.FromString(text, "src/index.ts");
+        var syntax = Parser.ParseSourceFile(source, diagnostics);
+
+        var result = new JavaScriptEmitter().EmitWithSourceMap(
+            syntax,
+            "out/index.js",
+            "../src/index.ts",
+            text,
+            includeSourcesContent: true);
+
+        Assert.Empty(diagnostics.Diagnostics);
+        Assert.EndsWith("//# sourceMappingURL=index.js.map\n", result.JavaScript);
+        Assert.Equal("index.js.map", result.SourceMapFileName);
+        using var document = JsonDocument.Parse(result.SourceMap);
+        var root = document.RootElement;
+        Assert.Equal("out/index.js", root.GetProperty("file").GetString());
+        Assert.Equal("../src/index.ts", root.GetProperty("sources")[0].GetString());
+        Assert.Equal(text, root.GetProperty("sourcesContent")[0].GetString());
+        Assert.False(string.IsNullOrEmpty(root.GetProperty("mappings").GetString()));
     }
 }

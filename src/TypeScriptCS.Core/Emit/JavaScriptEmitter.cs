@@ -1,3 +1,4 @@
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -5,6 +6,9 @@ namespace TypeScriptCS.Emit;
 public sealed class JavaScriptEmitter
 {
     private readonly CodeWriter _writer = new();
+    private SourceMapBuilder? _sourceMap;
+    private SourceFileSyntax? _sourceFile;
+    private int _sourceIndex;
 
     public string Emit(SourceFileSyntax sourceFile)
     {
@@ -38,8 +42,26 @@ public sealed class JavaScriptEmitter
         return _writer.ToString();
     }
 
+    public JavaScriptEmitResult EmitWithSourceMap(
+        SourceFileSyntax sourceFile,
+        string generatedFileName,
+        string sourceFileNameInMap,
+        string? sourceContent = null,
+        bool includeSourcesContent = false)
+    {
+        _sourceMap = new SourceMapBuilder();
+        _sourceFile = sourceFile;
+        _sourceIndex = _sourceMap.AddSource(sourceFileNameInMap, includeSourcesContent ? sourceContent : null);
+        var javaScript = Emit(sourceFile);
+        var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent);
+        var generatedBaseName = Path.GetFileName(generatedFileName);
+        javaScript += $"//# sourceMappingURL={generatedBaseName}.map\n";
+        return new JavaScriptEmitResult(javaScript, sourceMap, generatedBaseName + ".map");
+    }
+
     public void EmitStatement(StatementSyntax statement)
     {
+        Mark(statement);
         switch (statement)
         {
             case BlockSyntax block:
@@ -297,6 +319,7 @@ public sealed class JavaScriptEmitter
 
     private void WriteExpression(ExpressionSyntax expression)
     {
+        Mark(expression);
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
@@ -580,4 +603,23 @@ public sealed class JavaScriptEmitter
 
         _writer.WriteLine(";");
     }
+
+    private void Mark(SyntaxNode node, string? name = null)
+    {
+        if (_sourceMap is null || _sourceFile is null)
+        {
+            return;
+        }
+
+        var position = _sourceFile.Source.GetLinePosition(node.Span.Start);
+        _sourceMap.AddMapping(
+            _writer.CurrentLine,
+            _writer.NextWriteColumn,
+            _sourceIndex,
+            position.Line,
+            position.Character,
+            name);
+    }
 }
+
+public sealed record JavaScriptEmitResult(string JavaScript, string SourceMap, string SourceMapFileName);
