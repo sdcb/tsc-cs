@@ -15,6 +15,8 @@ public sealed class CodeWriter
 
     public int NextWriteColumn => _column + (_atStartOfLine ? IndentLevel * 4 : 0);
 
+    public void EnsureCapacity(int capacity) => _builder.EnsureCapacity(capacity);
+
     public void Write(string text)
     {
         if (text.Length == 0)

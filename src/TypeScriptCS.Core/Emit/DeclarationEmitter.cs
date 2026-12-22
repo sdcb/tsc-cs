@@ -14,6 +14,7 @@ public sealed class DeclarationEmitter
 
     public string Emit(SourceFileSyntax sourceFile)
     {
+        _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         foreach (var statement in sourceFile.Statements)
         {
             switch (statement)

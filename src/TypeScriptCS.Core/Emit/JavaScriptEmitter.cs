@@ -12,6 +12,7 @@ public sealed class JavaScriptEmitter
 
     public string Emit(SourceFileSyntax sourceFile)
     {
+        _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         var emittedRuntimeStatement = false;
         foreach (var statement in sourceFile.Statements)
         {
