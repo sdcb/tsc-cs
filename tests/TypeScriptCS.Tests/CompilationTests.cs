@@ -78,7 +78,8 @@ public sealed class CompilationTests
 
         Assert.False(result.HasErrors);
         var javaScript = File.ReadAllText(Path.Combine(project.Directory, "out", "index.js"));
-        Assert.EndsWith("//# sourceMappingURL=index.js.map\n", javaScript);
+        Assert.EndsWith("//# sourceMappingURL=index.js.map", javaScript);
+        Assert.DoesNotContain("//# sourceMappingURL=index.js.map\n", javaScript);
         var mapPath = Path.Combine(project.Directory, "out", "index.js.map");
         Assert.True(File.Exists(mapPath));
         using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(mapPath));

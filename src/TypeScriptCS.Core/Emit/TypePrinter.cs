@@ -48,12 +48,21 @@ public sealed class TypePrintContext
     }
 }
 
-public sealed class TypePrinter(CodeWriter writer)
+public sealed class TypePrinter(
+    CodeWriter writer,
+    Action<SyntaxNode>? enterNode = null,
+    Action<SyntaxNode>? exitNode = null)
 {
     public void Print(TypeSyntax type) => Print(type, context: null);
 
     public void Print(TypeSyntax type, TypePrintContext? context)
     {
+        var map = type.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        if (map)
+        {
+            enterNode?.Invoke(type);
+        }
+
         switch (type)
         {
             case KeywordTypeSyntax keyword:
@@ -255,6 +264,11 @@ public sealed class TypePrinter(CodeWriter writer)
             default:
                 writer.Write(type.Text);
                 break;
+        }
+
+        if (map)
+        {
+            exitNode?.Invoke(type);
         }
     }
 
@@ -475,6 +489,12 @@ public sealed class TypePrinter(CodeWriter writer)
 
     public void PrintTypeElement(TypeElementSyntax member, TypePrintContext? context = null)
     {
+        var map = member.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        if (map)
+        {
+            enterNode?.Invoke(member);
+        }
+
         switch (member)
         {
             case PropertySignatureSyntax property:
@@ -559,6 +579,11 @@ public sealed class TypePrinter(CodeWriter writer)
             case ConstructSignatureSyntax construct:
                 PrintSignature(construct.TypeParameters, construct.Parameters, construct.ReturnType, isConstruct: true, context);
                 break;
+        }
+
+        if (map)
+        {
+            exitNode?.Invoke(member);
         }
     }
 
@@ -765,5 +790,18 @@ public sealed class TypePrinter(CodeWriter writer)
         WriteIdentifier(name);
     }
 
-    private void WriteIdentifier(SyntaxNode identifier) => writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+    private void WriteIdentifier(SyntaxNode identifier)
+    {
+        var map = identifier.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        if (map)
+        {
+            enterNode?.Invoke(identifier);
+        }
+
+        writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+        if (map)
+        {
+            exitNode?.Invoke(identifier);
+        }
+    }
 }

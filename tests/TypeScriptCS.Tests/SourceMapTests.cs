@@ -73,7 +73,8 @@ public sealed class SourceMapTests
             includeSourcesContent: true);
 
         Assert.Empty(diagnostics.Diagnostics);
-        Assert.EndsWith("//# sourceMappingURL=index.js.map\n", result.JavaScript);
+        Assert.EndsWith("//# sourceMappingURL=index.js.map", result.JavaScript);
+        Assert.DoesNotContain("//# sourceMappingURL=index.js.map\n", result.JavaScript);
         Assert.Equal("index.js.map", result.SourceMapFileName);
         using var document = JsonDocument.Parse(result.SourceMap);
         var root = document.RootElement;

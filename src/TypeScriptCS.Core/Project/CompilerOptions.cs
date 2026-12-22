@@ -14,6 +14,8 @@ public sealed class CompilerOptions
 
     public bool Declaration { get; set; }
 
+    public bool DeclarationMap { get; set; }
+
     public bool EmitDeclarationOnly { get; set; }
 
     public bool SourceMap { get; set; }

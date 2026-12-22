@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace TypeScriptCS.Emit.SourceMap;
@@ -10,7 +11,7 @@ public sealed class SourceMapBuilder
     private readonly List<string?> _sourceContents = [];
     private readonly List<string> _names = [];
     private readonly Dictionary<string, int> _nameIndices = new(StringComparer.Ordinal);
-    private readonly SortedDictionary<int, List<MappingSegment>> _lines = [];
+    private readonly List<MappingSegment> _mappings = [];
 
     public int AddSource(string sourcePath, string? sourceContent = null)
     {
@@ -44,82 +45,107 @@ public sealed class SourceMapBuilder
         }
 
         var nameIndex = name is null ? -1 : GetOrAddName(name);
-        if (!_lines.TryGetValue(generatedLine, out var segments))
-        {
-            segments = [];
-            _lines.Add(generatedLine, segments);
-        }
-
-        segments.Add(new MappingSegment(generatedColumn, sourceIndex, originalLine, originalColumn, nameIndex));
+        _mappings.Add(new MappingSegment(generatedLine, generatedColumn, sourceIndex, originalLine, originalColumn, nameIndex));
     }
 
     public string EncodeMappings()
     {
-        if (_lines.Count == 0)
+        if (_mappings.Count == 0)
         {
             return string.Empty;
         }
 
+        // Mirrors the pending-mapping coalescing in internal/sourcemap/generator.go from the
+        // pinned typescript-go oracle: mappings at the same generated position replace the pending
+        // source position unless the source position backtracks, and identical mappings are dropped.
         var builder = new StringBuilder();
-        var maximumLine = _lines.Keys.Max();
+        var hasLast = false;
+        var lastGeneratedLine = 0;
+        var lastGeneratedColumn = 0;
         var previousSource = 0;
         var previousOriginalLine = 0;
         var previousOriginalColumn = 0;
         var previousName = 0;
-        for (var lineNumber = 0; lineNumber <= maximumLine; lineNumber++)
+        MappingSegment? pending = null;
+
+        void CommitPending()
         {
-            if (lineNumber > 0)
+            if (pending is not { } segment)
             {
-                builder.Append(';');
+                return;
             }
 
-            if (!_lines.TryGetValue(lineNumber, out var segments))
+            if (hasLast &&
+                lastGeneratedLine == segment.GeneratedLine &&
+                lastGeneratedColumn == segment.GeneratedColumn &&
+                previousSource == segment.SourceIndex &&
+                previousOriginalLine == segment.OriginalLine &&
+                previousOriginalColumn == segment.OriginalColumn &&
+                previousName == Math.Max(segment.NameIndex, 0))
             {
-                continue;
+                return;
             }
 
-            segments.Sort(static (left, right) => left.GeneratedColumn.CompareTo(right.GeneratedColumn));
-            var previousGeneratedColumn = 0;
-            var mayNeedComma = false;
-            var previousColumn = -1;
-            foreach (var segment in segments)
+            if (lastGeneratedLine < segment.GeneratedLine)
             {
-                if (segment.GeneratedColumn == previousColumn)
+                while (lastGeneratedLine < segment.GeneratedLine)
                 {
-                    continue;
+                    builder.Append(';');
+                    lastGeneratedLine++;
                 }
 
-                if (mayNeedComma)
-                {
-                    builder.Append(',');
-                }
-
-                Base64Vlq.Append(builder, segment.GeneratedColumn - previousGeneratedColumn);
-                Base64Vlq.Append(builder, segment.SourceIndex - previousSource);
-                Base64Vlq.Append(builder, segment.OriginalLine - previousOriginalLine);
-                Base64Vlq.Append(builder, segment.OriginalColumn - previousOriginalColumn);
-                if (segment.NameIndex >= 0)
-                {
-                    Base64Vlq.Append(builder, segment.NameIndex - previousName);
-                    previousName = segment.NameIndex;
-                }
-
-                previousGeneratedColumn = segment.GeneratedColumn;
-                previousColumn = segment.GeneratedColumn;
-                previousSource = segment.SourceIndex;
-                previousOriginalLine = segment.OriginalLine;
-                previousOriginalColumn = segment.OriginalColumn;
-                mayNeedComma = true;
+                lastGeneratedColumn = 0;
             }
+            else if (hasLast)
+            {
+                builder.Append(',');
+            }
+
+            Base64Vlq.Append(builder, segment.GeneratedColumn - lastGeneratedColumn);
+            lastGeneratedColumn = segment.GeneratedColumn;
+            Base64Vlq.Append(builder, segment.SourceIndex - previousSource);
+            previousSource = segment.SourceIndex;
+            Base64Vlq.Append(builder, segment.OriginalLine - previousOriginalLine);
+            previousOriginalLine = segment.OriginalLine;
+            Base64Vlq.Append(builder, segment.OriginalColumn - previousOriginalColumn);
+            previousOriginalColumn = segment.OriginalColumn;
+            if (segment.NameIndex >= 0)
+            {
+                Base64Vlq.Append(builder, segment.NameIndex - previousName);
+                previousName = segment.NameIndex;
+            }
+
+            hasLast = true;
         }
 
+        foreach (var mapping in _mappings)
+        {
+            var startsNewPending = pending is not { } current ||
+                                   current.GeneratedLine != mapping.GeneratedLine ||
+                                   current.GeneratedColumn != mapping.GeneratedColumn ||
+                                   current.SourceIndex == mapping.SourceIndex &&
+                                   (current.OriginalLine > mapping.OriginalLine ||
+                                    current.OriginalLine == mapping.OriginalLine && current.OriginalColumn > mapping.OriginalColumn);
+            if (startsNewPending)
+            {
+                CommitPending();
+            }
+
+            pending = mapping;
+        }
+
+        CommitPending();
         return builder.ToString();
     }
 
     public string ToJson(string generatedFileName, bool includeSourcesContent = false, bool indented = false)
     {
         using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented }))
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions
+               {
+                   Indented = indented,
+                   Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+               }))
         {
             writer.WriteStartObject();
             writer.WriteNumber("version", 3);
@@ -177,5 +203,11 @@ public sealed class SourceMapBuilder
         return index;
     }
 
-    private readonly record struct MappingSegment(int GeneratedColumn, int SourceIndex, int OriginalLine, int OriginalColumn, int NameIndex);
+    private readonly record struct MappingSegment(
+        int GeneratedLine,
+        int GeneratedColumn,
+        int SourceIndex,
+        int OriginalLine,
+        int OriginalColumn,
+        int NameIndex);
 }

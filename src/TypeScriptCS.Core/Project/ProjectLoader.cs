@@ -54,6 +54,7 @@ public static partial class ProjectLoader
         options.Strict = ReadBoolean(compilerOptions, "strict", options.Strict);
         options.SkipLibCheck = ReadBoolean(compilerOptions, "skipLibCheck", options.SkipLibCheck);
         options.Declaration = ReadBoolean(compilerOptions, "declaration", options.Declaration);
+        options.DeclarationMap = ReadBoolean(compilerOptions, "declarationMap", options.DeclarationMap);
         options.EmitDeclarationOnly = ReadBoolean(compilerOptions, "emitDeclarationOnly", options.EmitDeclarationOnly);
         options.SourceMap = ReadBoolean(compilerOptions, "sourceMap", options.SourceMap);
         options.InlineSources = ReadBoolean(compilerOptions, "inlineSources", options.InlineSources);

@@ -981,6 +981,7 @@ public sealed partial class JavaScriptEmitter
         {
             _forceCompactFunctionBodies = true;
         }
+        EnterNode(node);
         try
         {
             var classDeclaration = node as ClassDeclarationSyntax;
@@ -1033,6 +1034,7 @@ public sealed partial class JavaScriptEmitter
             _suppressClassAliasSubstitution = false;
             var isDerived = heritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword);
             WriteClassBodyWithPlan(members, isDerived, plan);
+            ExitNode(node);
             if (!isExpression)
             {
                 if (legacyDecorated)
@@ -1164,8 +1166,10 @@ public sealed partial class JavaScriptEmitter
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     if (plan?.TransformPrivate != true)
                     {
+                        EnterNode(staticBlock);
                         _writer.Write("static ");
                         EmitFunctionBody(staticBlock.Body, allowCompact: true);
+                        ExitNode(staticBlock);
                         _writer.WriteLine();
                     }
 

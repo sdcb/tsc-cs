@@ -153,13 +153,22 @@ public sealed partial class JavaScriptEmitter
         var javaScript = Emit(sourceFile);
         var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent);
         var generatedBaseName = Path.GetFileName(generatedFileName);
-        javaScript += $"//# sourceMappingURL={generatedBaseName}.map\n";
+        if (javaScript.Length > 0 && !javaScript.EndsWith('\n'))
+        {
+            javaScript += "\n";
+        }
+
+        // The pinned typescript-go oracle writes the sourceMappingURL comment without a trailing
+        // line break when a map is emitted (internal/compiler/emitter.go printSourceFile).
+        javaScript += $"//# sourceMappingURL={generatedBaseName}.map";
+        _sourceMap = null;
+        _sourceFile = null;
         return new JavaScriptEmitResult(javaScript, sourceMap, generatedBaseName + ".map");
     }
 
     public void EmitStatement(StatementSyntax statement)
     {
-        Mark(statement);
+        EnterNode(statement);
         switch (statement)
         {
             case BlockSyntax block:
@@ -183,7 +192,9 @@ public sealed partial class JavaScriptEmitter
             case ExpressionStatementSyntax expression:
                 _writer.Write(string.Empty);
                 WriteExpression(expression.Expression);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(expression);
+                _writer.WriteLine();
                 break;
             case ReturnStatementSyntax returnStatement:
                 _writer.Write("return");
@@ -193,7 +204,9 @@ public sealed partial class JavaScriptEmitter
                     WriteExpression(returnStatement.Expression);
                 }
 
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(returnStatement);
+                _writer.WriteLine();
                 break;
             case IfStatementSyntax ifStatement:
                 _writer.Write("if (");
@@ -248,19 +261,25 @@ public sealed partial class JavaScriptEmitter
                 EmitEmbeddedStatement(withStatement.Statement);
                 break;
             case DebuggerStatementSyntax:
-                _writer.WriteLine("debugger;");
+                _writer.Write("debugger;");
+                ExitNode(statement);
+                _writer.WriteLine();
                 break;
             case DoStatementSyntax doStatement:
                 _writer.Write("do ");
                 EmitEmbeddedStatement(doStatement.Statement);
                 _writer.Write(" while (");
                 WriteExpression(doStatement.Condition);
-                _writer.WriteLine(");");
+                _writer.Write(");");
+                ExitNode(doStatement);
+                _writer.WriteLine();
                 break;
             case ThrowStatementSyntax throwStatement:
                 _writer.Write("throw ");
                 WriteExpression(throwStatement.Expression);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(throwStatement);
+                _writer.WriteLine();
                 break;
             case BreakStatementSyntax breakStatement:
                 _writer.Write("break");
@@ -270,7 +289,9 @@ public sealed partial class JavaScriptEmitter
                     WriteIdentifier(breakStatement.Label);
                 }
 
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(breakStatement);
+                _writer.WriteLine();
                 break;
             case ContinueStatementSyntax continueStatement:
                 _writer.Write("continue");
@@ -280,10 +301,14 @@ public sealed partial class JavaScriptEmitter
                     WriteIdentifier(continueStatement.Label);
                 }
 
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(continueStatement);
+                _writer.WriteLine();
                 break;
             case EmptyStatementSyntax:
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(statement);
+                _writer.WriteLine();
                 break;
             case ImportDeclarationSyntax import:
                 EmitImportDeclaration(import);
@@ -296,7 +321,9 @@ public sealed partial class JavaScriptEmitter
                     WriteIdentifier(importEquals.Name);
                     _writer.Write(" = ");
                     _writer.WriteUtf8(importEquals.ModuleReference.Source.Slice(importEquals.ModuleReference.Span));
-                    _writer.WriteLine(";");
+                    _writer.Write(';');
+                    ExitNode(importEquals);
+                    _writer.WriteLine();
                 }
 
                 break;
@@ -329,6 +356,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("await ");
         }
 
+        EnterNode(variable.DeclarationList);
         _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
         _writer.Write(" ");
         for (var i = 0; i < variable.DeclarationList.Declarations.Count; i++)
@@ -339,15 +367,21 @@ public sealed partial class JavaScriptEmitter
             }
 
             var declaration = variable.DeclarationList.Declarations[i];
+            EnterNode(declaration);
             EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
             {
                 _writer.Write(" = ");
                 WriteExpression(declaration.Initializer);
             }
+
+            ExitNode(declaration);
         }
 
-        _writer.WriteLine(";");
+        ExitNode(variable.DeclarationList);
+        _writer.Write(';');
+        ExitNode(variable);
+        _writer.WriteLine();
     }
 
     private static bool HasUseStrictDirective(SourceFileSyntax sourceFile)
@@ -701,6 +735,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false, string? nameOverride = null)
     {
+        EnterNode(function);
         if (!suppressExport)
         {
             EmitExportPrefix(function.Modifiers);
@@ -738,22 +773,31 @@ public sealed partial class JavaScriptEmitter
             PushCjsShadowScope(function.Parameters);
             EmitFunctionBody(function.Body);
             PopCjsShadowScope();
+            ExitNode(function);
             _writer.WriteLine();
         }
         else
         {
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(function);
+            _writer.WriteLine();
         }
     }
 
     private void EmitBlock(BlockSyntax block)
     {
-        _writer.WriteLine("{");
+        EnterNode(block);
+        MapSourcePosition(block.Span.Start);
+        _writer.Write('{');
+        MapSourcePosition(block.Span.Start + 1);
+        _writer.WriteLine();
         _writer.Indent();
         EmitStatementList(block.Statements, isTopLevel: false);
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        WriteCloseBraceToken(block);
+        ExitNode(block);
+        _writer.WriteLine();
     }
 
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
@@ -762,7 +806,8 @@ public sealed partial class JavaScriptEmitter
         {
             if (block.Statements.Count == 0)
             {
-                _writer.Write("{ }");
+                _writer.Write("{ ");
+                WriteCloseBraceToken(block);
                 return;
             }
 
@@ -777,16 +822,20 @@ public sealed partial class JavaScriptEmitter
                 EmitSingleLineStatement(block.Statements[i]);
             }
 
-            _writer.Write(" }");
+            _writer.Write(' ');
+            WriteCloseBraceToken(block);
             return;
         }
 
+        // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: the opening
+        // brace is written verbatim (the body block carries EFNoSourceMap), while the closing brace
+        // is emitted as a token and therefore carries start/end mappings.
         _writer.WriteLine("{");
         _writer.Indent();
         EmitStatementList(block.Statements, isTopLevel: false);
 
         _writer.Unindent();
-        _writer.Write('}');
+        WriteCloseBraceToken(block);
     }
 
     private bool ShouldEmitFunctionBodyOnSingleLine(BlockSyntax block)
@@ -1091,12 +1140,15 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(", ");
             }
 
+            EnterNode(declarations[i]);
             EmitBindingName(declarations[i].Name);
             if (declarations[i].Initializer is not null)
             {
                 _writer.Write(" = ");
                 WriteExpression(declarations[i].Initializer!);
             }
+
+            ExitNode(declarations[i]);
         }
     }
 
@@ -1117,7 +1169,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteExpression(ExpressionSyntax expression)
     {
-        Mark(expression);
+        EnterNode(expression);
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
@@ -1315,6 +1367,11 @@ public sealed partial class JavaScriptEmitter
             default:
                 _writer.Write(expression.Text);
                 break;
+        }
+
+        if (expression is not (AsExpressionSyntax or TypeAssertionExpressionSyntax or NonNullExpressionSyntax))
+        {
+            ExitNode(expression);
         }
     }
 
@@ -1614,23 +1671,63 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(" }");
     }
 
-    private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+    private void WriteIdentifier(SyntaxNode identifier)
+    {
+        var map = _sourceMap is not null && _sourceFile is not null && identifier.Span.Length > 0;
+        if (map)
+        {
+            EnterNode(identifier);
+        }
 
-    private void Mark(SyntaxNode node, string? name = null)
+        _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+        if (map)
+        {
+            ExitNode(identifier);
+        }
+    }
+
+    private void EnterNode(SyntaxNode node) => MapSourcePosition(node.Span.Start);
+
+    private void ExitNode(SyntaxNode node) => MapSourcePosition(node.Span.End);
+
+    private void MapSourcePosition(int position)
     {
         if (_sourceMap is null || _sourceFile is null)
         {
             return;
         }
 
-        var position = _sourceFile.Source.GetLinePosition(node.Span.Start);
+        var linePosition = _sourceFile.Source.GetLinePosition(position);
         _sourceMap.AddMapping(
             _writer.CurrentLine,
             _writer.NextWriteColumn,
             _sourceIndex,
-            position.Line,
-            position.Character,
-            name);
+            linePosition.Line,
+            linePosition.Character);
+    }
+
+    private void WriteCloseBraceToken(BlockSyntax block)
+    {
+        var closeBracePosition = FindCloseBracePosition(block);
+        MapSourcePosition(closeBracePosition);
+        _writer.Write('}');
+        MapSourcePosition(closeBracePosition + 1);
+    }
+
+    private static int FindCloseBracePosition(BlockSyntax block)
+    {
+        var bytes = block.Source.Bytes;
+        var start = Math.Clamp(block.Span.Start, 0, bytes.Length);
+        var end = Math.Clamp(block.Span.End, start, bytes.Length);
+        for (var position = end - 1; position >= start; position--)
+        {
+            if (bytes[position] == (byte)'}')
+            {
+                return position;
+            }
+        }
+
+        return end;
     }
 
     private void WriteTrailingLineComment(StatementSyntax statement)

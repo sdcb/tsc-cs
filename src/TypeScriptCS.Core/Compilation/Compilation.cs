@@ -105,13 +105,13 @@ public sealed class Compiler
 
             Directory.CreateDirectory(outputDirectory);
             var baseName = Path.GetFileNameWithoutExtension(relative);
+            var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
             if (!project.Options.EmitDeclarationOnly)
             {
                 var generatedFileName = baseName + ".js";
                 var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
                 if (project.Options.SourceMap)
                 {
-                    var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
                     var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
                     var emitResult = new JavaScriptEmitter(new JavaScriptEmitOptions(project.Options.Module, project.Options.Target)).EmitWithSourceMap(
                         file.Syntax,
@@ -134,9 +134,27 @@ public sealed class Compiler
 
             if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
             {
-                var declarationPath = Path.Combine(outputDirectory, baseName + ".d.ts");
-                File.WriteAllText(declarationPath, new DeclarationEmitter().Emit(file.Syntax), utf8);
-                emitted.Add(declarationPath);
+                var declarationFileName = baseName + ".d.ts";
+                var declarationPath = Path.Combine(outputDirectory, declarationFileName);
+                if (project.Options.DeclarationMap)
+                {
+                    // The pinned oracle ignores inlineSources for declaration maps
+                    // (internal/compiler/emitter.go emitDeclarationFile).
+                    var emitResult = new DeclarationEmitter().EmitWithSourceMap(
+                        file.Syntax,
+                        declarationFileName,
+                        sourcePathInMap);
+                    File.WriteAllText(declarationPath, emitResult.Declaration, utf8);
+                    var declarationMapPath = Path.Combine(outputDirectory, emitResult.SourceMapFileName);
+                    File.WriteAllText(declarationMapPath, emitResult.SourceMap, utf8);
+                    emitted.Add(declarationPath);
+                    emitted.Add(declarationMapPath);
+                }
+                else
+                {
+                    File.WriteAllText(declarationPath, new DeclarationEmitter().Emit(file.Syntax), utf8);
+                    emitted.Add(declarationPath);
+                }
             }
         }
     }

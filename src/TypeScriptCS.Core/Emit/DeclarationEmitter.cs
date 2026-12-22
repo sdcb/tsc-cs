@@ -1,3 +1,4 @@
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -8,6 +9,8 @@ public sealed partial class DeclarationEmitter
     private readonly TypePrinter _typePrinter;
     private readonly DeclaredTypePrinter _declaredTypePrinter;
     private SourceFileSyntax _sourceFile = null!;
+    private SourceMapBuilder? _sourceMap;
+    private int _sourceIndex;
 
     private readonly Dictionary<string, List<IndexedDeclaration>> _declarationsByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ImportBinding> _importBindingsByName = new(StringComparer.Ordinal);
@@ -30,7 +33,7 @@ public sealed partial class DeclarationEmitter
 
     public DeclarationEmitter()
     {
-        _typePrinter = new TypePrinter(_writer);
+        _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
         _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter);
     }
 
@@ -46,6 +49,30 @@ public sealed partial class DeclarationEmitter
 
         EmitExternalModule(sourceFile);
         return _writer.ToString();
+    }
+
+    public DeclarationEmitResult EmitWithSourceMap(
+        SourceFileSyntax sourceFile,
+        string generatedFileName,
+        string sourceFileNameInMap,
+        string? sourceContent = null,
+        bool includeSourcesContent = false)
+    {
+        _sourceMap = new SourceMapBuilder();
+        _sourceIndex = _sourceMap.AddSource(sourceFileNameInMap, includeSourcesContent ? sourceContent : null);
+        var declaration = Emit(sourceFile);
+        var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent);
+        _sourceMap = null;
+        var generatedBaseName = Path.GetFileName(generatedFileName);
+        if (declaration.Length > 0 && !declaration.EndsWith('\n'))
+        {
+            declaration += "\n";
+        }
+
+        // The pinned typescript-go oracle appends the declaration sourceMappingURL without a
+        // trailing line break (internal/compiler/emitter.go printSourceFile).
+        declaration += $"//# sourceMappingURL={generatedBaseName}.map";
+        return new DeclarationEmitResult(declaration, sourceMap, generatedBaseName + ".map");
     }
 
     private void EmitScriptStatements(IReadOnlyList<StatementSyntax> statements)
@@ -495,6 +522,7 @@ public sealed partial class DeclarationEmitter
 
     private void EmitInterface(InterfaceDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        EnterNode(declaration);
         EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: false);
         _writer.Write("interface ");
         WriteIdentifier(declaration.Name);
@@ -522,23 +550,30 @@ public sealed partial class DeclarationEmitter
         }
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        _writer.Write('}');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void EmitTypeAlias(TypeAliasDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        EnterNode(declaration);
         EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: false);
         _writer.Write("type ");
         WriteIdentifier(declaration.Name);
         var context = _typePrinter.PrintTypeParameters(declaration.TypeParameters, parentContext);
         _writer.Write(" = ");
         _typePrinter.Print(declaration.Type, context);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void EmitVariable(VariableStatementSyntax statement, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        EnterNode(statement);
         EmitDeclarationPrefix(statement.Modifiers, inNamespace, keepExport, addDeclare: true);
+        EnterNode(statement.DeclarationList);
         var declarationKind = statement.DeclarationList.IsUsing ? "const" : statement.DeclarationList.DeclarationKind.GetText();
         _writer.Write(declarationKind);
         _writer.Write(' ');
@@ -550,11 +585,13 @@ public sealed partial class DeclarationEmitter
             }
 
             var declaration = statement.DeclarationList.Declarations[i];
+            EnterNode(declaration);
             WriteBindingName(declaration.Name);
             if (declaration.Type is null && declarationKind == "const" && declaration.Initializer is not null && IsLiteralInitializer(declaration.Initializer))
             {
                 _writer.Write(" = ");
                 _writer.WriteUtf8(declaration.Initializer.Source.Slice(declaration.Initializer.Span));
+                ExitNode(declaration);
                 continue;
             }
 
@@ -563,9 +600,13 @@ public sealed partial class DeclarationEmitter
                 : InferVariableDeclarationType(declaration, scope: null);
             _writer.Write(": ");
             _declaredTypePrinter.Print(inferred, parentContext);
+            ExitNode(declaration);
         }
 
-        _writer.WriteLine(";");
+        ExitNode(statement.DeclarationList);
+        _writer.Write(';');
+        ExitNode(statement);
+        _writer.WriteLine();
     }
 
     private static bool IsLiteralInitializer(ExpressionSyntax expression) => expression switch
@@ -579,6 +620,7 @@ public sealed partial class DeclarationEmitter
 
     private void EmitFunction(FunctionDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        EnterNode(declaration);
         EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
         if ((declaration.Modifiers & SyntaxModifiers.Async) != 0)
         {
@@ -612,7 +654,9 @@ public sealed partial class DeclarationEmitter
         var returnContext = ContextForScope(functionScope, functionContext);
         _writer.Write(": ");
         _declaredTypePrinter.Print(returnType, returnContext);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void PrintParameterSignature(
@@ -669,6 +713,7 @@ public sealed partial class DeclarationEmitter
 
     private void EmitClass(ClassDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        EnterNode(declaration);
         EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
         if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
         {
@@ -712,7 +757,9 @@ public sealed partial class DeclarationEmitter
         }
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        _writer.Write('}');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void EmitParameterProperty(ParameterSyntax parameter, TypePrintContext? context)
@@ -774,6 +821,7 @@ public sealed partial class DeclarationEmitter
         switch (member)
         {
             case PropertyDeclarationSyntax property:
+                EnterNode(property);
                 EmitMemberModifiers(property.Modifiers);
                 PrintName(property.Name);
                 if (property.IsOptional)
@@ -788,9 +836,12 @@ public sealed partial class DeclarationEmitter
                         : new KeywordDeclaredType("any");
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(propertyType, classContext);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(property);
+                _writer.WriteLine();
                 break;
             case ConstructorDeclarationSyntax constructor:
+                EnterNode(constructor);
                 EmitMethodModifiers(constructor.Modifiers);
                 _writer.Write("constructor(");
                 for (var i = 0; i < constructor.Parameters.Count; i++)
@@ -803,9 +854,12 @@ public sealed partial class DeclarationEmitter
                     PrintParameterSignature(constructor.Parameters[i], classContext, includeParameterProperties: true, stripParameterPropertyModifiers, classScope);
                 }
 
-                _writer.WriteLine(");");
+                _writer.Write(");");
+                ExitNode(constructor);
+                _writer.WriteLine();
                 break;
             case MethodDeclarationSyntax method:
+                EnterNode(method);
                 EmitMethodModifiers(method.Modifiers);
                 PrintName(method.Name);
                 if (method.IsOptional)
@@ -833,9 +887,12 @@ public sealed partial class DeclarationEmitter
                         : new KeywordDeclaredType("any");
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(methodReturn, methodContext);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(method);
+                _writer.WriteLine();
                 break;
             case GetAccessorDeclarationSyntax getter:
+                EnterNode(getter);
                 EmitMethodModifiers(getter.Modifiers);
                 _writer.Write("get ");
                 PrintName(getter.Name);
@@ -849,17 +906,23 @@ public sealed partial class DeclarationEmitter
                         : new KeywordDeclaredType("any");
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(getterReturn, classContext);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(getter);
+                _writer.WriteLine();
                 break;
             case SetAccessorDeclarationSyntax setter:
+                EnterNode(setter);
                 EmitMethodModifiers(setter.Modifiers);
                 _writer.Write("set ");
                 PrintName(setter.Name);
                 _writer.Write('(');
                 PrintParameterList(setter.Parameters, classContext, classScope);
-                _writer.WriteLine(");");
+                _writer.Write(");");
+                ExitNode(setter);
+                _writer.WriteLine();
                 break;
             case ClassIndexSignatureSyntax index:
+                EnterNode(index);
                 EmitMemberModifiers(index.Modifiers);
                 _writer.Write('[');
                 WriteIdentifier(index.ParameterName);
@@ -867,7 +930,9 @@ public sealed partial class DeclarationEmitter
                 _typePrinter.Print(index.KeyType, classContext);
                 _writer.Write("]: ");
                 _typePrinter.Print(index.ValueType, classContext);
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(index);
+                _writer.WriteLine();
                 break;
         }
     }
@@ -942,6 +1007,7 @@ public sealed partial class DeclarationEmitter
 
     private void EmitEnum(EnumDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false)
     {
+        EnterNode(declaration);
         EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
         _writer.Write("enum ");
         WriteIdentifier(declaration.Name);
@@ -949,6 +1015,7 @@ public sealed partial class DeclarationEmitter
         _writer.Indent();
         foreach (var member in declaration.Members)
         {
+            EnterNode(member);
             PrintName(member.Name);
             if (member.Initializer is not null)
             {
@@ -956,11 +1023,15 @@ public sealed partial class DeclarationEmitter
                 _writer.WriteUtf8(member.Initializer.Source.Slice(member.Initializer.Span));
             }
 
-            _writer.WriteLine(",");
+            _writer.Write(',');
+            ExitNode(member);
+            _writer.WriteLine();
         }
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        _writer.Write('}');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void EmitModule(
@@ -1376,7 +1447,55 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void PrintName(NameSyntax name) => _writer.WriteUtf8(name.Source.Slice(name.Span));
+    private void PrintName(NameSyntax name)
+    {
+        var map = _sourceMap is not null && name.Span.Length > 0;
+        if (map)
+        {
+            EnterNode(name);
+        }
 
-    private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+        _writer.WriteUtf8(name.Source.Slice(name.Span));
+        if (map)
+        {
+            ExitNode(name);
+        }
+    }
+
+    private void WriteIdentifier(SyntaxNode identifier)
+    {
+        var map = _sourceMap is not null && identifier.Span.Length > 0;
+        if (map)
+        {
+            EnterNode(identifier);
+        }
+
+        _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+        if (map)
+        {
+            ExitNode(identifier);
+        }
+    }
+
+    private void EnterNode(SyntaxNode node) => MapSourcePosition(node.Span.Start);
+
+    private void ExitNode(SyntaxNode node) => MapSourcePosition(node.Span.End);
+
+    private void MapSourcePosition(int position)
+    {
+        if (_sourceMap is null || _sourceFile is null)
+        {
+            return;
+        }
+
+        var linePosition = _sourceFile.Source.GetLinePosition(position);
+        _sourceMap.AddMapping(
+            _writer.CurrentLine,
+            _writer.NextWriteColumn,
+            _sourceIndex,
+            linePosition.Line,
+            linePosition.Character);
+    }
 }
+
+public sealed record DeclarationEmitResult(string Declaration, string SourceMap, string SourceMapFileName);
