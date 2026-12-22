@@ -1,3 +1,4 @@
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Syntax;
@@ -1200,9 +1201,13 @@ public sealed class LiteralExpressionSyntax(SourceText source, TextSpan span, Sy
 {
     private readonly string? _value = value;
     private string? _decodedText;
+    private string? _cookedValue;
 
     public override string Text => _decodedText ??= Source.ToString(Span);
     public override string Value => _value ?? Text;
+    public string CookedValue => _cookedValue ??= Kind == SyntaxKind.StringLiteralExpression
+        ? JsStringLiteralDecoder.DecodeQuoted(Source.Slice(Span)).Value
+        : Text;
 }
 
 public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)
