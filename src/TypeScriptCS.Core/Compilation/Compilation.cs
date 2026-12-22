@@ -50,12 +50,27 @@ public sealed class Compiler
     {
         var libraries = new BundledLibraryLoader(project.Options);
         var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
+        var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
+        var syntaxErrorModules = graph.Modules
+            .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+            .ToHashSet();
         graph.Context.BindModules(libraries);
 
         var files = new List<FileCompilation>(graph.Modules.Count);
         foreach (var module in graph.Modules)
         {
-            var semantics = module.Checker.Check();
+            SemanticModel semantics;
+            if (syntaxErrorModules.Contains(module))
+            {
+                // tsgo does not run semantic checking after syntax errors; discard diagnostics
+                // that binding may have added and expose the partial symbol model without checking.
+                module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+            }
+            else
+            {
+                semantics = module.Checker.Check();
+            }
             module.Diagnostics.SortAndDeduplicate();
             files.Add(new FileCompilation
             {

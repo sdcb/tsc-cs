@@ -29,6 +29,19 @@ public sealed class DiagnosticBag
 
     public int Count => _diagnostics.Count;
 
+    public void Truncate(int count)
+    {
+        if (count < 0 || count > _diagnostics.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        if (count < _diagnostics.Count)
+        {
+            _diagnostics.RemoveRange(count, _diagnostics.Count - count);
+        }
+    }
+
     public void Report(SourceText source, TextSpan span, DiagnosticSeverity severity, int code, string message)
     {
         _diagnostics.Add(new Diagnostic(source.FilePath, span, severity, code, message));

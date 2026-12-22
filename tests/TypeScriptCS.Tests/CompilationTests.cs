@@ -105,6 +105,19 @@ public sealed class CompilationTests
         Assert.Equal("export const café: string = '世界 😀';\n", document.RootElement.GetProperty("sourcesContent")[0].GetString());
     }
 
+    [Fact]
+    public void SyntaxErrorsSuppressSemanticCascadesLikeTsgo()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}""",
+            ("src/index.ts", "const value = a.public /*"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(1010, diagnostic.Code);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)
