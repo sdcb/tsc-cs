@@ -1,0 +1,188 @@
+namespace TypeScriptCS.Conformance;
+
+internal sealed class SkipReason
+{
+    public required string Code { get; init; }
+    public required string Detail { get; init; }
+}
+
+internal sealed class SourceMaterializationInfo
+{
+    public required string SourcePath { get; init; }
+    public required string RawSha256 { get; init; }
+    public required string MaterializedSha256 { get; init; }
+    public required int OriginalLineCount { get; init; }
+    public required int MaterializedLineCount { get; init; }
+    public required int UnitCount { get; init; }
+    public string? UnitName { get; init; }
+    public required int StrippedDirectiveLineCount { get; init; }
+}
+
+internal sealed class ConfigurationInfo
+{
+    public string? Name { get; init; }
+    public required IReadOnlyDictionary<string, string> VaryingValues { get; init; }
+    public required IReadOnlyDictionary<string, string> EffectiveOptions { get; init; }
+    public required IReadOnlyList<string> RunnerDefaults { get; init; }
+}
+
+internal sealed class ExpectedArtifactInfo
+{
+    public required string FileName { get; init; }
+    public required string Sha256 { get; init; }
+    public required string Text { get; init; }
+}
+
+internal sealed class ExpectedInfo
+{
+    public required bool DiagnosticsBaselinePresent { get; init; }
+    public string? DiagnosticsBaselinePath { get; init; }
+    public string? DiagnosticsBaselineSha256 { get; init; }
+    public required List<DiagnosticRecord> Diagnostics { get; init; }
+    public required bool EmitBaselinePresent { get; init; }
+    public string? EmitBaselinePath { get; init; }
+    public string? EmitBaselineSha256 { get; init; }
+    public required List<ExpectedArtifactInfo> Artifacts { get; init; }
+}
+
+internal sealed class ArtifactInfo
+{
+    public required string RelativePath { get; init; }
+    public required long SizeBytes { get; init; }
+    public required string Sha256 { get; init; }
+    public string? Text { get; init; }
+}
+
+internal sealed class ProcessInfo
+{
+    public int? ExitCode { get; init; }
+    public required bool TimedOut { get; init; }
+    public required double DurationMs { get; init; }
+    public string? StartError { get; init; }
+    public required string StandardOutput { get; init; }
+    public required string StandardError { get; init; }
+    public required string StandardOutputSha256 { get; init; }
+    public required string StandardErrorSha256 { get; init; }
+    public required List<DiagnosticRecord> Diagnostics { get; init; }
+    public required List<string> UnparsedOutput { get; init; }
+    public required List<ArtifactInfo> Artifacts { get; init; }
+}
+
+internal sealed class CheckResult
+{
+    public required string Name { get; init; }
+    public required bool Passed { get; init; }
+    public string? Detail { get; init; }
+}
+
+internal sealed class Difference
+{
+    public required string Check { get; init; }
+    public required string Summary { get; init; }
+    public string? Expected { get; init; }
+    public string? Actual { get; init; }
+}
+
+internal sealed class CaseResult
+{
+    public required string Id { get; init; }
+    public required string ManifestId { get; init; }
+    public required string Source { get; init; }
+    public required string Suite { get; init; }
+    public required string Mode { get; init; }
+    public required List<string> Tags { get; init; }
+    public required string Status { get; init; }
+    public required List<string> Reasons { get; init; }
+    public SkipReason? Skip { get; init; }
+    public required List<RawDirective> Directives { get; init; }
+    public required List<string> UnsupportedDirectives { get; init; }
+    public ConfigurationInfo? Configuration { get; init; }
+    public SourceMaterializationInfo? SourceMaterialization { get; init; }
+    public ExpectedInfo? Expected { get; init; }
+    public ProcessInfo? Oracle { get; init; }
+    public ProcessInfo? Candidate { get; init; }
+    public required List<CheckResult> Checks { get; init; }
+    public required List<Difference> Differences { get; init; }
+    public string? WorkDirectory { get; init; }
+}
+
+internal sealed class ToolInfo
+{
+    public required string Path { get; init; }
+    public required long SizeBytes { get; init; }
+    public required string Sha256 { get; init; }
+    public string? Version { get; init; }
+}
+
+internal sealed class ScopeInfo
+{
+    public required int OfficialCaseCount { get; init; }
+    public required IReadOnlyDictionary<string, int> OfficialCasesBySuite { get; init; }
+    public required int ManifestCaseCount { get; init; }
+    public required int SelectedManifestCaseCount { get; init; }
+    public required int ExpandedConfigurationCount { get; init; }
+    public required int ExecutedCount { get; init; }
+    public required int PassedCount { get; init; }
+    public required int FailedCount { get; init; }
+    public required int SkippedCount { get; init; }
+    public double? PassRateOfExecuted { get; init; }
+    public required double PassRateOfSelectedConfigurations { get; init; }
+    public required string Denominator { get; init; }
+}
+
+internal sealed class ModeCounts
+{
+    public int Passed { get; set; }
+    public int Failed { get; set; }
+    public int Skipped { get; set; }
+}
+
+internal sealed class TagCounts
+{
+    public required string Tag { get; init; }
+    public int Passed { get; set; }
+    public int Failed { get; set; }
+    public int Skipped { get; set; }
+}
+
+internal sealed class ReportPaths
+{
+    public required string Summary { get; init; }
+    public required string Inventory { get; init; }
+    public required string Results { get; init; }
+    public required string WorkDirectory { get; init; }
+}
+
+internal sealed class SummaryReport
+{
+    public int SchemaVersion { get; init; } = 1;
+    public string Kind { get; init; } = "typescriptcs-conformance-summary";
+    public required string GeneratedAtUtc { get; init; }
+    public required string Outcome { get; init; }
+    public required string ManifestName { get; init; }
+    public required string ManifestPath { get; init; }
+    public required string ManifestSha256 { get; init; }
+    public string? Filter { get; init; }
+    public required int TimeoutMs { get; init; }
+    public required ProvenanceInfo Upstream { get; init; }
+    public required ToolInfo Oracle { get; init; }
+    public required ToolInfo Candidate { get; init; }
+    public required ScopeInfo Scope { get; init; }
+    public required Dictionary<string, int> SkipReasons { get; init; }
+    public required Dictionary<string, int> FailedChecks { get; init; }
+    public required Dictionary<string, ModeCounts> ByMode { get; init; }
+    public required List<TagCounts> ByTag { get; init; }
+    public required ReportPaths Reports { get; init; }
+}
+
+internal sealed class ResultsReport
+{
+    public int SchemaVersion { get; init; } = 1;
+    public string Kind { get; init; } = "typescriptcs-conformance-results";
+    public required string GeneratedAtUtc { get; init; }
+    public required string ManifestPath { get; init; }
+    public required string ManifestSha256 { get; init; }
+    public string? Filter { get; init; }
+    public required int TimeoutMs { get; init; }
+    public required List<CaseResult> Cases { get; init; }
+}
