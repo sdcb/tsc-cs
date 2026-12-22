@@ -9,6 +9,12 @@ both executables as fresh processes. Run order alternates on every pair. Three w
 are discarded by default and five measured pairs are retained. Each measured run starts by
 removing that backend's previous `out/` directory so stale artifacts cannot satisfy a check.
 
+Before candidate groups, the harness also runs the same Go executable against itself for
+`version` and `medium`. It records median and p95 absolute/relative pair differences in
+`summary.json`. These controls expose scheduler noise (for example, a one-sample probe saw
+8.5% version and 16.4% medium p95 noise) and prevent small unstable gaps from being treated
+as established wins.
+
 The first run of each pair is held until its counterpart finishes. Both observations must
 match on:
 
