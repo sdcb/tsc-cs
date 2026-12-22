@@ -47,7 +47,7 @@ public sealed class DeclarationEmitter
     {
         EmitExport(declaration.Modifiers);
         _writer.Write("interface ");
-        _writer.Write(declaration.Name.Value);
+        WriteIdentifier(declaration.Name);
         _typePrinter.PrintTypeParameters(declaration.TypeParameters);
         if (declaration.Extends.Count > 0)
         {
@@ -79,7 +79,7 @@ public sealed class DeclarationEmitter
     {
         EmitExport(declaration.Modifiers);
         _writer.Write("type ");
-        _writer.Write(declaration.Name.Value);
+        WriteIdentifier(declaration.Name);
         _typePrinter.PrintTypeParameters(declaration.TypeParameters);
         _writer.Write(" = ");
         _typePrinter.Print(declaration.Type);
@@ -100,7 +100,7 @@ public sealed class DeclarationEmitter
             }
 
             var declaration = statement.DeclarationList.Declarations[i];
-            _writer.Write(declaration.Name.Value);
+            WriteIdentifier(declaration.Name);
             if (declaration.Type is not null)
             {
                 _writer.Write(": ");
@@ -121,7 +121,7 @@ public sealed class DeclarationEmitter
         }
 
         _writer.Write("function ");
-        _writer.Write(declaration.Name.Value);
+        WriteIdentifier(declaration.Name);
         _typePrinter.PrintTypeParameters(declaration.TypeParameters);
         _writer.Write('(');
         for (var i = 0; i < declaration.Parameters.Count; i++)
@@ -154,7 +154,7 @@ public sealed class DeclarationEmitter
                     _writer.Write("readonly ");
                 }
 
-                _writer.Write(property.Name.Value);
+                WriteIdentifier(property.Name);
                 if (property.IsOptional)
                 {
                     _writer.Write('?');
@@ -175,7 +175,7 @@ public sealed class DeclarationEmitter
                 }
 
                 _writer.Write('[');
-                _writer.Write(index.ParameterName.Value);
+                WriteIdentifier(index.ParameterName);
                 _writer.Write(": ");
                 _typePrinter.Print(index.KeyType);
                 _writer.Write("]: ");
@@ -203,7 +203,7 @@ public sealed class DeclarationEmitter
         if (import.DefaultImport is not null)
         {
             _writer.Write("type ");
-            _writer.Write(import.DefaultImport.Value);
+            WriteIdentifier(import.DefaultImport);
             wrote = true;
         }
 
@@ -215,7 +215,7 @@ public sealed class DeclarationEmitter
             }
 
             _writer.Write("* as ");
-            _writer.Write(import.NamespaceImport.Value);
+            WriteIdentifier(import.NamespaceImport);
             wrote = true;
         }
 
@@ -240,11 +240,11 @@ public sealed class DeclarationEmitter
                     _writer.Write("type ");
                 }
 
-                _writer.Write(item.ImportedName.Value);
-                if (item.LocalName.Value != item.ImportedName.Value)
+                WriteIdentifier(item.ImportedName);
+                if (!item.LocalName.Source.SpanEquals(item.LocalName.Span, item.ImportedName.Span))
                 {
                     _writer.Write(" as ");
-                    _writer.Write(item.LocalName.Value);
+                    WriteIdentifier(item.LocalName);
                 }
             }
 
@@ -266,11 +266,11 @@ public sealed class DeclarationEmitter
                 _writer.Write(", ");
             }
 
-            _writer.Write(export.NamedExports[i].LocalName.Value);
-            if (export.NamedExports[i].ExportedName.Value != export.NamedExports[i].LocalName.Value)
+            WriteIdentifier(export.NamedExports[i].LocalName);
+            if (!export.NamedExports[i].LocalName.Source.SpanEquals(export.NamedExports[i].ExportedName.Span, export.NamedExports[i].LocalName.Span))
             {
                 _writer.Write(" as ");
-                _writer.Write(export.NamedExports[i].ExportedName.Value);
+                WriteIdentifier(export.NamedExports[i].ExportedName);
             }
         }
 
@@ -300,4 +300,6 @@ public sealed class DeclarationEmitter
 
     private static bool ShouldEmitTopLevelDeclaration(SyntaxModifiers modifiers, SourceFileSyntax sourceFile) =>
         (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Declare)) != 0;
+
+    private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
 }

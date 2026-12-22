@@ -12,10 +12,10 @@ public sealed class TypePrinter(CodeWriter writer)
                 writer.Write(keyword.Keyword.GetText());
                 break;
             case LiteralTypeSyntax literal:
-                writer.Write(literal.Literal.Text);
+                writer.WriteUtf8(literal.Literal.Source.Slice(literal.Literal.Span));
                 break;
             case TypeReferenceSyntax reference:
-                writer.Write(reference.TypeName.Value);
+                WriteIdentifier(reference.TypeName);
                 PrintTypeArguments(reference.TypeArguments);
                 break;
             case ArrayTypeSyntax array:
@@ -61,7 +61,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 break;
             case InferTypeSyntax infer:
                 writer.Write("infer ");
-                writer.Write(infer.Name.Value);
+                WriteIdentifier(infer.Name);
                 if (infer.Constraint is not null)
                 {
                     writer.Write(" extends ");
@@ -89,7 +89,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 break;
             case TypeQuerySyntax query:
                 writer.Write("typeof ");
-                writer.Write(query.ExpressionName.Value);
+                WriteIdentifier(query.ExpressionName);
                 break;
             case ThisTypeSyntax:
                 writer.Write("this");
@@ -147,7 +147,7 @@ public sealed class TypePrinter(CodeWriter writer)
             }
 
             var parameter = typeParameters[i];
-            writer.Write(parameter.Name.Value);
+            WriteIdentifier(parameter.Name);
             if (parameter.Constraint is not null)
             {
                 writer.Write(" extends ");
@@ -176,7 +176,7 @@ public sealed class TypePrinter(CodeWriter writer)
             writer.Write("...");
         }
 
-        writer.Write(parameter.Name.Value);
+            WriteIdentifier(parameter.Name);
         if (parameter.IsOptional)
         {
             writer.Write('?');
@@ -240,7 +240,7 @@ public sealed class TypePrinter(CodeWriter writer)
         }
 
         writer.Write('[');
-        writer.Write(mapped.TypeParameterName.Value);
+        WriteIdentifier(mapped.TypeParameterName);
         writer.Write(" in ");
         Print(mapped.Constraint);
         if (mapped.NameType is not null)
@@ -277,7 +277,7 @@ public sealed class TypePrinter(CodeWriter writer)
                     writer.Write("readonly ");
                 }
 
-                writer.Write(property.Name.Value);
+                WriteIdentifier(property.Name);
                 if (property.IsOptional)
                 {
                     writer.Write('?');
@@ -298,7 +298,7 @@ public sealed class TypePrinter(CodeWriter writer)
                 }
 
                 writer.Write('[');
-                writer.Write(index.ParameterName.Value);
+                WriteIdentifier(index.ParameterName);
                 writer.Write(": ");
                 Print(index.KeyType);
                 writer.Write("]: ");
@@ -307,4 +307,6 @@ public sealed class TypePrinter(CodeWriter writer)
                 break;
         }
     }
+
+    private void WriteIdentifier(SyntaxNode identifier) => writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
 }

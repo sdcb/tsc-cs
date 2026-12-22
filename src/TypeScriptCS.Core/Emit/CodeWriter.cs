@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace TypeScriptCS.Emit;
@@ -19,6 +20,11 @@ public sealed class CodeWriter
 
     public void Write(string text)
     {
+        Write(text.AsSpan());
+    }
+
+    public void Write(ReadOnlySpan<char> text)
+    {
         if (text.Length == 0)
         {
             return;
@@ -27,6 +33,54 @@ public sealed class CodeWriter
         EnsureIndent();
         _builder.Append(text);
         Advance(text);
+    }
+
+    public void WriteUtf8(ReadOnlySpan<byte> utf8)
+    {
+        if (utf8.IsEmpty)
+        {
+            return;
+        }
+
+        var isAscii = true;
+        foreach (var value in utf8)
+        {
+            if (value >= 0x80)
+            {
+                isAscii = false;
+                break;
+            }
+        }
+
+        var maxCharacters = isAscii ? utf8.Length : Encoding.UTF8.GetMaxCharCount(utf8.Length);
+        char[]? rented = null;
+        Span<char> characters = maxCharacters <= 256
+            ? stackalloc char[maxCharacters]
+            : (rented = ArrayPool<char>.Shared.Rent(maxCharacters));
+        try
+        {
+            var count = 0;
+            if (isAscii)
+            {
+                foreach (var value in utf8)
+                {
+                    characters[count++] = (char)value;
+                }
+            }
+            else
+            {
+                count = Encoding.UTF8.GetChars(utf8, characters);
+            }
+
+            Write(characters[..count]);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
     }
 
     public void Write(char value)
@@ -75,7 +129,7 @@ public sealed class CodeWriter
         _atStartOfLine = false;
     }
 
-    private void Advance(string text)
+    private void Advance(ReadOnlySpan<char> text)
     {
         var lastLineBreak = text.LastIndexOf('\n');
         if (lastLineBreak < 0)
@@ -84,7 +138,14 @@ public sealed class CodeWriter
             return;
         }
 
-        _line += text.Count(static character => character == '\n');
+        foreach (var character in text)
+        {
+            if (character == '\n')
+            {
+                _line++;
+            }
+        }
+
         _column = text.Length - lastLineBreak - 1;
         _atStartOfLine = _column == 0;
     }

@@ -42,6 +42,8 @@ public sealed class SourceText
 
     public ReadOnlySpan<byte> Slice(int start, int length) => _bytes.AsSpan(start, length);
 
+    public bool SpanEquals(TextSpan left, TextSpan right) => Slice(left).SequenceEqual(Slice(right));
+
     public string ToString(TextSpan span) => Utf8.GetString(_bytes.AsSpan(span.Start, span.Length));
 
     public string ToString(int start, int length) => Utf8.GetString(_bytes.AsSpan(start, length));

@@ -127,7 +127,7 @@ public sealed class JavaScriptEmitter
                 if (breakStatement.Label is not null)
                 {
                     _writer.Write(" ");
-                    _writer.Write(breakStatement.Label.Value);
+                    WriteIdentifier(breakStatement.Label);
                 }
 
                 _writer.WriteLine(";");
@@ -137,7 +137,7 @@ public sealed class JavaScriptEmitter
                 if (continueStatement.Label is not null)
                 {
                     _writer.Write(" ");
-                    _writer.Write(continueStatement.Label.Value);
+                    WriteIdentifier(continueStatement.Label);
                 }
 
                 _writer.WriteLine(";");
@@ -172,7 +172,7 @@ public sealed class JavaScriptEmitter
             }
 
             var declaration = variable.DeclarationList.Declarations[i];
-            _writer.Write(declaration.Name.Value);
+            WriteIdentifier(declaration.Name);
             if (declaration.Initializer is not null)
             {
                 _writer.Write(" = ");
@@ -197,10 +197,10 @@ public sealed class JavaScriptEmitter
             _writer.Write('*');
         }
 
-        if (function.Name.Value.Length > 0)
+        if (function.Name.Span.Length > 0)
         {
             _writer.Write(' ');
-            _writer.Write(function.Name.Value);
+            WriteIdentifier(function.Name);
         }
 
         _writer.Write('(');
@@ -294,7 +294,7 @@ public sealed class JavaScriptEmitter
                 _writer.Write(", ");
             }
 
-            _writer.Write(declarations[i].Name.Value);
+            WriteIdentifier(declarations[i].Name);
             if (declarations[i].Initializer is not null)
             {
                 _writer.Write(" = ");
@@ -310,7 +310,7 @@ public sealed class JavaScriptEmitter
             _writer.Write("...");
         }
 
-        _writer.Write(parameter.Name.Value);
+        WriteIdentifier(parameter.Name);
         if (parameter.Initializer is not null)
         {
             _writer.Write(" = ");
@@ -324,10 +324,10 @@ public sealed class JavaScriptEmitter
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
-                _writer.Write(identifier.Value);
+                _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
                 break;
             case LiteralExpressionSyntax literal:
-                _writer.Write(literal.Text);
+                _writer.WriteUtf8(literal.Source.Slice(literal.Span));
                 break;
             case ThisExpressionSyntax:
                 _writer.Write("this");
@@ -393,7 +393,7 @@ public sealed class JavaScriptEmitter
             case PropertyAccessExpressionSyntax access:
                 WriteExpression(access.Expression);
                 _writer.Write(access.IsOptional ? "?." : ".");
-                _writer.Write(access.Name.Value);
+                WriteIdentifier(access.Name);
                 break;
             case ElementAccessExpressionSyntax element:
                 WriteExpression(element.Expression);
@@ -477,12 +477,12 @@ public sealed class JavaScriptEmitter
             switch (literal.Properties[i])
             {
                 case PropertyAssignmentSyntax property:
-                    _writer.Write(property.Name.Value);
+                    WriteIdentifier(property.Name);
                     _writer.Write(": ");
                     WriteExpression(property.Initializer);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    _writer.Write(shorthand.Name.Value);
+                    WriteIdentifier(shorthand.Name);
                     break;
             }
         }
@@ -524,7 +524,7 @@ public sealed class JavaScriptEmitter
         var hasClause = false;
         if (import.DefaultImport is not null)
         {
-            _writer.Write(import.DefaultImport.Value);
+            WriteIdentifier(import.DefaultImport);
             hasClause = true;
         }
 
@@ -536,7 +536,7 @@ public sealed class JavaScriptEmitter
             }
 
             _writer.Write("* as ");
-            _writer.Write(import.NamespaceImport.Value);
+            WriteIdentifier(import.NamespaceImport);
             hasClause = true;
         }
 
@@ -556,11 +556,11 @@ public sealed class JavaScriptEmitter
                     _writer.Write(", ");
                 }
 
-                _writer.Write(valueImports[i].ImportedName.Value);
-                if (valueImports[i].LocalName.Value != valueImports[i].ImportedName.Value)
+                WriteIdentifier(valueImports[i].ImportedName);
+                if (!valueImports[i].LocalName.Source.SpanEquals(valueImports[i].LocalName.Span, valueImports[i].ImportedName.Span))
                 {
                     _writer.Write(" as ");
-                    _writer.Write(valueImports[i].LocalName.Value);
+                    WriteIdentifier(valueImports[i].LocalName);
                 }
             }
 
@@ -587,11 +587,11 @@ public sealed class JavaScriptEmitter
                 _writer.Write(", ");
             }
 
-            _writer.Write(export.NamedExports[i].LocalName.Value);
-            if (export.NamedExports[i].ExportedName.Value != export.NamedExports[i].LocalName.Value)
+            WriteIdentifier(export.NamedExports[i].LocalName);
+            if (!export.NamedExports[i].LocalName.Source.SpanEquals(export.NamedExports[i].ExportedName.Span, export.NamedExports[i].LocalName.Span))
             {
                 _writer.Write(" as ");
-                _writer.Write(export.NamedExports[i].ExportedName.Value);
+                WriteIdentifier(export.NamedExports[i].ExportedName);
             }
         }
 
@@ -604,6 +604,8 @@ public sealed class JavaScriptEmitter
 
         _writer.WriteLine(";");
     }
+
+    private void WriteIdentifier(SyntaxNode identifier) => _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
 
     private void Mark(SyntaxNode node, string? name = null)
     {
