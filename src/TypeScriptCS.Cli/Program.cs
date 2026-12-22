@@ -90,6 +90,10 @@ static void PrintHelp()
     Console.WriteLine("  --emitDeclarationOnly Emit declaration files only.");
     Console.WriteLine("  --sourceMap           Emit .js.map source maps.");
     Console.WriteLine("  --inlineSources       Include source text in source maps.");
+    Console.WriteLine("  --jsx <mode>          JSX mode: preserve, react, react-jsx, react-jsxdev, react-native.");
+    Console.WriteLine("  --jsxFactory <name>   Classic JSX factory function.");
+    Console.WriteLine("  --jsxFragmentFactory <name> Classic JSX fragment expression.");
+    Console.WriteLine("  --jsxImportSource <name> Automatic JSX runtime package.");
     Console.WriteLine("  --outDir <path>       Redirect output files to a directory.");
     Console.WriteLine("  --rootDir <path>      Set the common source directory.");
     Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");
@@ -113,6 +117,10 @@ internal sealed class CommandLineOptions
     public string? RootDir { get; private set; }
     public string? Target { get; private set; }
     public string? Module { get; private set; }
+    public string? Jsx { get; private set; }
+    public string? JsxFactory { get; private set; }
+    public string? JsxFragmentFactory { get; private set; }
+    public string? JsxImportSource { get; private set; }
     public IReadOnlyList<string>? Lib { get; private set; }
 
     public static bool TryParse(string[] args, out CommandLineOptions options, out string? error)
@@ -174,6 +182,38 @@ internal sealed class CommandLineOptions
                     }
 
                     options.RootDir = rootDir;
+                    break;
+                case "--jsx":
+                    if (!TryTakeValue(args, ref i, argument, out var jsx, out error))
+                    {
+                        return false;
+                    }
+
+                    options.Jsx = jsx;
+                    break;
+                case "--jsxFactory":
+                    if (!TryTakeValue(args, ref i, argument, out var jsxFactory, out error))
+                    {
+                        return false;
+                    }
+
+                    options.JsxFactory = jsxFactory;
+                    break;
+                case "--jsxFragmentFactory":
+                    if (!TryTakeValue(args, ref i, argument, out var jsxFragmentFactory, out error))
+                    {
+                        return false;
+                    }
+
+                    options.JsxFragmentFactory = jsxFragmentFactory;
+                    break;
+                case "--jsxImportSource":
+                    if (!TryTakeValue(args, ref i, argument, out var jsxImportSource, out error))
+                    {
+                        return false;
+                    }
+
+                    options.JsxImportSource = jsxImportSource;
                     break;
                 case "--pretty":
                     if (!TryTakeValue(args, ref i, argument, out _, out error))
@@ -288,6 +328,26 @@ internal sealed class CommandLineOptions
         if (Module is not null)
         {
             compilerOptions.Module = Module;
+        }
+
+        if (Jsx is not null)
+        {
+            compilerOptions.Jsx = Jsx.ToLowerInvariant();
+        }
+
+        if (JsxFactory is not null)
+        {
+            compilerOptions.JsxFactory = JsxFactory;
+        }
+
+        if (JsxFragmentFactory is not null)
+        {
+            compilerOptions.JsxFragmentFactory = JsxFragmentFactory;
+        }
+
+        if (JsxImportSource is not null)
+        {
+            compilerOptions.JsxImportSource = JsxImportSource;
         }
 
         if (Lib is not null)
