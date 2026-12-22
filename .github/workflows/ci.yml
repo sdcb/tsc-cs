@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - run: dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s
+
+  native-aot:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - run: dotnet publish src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj -c Release -r win-x64 -p:PublishAot=true --self-contained true -o artifacts/publish/win-x64-aot
+      - name: Native executable smoke test
+        shell: pwsh
+        run: |
+          $output = & artifacts/publish/win-x64-aot/tsc-cs.exe --version
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch '^Version ') { throw "Unexpected version output: $output" }
+          $output
