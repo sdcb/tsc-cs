@@ -56,6 +56,12 @@ public sealed class ClassFunctionMergeWave11Tests
             const value: number = new Ambient().z;
             const called: string = Ambient();
             const extra: number = Ambient.extra;
+            declare function Reversed(): string;
+            declare class Reversed { w: number; }
+            namespace Reversed { export const extra = 1; }
+            const reversedValue: number = new Reversed().w;
+            const reversedCalled: string = Reversed();
+            const reversedExtra: number = Reversed.extra;
             """;
 
         var (diagnostics, result) = Compile(source, strict: true);
