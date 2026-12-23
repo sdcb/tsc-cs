@@ -17,6 +17,32 @@ public sealed partial class Checker
         IsTypeResolved = true,
     };
 
+    private sealed class DestructuredBindingGroup(TsType sourceType)
+    {
+        public TsType SourceType { get; } = sourceType;
+
+        public List<DestructuredBindingAlias> Aliases { get; } = [];
+    }
+
+    private sealed class DestructuredBindingAlias(
+        DestructuredBindingGroup group,
+        ValueSymbol symbol,
+        string propertyPath,
+        bool isConst)
+    {
+        public DestructuredBindingGroup Group { get; } = group;
+
+        public ValueSymbol Symbol { get; } = symbol;
+
+        public string PropertyPath { get; } = propertyPath;
+
+        public bool IsConst { get; } = isConst;
+    }
+
+    private readonly Dictionary<ValueSymbol, DestructuredBindingAlias> _destructuredBindingAliases = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, ExpressionSyntax> _narrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ValueSymbol> _activeNarrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
+
     private sealed class FlowState
     {
         public Dictionary<ValueSymbol, bool> Assigned { get; } = new(ReferenceEqualityComparer.Instance);
@@ -392,7 +418,12 @@ public sealed partial class Checker
         if (type is UnionType union)
         {
             var kept = union.Types.Where(IsNullishType).ToArray();
-            return kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept);
+            return kept.Length switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
         }
 
         return IsNullishType(type) ? type : PrimitiveType.Never;
@@ -409,6 +440,22 @@ public sealed partial class Checker
         {
             ApplyNarrowing(state, negated.Operand, !whenTrue);
             return;
+        }
+
+        if (whenTrue &&
+            condition is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
+            _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition) &&
+            _activeNarrowingConditionAliases.Add(aliasSymbol))
+        {
+            try
+            {
+                ApplyNarrowing(state, aliasedCondition, true);
+            }
+            finally
+            {
+                _activeNarrowingConditionAliases.Remove(aliasSymbol);
+            }
         }
 
         if (condition is CallExpressionSyntax predicateCall &&
@@ -1079,7 +1126,9 @@ public sealed partial class Checker
                 state.Assigned[path.Root] = true;
             }
 
-            SetFlowType(state, path.Root, narrow(current));
+            var narrowed = narrow(current);
+            SetFlowType(state, path.Root, narrowed);
+            PropagateDestructuredBindingAliasNarrowing(state, path.Root, narrowed);
             return;
         }
 
@@ -1122,7 +1171,12 @@ public sealed partial class Checker
                 }
             }
 
-            var result = kept.Count == 0 ? (TsType)PrimitiveType.Never : new UnionType(kept);
+            TsType result = kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
             SetFlowType(state, path.Root, result);
             if (narrowedPaths.Count > 0)
             {
@@ -1173,6 +1227,138 @@ public sealed partial class Checker
         NarrowFlowPath(state, path, narrow);
     }
 
+    private DestructuredBindingGroup? CreateDestructuredBindingGroup(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is UnionType && FlattenUnionMembers(type).Skip(1).Any()
+            ? new DestructuredBindingGroup(type)
+            : null;
+    }
+
+    private void RegisterDestructuredBindingAlias(
+        DestructuredBindingGroup? group,
+        ValueSymbol symbol,
+        string propertyPath,
+        bool isConst)
+    {
+        if (group is null)
+        {
+            return;
+        }
+
+        var alias = new DestructuredBindingAlias(group, symbol, propertyPath, isConst);
+        group.Aliases.Add(alias);
+        _destructuredBindingAliases[symbol] = alias;
+    }
+
+    private void RecordNarrowingConditionAlias(ValueSymbol symbol, ExpressionSyntax? initializer, bool isConst)
+    {
+        if (!isConst || initializer is null || !IsNarrowingConditionAliasExpression(initializer))
+        {
+            return;
+        }
+
+        _narrowingConditionAliases[symbol] = initializer;
+    }
+
+    private static bool IsNarrowingConditionAliasExpression(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            IdentifierExpressionSyntax => true,
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated =>
+                IsNarrowingConditionAliasExpression(negated.Operand),
+            BinaryExpressionSyntax binary when binary.OperatorToken is
+                SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken =>
+                IsNarrowingConditionAliasExpression(binary.Left) &&
+                IsNarrowingConditionAliasExpression(binary.Right),
+            _ => false,
+        };
+    }
+
+    private void PropagateDestructuredBindingAliasNarrowing(
+        FlowState state,
+        ValueSymbol sourceSymbol,
+        TsType narrowedType)
+    {
+        if (!_destructuredBindingAliases.TryGetValue(sourceSymbol, out var sourceAlias) ||
+            !sourceAlias.IsConst)
+        {
+            return;
+        }
+
+        var branches = FlattenUnionMembers(sourceAlias.Group.SourceType).ToArray();
+        if (branches.Length < 2)
+        {
+            return;
+        }
+
+        var keptBranches = new List<TsType>();
+        foreach (var branch in branches)
+        {
+            var branchPathType = GetPropertyPathTypeForNarrowing(branch, sourceAlias.PropertyPath, out var exists);
+            if (exists && FlowTypesOverlap(branchPathType, narrowedType))
+            {
+                keptBranches.Add(branch);
+            }
+        }
+
+        if (keptBranches.Count == 0 || keptBranches.Count == branches.Length)
+        {
+            return;
+        }
+
+        foreach (var alias in sourceAlias.Group.Aliases)
+        {
+            if (!alias.IsConst || ReferenceEquals(alias.Symbol, sourceSymbol))
+            {
+                continue;
+            }
+
+            var narrowedParts = new List<TsType>();
+            foreach (var branch in keptBranches)
+            {
+                var part = GetPropertyPathTypeForNarrowing(branch, alias.PropertyPath, out var exists);
+                if (exists)
+                {
+                    narrowedParts.Add(part);
+                }
+            }
+
+            var aliasType = narrowedParts.Count == 0
+                ? PrimitiveType.Never
+                : narrowedParts.Count == 1
+                    ? narrowedParts[0]
+                    : new UnionType(narrowedParts);
+            SetFlowType(state, alias.Symbol, aliasType);
+        }
+    }
+
+    private static bool FlowTypesOverlap(TsType rawLeft, TsType rawRight)
+    {
+        var left = TypeRelations.Materialize(rawLeft);
+        var right = TypeRelations.Materialize(rawRight);
+        if (left.IsAny || right.IsAny ||
+            left is PrimitiveType { DisplayName: "unknown" } ||
+            right is PrimitiveType { DisplayName: "unknown" })
+        {
+            return true;
+        }
+
+        if (left is UnionType leftUnion)
+        {
+            return leftUnion.Types.Any(member => FlowTypesOverlap(member, right));
+        }
+
+        if (right is UnionType rightUnion)
+        {
+            return rightUnion.Types.Any(member => FlowTypesOverlap(left, member));
+        }
+
+        return TypeRelations.IsAssignableTo(left, right) || TypeRelations.IsAssignableTo(right, left);
+    }
+
     private TsType GetPropertyTypeForNarrowing(TsType type, string propertyName, out bool exists)
     {
         type = TypeRelations.Materialize(type);
@@ -1204,7 +1390,10 @@ public sealed partial class Checker
                 return PrimitiveType.Any;
             case TupleType tuple when propertyName == "length":
                 exists = true;
-                return PrimitiveType.Number;
+                return tuple.OptionalElements is null &&
+                    (tuple.ElementTypes.Count == 0 || tuple.ElementTypes[^1] is not ArrayType)
+                    ? NumericLiteralType(tuple.ElementTypes.Count)
+                    : PrimitiveType.Number;
             case TupleType tuple:
                 if (int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var position) &&
                     position >= 0 && position < tuple.ElementTypes.Count)
@@ -1557,7 +1746,12 @@ public sealed partial class Checker
                 .Select(member => NarrowTypeForTypeof(member, kind, keep))
                 .Where(static member => member is not PrimitiveType { IsNever: true })
                 .ToArray();
-            return kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept);
+            return kept.Length switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
         }
 
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
@@ -1608,7 +1802,9 @@ public sealed partial class Checker
                 return PrimitiveType.Never;
             }
 
-            return kept.Length == union.Types.Count ? type : new UnionType(kept);
+            return kept.Length == union.Types.Count
+                ? type
+                : kept.Length == 1 ? kept[0] : new UnionType(kept);
         }
 
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
