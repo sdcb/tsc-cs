@@ -56,6 +56,7 @@ public sealed partial class Checker
     private readonly Dictionary<string, TypeSymbol> _types;
     private readonly Dictionary<string, ValueSymbol> _values;
     private readonly Stack<Dictionary<string, ValueSymbol>> _localScopes = new();
+    private readonly Stack<Dictionary<string, TypeSymbol>> _localTypeScopes = new();
     private readonly TypeResolver _resolver;
     private readonly SourceModule? _module;
     private readonly ModuleLinkContext? _linkContext;
@@ -103,6 +104,7 @@ public sealed partial class Checker
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
         _resolver.LocalValueLookup = LookupLocalValue;
+        _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
     }
 
@@ -117,6 +119,7 @@ public sealed partial class Checker
         _values = module.Values;
         _resolver = new TypeResolver(module.Source, module.Diagnostics, _types, _values, ResolveValueForTypeQuery, libraries);
         _resolver.LocalValueLookup = LookupLocalValue;
+        _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
     }
 
@@ -1593,6 +1596,30 @@ public sealed partial class Checker
     private FlowResult CheckBlock(BlockSyntax block)
     {
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax interfaceDeclaration:
+                    if (typeScope.TryGetValue(interfaceDeclaration.Name.Value, out var existing) &&
+                        existing is InterfaceSymbol existingInterface)
+                    {
+                        existingInterface.AddMergedDeclaration(interfaceDeclaration, _resolver);
+                    }
+                    else
+                    {
+                        typeScope[interfaceDeclaration.Name.Value] = new InterfaceSymbol(interfaceDeclaration, _resolver);
+                    }
+
+                    break;
+                case TypeAliasDeclarationSyntax typeAlias:
+                    typeScope[typeAlias.Name.Value] = new TypeAliasSymbol(typeAlias, _resolver);
+                    break;
+            }
+        }
+
+        _localTypeScopes.Push(typeScope);
         try
         {
             var result = new FlowResult();
@@ -1624,8 +1651,22 @@ public sealed partial class Checker
         }
         finally
         {
+            _localTypeScopes.Pop();
             _localScopes.Pop();
         }
+    }
+
+    private TypeSymbol? LookupLocalType(string name)
+    {
+        foreach (var scope in _localTypeScopes)
+        {
+            if (scope.TryGetValue(name, out var symbol))
+            {
+                return symbol;
+            }
+        }
+
+        return null;
     }
 
     private FlowResult CheckIfStatement(IfStatementSyntax ifStatement)

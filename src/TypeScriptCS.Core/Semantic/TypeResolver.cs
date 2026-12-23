@@ -839,6 +839,8 @@ public sealed class TypeResolver
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
+    public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
+
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
 
     public TypeResolver(
@@ -2368,6 +2370,11 @@ public sealed class TypeResolver
             {
                 return ResolveTypeSymbol(scopedType, arguments, reference.Span);
             }
+        }
+
+        if (LocalTypeLookup?.Invoke(name) is { } localType)
+        {
+            return ResolveTypeSymbol(localType, arguments, reference.Span);
         }
 
         if (name is "Array" or "ReadonlyArray")
