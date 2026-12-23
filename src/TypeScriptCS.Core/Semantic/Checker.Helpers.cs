@@ -697,13 +697,41 @@ public sealed partial class Checker
                         TsType? inferredReturnType = null;
                         if (method.Body is not null)
                         {
-                            foreach (var bodyStatement in method.Body.Statements)
+                            var previousFlow = _flow;
+                            var previousStaticBlockClass = _currentStaticBlockClass;
+                            var previousStaticBlockControlContext = _inStaticBlockControlContext;
+                            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+                            var methodScope = _localScopes.Peek();
+                            var methodFlow = new FlowState();
+                            for (var parameterIndex = 0; parameterIndex < method.Parameters.Count; parameterIndex++)
                             {
-                                if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
+                                BindParameterPattern(
+                                    method.Parameters[parameterIndex].Name,
+                                    methodParameters[parameterIndex].Type,
+                                    methodScope,
+                                    methodFlow);
+                            }
+
+                            _flow = methodFlow;
+                            _currentStaticBlockClass = null;
+                            _inStaticBlockControlContext = false;
+                            try
+                            {
+                                foreach (var bodyStatement in method.Body.Statements)
                                 {
-                                    var inferred = CheckExpression(returnExpression);
-                                    inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
+                                    if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
+                                    {
+                                        var inferred = CheckExpression(returnExpression);
+                                        inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
+                                    }
                                 }
+                            }
+                            finally
+                            {
+                                _flow = previousFlow;
+                                _currentStaticBlockClass = previousStaticBlockClass;
+                                _inStaticBlockControlContext = previousStaticBlockControlContext;
+                                _localScopes.Pop();
                             }
                         }
 

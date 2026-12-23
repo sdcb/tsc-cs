@@ -1,0 +1,552 @@
+using System.Globalization;
+using System.Text;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.StringUtil;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Semantic;
+
+public sealed partial class Checker
+{
+    private enum CheckerEnumValueKind
+    {
+        Unknown,
+        Number,
+        String,
+    }
+
+    private readonly record struct CheckerEnumValue(CheckerEnumValueKind Kind, double Number, string Text)
+    {
+        public static CheckerEnumValue Unknown => new(CheckerEnumValueKind.Unknown, 0, string.Empty);
+
+        public static CheckerEnumValue FromNumber(double value) => new(CheckerEnumValueKind.Number, value, string.Empty);
+
+        public static CheckerEnumValue FromString(string value) => new(CheckerEnumValueKind.String, 0, value);
+
+        public bool IsKnown => Kind != CheckerEnumValueKind.Unknown;
+
+        public bool IsNumber => Kind == CheckerEnumValueKind.Number;
+
+        public bool IsString => Kind == CheckerEnumValueKind.String;
+    }
+
+    private sealed class EnumEvaluationGroup(IReadOnlyList<EnumDeclarationSyntax> declarations)
+    {
+        public IReadOnlyList<EnumDeclarationSyntax> Declarations { get; } = declarations;
+
+        public Dictionary<EnumDeclarationSyntax, Dictionary<string, CheckerEnumValue>> Values { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public HashSet<EnumDeclarationSyntax> Computing { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<string, EnumDeclarationSyntax> MembersByName { get; } = new(StringComparer.Ordinal);
+    }
+
+    private readonly Dictionary<EnumDeclarationSyntax, EnumEvaluationGroup> _enumEvaluationGroups =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<EnumSymbol> _checkedMergedEnumSymbols = new(ReferenceEqualityComparer.Instance);
+
+    private void CheckEnumDeclaration(EnumDeclarationSyntax declaration, EnumSymbol? symbol)
+    {
+        var declarations = symbol?.AllDeclarations
+            .Where(item => ReferenceEquals(item.Source, _sourceFile.Source))
+            .ToArray() ?? [declaration];
+        if (declarations.Length == 0)
+        {
+            declarations = [declaration];
+        }
+
+        if (!_enumEvaluationGroups.TryGetValue(declaration, out var group))
+        {
+            group = new EnumEvaluationGroup(declarations);
+            foreach (var item in declarations)
+            {
+                _enumEvaluationGroups[item] = group;
+                foreach (var member in item.Members)
+                {
+                    group.MembersByName.TryAdd(GetEnumMemberName(member.Name), item);
+                }
+            }
+        }
+
+        if (symbol is not null)
+        {
+            CheckMergedEnumDeclarations(symbol, group);
+        }
+
+        // Mirrors computeConstantEnumMemberValue in the pinned typescript-go checker:
+        // const enum members reject non-finite/NaN values, while computed members of
+        // other enums require a numeric initializer type.
+        var values = EnsureEnumDeclarationValues(group, declaration);
+        var isConst = (declaration.Modifiers & SyntaxModifiers.Const) != 0;
+        var isAmbient = (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+        foreach (var member in declaration.Members)
+        {
+            if (member.Initializer is not { } initializer)
+            {
+                continue;
+            }
+
+            var memberName = GetEnumMemberName(member.Name);
+            if (values.TryGetValue(memberName, out var value) && value.IsKnown)
+            {
+                if (isConst && value.IsNumber)
+                {
+                    if (double.IsNaN(value.Number))
+                    {
+                        Report(initializer.Span, 2478, DiagnosticMessages.Format(2478));
+                    }
+                    else if (double.IsInfinity(value.Number))
+                    {
+                        Report(initializer.Span, 2477, DiagnosticMessages.Format(2477));
+                    }
+                }
+
+                continue;
+            }
+
+            if (isConst || isAmbient)
+            {
+                continue;
+            }
+
+            TsType initializerType;
+            _localScopes.Push(CreateEnumMemberScope(group, symbol));
+            try
+            {
+                initializerType = CheckExpression(initializer);
+            }
+            finally
+            {
+                _localScopes.Pop();
+            }
+
+            if (!TypeRelations.IsAssignableTo(initializerType, PrimitiveType.Number))
+            {
+                Report(
+                    initializer.Span,
+                    18033,
+                    DiagnosticMessages.Format(18033, initializerType.DisplayName, PrimitiveType.Number.DisplayName));
+            }
+        }
+    }
+
+    private void CheckMergedEnumDeclarations(EnumSymbol symbol, EnumEvaluationGroup group)
+    {
+        // Each enum declaration restarts automatic numbering, so only one declaration in a
+        // merged enum may omit an initializer for its first element.
+        if (!_checkedMergedEnumSymbols.Add(symbol) || group.Declarations.Count <= 1)
+        {
+            return;
+        }
+
+        var seenMissingInitializer = false;
+        foreach (var declaration in group.Declarations)
+        {
+            if (declaration.Members.Count == 0 || declaration.Members[0].Initializer is not null)
+            {
+                continue;
+            }
+
+            if (seenMissingInitializer)
+            {
+                Report(declaration.Members[0].Name.Span, 2432, DiagnosticMessages.Format(2432));
+            }
+            else
+            {
+                seenMissingInitializer = true;
+            }
+        }
+    }
+
+    private Dictionary<string, CheckerEnumValue> EnsureEnumDeclarationValues(
+        EnumEvaluationGroup group,
+        EnumDeclarationSyntax declaration)
+    {
+        if (group.Values.TryGetValue(declaration, out var cached))
+        {
+            return cached;
+        }
+
+        var values = new Dictionary<string, CheckerEnumValue>(StringComparer.Ordinal);
+        group.Values[declaration] = values;
+        if (!group.Computing.Add(declaration))
+        {
+            return values;
+        }
+
+        try
+        {
+            var isConst = (declaration.Modifiers & SyntaxModifiers.Const) != 0;
+            var isAmbient = (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            double? autoValue = 0;
+            foreach (var member in declaration.Members)
+            {
+                var memberName = GetEnumMemberName(member.Name);
+                CheckerEnumValue value;
+                if (member.Initializer is { } initializer)
+                {
+                    value = TryEvaluateEnumConstant(initializer, group, out var evaluated)
+                        ? evaluated
+                        : CheckerEnumValue.Unknown;
+                }
+                else if (isAmbient && !isConst)
+                {
+                    value = CheckerEnumValue.Unknown;
+                }
+                else if (autoValue is { } next)
+                {
+                    value = CheckerEnumValue.FromNumber(next);
+                }
+                else
+                {
+                    value = CheckerEnumValue.Unknown;
+                }
+
+                values[memberName] = value;
+                autoValue = value.IsNumber ? value.Number + 1 : null;
+            }
+        }
+        finally
+        {
+            group.Computing.Remove(declaration);
+        }
+
+        return values;
+    }
+
+    private static Dictionary<string, ValueSymbol> CreateEnumMemberScope(
+        EnumEvaluationGroup group,
+        EnumSymbol? symbol)
+    {
+        var scope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        var memberType = symbol?.Type ?? PrimitiveType.Number;
+        foreach (var name in group.MembersByName.Keys)
+        {
+            scope.TryAdd(name, new ValueSymbol(name, default)
+            {
+                Type = memberType,
+                IsTypeResolved = true,
+            });
+        }
+
+        return scope;
+    }
+
+    private bool TryEvaluateEnumConstant(
+        ExpressionSyntax expression,
+        EnumEvaluationGroup group,
+        out CheckerEnumValue value)
+    {
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax parenthesized:
+                return TryEvaluateEnumConstant(parenthesized.Expression, group, out value);
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.NumericLiteralExpression:
+                if (TryParseEnumNumber(literal.Text, out var number))
+                {
+                    value = CheckerEnumValue.FromNumber(number);
+                    return true;
+                }
+
+                break;
+            case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.StringLiteralExpression or
+                                                          SyntaxKind.NoSubstitutionTemplateLiteral:
+                value = CheckerEnumValue.FromString(literal.CookedValue);
+                return true;
+            case TemplateExpressionSyntax template:
+                if (TryEvaluateEnumTemplate(template, group, out var templateText))
+                {
+                    value = CheckerEnumValue.FromString(templateText);
+                    return true;
+                }
+
+                break;
+            case IdentifierExpressionSyntax identifier:
+                if (group.MembersByName.TryGetValue(identifier.Value, out var declaringEnum))
+                {
+                    var memberValues = EnsureEnumDeclarationValues(group, declaringEnum);
+                    if (memberValues.TryGetValue(identifier.Value, out var memberValue) && memberValue.IsKnown)
+                    {
+                        value = memberValue;
+                        return true;
+                    }
+
+                    break;
+                }
+
+                if (IsUnshadowedGlobalNumberConstant(identifier.Value))
+                {
+                    value = CheckerEnumValue.FromNumber(identifier.Value == "NaN" ? double.NaN : double.PositiveInfinity);
+                    return true;
+                }
+
+                break;
+            case PrefixUnaryExpressionSyntax prefix when TryEvaluateEnumConstant(prefix.Operand, group, out var operand) &&
+                                                          operand.IsNumber:
+                switch (prefix.OperatorToken)
+                {
+                    case SyntaxKind.PlusToken:
+                        value = operand;
+                        return true;
+                    case SyntaxKind.MinusToken:
+                        value = CheckerEnumValue.FromNumber(-operand.Number);
+                        return true;
+                    case SyntaxKind.TildeToken:
+                        value = CheckerEnumValue.FromNumber(~ToEnumInt32(operand.Number));
+                        return true;
+                }
+
+                break;
+            case BinaryExpressionSyntax binary:
+                if (TryEvaluateEnumBinary(binary, group, out value))
+                {
+                    return true;
+                }
+
+                break;
+            case ConditionalExpressionSyntax conditional:
+                if (TryEvaluateEnumConstant(conditional.Condition, group, out var condition) && condition.IsKnown)
+                {
+                    var isTruthy = condition.IsString
+                        ? condition.Text.Length != 0
+                        : condition.Number != 0 && !double.IsNaN(condition.Number);
+                    return TryEvaluateEnumConstant(isTruthy ? conditional.WhenTrue : conditional.WhenFalse, group, out value);
+                }
+
+                break;
+        }
+
+        value = CheckerEnumValue.Unknown;
+        return false;
+    }
+
+    private bool TryEvaluateEnumBinary(
+        BinaryExpressionSyntax binary,
+        EnumEvaluationGroup group,
+        out CheckerEnumValue value)
+    {
+        if (!TryEvaluateEnumConstant(binary.Left, group, out var left) ||
+            !TryEvaluateEnumConstant(binary.Right, group, out var right) ||
+            !left.IsKnown ||
+            !right.IsKnown)
+        {
+            value = CheckerEnumValue.Unknown;
+            return false;
+        }
+
+        if (binary.OperatorToken == SyntaxKind.PlusToken && (left.IsString || right.IsString))
+        {
+            var leftText = left.IsString ? left.Text : FormatEnumNumber(left.Number);
+            var rightText = right.IsString ? right.Text : FormatEnumNumber(right.Number);
+            value = CheckerEnumValue.FromString(leftText + rightText);
+            return true;
+        }
+
+        if (!left.IsNumber || !right.IsNumber)
+        {
+            value = CheckerEnumValue.Unknown;
+            return false;
+        }
+
+        var leftNumber = left.Number;
+        var rightNumber = right.Number;
+        double result;
+        switch (binary.OperatorToken)
+        {
+            case SyntaxKind.PlusToken:
+                result = leftNumber + rightNumber;
+                break;
+            case SyntaxKind.MinusToken:
+                result = leftNumber - rightNumber;
+                break;
+            case SyntaxKind.AsteriskToken:
+                result = leftNumber * rightNumber;
+                break;
+            case SyntaxKind.AsteriskAsteriskToken:
+                result = Math.Pow(leftNumber, rightNumber);
+                break;
+            case SyntaxKind.SlashToken:
+                result = leftNumber / rightNumber;
+                break;
+            case SyntaxKind.PercentToken:
+                result = leftNumber % rightNumber;
+                break;
+            case SyntaxKind.LessThanLessThanToken:
+                result = ToEnumInt32(leftNumber) << (int)(ToEnumUInt32(rightNumber) & 31);
+                break;
+            case SyntaxKind.GreaterThanGreaterThanToken:
+                result = ToEnumInt32(leftNumber) >> (int)(ToEnumUInt32(rightNumber) & 31);
+                break;
+            case SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
+                result = (uint)ToEnumInt32(leftNumber) >> (int)(ToEnumUInt32(rightNumber) & 31);
+                break;
+            case SyntaxKind.AmpersandToken:
+                result = ToEnumInt32(leftNumber) & ToEnumInt32(rightNumber);
+                break;
+            case SyntaxKind.BarToken:
+                result = ToEnumInt32(leftNumber) | ToEnumInt32(rightNumber);
+                break;
+            case SyntaxKind.CaretToken:
+                result = ToEnumInt32(leftNumber) ^ ToEnumInt32(rightNumber);
+                break;
+            default:
+                value = CheckerEnumValue.Unknown;
+                return false;
+        }
+
+        value = CheckerEnumValue.FromNumber(result);
+        return true;
+    }
+
+    private bool TryEvaluateEnumTemplate(
+        TemplateExpressionSyntax template,
+        EnumEvaluationGroup group,
+        out string value)
+    {
+        var builder = new StringBuilder();
+        builder.Append(DecodeEnumTemplateSegment(template.Head.RawText));
+        foreach (var span in template.Spans)
+        {
+            if (!TryEvaluateEnumConstant(span.Expression, group, out var substitution) || !substitution.IsKnown)
+            {
+                value = string.Empty;
+                return false;
+            }
+
+            builder.Append(substitution.IsString ? substitution.Text : FormatEnumNumber(substitution.Number));
+            builder.Append(DecodeEnumTemplateSegment(span.Literal.RawText));
+        }
+
+        value = builder.ToString();
+        return true;
+    }
+
+    private bool IsUnshadowedGlobalNumberConstant(string name)
+    {
+        if (name is not ("Infinity" or "NaN"))
+        {
+            return false;
+        }
+
+        if (TryLookupLocalValue(name, out _) || _values.ContainsKey(name))
+        {
+            return false;
+        }
+
+        return _linkContext is null || !TryLookupProgramGlobalValue(name, out _);
+    }
+
+    private static string GetEnumMemberName(NameSyntax name) =>
+        name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral ? Unquote(name.Value) : name.Value;
+
+    private static bool TryParseEnumNumber(string raw, out double value)
+    {
+        var text = raw.Replace("_", string.Empty, StringComparison.Ordinal);
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ulong.TryParse(text[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var hex))
+            {
+                value = hex;
+                return true;
+            }
+        }
+        else if (text.StartsWith("0b", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                value = Convert.ToUInt64(text[2..], 2);
+                return true;
+            }
+            catch (FormatException)
+            {
+            }
+            catch (OverflowException)
+            {
+            }
+        }
+        else if (text.StartsWith("0o", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                value = Convert.ToUInt64(text[2..], 8);
+                return true;
+            }
+            catch (FormatException)
+            {
+            }
+            catch (OverflowException)
+            {
+            }
+        }
+        else if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        {
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static string DecodeEnumTemplateSegment(string raw)
+    {
+        if (raw.Length == 0 || (raw.IndexOf('\\') < 0 && raw.IndexOf('\r') < 0))
+        {
+            return raw;
+        }
+
+        var wrapped = Encoding.UTF8.GetBytes("`" + raw + "`");
+        var decoded = JsStringLiteralDecoder.DecodeTemplate(wrapped);
+        return decoded.IsValid ? decoded.Value : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+    }
+
+    private static string FormatEnumNumber(double value)
+    {
+        if (double.IsNaN(value))
+        {
+            return "NaN";
+        }
+
+        if (double.IsPositiveInfinity(value))
+        {
+            return "Infinity";
+        }
+
+        if (double.IsNegativeInfinity(value))
+        {
+            return "-Infinity";
+        }
+
+        if (value == 0)
+        {
+            return "0";
+        }
+
+        if (Math.Truncate(value) == value && value >= long.MinValue && value <= long.MaxValue)
+        {
+            return ((long)value).ToString(CultureInfo.InvariantCulture);
+        }
+
+        return value.ToString("R", CultureInfo.InvariantCulture);
+    }
+
+    private static int ToEnumInt32(double value)
+    {
+        if (!double.IsFinite(value) || value == 0)
+        {
+            return 0;
+        }
+
+        var truncated = Math.Truncate(value);
+        var modulo = truncated % 4294967296.0;
+        if (modulo < 0)
+        {
+            modulo += 4294967296.0;
+        }
+
+        return unchecked((int)(uint)modulo);
+    }
+
+    private static uint ToEnumUInt32(double value) => unchecked((uint)ToEnumInt32(value));
+}

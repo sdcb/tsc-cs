@@ -380,69 +380,90 @@ public sealed class ClassSymbol : TypeSymbol
 public sealed class EnumSymbol : TypeSymbol
 {
     private readonly EnumDeclarationSyntax _declaration;
+    private readonly List<EnumDeclarationSyntax> _mergedDeclarations = [];
+    private EnumType? _type;
 
     public EnumSymbol(EnumDeclarationSyntax declaration)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
         _declaration = declaration;
-        Type = BuildEnumType(declaration);
     }
 
     public EnumDeclarationSyntax Declaration => _declaration;
 
-    public override TsType Type { get; }
+    internal IReadOnlyList<EnumDeclarationSyntax> AllDeclarations =>
+        _mergedDeclarations.Count == 0
+            ? [_declaration]
+            : [_declaration, .. _mergedDeclarations];
 
-    private static TsType BuildEnumType(EnumDeclarationSyntax declaration)
+    internal void AddMergedDeclaration(EnumDeclarationSyntax declaration)
+    {
+        if (ReferenceEquals(declaration, _declaration) ||
+            _mergedDeclarations.Any(existing => ReferenceEquals(existing, declaration)))
+        {
+            return;
+        }
+
+        _mergedDeclarations.Add(declaration);
+        _type = null;
+    }
+
+    public override TsType Type => _type ??= BuildEnumType(AllDeclarations);
+
+    private static EnumType BuildEnumType(IReadOnlyList<EnumDeclarationSyntax> declarations)
     {
         var members = new Dictionary<string, double>(StringComparer.Ordinal);
         var knownValues = new List<double>();
         var hasUnknownValues = false;
         var hasStringValues = false;
-        double? nextValue = 0;
-        foreach (var member in declaration.Members)
+        foreach (var declaration in declarations)
         {
-            var name = member.Name.Value;
-            if (member.Initializer is null)
+            double? nextValue = 0;
+            foreach (var member in declaration.Members)
             {
-                if (nextValue is { } next)
+                var name = member.Name.Value;
+                if (member.Initializer is null)
                 {
-                    members[name] = next;
-                    knownValues.Add(next);
-                    nextValue = next + 1;
+                    if (nextValue is { } next)
+                    {
+                        members[name] = next;
+                        knownValues.Add(next);
+                        nextValue = next + 1;
+                    }
+                    else
+                    {
+                        hasUnknownValues = true;
+                    }
+
+                    continue;
+                }
+
+                if (member.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression })
+                {
+                    hasStringValues = true;
+                    nextValue = null;
+                    continue;
+                }
+
+                if (TryEvaluateNumeric(member.Initializer, members, out var value))
+                {
+                    members[name] = value;
+                    if (!knownValues.Any(known => Math.Abs(known - value) < double.Epsilon))
+                    {
+                        knownValues.Add(value);
+                    }
+
+                    nextValue = value + 1;
                 }
                 else
                 {
                     hasUnknownValues = true;
+                    nextValue = null;
                 }
-
-                continue;
-            }
-
-            if (member.Initializer is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression })
-            {
-                hasStringValues = true;
-                nextValue = null;
-                continue;
-            }
-
-            if (TryEvaluateNumeric(member.Initializer, members, out var value))
-            {
-                members[name] = value;
-                if (!knownValues.Any(known => Math.Abs(known - value) < double.Epsilon))
-                {
-                    knownValues.Add(value);
-                }
-
-                nextValue = value + 1;
-            }
-            else
-            {
-                hasUnknownValues = true;
-                nextValue = null;
             }
         }
 
-        return new EnumType(declaration.Name.Value, knownValues, hasUnknownValues, isNumeric: !hasStringValues);
+        return new EnumType(declarations[0].Name.Value, knownValues, hasUnknownValues, isNumeric: !hasStringValues);
     }
 
     private static bool TryEvaluateNumeric(ExpressionSyntax expression, IReadOnlyDictionary<string, double> members, out double value)
@@ -483,10 +504,10 @@ public sealed class EnumSymbol : TypeSymbol
                     case SyntaxKind.AsteriskToken:
                         value = left * right;
                         return true;
-                    case SyntaxKind.SlashToken when right != 0:
+                    case SyntaxKind.SlashToken:
                         value = left / right;
                         return true;
-                    case SyntaxKind.PercentToken when right != 0:
+                    case SyntaxKind.PercentToken:
                         value = left % right;
                         return true;
                     case SyntaxKind.AsteriskAsteriskToken:
@@ -523,6 +544,7 @@ public sealed class EnumSymbol : TypeSymbol
 public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 {
     private List<FunctionDeclarationSyntax>? _functionDeclarations;
+    private List<EnumDeclarationSyntax>? _enumDeclarations;
     private List<ValueSymbol>? _mergedNamespaceValues;
 
     public TsType Type { get; set; } = PrimitiveType.Any;
@@ -563,6 +585,28 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     public ClassDeclarationSyntax? ClassDeclaration { get; init; }
 
     public EnumDeclarationSyntax? EnumDeclaration { get; init; }
+
+    public IReadOnlyList<EnumDeclarationSyntax> EnumDeclarations =>
+        _enumDeclarations is not null
+            ? _enumDeclarations
+            : EnumDeclaration is null ? [] : [EnumDeclaration];
+
+    internal void AddEnumDeclaration(EnumDeclarationSyntax declaration)
+    {
+        if (_enumDeclarations is null)
+        {
+            _enumDeclarations = [];
+            if (EnumDeclaration is not null)
+            {
+                _enumDeclarations.Add(EnumDeclaration);
+            }
+        }
+
+        if (!_enumDeclarations.Any(existing => ReferenceEquals(existing, declaration)))
+        {
+            _enumDeclarations.Add(declaration);
+        }
+    }
 
     public TypeSymbol? DeclarationTypeSymbol { get; init; }
 

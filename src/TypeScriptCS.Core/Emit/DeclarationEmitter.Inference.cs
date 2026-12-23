@@ -874,7 +874,7 @@ public sealed partial class DeclarationEmitter
     private string MapEmittedModuleExtension(string path)
     {
         var lower = path.ToLowerInvariant();
-        if (_moduleKind is not ("node16" or "node18" or "node20" or "nodenext"))
+        if (string.Equals(_moduleKind, "commonjs", StringComparison.Ordinal))
         {
             if (lower.EndsWith(".d.ts", StringComparison.Ordinal))
             {

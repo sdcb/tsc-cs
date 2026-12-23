@@ -846,7 +846,18 @@ public sealed class TypeResolver
 
         if (typeSymbol is not null)
         {
-            scope.Types[typeSymbol.Name] = typeSymbol;
+            if (scope.Types.TryGetValue(typeSymbol.Name, out var existingType) &&
+                existingType is EnumSymbol existingEnum &&
+                typeSymbol is EnumSymbol incomingEnum)
+            {
+                existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
+                typeSymbol = existingEnum;
+            }
+            else
+            {
+                scope.Types[typeSymbol.Name] = typeSymbol;
+            }
+
             var declaration = typeSymbol switch
             {
                 InterfaceSymbol interfaceSymbol => (SyntaxNode)interfaceSymbol.Declaration,
@@ -859,11 +870,28 @@ public sealed class TypeResolver
             {
                 _declarationNamespaces[declaration] = scope;
             }
+
+            if (typeSymbol is EnumSymbol enumType)
+            {
+                foreach (var enumDeclaration in enumType.AllDeclarations)
+                {
+                    _declarationNamespaces[enumDeclaration] = scope;
+                }
+            }
         }
 
         if (valueSymbol is not null)
         {
-            scope.Values[valueSymbol.Name] = valueSymbol;
+            if (scope.Values.TryGetValue(valueSymbol.Name, out var existingValue) &&
+                existingValue.EnumDeclaration is not null &&
+                valueSymbol.EnumDeclaration is not null)
+            {
+                existingValue.AddEnumDeclaration(valueSymbol.EnumDeclaration);
+            }
+            else
+            {
+                scope.Values[valueSymbol.Name] = valueSymbol;
+            }
         }
     }
 

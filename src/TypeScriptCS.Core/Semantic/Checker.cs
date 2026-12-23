@@ -55,6 +55,8 @@ public sealed partial class Checker
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
     private FlowState _flow = new();
     private TsType? _currentThisType;
+    private ClassDeclarationSyntax? _currentStaticBlockClass;
+    private bool _inStaticBlockControlContext;
     private int _iifeCallDepth;
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
@@ -202,8 +204,9 @@ public sealed partial class Checker
         {
             if (existing is EnumSymbol || symbol is EnumSymbol)
             {
-                if (existing is EnumSymbol && symbol is EnumSymbol)
+                if (existing is EnumSymbol existingEnum && symbol is EnumSymbol incomingEnum)
                 {
+                    existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
                     return;
                 }
 
@@ -387,6 +390,12 @@ public sealed partial class Checker
     {
         if (_values.TryGetValue(symbol.Name, out var existing))
         {
+            if (existing.EnumDeclaration is not null && symbol.EnumDeclaration is not null)
+            {
+                existing.AddEnumDeclaration(symbol.EnumDeclaration);
+                return;
+            }
+
             if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
                 symbol is { IsFunction: true, FunctionDeclaration: not null })
             {
@@ -651,7 +660,13 @@ public sealed partial class Checker
     private void ResolveEnumValueType(ValueSymbol symbol, EnumDeclarationSyntax declaration)
     {
         var enumType = symbol.DeclarationTypeSymbol?.Type ?? new OpaqueType(symbol.Name);
-        var properties = declaration.Members
+        var declarations = symbol.DeclarationTypeSymbol is EnumSymbol enumSymbol
+            ? enumSymbol.AllDeclarations
+            : symbol.EnumDeclarations.Count > 0
+                ? symbol.EnumDeclarations
+                : [declaration];
+        var properties = declarations
+            .SelectMany(static item => item.Members)
             .Select(member => new TsProperty(Unquote(member.Name.Value), enumType, false, true))
             .ToArray();
         symbol.Type = new ObjectType(symbol.Name, () => properties);
@@ -794,13 +809,13 @@ public sealed partial class Checker
                     CheckFunctionDeclaration(function);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
-                    foreach (var staticBlock in classDeclaration.Members.OfType<ClassStaticBlockDeclarationSyntax>())
-                    {
-                        _flow = _flow.Clone();
-                        var staticBlockResult = CheckStatement(staticBlock.Body);
-                        _flow = MergeStates(staticBlockResult.Normals) ?? _flow;
-                    }
-
+                    CheckClassStaticBlocks(classDeclaration);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    var topLevelEnumSymbol = _types.TryGetValue(enumDeclaration.Name.Value, out var enumTypeSymbol)
+                        ? enumTypeSymbol as EnumSymbol
+                        : null;
+                    CheckEnumDeclaration(enumDeclaration, topLevelEnumSymbol);
                     break;
                 case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
                     break;
@@ -861,6 +876,20 @@ public sealed partial class Checker
             {
                 switch (statement)
                 {
+                    case VariableStatementSyntax variableStatement:
+                        CheckLocalVariableStatement(variableStatement);
+                        break;
+                    case EnumDeclarationSyntax enumDeclaration:
+                        var namespaceScope = _resolver.FindNamespaceScope(namespacePath);
+                        var enumSymbol = namespaceScope is not null &&
+                                         namespaceScope.Types.TryGetValue(enumDeclaration.Name.Value, out var enumType)
+                            ? enumType as EnumSymbol
+                            : null;
+                        CheckEnumDeclaration(enumDeclaration, enumSymbol);
+                        break;
+                    case ClassDeclarationSyntax classDeclaration:
+                        CheckClassStaticBlocks(classDeclaration);
+                        break;
                     case ExpressionStatementSyntax:
                         _ = CheckStatement(statement);
                         break;
@@ -965,9 +994,13 @@ public sealed partial class Checker
         var previousReturn = _currentReturnType;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
+        var previousStaticBlockClass = _currentStaticBlockClass;
+        var previousStaticBlockControlContext = _inStaticBlockControlContext;
         _flow = functionFlow;
         _currentReturnType = isConstructor ? PrimitiveType.Any : parameters.ReturnType;
         _currentThisType = thisType ?? previousThis;
+        _currentStaticBlockClass = null;
+        _inStaticBlockControlContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
         try
@@ -998,6 +1031,8 @@ public sealed partial class Checker
             _currentReturnType = previousReturn;
             _hasReturnValue = previousHasReturn;
             _currentThisType = previousThis;
+            _currentStaticBlockClass = previousStaticBlockClass;
+            _inStaticBlockControlContext = previousStaticBlockControlContext;
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();
             _localScopes.Pop();
@@ -1129,6 +1164,12 @@ public sealed partial class Checker
                 return FlowResult.FallThrough(_flow.Clone());
             case ExpressionStatementSyntax expressionStatement:
                 CheckExpression(expressionStatement.Expression);
+                return FlowResult.FallThrough(_flow.Clone());
+            case EnumDeclarationSyntax enumDeclaration:
+                CheckEnumDeclaration(enumDeclaration, null);
+                return FlowResult.FallThrough(_flow.Clone());
+            case ClassDeclarationSyntax nestedClass:
+                CheckClassStaticBlocks(nestedClass);
                 return FlowResult.FallThrough(_flow.Clone());
             case ReturnStatementSyntax returnStatement:
                 CheckReturnStatement(returnStatement);
@@ -1482,6 +1523,11 @@ public sealed partial class Checker
 
     private FlowResult CheckForOfStatement(ForOfStatementSyntax forOfStatement)
     {
+        if (forOfStatement.IsAwait && _inStaticBlockControlContext)
+        {
+            Report(GetKeywordSpan(forOfStatement.Span, "await"), 18038, DiagnosticMessages.Format(18038));
+        }
+
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         try
         {
@@ -1646,6 +1692,17 @@ public sealed partial class Checker
 
     private void CheckReturnStatement(ReturnStatementSyntax statement)
     {
+        if (_inStaticBlockControlContext)
+        {
+            Report(statement.Span, 18041, DiagnosticMessages.Format(18041));
+            if (statement.Expression is not null)
+            {
+                _ = CheckExpression(statement.Expression);
+            }
+
+            return;
+        }
+
         if (statement.Expression is null)
         {
             if (!TypeRelations.IsAssignableTo(PrimitiveType.Undefined, _currentReturnType) && _currentReturnType != PrimitiveType.Void)
@@ -1691,6 +1748,7 @@ public sealed partial class Checker
             FunctionExpressionSyntax functionExpression => CheckFunctionExpression(functionExpression),
             TypeAssertionExpressionSyntax typeAssertion => CheckTypeAssertion(typeAssertion),
             ClassExpressionSyntax classExpression => CheckClassExpression(classExpression),
+            YieldExpressionSyntax yieldExpression => CheckYieldExpression(yieldExpression),
             TemplateExpressionSyntax templateExpression => CheckTemplateExpression(templateExpression),
             SpreadElementSyntax spreadElement => CheckSpreadElement(spreadElement),
             JsxElementSyntax jsxElement => CheckJsxElement(jsxElement),
@@ -1713,6 +1771,12 @@ public sealed partial class Checker
 
     private TsType ResolveIdentifier(IdentifierExpressionSyntax identifier)
     {
+        if (identifier.Value == "yield" && _inStaticBlockControlContext)
+        {
+            Report(identifier.Span, 1163, DiagnosticMessages.Format(1163));
+            return PrimitiveType.Any;
+        }
+
         if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
             if (symbol.IsEvolvingAny && _functionNestingDepth > symbol.ImplicitAnyDeclarationDepth)
@@ -1885,6 +1949,11 @@ public sealed partial class Checker
             return CheckDelete(expression.Operand);
         }
 
+        if (expression.OperatorToken == SyntaxKind.AwaitKeyword && _inStaticBlockControlContext)
+        {
+            Report(expression.Span, 18037, DiagnosticMessages.Format(18037));
+        }
+
         var operand = CheckExpression(expression.Operand);
         return expression.OperatorToken switch
         {
@@ -1895,6 +1964,31 @@ public sealed partial class Checker
             SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken => operand,
             _ => PrimitiveType.Number,
         };
+    }
+
+    private TsType CheckYieldExpression(YieldExpressionSyntax expression)
+    {
+        if (_inStaticBlockControlContext)
+        {
+            Report(expression.Span, 1163, DiagnosticMessages.Format(1163));
+        }
+
+        return expression.Expression is null
+            ? PrimitiveType.Undefined
+            : CheckExpression(expression.Expression);
+    }
+
+    private TextSpan GetKeywordSpan(TextSpan span, string keyword)
+    {
+        var text = _sourceFile.Source.ToString(span);
+        var index = text.IndexOf(keyword, StringComparison.Ordinal);
+        if (index < 0)
+        {
+            return span;
+        }
+
+        var byteOffset = System.Text.Encoding.UTF8.GetByteCount(text[..index]);
+        return new TextSpan(span.Start + byteOffset, keyword.Length);
     }
 
     private TsType CheckDelete(ExpressionSyntax operand)
@@ -3001,6 +3095,8 @@ public sealed partial class Checker
     private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access)
     {
         var expressionType = CheckExpression(access.Expression);
+        CheckStaticBlockPropertyAccess(access);
+        CheckPrivateIdentifierAccess(access, expressionType);
         if (expressionType is ModuleNamespaceType namespaceType)
         {
             return CheckNamespacePropertyAccess(namespaceType, access);
@@ -3718,6 +3814,13 @@ public sealed partial class Checker
         {
             if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
             {
+                if (_inStaticBlockControlContext &&
+                    symbol.DeclarationKind is SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword &&
+                    symbol.Span.Start > identifier.Span.Start)
+                {
+                    Report(identifier.Span, 2448, DiagnosticMessages.Format(2448, identifier.Value));
+                }
+
                 if (!symbol.IsTypeResolved)
                 {
                     ResolveValueSymbolType(symbol, topLevel: false);
@@ -3800,9 +3903,11 @@ public sealed partial class Checker
         var previousReturn = _currentReturnType;
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
+        var previousStaticBlockControlContext = _inStaticBlockControlContext;
         _typeEnvironments.Push(environment);
         _flow = arrowFlow;
         _currentReturnType = explicitReturnType ?? PrimitiveType.Any;
+        _inStaticBlockControlContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
         TsType returnType;
@@ -3874,6 +3979,7 @@ public sealed partial class Checker
             _flow = previousFlow;
             _currentReturnType = previousReturn;
             _hasReturnValue = previousHasReturn;
+            _inStaticBlockControlContext = previousStaticBlockControlContext;
             _typeEnvironments.Pop();
             _localScopes.Pop();
         }

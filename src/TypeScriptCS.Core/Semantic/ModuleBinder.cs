@@ -2156,8 +2156,9 @@ internal sealed class ModuleBinder
         {
             if (existing is EnumSymbol || symbol is EnumSymbol)
             {
-                if (existing is EnumSymbol && symbol is EnumSymbol)
+                if (existing is EnumSymbol existingEnum && symbol is EnumSymbol incomingEnum)
                 {
+                    existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
                     return;
                 }
 
@@ -2475,6 +2476,12 @@ internal sealed class ModuleBinder
     {
         if (_module.Values.TryGetValue(symbol.Name, out var existing))
         {
+            if (existing.EnumDeclaration is not null && symbol.EnumDeclaration is not null)
+            {
+                existing.AddEnumDeclaration(symbol.EnumDeclaration);
+                return;
+            }
+
             if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
                 symbol is { IsFunction: true, FunctionDeclaration: not null })
             {

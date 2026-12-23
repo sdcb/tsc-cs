@@ -19,6 +19,130 @@ public sealed partial class Checker
         }
     }
 
+    private void CheckClassStaticBlocks(ClassDeclarationSyntax classDeclaration)
+    {
+        var staticBlocks = classDeclaration.Members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
+        if (staticBlocks.Length == 0)
+        {
+            return;
+        }
+
+        ObjectType? staticType = null;
+        if (classDeclaration.Name is { } className)
+        {
+            var environment = _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters);
+            var staticProperties = classDeclaration.Members
+                .OfType<PropertyDeclarationSyntax>()
+                .Where(static property => (property.Modifiers & SyntaxModifiers.Static) != 0)
+                .Select(property => new TsProperty(
+                    Unquote(property.Name.Value),
+                    property.Type is null ? PrimitiveType.Any : _resolver.ResolveType(property.Type, environment),
+                    property.IsOptional,
+                    (property.Modifiers & SyntaxModifiers.Readonly) != 0))
+                .ToArray();
+            staticType = new ObjectType(
+                $"typeof {className.Value}",
+                () => staticProperties,
+                environment);
+        }
+
+        foreach (var staticBlock in staticBlocks)
+        {
+            // Each block uses the class static `this` type but has its own control-flow state.
+            _flow = _flow.Clone();
+            var previousThis = _currentThisType;
+            var previousStaticBlockClass = _currentStaticBlockClass;
+            var previousStaticBlockControlContext = _inStaticBlockControlContext;
+            _currentThisType = staticType ?? previousThis;
+            _currentStaticBlockClass = classDeclaration;
+            _inStaticBlockControlContext = true;
+            try
+            {
+                var staticBlockResult = CheckStatement(staticBlock.Body);
+                _flow = MergeStates(staticBlockResult.Normals) ?? _flow;
+            }
+            finally
+            {
+                _currentThisType = previousThis;
+                _currentStaticBlockClass = previousStaticBlockClass;
+                _inStaticBlockControlContext = previousStaticBlockControlContext;
+            }
+        }
+    }
+
+    private void CheckStaticBlockPropertyAccess(PropertyAccessExpressionSyntax access)
+    {
+        // Mirrors checkPropertyNotUsedBeforeDeclaration in the pinned typescript-go checker:
+        // direct `this.member` and `ClassName.member` reads in static blocks are checked in
+        // source order against static field declarations.
+        if (_currentStaticBlockClass is not { Name: { } className } classDeclaration)
+        {
+            return;
+        }
+
+        var targetsCurrentClass = access.Expression switch
+        {
+            ThisExpressionSyntax => true,
+            IdentifierExpressionSyntax identifier when identifier.Value == className.Value =>
+                IsCurrentClassValueReference(classDeclaration, className.Value),
+            _ => false,
+        };
+        if (!targetsCurrentClass)
+        {
+            return;
+        }
+
+        var propertyName = Unquote(access.Name.Value);
+        var property = classDeclaration.Members
+            .OfType<PropertyDeclarationSyntax>()
+            .FirstOrDefault(candidate =>
+                (candidate.Modifiers & SyntaxModifiers.Static) != 0 &&
+                Unquote(candidate.Name.Value) == propertyName);
+        if (property is null ||
+            property.IsOptional ||
+            property.Name.Span.Start <= access.Name.Span.Start)
+        {
+            return;
+        }
+
+        Report(access.Name.Span, 2729, DiagnosticMessages.Format(2729, propertyName));
+    }
+
+    private bool IsCurrentClassValueReference(ClassDeclarationSyntax declaration, string name)
+    {
+        if (TryLookupLocalValue(name, out _))
+        {
+            return false;
+        }
+
+        return _values.TryGetValue(name, out var symbol) &&
+               symbol.DeclarationTypeSymbol is ClassSymbol classSymbol &&
+               ReferenceEquals(classSymbol.Declaration, declaration);
+    }
+
+    private void CheckPrivateIdentifierAccess(PropertyAccessExpressionSyntax access, TsType expressionType)
+    {
+        if (_currentStaticBlockClass is not { Name: { } className } ||
+            !access.Name.Value.StartsWith('#'))
+        {
+            return;
+        }
+
+        var type = TypeRelations.Materialize(expressionType);
+        if (type is not ObjectType objectType ||
+            objectType.Name is null ||
+            objectType.Name == className.Value ||
+            !objectType.Properties.Any(property => property.Name == access.Name.Value))
+        {
+            return;
+        }
+
+        Report(
+            access.Name.Span,
+            18013,
+            DiagnosticMessages.Format(18013, access.Name.Value, objectType.Name));
+    }
+
     private void CheckClassDeclarationStatement(StatementSyntax statement, IReadOnlyList<string> namespacePath)
     {
         switch (statement)
