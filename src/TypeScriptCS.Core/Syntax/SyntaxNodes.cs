@@ -1649,6 +1649,17 @@ public sealed class NonNullExpressionSyntax(SourceText source, TextSpan span, Ex
     public ExpressionSyntax Expression { get; } = expression;
 }
 
+public sealed class InstantiationExpressionSyntax(
+    SourceText source,
+    TextSpan span,
+    ExpressionSyntax expression,
+    IReadOnlyList<TypeSyntax> typeArguments)
+    : ExpressionSyntax(SyntaxKind.InstantiationExpression, source, span)
+{
+    public ExpressionSyntax Expression { get; } = expression;
+    public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
+}
+
 public sealed class TypeAssertionExpressionSyntax(SourceText source, TextSpan span, TypeSyntax type, ExpressionSyntax expression)
     : ExpressionSyntax(SyntaxKind.TypeAssertionExpression, source, span)
 {

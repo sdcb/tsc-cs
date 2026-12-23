@@ -160,11 +160,12 @@ public sealed class SourceMapBuilder
         return builder.ToString();
     }
 
-    public string ToJson(string generatedFileName, bool includeSourcesContent = false, bool indented = false)
+    public string ToJson(string generatedFileName, bool includeSourcesContent = false, bool indented = false, string sourceRoot = "")
     {
+        var normalizedSourceRoot = NormalizeSourceRoot(sourceRoot);
         if (!indented)
         {
-            return ToCompactJson(generatedFileName, includeSourcesContent);
+            return ToCompactJson(generatedFileName, includeSourcesContent, normalizedSourceRoot);
         }
 
         using var stream = new MemoryStream();
@@ -177,7 +178,7 @@ public sealed class SourceMapBuilder
             writer.WriteStartObject();
             writer.WriteNumber("version", 3);
             writer.WriteString("file", generatedFileName.Replace('\\', '/'));
-            writer.WriteString("sourceRoot", string.Empty);
+            writer.WriteString("sourceRoot", normalizedSourceRoot);
             writer.WriteStartArray("sources");
             foreach (var source in _sources)
             {
@@ -239,7 +240,7 @@ public sealed class SourceMapBuilder
         return builder.ToString();
     }
 
-    private string ToCompactJson(string generatedFileName, bool includeSourcesContent)
+    private string ToCompactJson(string generatedFileName, bool includeSourcesContent, string sourceRoot)
     {
         // The pinned oracle's jsontext encoder uses the shortest RFC 8785 string form by
         // default, leaving non-ASCII and private-use characters literal instead of escaping
@@ -247,7 +248,9 @@ public sealed class SourceMapBuilder
         var builder = new StringBuilder();
         builder.Append("{\"version\":3,\"file\":");
         AppendJsonString(builder, generatedFileName.Replace('\\', '/'));
-        builder.Append(",\"sourceRoot\":\"\",\"sources\":[");
+        builder.Append(",\"sourceRoot\":");
+        AppendJsonString(builder, sourceRoot);
+        builder.Append(",\"sources\":[");
         for (var i = 0; i < _sources.Count; i++)
         {
             if (i > 0)
@@ -296,6 +299,17 @@ public sealed class SourceMapBuilder
 
         builder.Append('}');
         return builder.ToString();
+    }
+
+    private static string NormalizeSourceRoot(string sourceRoot)
+    {
+        if (string.IsNullOrEmpty(sourceRoot))
+        {
+            return string.Empty;
+        }
+
+        var normalized = sourceRoot.Replace('\\', '/');
+        return normalized.EndsWith('/') ? normalized : normalized + "/";
     }
 
     private static void AppendJsonString(StringBuilder builder, string value)

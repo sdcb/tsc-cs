@@ -987,20 +987,27 @@ public sealed partial class JavaScriptEmitter
         {
             var classDeclaration = node as ClassDeclarationSyntax;
             var legacyDecorated = _legacyDecorators && !isExpression && classDeclaration is not null && HasMemberOrClassDecorators(classDeclaration);
+            var legacyClassAlias = legacyDecorated && classDeclaration is not null &&
+                (classDeclaration.HasDecorators || classDeclaration.Members
+                    .OfType<ConstructorDeclarationSyntax>()
+                    .Any(static constructor => constructor.Parameters.Any(static parameter => parameter.HasDecorators)));
             string? legacyLocalName = null;
             if (legacyDecorated)
             {
                 legacyLocalName = nameOverride ?? classDeclaration!.Name?.Value ?? AllocateLegacyDefaultName();
-                _writer.Write("let ");
-                _writer.Write(legacyLocalName);
-                _writer.Write(" = ");
+                if (legacyClassAlias)
+                {
+                    _writer.Write("let ");
+                    _writer.Write(legacyLocalName);
+                    _writer.Write(" = ");
+                }
             }
             else if (_preserveDecorators && !isExpression && node.HasDecorators)
             {
                 EmitDecoratorSyntaxLines(node.Decorators);
             }
 
-            if (!suppressExport && !isExpression && !legacyDecorated)
+            if (!suppressExport && !isExpression && !legacyClassAlias)
             {
                 EmitExportPrefix(modifiers);
             }
@@ -1038,7 +1045,7 @@ public sealed partial class JavaScriptEmitter
             ExitNode(node);
             if (!isExpression)
             {
-                if (legacyDecorated)
+                if (legacyClassAlias)
                 {
                     _writer.WriteLine(";");
                 }
@@ -1060,7 +1067,7 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     EmitLegacyClassDecorators(classDeclaration!, legacyLocalName!);
-                    if ((modifiers & SyntaxModifiers.Export) != 0)
+                    if (legacyClassAlias && (modifiers & SyntaxModifiers.Export) != 0)
                     {
                         if ((modifiers & SyntaxModifiers.Default) != 0)
                         {

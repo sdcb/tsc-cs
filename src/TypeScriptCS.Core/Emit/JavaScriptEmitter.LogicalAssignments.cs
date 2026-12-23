@@ -556,6 +556,9 @@ public sealed partial class JavaScriptEmitter
             case NonNullExpressionSyntax nonNull:
                 VisitLogicalExpression(nonNull.Expression);
                 break;
+            case InstantiationExpressionSyntax instantiation:
+                VisitLogicalExpression(instantiation.Expression);
+                break;
             case YieldExpressionSyntax { Expression: not null } yield:
                 VisitLogicalExpression(yield.Expression);
                 break;

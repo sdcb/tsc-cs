@@ -25,6 +25,11 @@ public sealed partial class JavaScriptEmitter
             {
                 RequestHelper(EmitHelperKind.Param);
             }
+
+            if (_options.EmitDecoratorMetadata)
+            {
+                RequestHelper(EmitHelperKind.Metadata);
+            }
         }
     }
 
@@ -287,6 +292,11 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
+        if (_options.EmitDecoratorMetadata && (expressions.Count > 0 || member.HasDecorators))
+        {
+            AddLegacyMemberMetadataExpressions(member, expressions);
+        }
+
         if (expressions.Count == 0 || member is ConstructorDeclarationSyntax or ClassStaticBlockDeclarationSyntax)
         {
             return;
@@ -376,6 +386,24 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
+        if (_options.EmitDecoratorMetadata && declaration.HasDecorators)
+        {
+            expressions.Add(() =>
+            {
+                _writer.Write("__metadata(\"design:paramtypes\", [");
+                if (constructor is not null)
+                {
+                    for (var i = 0; i < constructor.Parameters.Count; i++)
+                    {
+                        if (i > 0) _writer.Write(", ");
+                        WriteDecoratorMetadataType(constructor.Parameters[i].Type);
+                    }
+                }
+
+                _writer.Write("])");
+            });
+        }
+
         if (expressions.Count > 0)
         {
             _writer.Write(localName);
@@ -393,5 +421,143 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(localName);
             _writer.WriteLine(");");
         }
+    }
+
+    private void AddLegacyMemberMetadataExpressions(ClassElementSyntax member, List<Action> expressions)
+    {
+        switch (member)
+        {
+            case MethodDeclarationSyntax method:
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:type\", Function)");
+                });
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:paramtypes\", [");
+                    for (var i = 0; i < method.Parameters.Count; i++)
+                    {
+                        if (i > 0) _writer.Write(", ");
+                        WriteDecoratorMetadataType(method.Parameters[i].Type);
+                    }
+
+                    _writer.Write("])");
+                });
+
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:returntype\", ");
+                    if (method.ReturnType is null) _writer.Write("void 0");
+                    else WriteDecoratorMetadataType(method.ReturnType);
+                    _writer.Write(')');
+                });
+                break;
+            case GetAccessorDeclarationSyntax getter:
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:type\", ");
+                    if (getter.ReturnType is null) _writer.Write("Object");
+                    else WriteDecoratorMetadataType(getter.ReturnType);
+                    _writer.Write(')');
+                });
+                break;
+            case SetAccessorDeclarationSyntax setter:
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:type\", ");
+                    WriteDecoratorMetadataType(setter.Parameters.Count > 0 ? setter.Parameters[0].Type : null);
+                    _writer.Write(')');
+                });
+                break;
+            case PropertyDeclarationSyntax property:
+                expressions.Add(() =>
+                {
+                    _writer.Write("__metadata(\"design:type\", ");
+                    if (property.Type is not null)
+                    {
+                        WriteDecoratorMetadataType(property.Type);
+                    }
+                    else if (property.Initializer is LiteralExpressionSyntax literal)
+                    {
+                        WriteDecoratorMetadataLiteralType(literal);
+                    }
+                    else
+                    {
+                        _writer.Write("Object");
+                    }
+
+                    _writer.Write(')');
+                });
+                break;
+        }
+    }
+
+    private void WriteDecoratorMetadataType(TypeSyntax? type)
+    {
+        switch (type)
+        {
+            case null:
+                _writer.Write("Object");
+                break;
+            case KeywordTypeSyntax keyword:
+                _writer.Write(keyword.Keyword switch
+                {
+                    SyntaxKind.StringKeyword => "String",
+                    SyntaxKind.NumberKeyword => "Number",
+                    SyntaxKind.BooleanKeyword => "Boolean",
+                    SyntaxKind.BigIntKeyword => "BigInt",
+                    SyntaxKind.SymbolKeyword => "Symbol",
+                    SyntaxKind.VoidKeyword or SyntaxKind.UndefinedKeyword or SyntaxKind.NeverKeyword => "void 0",
+                    _ => "Object",
+                });
+                break;
+            case TypeReferenceSyntax reference:
+                if (reference.TypeName is IdentifierNameSyntax identifier && TryWriteCjsMappedIdentifier(identifier.Value))
+                {
+                    break;
+                }
+
+                _writer.WriteUtf8(reference.TypeName.Source.Slice(reference.TypeName.Span));
+                break;
+            case ArrayTypeSyntax or TupleTypeSyntax:
+                _writer.Write("Array");
+                break;
+            case FunctionTypeSyntax:
+                _writer.Write("Function");
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                WriteDecoratorMetadataType(parenthesized.Type);
+                break;
+            case LiteralTypeSyntax { Literal: LiteralExpressionSyntax literal }:
+                WriteDecoratorMetadataLiteralType(literal);
+                break;
+            case UnionTypeSyntax union:
+                var nonNullish = union.Types.Where(static member => member is not KeywordTypeSyntax { Keyword: SyntaxKind.UndefinedKeyword or SyntaxKind.NullKeyword }).ToArray();
+                if (nonNullish.Length == 1)
+                {
+                    WriteDecoratorMetadataType(nonNullish[0]);
+                }
+                else
+                {
+                    _writer.Write("Object");
+                }
+
+                break;
+            default:
+                _writer.Write("Object");
+                break;
+        }
+    }
+
+    private void WriteDecoratorMetadataLiteralType(LiteralExpressionSyntax literal)
+    {
+        _writer.Write(literal.Kind switch
+        {
+            SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => "String",
+            SyntaxKind.NumericLiteralExpression => "Number",
+            SyntaxKind.BigIntLiteralExpression => "BigInt",
+            SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => "Boolean",
+            _ => "Object",
+        });
     }
 }

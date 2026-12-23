@@ -1,4 +1,6 @@
 using TypeScriptCS.Syntax;
+using TypeScriptCS.StringUtil;
+using System.Text;
 
 namespace TypeScriptCS.Emit;
 
@@ -459,6 +461,12 @@ public sealed partial class JavaScriptEmitter
 
     private static string UnquoteString(string value) => value.Length >= 2 && (value[0] == '\'' || value[0] == '"') ? value[1..^1] : value;
 
+    private static string NormalizeModuleSpecifier(string specifier)
+    {
+        var decoded = JsStringLiteralDecoder.DecodeQuoted(Encoding.UTF8.GetBytes(specifier));
+        return QuoteJavaScriptStringStatic(decoded.IsValid ? decoded.Value : UnquoteString(specifier));
+    }
+
     private static string CreateModulePropertyAccess(string target, string propertyName, NameSyntax originalName)
     {
         if (originalName is IdentifierNameSyntax && IsValidIdentifierText(propertyName))
@@ -654,7 +662,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitCommonJsImport(CjsImportInfo info)
     {
-        var specifier = info.Import.ModuleSpecifier;
+        var specifier = NormalizeModuleSpecifier(info.Import.ModuleSpecifier);
         if (info.IsSideEffect)
         {
             _writer.Write("require(");
@@ -770,7 +778,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        var specifier = exportDeclaration.ModuleSpecifier!;
+        var specifier = NormalizeModuleSpecifier(exportDeclaration.ModuleSpecifier!);
         if (exportDeclaration.NamespaceExport is not null)
         {
             _writer.Write(GetExportAccess(ToExportName(exportDeclaration.NamespaceExport)));

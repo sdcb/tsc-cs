@@ -3118,19 +3118,39 @@ public sealed class Parser
             }
 
             IReadOnlyList<TypeSyntax> typeArguments = [];
-            if (allowCalls && At(SyntaxKind.LessThanToken) && LooksLikeCallTypeArguments())
+            var parsedInstantiation = false;
+            if (allowCalls && At(SyntaxKind.LessThanToken))
             {
-                typeArguments = ParseTypeArguments();
+                if (LooksLikeCallTypeArguments())
+                {
+                    typeArguments = ParseTypeArguments();
+                }
+                else if (LooksLikeInstantiationTypeArguments())
+                {
+                    var operatorStart = _current.Start;
+                    var instantiationTypeArguments = ParseTypeArguments();
+                    expression = new InstantiationExpressionSyntax(
+                        _source,
+                        TextSpan.FromBounds(expression.Span.Start, _lastEnd),
+                        expression,
+                        instantiationTypeArguments);
+                    _diagnostics.ReportError(
+                        _source,
+                        new TextSpan(operatorStart, 1),
+                        1477,
+                        DiagnosticMessages.Format(1477));
+                    parsedInstantiation = true;
+                }
             }
 
-            if (allowCalls && At(SyntaxKind.OpenParenToken))
+            if (!parsedInstantiation && allowCalls && At(SyntaxKind.OpenParenToken))
             {
                 var arguments = ParseArguments();
                 expression = new CallExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, typeArguments, arguments);
                 continue;
             }
 
-            if (At(SyntaxKind.NoSubstitutionTemplateLiteral) || At(SyntaxKind.TemplateHead))
+            if (!parsedInstantiation && (At(SyntaxKind.NoSubstitutionTemplateLiteral) || At(SyntaxKind.TemplateHead)))
             {
                 if (At(SyntaxKind.NoSubstitutionTemplateLiteral) && _current.ContainsInvalidEscape)
                 {
@@ -3145,7 +3165,7 @@ public sealed class Parser
             }
 
             var optional = At(SyntaxKind.QuestionDotToken);
-            if (optional || At(SyntaxKind.DotToken))
+            if (At(SyntaxKind.DotToken) || optional && PeekKind(1) != SyntaxKind.OpenBracketToken)
             {
                 NextToken();
                 var name = At(SyntaxKind.PrivateIdentifier) ? ParsePrivateIdentifierName() : ParseIdentifierName("property name");
@@ -3155,7 +3175,16 @@ public sealed class Parser
 
             if (optional || At(SyntaxKind.OpenBracketToken))
             {
-                NextToken();
+                if (optional)
+                {
+                    NextToken();
+                    Expect(SyntaxKind.OpenBracketToken, 1005, "'[' expected.");
+                }
+                else
+                {
+                    NextToken();
+                }
+
                 ExpressionSyntax argument;
                 if (At(SyntaxKind.CloseBracketToken))
                 {
@@ -4554,6 +4583,46 @@ public sealed class Parser
                     {
                         NextToken();
                         return At(SyntaxKind.OpenParenToken) || At(SyntaxKind.NoSubstitutionTemplateLiteral) || At(SyntaxKind.TemplateHead);
+                    }
+                }
+
+                NextToken();
+            }
+
+            return false;
+        }
+        finally
+        {
+            RestoreState(state);
+        }
+    }
+
+    private bool LooksLikeInstantiationTypeArguments()
+    {
+        if (!At(SyntaxKind.LessThanToken) || _current.PrecedingLineBreak)
+        {
+            return false;
+        }
+
+        var state = CaptureState();
+        try
+        {
+            NextToken();
+            var depth = 1;
+            var scanned = 0;
+            while (!At(SyntaxKind.EndOfFileToken) && scanned++ < 512)
+            {
+                if (At(SyntaxKind.LessThanToken))
+                {
+                    depth++;
+                }
+                else if (At(SyntaxKind.GreaterThanToken))
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        NextToken();
+                        return At(SyntaxKind.DotToken) || At(SyntaxKind.QuestionDotToken);
                     }
                 }
 

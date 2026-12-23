@@ -383,6 +383,7 @@ public enum SyntaxKind
     SymbolType,
     ObjectType,
     KeyOfType,
+    InstantiationExpression,
 }
 
 public static class SyntaxFacts

@@ -14,6 +14,12 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public bool ExperimentalDecorators { get; init; }
 
+    public bool EmitDecoratorMetadata { get; init; }
+
+    public string SourceRoot { get; init; } = "";
+
+    public string MapRoot { get; init; } = "";
+
     public bool IsCommonJs => string.Equals(ModuleKind, "commonjs", StringComparison.OrdinalIgnoreCase);
 
     public bool IsTargetEsNext => string.Equals(Target, "esnext", StringComparison.OrdinalIgnoreCase);

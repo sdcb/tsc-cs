@@ -149,9 +149,10 @@ public sealed partial class JavaScriptEmitter
     {
         _sourceMap = new SourceMapBuilder();
         _sourceFile = sourceFile;
-        _sourceIndex = _sourceMap.AddSource(sourceFileNameInMap, includeSourcesContent ? sourceContent : null);
+        var adjustedSourcePath = AdjustSourcePathForMapRoot(sourceFileNameInMap, _options);
+        _sourceIndex = _sourceMap.AddSource(adjustedSourcePath, includeSourcesContent ? sourceContent : null);
         var javaScript = Emit(sourceFile);
-        var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent);
+        var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent, sourceRoot: _options.SourceRoot);
         var generatedBaseName = Path.GetFileName(generatedFileName);
         if (javaScript.Length > 0 && !javaScript.EndsWith('\n'))
         {
@@ -160,10 +161,33 @@ public sealed partial class JavaScriptEmitter
 
         // The pinned typescript-go oracle writes the sourceMappingURL comment without a trailing
         // line break when a map is emitted (internal/compiler/emitter.go printSourceFile).
-        javaScript += $"//# sourceMappingURL={SourceMapBuilder.EncodeUri(generatedBaseName + ".map")}";
+        var mapLocation = string.IsNullOrEmpty(_options.MapRoot)
+            ? generatedBaseName + ".map"
+            : _options.MapRoot.Replace('\\', '/').TrimEnd('/') + "/" + generatedBaseName + ".map";
+        javaScript += $"//# sourceMappingURL={SourceMapBuilder.EncodeUri(mapLocation)}";
         _sourceMap = null;
         _sourceFile = null;
         return new JavaScriptEmitResult(javaScript, sourceMap, generatedBaseName + ".map");
+    }
+
+    private static string AdjustSourcePathForMapRoot(string sourcePath, JavaScriptEmitOptions options)
+    {
+        if (string.IsNullOrEmpty(options.MapRoot) ||
+            !string.IsNullOrEmpty(options.SourceRoot) ||
+            sourcePath.StartsWith('/', StringComparison.Ordinal) ||
+            sourcePath.Contains("://", StringComparison.Ordinal))
+        {
+            return sourcePath;
+        }
+
+        var normalizedMapRoot = options.MapRoot.Replace('\\', '/').Trim('/');
+        if (normalizedMapRoot.Length == 0)
+        {
+            return sourcePath;
+        }
+
+        var depth = normalizedMapRoot.Count(static character => character == '/') + 1;
+        return string.Concat(Enumerable.Repeat("../", depth)) + sourcePath.TrimStart('/');
     }
 
     public void EmitStatement(StatementSyntax statement)
@@ -1357,18 +1381,18 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(' ');
                 }
 
-                WriteExpression(prefix.Operand);
+                WriteOptionalChainOperand(prefix.Operand);
                 break;
             case PostfixUnaryExpressionSyntax postfix:
                 WriteExpression(postfix.Operand);
                 _writer.Write(postfix.OperatorToken.GetText());
                 break;
             case BinaryExpressionSyntax binary:
-                WriteExpression(binary.Left);
+                WriteOptionalChainOperand(binary.Left);
                 _writer.Write(' ');
                 _writer.Write(binary.OperatorToken.GetText());
                 _writer.Write(' ');
-                WriteExpression(binary.Right);
+                WriteOptionalChainOperand(binary.Right);
                 break;
             case ConditionalExpressionSyntax conditional:
                 WriteExpression(conditional.Condition);
@@ -1412,12 +1436,24 @@ public sealed partial class JavaScriptEmitter
                 WriteExpression(conditional.WhenFalse);
                 break;
             case CallExpressionSyntax call:
+                if (call.IsOptional && !_options.IsTargetAtLeast(2020) && IsSimpleCopiableExpression(call.Expression))
+                {
+                    WriteLoweredOptionalCall(call);
+                    break;
+                }
+
                 WriteExpression(call.Expression);
                 _writer.Write(call.IsOptional ? "?.(" : "(");
                 WriteExpressionList(call.Arguments);
                 _writer.Write(')');
                 break;
             case PropertyAccessExpressionSyntax access:
+                if (access.IsOptional && !_options.IsTargetAtLeast(2020))
+                {
+                    WriteLoweredOptionalPropertyAccess(access);
+                    break;
+                }
+
                 if (!TryWritePrivateFieldAccess(access))
                 {
                     WriteExpression(access.Expression);
@@ -1427,6 +1463,12 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case ElementAccessExpressionSyntax element:
+                if (element.IsOptional && !_options.IsTargetAtLeast(2020))
+                {
+                    WriteLoweredOptionalElementAccess(element);
+                    break;
+                }
+
                 WriteExpression(element.Expression);
                 _writer.Write(element.IsOptional ? "?.[" : "[");
                 WriteExpression(element.ArgumentExpression);
@@ -1514,6 +1556,19 @@ public sealed partial class JavaScriptEmitter
                 break;
             case NonNullExpressionSyntax nonNull:
                 WriteExpression(nonNull.Expression);
+                break;
+            case InstantiationExpressionSyntax instantiation:
+                if (IsOptionalChainParticipant(instantiation.Expression))
+                {
+                    _writer.Write('(');
+                    WriteExpression(instantiation.Expression);
+                    _writer.Write(')');
+                }
+                else
+                {
+                    WriteExpression(instantiation.Expression);
+                }
+
                 break;
             case YieldExpressionSyntax yield:
                 _writer.Write(yield.IsStar ? "yield*" : "yield");
