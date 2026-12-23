@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 
@@ -56,7 +57,10 @@ public sealed partial class DeclarationEmitter
     {
         if (declaration.Type is not null)
         {
-            return new SyntaxDeclaredType(declaration.Type);
+            var owner = SourceFileForNode(declaration) ?? CurrentFile(scope) ?? _sourceFile;
+            return owner is not null && _sourceFile is not null && !IsSameSourceFile(owner, _sourceFile)
+                ? ConvertExternalDeclarationType(declaration.Type, owner)
+                : new SyntaxDeclaredType(declaration.Type);
         }
 
         if (declaration.Name is not IdentifierNameSyntax)
@@ -70,6 +74,37 @@ public sealed partial class DeclarationEmitter
         }
 
         return new KeywordDeclaredType("any");
+    }
+
+    private DeclaredType ConvertExternalDeclarationType(TypeSyntax syntax, SourceFileSyntax owner)
+    {
+        switch (syntax)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                return ConvertExternalDeclarationType(parenthesized.Type, owner);
+            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }:
+            {
+                var resolved = ResolveNameDeclaration(owner, identifier.Value);
+                return resolved?.Declaration.Statement is ClassDeclarationSyntax classDeclaration
+                    ? new NamedDeclaredType(identifier.Value, classDeclaration, resolved.File, IsClassReference: false)
+                    : new NamedDeclaredType(identifier.Value, SourceFile: owner);
+            }
+            case FunctionTypeSyntax function:
+                return new FunctionDeclaredType(
+                    function.TypeParameters,
+                    function.Parameters,
+                    function.ReturnType is null
+                        ? new KeywordDeclaredType("void")
+                        : ConvertExternalDeclarationType(function.ReturnType, owner));
+            case ArrayTypeSyntax array:
+                return new ArrayDeclaredType(ConvertExternalDeclarationType(array.ElementType, owner));
+            case UnionTypeSyntax union:
+                return new UnionDeclaredType(union.Types
+                    .Select(type => ConvertExternalDeclarationType(type, owner))
+                    .ToArray());
+            default:
+                return new SyntaxDeclaredType(syntax, MapSource: false);
+        }
     }
 
     private DeclaredType InferFunctionReturnType(FunctionDeclarationSyntax function, InferenceScope? parent = null)
@@ -336,6 +371,7 @@ public sealed partial class DeclarationEmitter
             case PrefixUnaryExpressionSyntax prefix:
                 return prefix.OperatorToken switch
                 {
+                    SyntaxKind.AwaitKeyword => InferExpressionType(prefix.Operand, scope),
                     SyntaxKind.TypeOfKeyword => new KeywordDeclaredType("string"),
                     SyntaxKind.VoidKeyword => new KeywordDeclaredType("undefined"),
                     SyntaxKind.DeleteKeyword or SyntaxKind.ExclamationToken => new KeywordDeclaredType("boolean"),
@@ -596,6 +632,7 @@ public sealed partial class DeclarationEmitter
     {
         SyntaxDeclaredType syntax => "s:" + syntax.Syntax.Text,
         NamedDeclaredType named => "n:" + named.Name,
+        ModuleNamespaceDeclaredType module => "m:" + NormalizeProjectPath(module.File.Source.FilePath),
         KeywordDeclaredType keyword => "k:" + keyword.Keyword,
         ArrayDeclaredType array => "a:" + TypeFingerprint(array.ElementType),
         ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(property => property.Name + ":" + TypeFingerprint(property.Type))),
@@ -639,6 +676,21 @@ public sealed partial class DeclarationEmitter
         }
 
         var specifier = GetRelativeModuleSpecifier(current, named.SourceFile);
+        if (specifier is not null &&
+            _diagnostics is not null &&
+            _diagnosticContext is not null)
+        {
+            var unquoted = UnquoteModuleSpecifier(specifier);
+            if (unquoted.Contains("/node_modules/", StringComparison.Ordinal))
+            {
+                _diagnostics.ReportError(
+                    _sourceFile.Source,
+                    _diagnosticContext.Span,
+                    2883,
+                    DiagnosticMessages.Format(2883, _diagnosticContext.Name, unquoted, named.Name));
+            }
+        }
+
         return specifier is null
             ? named.Name
             : $"import({specifier}).{named.Name}";
@@ -849,6 +901,11 @@ public sealed partial class DeclarationEmitter
 
     private DeclaredType InferCallExpressionType(CallExpressionSyntax call, InferenceScope? scope)
     {
+        if (call.Expression is IdentifierExpressionSyntax { Value: "import" })
+        {
+            return InferDynamicImportType(call, scope);
+        }
+
         DeclaredType calleeType;
         if (call.Expression is IdentifierExpressionSyntax identifier)
         {
@@ -866,7 +923,7 @@ public sealed partial class DeclarationEmitter
             calleeType = InferExpressionType(call.Expression, scope);
         }
 
-        if (calleeType is not FunctionDeclaredType function)
+        if (!TryGetFunctionDeclaredType(calleeType, out var function))
         {
             return new KeywordDeclaredType("any");
         }
@@ -900,6 +957,52 @@ public sealed partial class DeclarationEmitter
         return bindings.Count == 0
             ? function.ReturnType
             : SubstituteDeclaredType(function.ReturnType, bindings);
+    }
+
+    private DeclaredType InferDynamicImportType(CallExpressionSyntax call, InferenceScope? scope)
+    {
+        if (call.Arguments.Count == 0 || call.Arguments[0] is not LiteralExpressionSyntax literal)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        var containingFile = CurrentFile(scope);
+        if (containingFile is null)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        var resolved = _moduleResolver.Resolve(containingFile.Source.FilePath, literal.CookedValue);
+        if (resolved is null ||
+            !_projectFilesByPath.TryGetValue(NormalizeProjectPath(resolved.FilePath), out var targetFile))
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        return new ModuleNamespaceDeclaredType(targetFile);
+    }
+
+    private static bool TryGetFunctionDeclaredType(DeclaredType type, out FunctionDeclaredType function)
+    {
+        if (type is FunctionDeclaredType declared)
+        {
+            function = declared;
+            return true;
+        }
+
+        if (type is SyntaxDeclaredType { Syntax: FunctionTypeSyntax syntax })
+        {
+            function = new FunctionDeclaredType(
+                syntax.TypeParameters,
+                syntax.Parameters,
+                syntax.ReturnType is null
+                    ? new KeywordDeclaredType("void")
+                    : new SyntaxDeclaredType(syntax.ReturnType, MapSource: false));
+            return true;
+        }
+
+        function = null!;
+        return false;
     }
 
     private void InferTypeParameterBindings(
@@ -1166,6 +1269,11 @@ public sealed partial class DeclarationEmitter
     {
         switch (receiverType)
         {
+            case ModuleNamespaceDeclaredType module:
+            {
+                var resolved = ResolveExportedDeclaration(module.File, name, []);
+                return resolved is null ? null : ResolveExportedMemberType(resolved);
+            }
             case NamedDeclaredType { ClassDeclaration: not null } named:
                 return TryGetClassMemberType(
                     named.ClassDeclaration,
@@ -1199,6 +1307,26 @@ public sealed partial class DeclarationEmitter
         }
 
         return null;
+    }
+
+    private DeclaredType ResolveExportedMemberType(ResolvedDeclaration resolved)
+    {
+        var scope = new InferenceScope { SourceFile = resolved.File };
+        return resolved.Declaration.Statement switch
+        {
+            VariableStatementSyntax variable when resolved.Declaration.VariableDeclaration is not null =>
+                InferVariableDeclarationType(resolved.Declaration.VariableDeclaration, scope),
+            FunctionDeclarationSyntax function => new FunctionDeclaredType(
+                function.TypeParameters,
+                function.Parameters,
+                InferFunctionReturnType(function, scope)),
+            ClassDeclarationSyntax classDeclaration => new NamedDeclaredType(
+                resolved.Declaration.Name,
+                classDeclaration,
+                resolved.File,
+                IsClassReference: true),
+            _ => new NamedDeclaredType(resolved.Declaration.Name, SourceFile: resolved.File),
+        };
     }
 
     private DeclaredType? TryGetSyntaxMemberType(TypeSyntax type, string name, InferenceScope? scope)
@@ -1705,6 +1833,20 @@ public sealed partial class DeclarationEmitter
         if (string.IsNullOrEmpty(specifier) || _projectFilesByPath.Count == 0)
         {
             return null;
+        }
+
+        try
+        {
+            var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, specifier);
+            if (resolved is not null &&
+                _projectFilesByPath.TryGetValue(NormalizeProjectPath(resolved.FilePath), out var resolvedFile))
+            {
+                return resolvedFile;
+            }
+        }
+        catch
+        {
+            // Fall through to the exact-path lookup for synthetic projects.
         }
 
         if (!specifier.StartsWith('.') && !Path.IsPathRooted(specifier))

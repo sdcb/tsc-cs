@@ -12,6 +12,8 @@ internal sealed record NamedDeclaredType(
     SourceFileSyntax? SourceFile = null,
     bool IsClassReference = false) : DeclaredType;
 
+internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
+
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
 internal sealed record ArrayDeclaredType(DeclaredType ElementType) : DeclaredType;

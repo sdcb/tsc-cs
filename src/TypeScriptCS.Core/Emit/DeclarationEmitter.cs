@@ -1,5 +1,7 @@
 using System.Text.RegularExpressions;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit.SourceMap;
+using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -13,6 +15,9 @@ public sealed partial class DeclarationEmitter
     private readonly bool _strictNullChecks;
     private readonly string? _moduleKind;
     private readonly bool _resolveJsonModule;
+    private readonly ModuleResolver _moduleResolver;
+    private readonly DiagnosticBag? _diagnostics;
+    private DeclarationDiagnosticContext? _diagnosticContext;
     private SourceFileSyntax _sourceFile = null!;
     private SourceMapBuilder? _sourceMap;
     private int _sourceIndex;
@@ -48,6 +53,8 @@ public sealed partial class DeclarationEmitter
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
+    private sealed record DeclarationDiagnosticContext(string Name, TextSpan Span);
+
     private static readonly Regex TripleSlashReferencePattern = new(
         @"^///\s*<reference\s+(?<attributes>[^>]*)>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -60,11 +67,15 @@ public sealed partial class DeclarationEmitter
         bool strictNullChecks = true,
         IEnumerable<SourceFileSyntax>? projectSyntax = null,
         string? moduleKind = null,
-        bool resolveJsonModule = true)
+        bool resolveJsonModule = true,
+        ModuleResolver? moduleResolver = null,
+        DiagnosticBag? diagnostics = null)
     {
         _strictNullChecks = strictNullChecks;
         _moduleKind = string.IsNullOrWhiteSpace(moduleKind) ? null : moduleKind.Trim().ToLowerInvariant();
         _resolveJsonModule = resolveJsonModule;
+        _moduleResolver = moduleResolver ?? ModuleResolver.Default;
+        _diagnostics = diagnostics;
         if (projectSyntax is not null)
         {
             foreach (var file in projectSyntax)
@@ -940,7 +951,18 @@ public sealed partial class DeclarationEmitter
                 ? new SyntaxDeclaredType(declaration.Type)
                 : InferVariableDeclarationType(declaration, scope: null);
             _writer.Write(": ");
-            _declaredTypePrinter.Print(inferred, parentContext);
+            var previousDiagnosticContext = _diagnosticContext;
+            _diagnosticContext = new DeclarationDiagnosticContext(
+                declaration.Name is IdentifierNameSyntax identifier ? identifier.Value : declaration.Name.Source.ToString(declaration.Name.Span),
+                declaration.Name.Span);
+            try
+            {
+                _declaredTypePrinter.Print(inferred, parentContext);
+            }
+            finally
+            {
+                _diagnosticContext = previousDiagnosticContext;
+            }
             ExitNode(declaration);
         }
 

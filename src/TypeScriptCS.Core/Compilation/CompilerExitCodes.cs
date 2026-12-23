@@ -17,7 +17,7 @@ public static class CompilerExitCodes
             return Success;
         }
 
-        return options.NoEmitOnError && emitRequested && !options.NoEmit
+        return emitRequested && result.EmitSkipped
             ? DiagnosticsSuppressedOutput
             : Diagnostics;
     }

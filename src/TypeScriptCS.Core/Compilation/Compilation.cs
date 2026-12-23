@@ -25,6 +25,7 @@ public sealed class CompilationResult
     public required IReadOnlyList<FileCompilation> Files { get; init; }
     public required IReadOnlyList<string> EmittedFiles { get; init; }
     public IReadOnlyList<string> LoadedLibraryFiles { get; init; } = [];
+    public bool EmitSkipped { get; init; }
 
     public IReadOnlyList<Diagnostic> ProjectDiagnostics { get; init; } = [];
 
@@ -144,9 +145,17 @@ public sealed class Compiler
                         allProjectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
                         files.Any(static file => file.Diagnostics.HasErrors);
         var emitted = new List<string>();
-        if (emit && !project.Options.NoEmit && !(hasErrors && project.Options.NoEmitOnError))
+        var emitSkipped = false;
+        if (emit && !project.Options.NoEmit)
         {
-            EmitFiles(project, files, emitted);
+            if (hasErrors && project.Options.NoEmitOnError)
+            {
+                emitSkipped = true;
+            }
+            else
+            {
+                emitSkipped = EmitFiles(project, files, emitted);
+            }
         }
 
         return new CompilationResult
@@ -156,14 +165,17 @@ public sealed class Compiler
             ProjectDiagnostics = allProjectDiagnostics,
             EmittedFiles = emitted,
             LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
+            EmitSkipped = emitSkipped,
         };
     }
 
-    private static void EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
+    private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var projectSyntax = files.Select(static file => file.Syntax).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
+        var moduleResolver = new ModuleResolver(project.Options);
+        var emitSkipped = false;
         foreach (var file in files)
         {
             if (file.IsDeclarationFile)
@@ -242,6 +254,7 @@ public sealed class Compiler
 
             if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
             {
+                var declarationDiagnosticCount = file.Diagnostics.Count;
                 var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
                 var declarationPath = Path.Combine(outputDirectory, declarationFileName);
                 var strictNullChecks = project.Options.EffectiveStrictNullChecks;
@@ -253,10 +266,18 @@ public sealed class Compiler
                         strictNullChecks,
                         projectSyntax,
                         project.Options.Module,
-                        resolveJsonModule).EmitWithSourceMap(
+                        resolveJsonModule,
+                        moduleResolver,
+                        file.Diagnostics).EmitWithSourceMap(
                         file.Syntax,
                         declarationFileName,
                         sourcePathInMap);
+                    if (file.Diagnostics.Count > declarationDiagnosticCount)
+                    {
+                        file.Diagnostics.SortAndDeduplicate();
+                        emitSkipped = true;
+                        continue;
+                    }
                     // The pinned oracle forwards sourceRoot/mapRoot to declaration maps even
                     // though DeclarationEmitter's current signature does not accept them.
                     var declaration = ApplyDeclarationMapRoot(
@@ -274,18 +295,26 @@ public sealed class Compiler
                 }
                 else
                 {
-                    File.WriteAllText(
-                        declarationPath,
-                        new DeclarationEmitter(
-                            strictNullChecks,
-                            projectSyntax,
-                            project.Options.Module,
-                            resolveJsonModule).Emit(file.Syntax),
-                        utf8);
+                    var declaration = new DeclarationEmitter(
+                        strictNullChecks,
+                        projectSyntax,
+                        project.Options.Module,
+                        resolveJsonModule,
+                        moduleResolver,
+                        file.Diagnostics).Emit(file.Syntax);
+                    if (file.Diagnostics.Count > declarationDiagnosticCount)
+                    {
+                        file.Diagnostics.SortAndDeduplicate();
+                        emitSkipped = true;
+                        continue;
+                    }
+                    File.WriteAllText(declarationPath, declaration, utf8);
                     emitted.Add(declarationPath);
                 }
             }
         }
+
+        return emitSkipped;
     }
 
     private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options, string moduleKind) =>
