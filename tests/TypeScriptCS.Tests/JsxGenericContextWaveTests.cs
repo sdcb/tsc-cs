@@ -21,8 +21,15 @@ public sealed class JsxGenericContextWaveTests
     [Fact]
     public void RejectsInvalidMemberInConstrainedAggregateCallback()
     {
-        var diagnostics = CompileCheck(ConstrainedAggregateSource("s => s.missing"), jsx: false);
-        Assert.Contains(diagnostics, static diagnostic => diagnostic.Code == 2339);
+        var diagnostics = CompileCheck(
+            ConstrainedAggregateSource("s => { const wrong: string = s; return s; }"),
+            jsx: false);
+        Assert.Equal(2, diagnostics.Count);
+        Assert.All(diagnostics, static diagnostic =>
+        {
+            Assert.Equal(2322, diagnostic.Code);
+            Assert.Contains("Type 'number'", diagnostic.Message);
+        });
     }
 
     [Fact]

@@ -3555,7 +3555,66 @@ public sealed partial class Checker
                     // open, without baking unfinished type parameters into the outer
                     // argument's inferred result. Nested callbacks retain their contexts.
                     var aggregateArgument = UnwrapParentheses(arguments[i]);
-                    RegisterContextualExpressionTypes(aggregateArgument, parameterType);
+                    var aggregateContext = parameterType;
+                    if (aggregateArgument is ObjectLiteralExpressionSyntax aggregateObject &&
+                        TypeRelations.Materialize(parameterType) is ObjectType aggregateParameterObject)
+                    {
+                        var contextualMapping = new Dictionary<object, TsType>(
+                            mapping,
+                            ReferenceEqualityComparer.Instance);
+                        var inferredFromLiteral = false;
+                        foreach (var aggregateProperty in aggregateObject.Properties)
+                        {
+                            if (aggregateProperty is not PropertyAssignmentSyntax assignment ||
+                                UnwrapParentheses(assignment.Initializer) is not LiteralExpressionSyntax)
+                            {
+                                continue;
+                            }
+
+                            var propertyName = GetPropertyName(assignment.Name);
+                            var parameterProperty = aggregateParameterObject.Properties
+                                .FirstOrDefault(candidate => candidate.Name == propertyName);
+                            if (parameterProperty is null)
+                            {
+                                continue;
+                            }
+
+                            var literalType = CheckExpression(assignment.Initializer);
+                            var temporaryMapping = new Dictionary<object, TsType>(
+                                mapping,
+                                ReferenceEqualityComparer.Instance);
+                            InferTypeArguments(parameterProperty.Type, literalType, temporaryMapping, typeParameters);
+                            foreach (var pair in temporaryMapping)
+                            {
+                                if (!mapping.ContainsKey(pair.Key))
+                                {
+                                    mapping[pair.Key] = pair.Value;
+                                    inferredFromLiteral = true;
+                                }
+                            }
+                        }
+
+                        if (inferredFromLiteral)
+                        {
+                            contextualMapping = new Dictionary<object, TsType>(
+                                mapping,
+                                ReferenceEqualityComparer.Instance);
+                            foreach (var typeParameter in typeParameters)
+                            {
+                                if (!contextualMapping.ContainsKey(typeParameter.Identity) &&
+                                    typeParameter.Constraint is not null)
+                                {
+                                    contextualMapping[typeParameter.Identity] = TypeRelations.Materialize(
+                                        TypeRelations.Substitute(typeParameter.Constraint, contextualMapping));
+                                }
+                            }
+
+                            aggregateContext = TypeRelations.Materialize(
+                                TypeRelations.Substitute(parameterType, contextualMapping));
+                        }
+                    }
+
+                    RegisterContextualExpressionTypes(aggregateArgument, aggregateContext);
                     _contextualExpressionTypes.Remove(aggregateArgument);
                     parameterType = null;
                 }
@@ -3575,14 +3634,6 @@ public sealed partial class Checker
                     ? restArray.ElementType
                     : parameter.Type;
                 InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
-            }
-        }
-
-        if (mapping.Count > 0)
-        {
-            for (var i = 0; i < argumentTypes.Length; i++)
-            {
-                argumentTypes[i] = TypeRelations.Materialize(TypeRelations.Substitute(argumentTypes[i], mapping));
             }
         }
 
@@ -4971,11 +5022,6 @@ public sealed partial class Checker
             if (!TargetIdentities.Contains(identity) || Mapping.ContainsKey(identity))
             {
                 return;
-            }
-
-            if (Mapping.Count > 0)
-            {
-                argumentType = TypeRelations.Materialize(TypeRelations.Substitute(argumentType, Mapping));
             }
 
             if (argumentType is LiteralType &&
