@@ -1214,37 +1214,63 @@ public sealed class TypeResolver
 
         if (typeSymbol is not null)
         {
+            var registeredType = typeSymbol;
             if (scope.Types.TryGetValue(typeSymbol.Name, out var existingType) &&
-                existingType is EnumSymbol existingEnum &&
-                typeSymbol is EnumSymbol incomingEnum)
+                SymbolFlagsAdapter.CanMerge(existingType, typeSymbol))
             {
-                existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
-                typeSymbol = existingEnum;
-            }
-            else
-            {
-                scope.Types[typeSymbol.Name] = typeSymbol;
-            }
-
-            var declaration = typeSymbol switch
-            {
-                InterfaceSymbol interfaceSymbol => (SyntaxNode)interfaceSymbol.Declaration,
-                TypeAliasSymbol typeAlias => typeAlias.Declaration,
-                ClassSymbol classSymbol => classSymbol.Declaration,
-                EnumSymbol enumSymbol => enumSymbol.Declaration,
-                _ => null,
-            };
-            if (declaration is not null)
-            {
-                _declarationNamespaces[declaration] = scope;
-            }
-
-            if (typeSymbol is EnumSymbol enumType)
-            {
-                foreach (var enumDeclaration in enumType.AllDeclarations)
+                if (existingType is EnumSymbol existingEnum && typeSymbol is EnumSymbol incomingEnum)
                 {
-                    _declarationNamespaces[enumDeclaration] = scope;
+                    existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
+                    registeredType = existingEnum;
                 }
+                else if (existingType is ClassSymbol existingClass && typeSymbol is InterfaceSymbol incomingInterface)
+                {
+                    existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
+                    registeredType = existingClass;
+                }
+                else if (existingType is InterfaceSymbol existingInterface && typeSymbol is ClassSymbol incomingClass)
+                {
+                    foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+                    {
+                        incomingClass.AddMergedInterface(declaration, resolver);
+                    }
+                }
+                else if (existingType is InterfaceSymbol existingInterfaceSame && typeSymbol is InterfaceSymbol incomingInterfaceSame)
+                {
+                    existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
+                    registeredType = existingInterfaceSame;
+                }
+            }
+
+            scope.Types[registeredType.Name] = registeredType;
+
+            switch (registeredType)
+            {
+                case InterfaceSymbol interfaceSymbol:
+                    foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
+                    {
+                        _declarationNamespaces[declaration] = scope;
+                    }
+
+                    break;
+                case TypeAliasSymbol typeAlias:
+                    _declarationNamespaces[typeAlias.Declaration] = scope;
+                    break;
+                case ClassSymbol classSymbol:
+                    _declarationNamespaces[classSymbol.Declaration] = scope;
+                    foreach (var mergedInterface in classSymbol.MergedInterfaceDeclarations)
+                    {
+                        _declarationNamespaces[mergedInterface] = scope;
+                    }
+
+                    break;
+                case EnumSymbol enumSymbol:
+                    foreach (var enumDeclaration in enumSymbol.AllDeclarations)
+                    {
+                        _declarationNamespaces[enumDeclaration] = scope;
+                    }
+
+                    break;
             }
         }
 
