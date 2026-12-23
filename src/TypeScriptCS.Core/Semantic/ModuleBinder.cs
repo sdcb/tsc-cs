@@ -31,6 +31,11 @@ internal sealed class ModuleLinkContext
     private readonly ReadOnlyCollection<SourceModule> _orderedModules;
     private readonly Dictionary<string, SourceModule> _ambientModules = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceModule> _ambientPatternModules = new(StringComparer.Ordinal);
+    private readonly Dictionary<ExportLookupKey, ExportLookupResult> _exportLookupCache = new();
+    private bool _exportLookupCacheEnabled;
+
+    [ThreadStatic]
+    private static Stack<HashSet<ExportLookupKey>>? t_activeExportLookups;
 
     public ModuleLinkContext(IEnumerable<SourceModule> modules, CompilerOptions options)
     {
@@ -233,6 +238,8 @@ internal sealed class ModuleLinkContext
         {
             binder.ValidateBindings();
         }
+
+        _exportLookupCacheEnabled = true;
     }
 
     private static void BindUmdGlobalNamespaces(IReadOnlyList<ModuleBinder> binders)
@@ -357,8 +364,41 @@ internal sealed class ModuleLinkContext
 
     public ExportLookupResult LookupExport(ModuleBinder module, string exportName)
     {
-        var active = new HashSet<ExportLookupKey>();
-        return module.ResolveExportCore(exportName, active);
+        var key = new ExportLookupKey(module, exportName);
+        if (_exportLookupCacheEnabled && _exportLookupCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var active = RentExportLookupSet();
+        try
+        {
+            var result = module.ResolveExportCore(exportName, active);
+            if (_exportLookupCacheEnabled)
+            {
+                _exportLookupCache[key] = result;
+            }
+
+            return result;
+        }
+        finally
+        {
+            active.Clear();
+            (t_activeExportLookups ??= new Stack<HashSet<ExportLookupKey>>()).Push(active);
+        }
+    }
+
+    private static HashSet<ExportLookupKey> RentExportLookupSet()
+    {
+        var pool = t_activeExportLookups ??= new Stack<HashSet<ExportLookupKey>>();
+        if (pool.Count == 0)
+        {
+            return new HashSet<ExportLookupKey>();
+        }
+
+        var active = pool.Pop();
+        active.Clear();
+        return active;
     }
 
     public ValueResolution ResolveImportedValue(ImportedValueSymbol alias)
