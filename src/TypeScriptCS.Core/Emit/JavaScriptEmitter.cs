@@ -1655,6 +1655,9 @@ public sealed partial class JavaScriptEmitter
             case SuperExpressionSyntax:
                 _writer.Write("super");
                 break;
+            case MetaPropertySyntax metaProperty:
+                _writer.WriteUtf8(metaProperty.Source.Slice(metaProperty.Span));
+                break;
             case ObjectLiteralExpressionSyntax objectLiteral:
                 WriteObjectLiteral(objectLiteral);
                 break;

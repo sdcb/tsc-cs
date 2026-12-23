@@ -1863,6 +1863,7 @@ public sealed partial class Checker
             LiteralExpressionSyntax literal => ResolveLiteral(literal),
             ThisExpressionSyntax => _currentThisType ?? ResolveIdentifierName("this", expression.Span),
             SuperExpressionSyntax => PrimitiveType.Any,
+            MetaPropertySyntax => PrimitiveType.Any,
             ObjectLiteralExpressionSyntax objectLiteral => CheckObjectLiteral(objectLiteral),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
             ParenthesizedExpressionSyntax parenthesized => CheckExpression(parenthesized.Expression),

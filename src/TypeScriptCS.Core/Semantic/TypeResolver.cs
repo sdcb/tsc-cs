@@ -456,7 +456,7 @@ internal sealed class InferenceConditionalType(
         }
 
         var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-        BindInferTypes(check, pattern, bindings, new HashSet<(object, object)>(), 0);
+        BindInferTypes(check, pattern, bindings, new HashSet<(object, object)>(), InferIdentities.Values.ToArray(), 0);
         foreach (var identity in InferIdentities.Values)
         {
             if (!bindings.ContainsKey(identity))
@@ -574,6 +574,7 @@ internal sealed class InferenceConditionalType(
         TsType rawPattern,
         Dictionary<object, TsType> bindings,
         HashSet<(object, object)> visited,
+        IReadOnlyCollection<object> requiredIdentities,
         int depth)
     {
         if (depth > 32)
@@ -581,8 +582,19 @@ internal sealed class InferenceConditionalType(
             return;
         }
 
-        var check = TypeRelations.Materialize(rawCheck);
+        if (requiredIdentities.All(bindings.ContainsKey))
+        {
+            return;
+        }
+
         var pattern = TypeRelations.Materialize(rawPattern);
+        if (pattern is not InferTypePlaceholder &&
+            !ContainsInferPlaceholder(pattern, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
+        {
+            return;
+        }
+
+        var check = TypeRelations.Materialize(rawCheck);
         if (pattern is InferTypePlaceholder infer)
         {
             if (infer.Constraint is not null && !TypeRelations.IsAssignableTo(check, infer.Constraint))
@@ -608,7 +620,7 @@ internal sealed class InferenceConditionalType(
                 {
                     if (checkArguments.TryGetValue(pair.Key, out var checkArgument))
                     {
-                        BindInferTypes(checkArgument, pair.Value, bindings, visited, depth + 1);
+                        BindInferTypes(checkArgument, pair.Value, bindings, visited, requiredIdentities, depth + 1);
                     }
                 }
 
@@ -618,17 +630,27 @@ internal sealed class InferenceConditionalType(
                     var checkValues = checkArguments.Values.ToArray();
                     for (var i = 0; i < patternValues.Length; i++)
                     {
-                        BindInferTypes(checkValues[i], patternValues[i], bindings, visited, depth + 1);
+                        BindInferTypes(checkValues[i], patternValues[i], bindings, visited, requiredIdentities, depth + 1);
                     }
+                }
+
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
                 }
             }
 
             foreach (var patternProperty in patternObject.Properties)
             {
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+
                 var checkProperty = checkObject.Properties.FirstOrDefault(property => property.Name == patternProperty.Name);
                 if (checkProperty is not null)
                 {
-                    BindInferTypes(checkProperty.Type, patternProperty.Type, bindings, visited, depth + 1);
+                    BindInferTypes(checkProperty.Type, patternProperty.Type, bindings, visited, requiredIdentities, depth + 1);
                 }
             }
 
@@ -639,11 +661,11 @@ internal sealed class InferenceConditionalType(
         {
             if (check is ArrayType checkArray)
             {
-                BindInferTypes(checkArray.ElementType, patternArray.ElementType, bindings, visited, depth + 1);
+                BindInferTypes(checkArray.ElementType, patternArray.ElementType, bindings, visited, requiredIdentities, depth + 1);
             }
             else if (check is TupleType checkTuple && checkTuple.ElementTypes.Count > 0)
             {
-                BindInferTypes(new UnionType(checkTuple.ElementTypes), patternArray.ElementType, bindings, visited, depth + 1);
+                BindInferTypes(new UnionType(checkTuple.ElementTypes), patternArray.ElementType, bindings, visited, requiredIdentities, depth + 1);
             }
 
             return;
@@ -654,7 +676,7 @@ internal sealed class InferenceConditionalType(
         {
             for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
             {
-                BindInferTypes(checkTupleSame.ElementTypes[i], patternTuple.ElementTypes[i], bindings, visited, depth + 1);
+                BindInferTypes(checkTupleSame.ElementTypes[i], patternTuple.ElementTypes[i], bindings, visited, requiredIdentities, depth + 1);
             }
 
             return;
@@ -662,11 +684,70 @@ internal sealed class InferenceConditionalType(
 
         if (pattern is FunctionType patternFunction && check is FunctionType checkFunction)
         {
-            BindInferTypes(checkFunction.ReturnType, patternFunction.ReturnType, bindings, visited, depth + 1);
+            BindInferTypes(checkFunction.ReturnType, patternFunction.ReturnType, bindings, visited, requiredIdentities, depth + 1);
             for (var i = 0; i < Math.Min(patternFunction.Parameters.Count, checkFunction.Parameters.Count); i++)
             {
-                BindInferTypes(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings, visited, depth + 1);
+                BindInferTypes(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings, visited, requiredIdentities, depth + 1);
             }
+        }
+    }
+
+    private static bool ContainsInferPlaceholder(TsType rawType, HashSet<TsType> active, int depth)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var type = rawType;
+        while (type is NamedObjectReference named)
+        {
+            type = named.Target;
+        }
+        while (type is DeferredTypeReference reference)
+        {
+            type = reference.Target;
+        }
+
+        if (type is InferTypePlaceholder)
+        {
+            return true;
+        }
+
+        if (type is PrimitiveType or LiteralType or ErrorType or TypeParameterType or OpaqueType)
+        {
+            return false;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                ArrayType array => ContainsInferPlaceholder(array.ElementType, active, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsInferPlaceholder(element, active, depth + 1)),
+                UnionType union => union.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
+                FunctionType function => ContainsInferPlaceholder(function.ReturnType, active, depth + 1) ||
+                    function.Parameters.Any(parameter => ContainsInferPlaceholder(parameter.Type, active, depth + 1)) ||
+                    function.TypeParameters.Any(parameter => parameter.Constraint is not null && ContainsInferPlaceholder(parameter.Constraint, active, depth + 1)),
+                ConstructorType constructor => ContainsInferPlaceholder(constructor.InstanceType, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter => ContainsInferPlaceholder(parameter.Type, active, depth + 1)) ||
+                    constructor.TypeParameters.Any(parameter => parameter.Constraint is not null && ContainsInferPlaceholder(parameter.Constraint, active, depth + 1)),
+                ObjectType obj => (obj.TypeArguments is { Count: > 0 } arguments &&
+                        arguments.Values.Any(value => ContainsInferPlaceholder(value, active, depth + 1))) ||
+                    (obj.Name is null && obj.AliasDisplayName is null &&
+                        obj.Properties.Any(property => ContainsInferPlaceholder(property.Type, active, depth + 1))),
+                _ => true,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
         }
     }
 }
@@ -685,6 +766,7 @@ public sealed class TypeResolver
     private readonly BundledLibraryLoader? _libraries;
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
@@ -1826,29 +1908,133 @@ public sealed class TypeResolver
 
     private TsType? ResolveClassArrayElementTypeCore(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
-        foreach (var clause in declaration.HeritageClauses)
+        if (!_resolvingClassArrayElementTypes.Add(declaration))
         {
-            if (clause.Token != SyntaxKind.ExtendsKeyword)
-            {
-                continue;
-            }
-
-            foreach (var heritage in clause.Types)
-            {
-                var resolved = ResolveHeritageType(heritage, environment);
-                if (resolved is ArrayType arrayType)
-                {
-                    return arrayType.ElementType;
-                }
-
-                if (resolved is ObjectType objectType && objectType.ArrayElementType is { } elementType)
-                {
-                    return elementType;
-                }
-            }
+            return null;
         }
 
-        return null;
+        try
+        {
+            foreach (var clause in declaration.HeritageClauses)
+            {
+                if (clause.Token != SyntaxKind.ExtendsKeyword)
+                {
+                    continue;
+                }
+
+                foreach (var heritage in clause.Types)
+                {
+                    // Resolving an arbitrary heritage reference can instantiate large conditional
+                    // type arguments (for example ZodType<Map<Key["_output"], ...>>) just to learn
+                    // whether the base is an Array. Inspect the class chain first and only resolve
+                    // heritage types that can actually lead to Array/ReadonlyArray.
+                    if (!HeritageCanReachArray(heritage, new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance)) &&
+                        !(heritage.Expression is IdentifierExpressionSyntax typeParameterName &&
+                            environment.TryGetValue(typeParameterName.Value, out var inherited) &&
+                            inherited is TypeParameterType))
+                    {
+                        continue;
+                    }
+
+                    var resolved = ResolveHeritageType(heritage, environment);
+                    if (resolved is ArrayType arrayType)
+                    {
+                        return arrayType.ElementType;
+                    }
+
+                    if (resolved is ObjectType objectType && objectType.ArrayElementType is { } elementType)
+                    {
+                        return elementType;
+                    }
+                }
+            }
+
+            return null;
+        }
+        finally
+        {
+            _resolvingClassArrayElementTypes.Remove(declaration);
+        }
+    }
+
+    private bool HeritageCanReachArray(ExpressionWithTypeArgumentsSyntax heritage, HashSet<TypeSymbol> active)
+    {
+        if (heritage.Expression is ClassExpressionSyntax classExpression)
+        {
+            return classExpression.HeritageClauses
+                .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+                .SelectMany(static clause => clause.Types)
+                .Any(nested => HeritageCanReachArray(nested, active));
+        }
+
+        if (heritage.Expression is not IdentifierExpressionSyntax identifier)
+        {
+            return false;
+        }
+
+        if (identifier.Value is "Array" or "ReadonlyArray")
+        {
+            return true;
+        }
+
+        TypeSymbol? symbol = null;
+        if (!_types.TryGetValue(identifier.Value, out symbol) &&
+            !(_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
+        {
+            return false;
+        }
+
+        return ClassSymbolCanReachArray(symbol, active);
+    }
+
+    private bool ClassSymbolCanReachArray(TypeSymbol symbol, HashSet<TypeSymbol> active)
+    {
+        var importVisited = new HashSet<ImportedTypeSymbol>(ReferenceEqualityComparer.Instance);
+        while (symbol is ImportedTypeSymbol imported)
+        {
+            if (!importVisited.Add(imported))
+            {
+                return false;
+            }
+
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } target)
+            {
+                return false;
+            }
+
+            symbol = target;
+        }
+
+        if (symbol is not ClassSymbol classSymbol || !active.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var clause in classSymbol.Declaration.HeritageClauses)
+            {
+                if (clause.Token != SyntaxKind.ExtendsKeyword)
+                {
+                    continue;
+                }
+
+                foreach (var heritage in clause.Types)
+                {
+                    if (HeritageCanReachArray(heritage, active))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
     }
 
     public IReadOnlyList<TsProperty> ResolveObjectProperties(ObjectTypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)

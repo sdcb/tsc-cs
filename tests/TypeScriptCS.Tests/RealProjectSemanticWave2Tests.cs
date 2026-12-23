@@ -293,6 +293,30 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void ResolvesGenericHeritageAndInferPatternsWithoutUnboundedExpansion()
+    {
+        const string source = """
+            type MakeReadonly<T> = T extends Map<infer K, infer V> ? ReadonlyMap<K, V> : T;
+            interface Base<O, D, I> {
+              readonly _output: O
+              readonly _input: I
+              readonly _def: D
+            }
+            class Wrapper<T> extends Base<MakeReadonly<Map<T, T>>, { value: T }, T> {}
+            declare const wrapped: Wrapper<number>
+            const map: ReadonlyMap<number, number> = wrapped._output
+            const value: number = wrapped._def.value
+
+            class MyArray<T> extends Array<T> {}
+            class StringArray extends MyArray<string> {}
+            declare const strings: StringArray
+            const array: string[] = strings
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>

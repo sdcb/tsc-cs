@@ -76,4 +76,59 @@ public sealed class ParserGenericArrowTemplateTests
             Assert.IsType<FunctionTypeSyntax>(parenthesized.Type);
         }
     }
+
+    [Fact]
+    public void ParsesGenericArrowDefaultInitializersWithTemplateSubstitutions()
+    {
+        const string source = """
+            const instanceOfType = <T extends typeof Date>(
+              cls: T,
+              params: { message?: string } = {
+                message: `Input not instance of ${cls.name}`,
+              }
+            ) => cls;
+            """;
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source), diagnostics);
+
+        Assert.Empty(diagnostics.Diagnostics);
+        var declaration = Assert.IsType<VariableStatementSyntax>(Assert.Single(file.Statements)).DeclarationList.Declarations[0];
+        var arrow = Assert.IsType<ArrowFunctionSyntax>(declaration.Initializer);
+        Assert.Single(arrow.TypeParameters);
+        Assert.Equal(2, arrow.Parameters.Count);
+        var defaultObject = Assert.IsType<ObjectLiteralExpressionSyntax>(arrow.Parameters[1].Initializer);
+        var property = Assert.IsType<PropertyAssignmentSyntax>(Assert.Single(defaultObject.Properties));
+        var template = Assert.IsType<TemplateExpressionSyntax>(property.Initializer);
+        Assert.Single(template.Spans);
+    }
+
+    [Fact]
+    public void ParsesAsyncFunctionExpressionsAndNewTargetMetaProperty()
+    {
+        const string source = """
+            declare function ok<T>(value: T): T;
+            export function inspect(this: any) {
+              return new.target;
+            }
+            const fn = ok(async function (this: any, ...args: any[]) { return args; });
+            """;
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source), diagnostics);
+
+        Assert.Empty(diagnostics.Diagnostics);
+        Assert.Equal(3, file.Statements.Count);
+        var inspect = Assert.IsType<FunctionDeclarationSyntax>(file.Statements[1]);
+        var returned = Assert.IsType<ReturnStatementSyntax>(Assert.Single(inspect.Body!.Statements));
+        Assert.Equal("new.target", Assert.IsType<MetaPropertySyntax>(returned.Expression).Text);
+
+        var declaration = Assert.IsType<VariableStatementSyntax>(file.Statements[2]).DeclarationList.Declarations[0];
+        var call = Assert.IsType<CallExpressionSyntax>(declaration.Initializer);
+        var expression = Assert.IsType<FunctionExpressionSyntax>(Assert.Single(call.Arguments));
+        Assert.Equal(SyntaxModifiers.Async, expression.Declaration.Modifiers);
+        Assert.Equal(2, expression.Declaration.Parameters.Count);
+        Assert.Equal("this", expression.Declaration.Parameters[0].Name.Value);
+        Assert.True(expression.Declaration.Parameters[1].IsRest);
+    }
 }

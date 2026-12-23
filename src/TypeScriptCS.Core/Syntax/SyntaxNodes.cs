@@ -1262,6 +1262,9 @@ public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)
 public sealed class SuperExpressionSyntax(SourceText source, TextSpan span)
     : ExpressionSyntax(SyntaxKind.SuperKeyword, source, span);
 
+public sealed class MetaPropertySyntax(SourceText source, TextSpan span)
+    : ExpressionSyntax(SyntaxKind.MetaProperty, source, span);
+
 public sealed class RegularExpressionLiteralSyntax : ExpressionSyntax
 {
     private string? _pattern;

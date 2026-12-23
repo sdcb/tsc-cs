@@ -3072,6 +3072,12 @@ public sealed class Parser
 
             while (!At(SyntaxKind.EndOfFileToken))
             {
+                if (At(SyntaxKind.TemplateHead))
+                {
+                    SkipTemplateLiteralTokens();
+                    continue;
+                }
+
                 if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenBraceToken))
                 {
                     depth++;
@@ -3127,6 +3133,62 @@ public sealed class Parser
         finally
         {
             RestoreState(state);
+        }
+    }
+
+    private void SkipTemplateLiteralTokens()
+    {
+        // While only balancing tokens, the scanner still emits the `}` closing a
+        // template `${...}` substitution as CloseBraceToken. Rescan it here exactly
+        // like ParseTemplateExpression does, and recurse through nested templates so
+        // template expressions inside arrow-parameter defaults do not unbalance the
+        // enclosing parameter list.
+        var templateBraceDepths = new Stack<int>();
+        var braceDepth = 0;
+        NextToken();
+        while (!At(SyntaxKind.EndOfFileToken))
+        {
+            if (At(SyntaxKind.TemplateHead))
+            {
+                templateBraceDepths.Push(braceDepth);
+                braceDepth = 0;
+                NextToken();
+                continue;
+            }
+
+            if (At(SyntaxKind.OpenBraceToken))
+            {
+                braceDepth++;
+                NextToken();
+                continue;
+            }
+
+            if (At(SyntaxKind.CloseBraceToken))
+            {
+                if (braceDepth > 0)
+                {
+                    braceDepth--;
+                    NextToken();
+                    continue;
+                }
+
+                ReScanTemplateToken(false);
+                var kind = _current.Kind;
+                NextToken();
+                if (kind == SyntaxKind.TemplateTail)
+                {
+                    if (templateBraceDepths.Count == 0)
+                    {
+                        return;
+                    }
+
+                    braceDepth = templateBraceDepths.Pop();
+                }
+
+                continue;
+            }
+
+            NextToken();
         }
     }
 
@@ -3287,6 +3349,18 @@ public sealed class Parser
     {
         var start = _current.Start;
         NextToken();
+        if (At(SyntaxKind.DotToken) && PeekKind(1) == SyntaxKind.Identifier)
+        {
+            NextToken();
+            var target = ConsumeToken();
+            if (_source.ToString(target.Span) != "target")
+            {
+                _diagnostics.ReportError(_source, target.Span, 1003, "Identifier expected.");
+            }
+
+            return new MetaPropertySyntax(_source, SpanFrom(start));
+        }
+
         var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: false);
         IReadOnlyList<TypeSyntax> typeArguments = At(SyntaxKind.LessThanToken) ? ParseTypeArguments() : [];
 
@@ -3462,6 +3536,14 @@ public sealed class Parser
             return ParseLiteralExpression(allowNull: true);
         }
 
+        // `async` is a contextual keyword and also a valid identifier. It must be
+        // treated as a function-expression prefix before the generic identifier
+        // path consumes it (for example `OK(async function (...) {})`).
+        if (At(SyntaxKind.AsyncKeyword) && PeekKind(1) == SyntaxKind.FunctionKeyword)
+        {
+            return ParseFunctionExpression();
+        }
+
         if (IsIdentifier(_current.Kind))
         {
             var token = ConsumeToken();
@@ -3505,11 +3587,6 @@ public sealed class Parser
         }
 
         if (At(SyntaxKind.FunctionKeyword))
-        {
-            return ParseFunctionExpression();
-        }
-
-        if (At(SyntaxKind.AsyncKeyword) && PeekKind(1) == SyntaxKind.FunctionKeyword)
         {
             return ParseFunctionExpression();
         }
