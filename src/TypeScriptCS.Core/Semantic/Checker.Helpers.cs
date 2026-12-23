@@ -323,7 +323,7 @@ public sealed partial class Checker
             case ObjectType { Name: null, AliasDisplayName: null } obj:
                 return new ObjectType(
                     null,
-                    () => obj.Properties.Select(property => property with { Type = WidenType(property.Type) }).ToArray(),
+                    () => obj.Properties.Select(property => property with { Type = WidenObjectPropertyType(property.Type) }).ToArray(),
                     indexValueType: obj.IndexValueType is null ? null : WidenType(obj.IndexValueType),
                     constructSignatures: obj.ConstructSignatures,
                     callSignatures: obj.CallSignatures,
@@ -331,6 +331,20 @@ public sealed partial class Checker
             default:
                 return type;
         }
+    }
+
+    private static TsType WidenObjectPropertyType(TsType type)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        if (materialized is UnionType { FreshLiteralElements: null } union &&
+            union.Types.Any(static member => member is LiteralType))
+        {
+            // A union obtained from a declared property type is already a non-fresh type;
+            // widening it would collapse `"valid" | "dirty"` to `string`.
+            return union;
+        }
+
+        return WidenType(materialized);
     }
 
     private static TsType WidenForAssignment(TsType source, TsType target)
@@ -1952,8 +1966,7 @@ public sealed partial class Checker
                     function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth + 1)),
                 ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, identities, active, depth + 1) ||
                     constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth + 1)),
-                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, identities, active, depth + 1)) ||
-                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, identities, active, depth + 1)),
+                ObjectType obj => ContainsUnresolvedTypeParameterInObject(obj, identities, active, depth + 1),
                 DeferredType => true,
                 _ => false,
             };
@@ -1962,6 +1975,73 @@ public sealed partial class Checker
         {
             active.Remove(type);
         }
+    }
+
+    private static bool ContainsUnresolvedTypeParameterInObject(
+        ObjectType obj,
+        HashSet<object>? identities,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (obj.GenericArguments is { Count: > 0 } genericArguments &&
+            genericArguments.Any(argument => ContainsUnresolvedTypeParameter(argument, identities, active, depth)))
+        {
+            return true;
+        }
+
+        if (obj.TypeArguments is { Count: > 0 } typeArguments &&
+            typeArguments.Values.Any(argument => ContainsUnresolvedTypeParameter(argument, identities, active, depth)))
+        {
+            return true;
+        }
+
+        if (obj.ArrayElementType is { } arrayElement &&
+            ContainsUnresolvedTypeParameter(arrayElement, identities, active, depth))
+        {
+            return true;
+        }
+
+        if (obj.Properties.Any(property =>
+                ContainsUnresolvedTypeParameter(property.Type, identities, active, depth)))
+        {
+            return true;
+        }
+
+        if (obj.IndexSignatures.Any(signature =>
+                ContainsUnresolvedTypeParameter(signature.ValueType, identities, active, depth)))
+        {
+            return true;
+        }
+
+        if (obj.IndexValueType is { } indexValue &&
+            ContainsUnresolvedTypeParameter(indexValue, identities, active, depth))
+        {
+            return true;
+        }
+
+        foreach (var callSignature in obj.CallSignatures)
+        {
+            if (ContainsUnresolvedTypeParameter(callSignature.ReturnType, identities, active, depth) ||
+                callSignature.Parameters.Any(parameter =>
+                    ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth)) ||
+                callSignature.TypePredicate is { } predicate &&
+                ContainsUnresolvedTypeParameter(predicate.AssertedType, identities, active, depth))
+            {
+                return true;
+            }
+        }
+
+        foreach (var constructSignature in obj.ConstructSignatures)
+        {
+            if (ContainsUnresolvedTypeParameter(constructSignature.InstanceType, identities, active, depth) ||
+                constructSignature.Parameters.Any(parameter =>
+                    ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private ContextCheckResult CheckObjectLiteralWithContext(
