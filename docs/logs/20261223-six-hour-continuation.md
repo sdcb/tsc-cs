@@ -208,3 +208,56 @@ out of these commits until reviewed and verified together.
 
 All accepted commits are pushed; the shared worktree is kept clean between waves and
 any remaining uncommitted files belong to an active agent.
+
+## Hour-five checkpoint — through 12:55
+
+- Integrated Newton's class-static-block and legacy async lowering wave as `2c59c2e`.
+  The change adds ES2015 `__awaiter` lowering, static-block await/yield handling,
+  deferred class-scope temporaries, static field/block ordering, class-expression comma
+  forms, `extends` capture, private/static cross-class access, and comment/formatting
+  alignment. Shared tests passed **454/454**. The classes/enums probe reached **28 pass /
+  4 retained oracle-baseline differences / 1 skip**, with **zero candidate-vs-oracle
+  failures**; the curated 209-configuration gate stayed at **179 pass / 27 retained
+  discrepancies / 3 skips** with **zero regressions**.
+- Re-ran the declaration probe at `2c59c2e`: `probe-declarations-more` is **4 passed /
+  8 failed** (`8576bf4` fixed anonymous default-export function spacing and `7f4e75c`
+  fixed object binding-pattern spacing). Remaining gaps include declaration literal
+  widening, destructuring array types, binding-pattern inference, computed class-member
+  declarations, and two unexpected TS2304 cases.
+- Real-project configuration wave (`e1a6e21`, `a145c4f`, `cfa5caf`, `63ea411`, `9d6eab9`,
+  `61c7273`):
+  - implemented `tsconfig` `extends` (single value, arrays, recursive configs, cycle errors,
+    relative `.json`/directory targets, and `node_modules` package exports/main targets);
+  - each config layer resolves relative compiler paths against its own directory, tracks
+    `pathsBasePath` separately for inherited mappings, supports `${configDir}`, and rebases
+    inherited `files`/`include`/`exclude` relative to the originating config;
+  - source discovery now handles extensionless directory includes, subtree excludes,
+    implicit `node_modules`/`bower_components`/`jspm_packages` and hidden-directory pruning,
+    default `outDir`/`declarationDir` exclusion, exact-file includes, and `files` + `include`
+    unions; verified against pinned `tsgo --showConfig` on a real inherited fixture;
+  - added common CLI flags (`--moduleResolution`, `--resolveJsonModule`, `--skipLibCheck`,
+    decorators, class fields, strictness, `--declarationDir`, and related options);
+  - implemented `declarationDir` routing for declaration and declaration-map output, source
+    map relative paths, default discovery exclusion, and TS5069 validation. A direct
+    two-project differential fixture produced byte-identical `js/nested/index.js`,
+    `types/nested/index.d.ts`, and `types/nested/index.d.ts.map` hashes against oracle.
+  - shared tests reached **463/463** plus one package-extends regression test (focused
+    project-loader suite **8/8**); the post-change curated regression gate passed with
+    **179 pass / 27 retained discrepancies / 3 skips, 0 regressions**.
+- Real-world stress probe: copied the pinned TypeScript compiler's 77-file,
+  9,400,100-byte `src/compiler` tree into ignored artifacts and ran both compilers with
+  `--noEmit`. Oracle completed in 597 ms with 190 diagnostics (exit 2). The candidate hit
+  a fatal CLR parser crash (`0x80131506`, exit `-1073741819`) with a repeated
+  `ParseClassMemberModifiers -> ParseTypeMembersAfterOpenBrace -> ParseObjectOrMappedType`
+  stack. This is a real high-priority parser/recovery bug, delegated to a dedicated
+  subagent for minimal repro, regression test, and fix; no speed comparison is claimed.
+- Module-resolution exploratory probe: 12 sources / 15 configurations produced **1 pass /
+  0 failed / 14 skipped**. Thirteen skips are deliberate conformance-runner safety limits
+  for rooted `@filename` units and `.js`/embedded-tsconfig fixtures, not compiler failures.
+- Active disjoint subagents at this checkpoint:
+  - **Bacon:** isolate and fix the real-project fatal parser recursion.
+  - **Hume:** declaration-probe inference/emission gaps (`DeclarationEmitter*`/Semantic).
+  - **Poincare:** legacy CommonJS async/dynamic-import lowering (`JavaScriptEmitter*`).
+
+All accepted mainline commits are pushed to `origin/main`; in-progress agent changes stay
+uncommitted until full review and differential verification.
