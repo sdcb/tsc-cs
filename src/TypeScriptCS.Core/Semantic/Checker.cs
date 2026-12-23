@@ -3584,12 +3584,15 @@ public sealed partial class Checker
                     var provisionalMapping = new Dictionary<object, TsType>(
                         mapping,
                         ReferenceEqualityComparer.Instance);
+                    // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+                    // infers from the contextual return type with InferencePriorityReturnType.
                     InferTypeArguments(
                         returnType,
                         SelectMatchingGenericReturnContext(returnType, contextualReturnType),
                         provisionalMapping,
                         typeParameters,
-                        preserveGenericFunctionParameters: true);
+                        preserveGenericFunctionParameters: true,
+                        priority: InferencePriority.ReturnType);
                     foreach (var pair in provisionalMapping)
                     {
                         if (mapping.ContainsKey(pair.Key))
@@ -3929,7 +3932,7 @@ public sealed partial class Checker
         var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
-            TypeRelations.Materialize(provisional) is FunctionType);
+            IsFunctionTypedInferenceCandidate(provisional));
         if (!refineProvisionalContext && !hasFunctionTypedProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
@@ -3968,8 +3971,8 @@ public sealed partial class Checker
                 // by that contextual type.
                 var replaceFunctionProvisional =
                     !parameterIsFunction &&
-                    TypeRelations.Materialize(provisional) is FunctionType &&
-                    TypeRelations.Materialize(pair.Value) is not FunctionType;
+                    IsFunctionTypedInferenceCandidate(provisional) &&
+                    !IsFunctionTypedInferenceCandidate(pair.Value);
                 if (refineProvisionalContext || replaceFunctionProvisional)
                 {
                     mapping[pair.Key] = pair.Value;
@@ -3977,6 +3980,17 @@ public sealed partial class Checker
                 }
             }
         }
+    }
+
+    private static bool IsFunctionTypedInferenceCandidate(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is FunctionType)
+        {
+            return true;
+        }
+
+        return type is UnionType union && union.Types.Any(IsFunctionTypedInferenceCandidate);
     }
 
     private static int ScoreOverloadCandidate(
@@ -4858,7 +4872,15 @@ public sealed partial class Checker
 
             if (contextualType is not null)
             {
-                InferTypeArguments(instanceType, contextualType, mapping, constructor.TypeParameters, preserveGenericFunctionParameters: true);
+                // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+                // infers contextual instance types with InferencePriorityReturnType.
+                InferTypeArguments(
+                    instanceType,
+                    contextualType,
+                    mapping,
+                    constructor.TypeParameters,
+                    preserveGenericFunctionParameters: true,
+                    priority: InferencePriority.ReturnType);
             }
 
             CompleteGenericMapping(mapping, constructor.TypeParameters);
@@ -5036,7 +5058,15 @@ public sealed partial class Checker
 
             if (resultType is not null && contextualType is not null)
             {
-                InferTypeArguments(resultType, contextualType, boundMapping, typeParameters, preserveGenericFunctionParameters: true);
+                // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+                // infers contextual result types with InferencePriorityReturnType.
+                InferTypeArguments(
+                    resultType,
+                    contextualType,
+                    boundMapping,
+                    typeParameters,
+                    preserveGenericFunctionParameters: true,
+                    priority: InferencePriority.ReturnType);
             }
 
             EnforceInferredTypeParameterConstraints(boundMapping, typeParameters);
@@ -5236,11 +5266,17 @@ public sealed partial class Checker
 
         if (!inferenceState.IsComplete)
         {
-            InferTypeArgumentsCore(
-                argumentFunction.ReturnType,
-                targetFunction.ReturnType,
-                inferenceState,
-                1);
+            // Provenance: upstream instantiateSignatureInContextOf
+            // (internal/checker/checker.go, invoked from signature relation) infers return
+            // types with InferencePriorityReturnType after parameter inference.
+            using (inferenceState.WithPriority(InferencePriority.ReturnType))
+            {
+                InferTypeArgumentsCore(
+                    argumentFunction.ReturnType,
+                    targetFunction.ReturnType,
+                    inferenceState,
+                    1);
+            }
         }
 
         foreach (var typeParameter in argumentFunction.TypeParameters)
@@ -5627,14 +5663,20 @@ public sealed partial class Checker
         TsType argumentType,
         Dictionary<object, TsType> mapping,
         IReadOnlyList<TypeParameterType> typeParameters,
-        bool preserveGenericFunctionParameters = false)
+        bool preserveGenericFunctionParameters = false,
+        InferencePriority priority = InferencePriority.None)
     {
         if (typeParameters.Count == 0)
         {
             return;
         }
 
-        var state = new InferenceState(mapping, typeParameters, 1024, preserveGenericFunctionParameters);
+        var state = new InferenceState(
+            mapping,
+            typeParameters,
+            1024,
+            preserveGenericFunctionParameters,
+            priority: priority);
         if (state.IsComplete)
         {
             return;
@@ -5656,12 +5698,14 @@ public sealed partial class Checker
             IReadOnlyList<TypeParameterType> typeParameters,
             int stepBudget,
             bool preserveGenericFunctionParameters = false,
-            bool deferWidening = false)
+            bool deferWidening = false,
+            InferencePriority priority = InferencePriority.None)
         {
             Mapping = mapping;
             _targetParameterList = typeParameters;
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
             DeferWidening = deferWidening;
+            Priority = priority;
             TargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             foreach (var parameter in typeParameters)
             {
@@ -5686,6 +5730,42 @@ public sealed partial class Checker
 
         public bool DeferWidening { get; }
 
+        /// <summary>
+        /// Priority of the current inference traversal, mirroring upstream
+        /// <c>InferenceState.priority</c> in internal/checker/inference.go.  Lower numeric
+        /// values have higher precedence; <see cref="InferencePriority.ReturnType"/> is used
+        /// for contextual return-type inference and implies union combination when candidates
+        /// are finalized.
+        /// </summary>
+        public InferencePriority Priority { get; private set; }
+
+        /// <summary>
+        /// Temporarily switches the traversal priority and restores it on dispose, mirroring
+        /// the explicit priority phases of upstream <c>inferTypes</c>/<c>inferWithPriority</c>.
+        /// </summary>
+        public PriorityScope WithPriority(InferencePriority priority) => new(this, priority);
+
+        public readonly struct PriorityScope : IDisposable
+        {
+            private readonly InferenceState _state;
+            private readonly InferencePriority _previousPriority;
+
+            internal PriorityScope(InferenceState state, InferencePriority priority)
+            {
+                _state = state;
+                _previousPriority = state.Priority;
+                state.Priority = priority;
+            }
+
+            public void Dispose()
+            {
+                if (_state is not null)
+                {
+                    _state.Priority = _previousPriority;
+                }
+            }
+        }
+
         public HashSet<object> TargetIdentities { get; }
 
         public HashSet<TsType> ActiveChecks { get; } = new(ReferenceEqualityComparer.Instance);
@@ -5702,7 +5782,8 @@ public sealed partial class Checker
                 _targetParameterList,
                 Math.Max(1, remainingSteps),
                 PreserveGenericFunctionParameters,
-                deferWidening: true);
+                deferWidening: true,
+                priority: Priority);
 
         public void TryBind(object identity, TsType argumentType)
         {
@@ -6415,12 +6496,14 @@ public sealed partial class Checker
     }
 
     // Provenance: upstream inferFromTypes (internal/checker/inference.go) iterates every
-    // constituent of a union source and records each inferred candidate in InferenceInfo;
-    // getInferredType -> getCovariantInference then combines the candidates with
-    // getCommonSupertype (or a literal union when every candidate shares a base type).
-    // Our eager mapping binds on the first candidate, so each constituent is evaluated
-    // against a branch of the current mapping and the candidates for still-unmapped target
-    // parameters are combined below.
+    // constituent of a union source and records each inferred candidate in InferenceInfo
+    // using the active traversal priority; getInferredType -> getCovariantInference then
+    // combines the candidates with getUnionTypeEx(..., UnionReductionSubtype) when the
+    // candidate priority implies combination (PriorityImpliesCombination), and otherwise
+    // with getCommonSupertype (including the same-base literal union rule).  Our eager
+    // mapping binds on the first candidate, so each constituent is evaluated against a
+    // branch of the current mapping and accumulated into InferenceCandidateSet instances
+    // before the combined candidates are bound below.
     private static void InferFromUnionArgument(
         TsType parameterType,
         UnionType argumentUnion,
@@ -6428,7 +6511,7 @@ public sealed partial class Checker
         int depth)
     {
         var baseMapping = state.Mapping;
-        var candidates = new Dictionary<object, List<TsType>>(ReferenceEqualityComparer.Instance);
+        var candidateSets = new Dictionary<object, InferenceCandidateSet>(ReferenceEqualityComparer.Instance);
         foreach (var member in argumentUnion.Types)
         {
             if (state.RemainingSteps <= 0)
@@ -6447,28 +6530,108 @@ public sealed partial class Checker
                     continue;
                 }
 
-                if (!candidates.TryGetValue(pair.Key, out var list))
+                if (!candidateSets.TryGetValue(pair.Key, out var set))
                 {
-                    candidates[pair.Key] = list = [];
+                    candidateSets[pair.Key] = set = new InferenceCandidateSet();
                 }
 
-                if (!list.Any(existing => ReferenceEquals(existing, pair.Value) || AreKnownIdentical(existing, pair.Value)))
+                var priority = branch.Priority;
+                if (priority == set.Priority &&
+                    set.Candidates.Any(existing => ReferenceEquals(existing, pair.Value) || AreKnownIdentical(existing, pair.Value)))
                 {
-                    list.Add(pair.Value);
+                    continue;
                 }
+
+                // Mirrors the priority reset/add branch of upstream inferFromTypes:
+                // a higher-precedence priority replaces the accumulated candidates and
+                // equal-priority candidates accumulate (deduplicated above).
+                set.Add(pair.Value, priority);
             }
         }
 
-        foreach (var pair in candidates)
+        foreach (var pair in candidateSets)
         {
             if (state.RemainingSteps <= 0)
             {
                 break;
             }
 
-            var combined = CombineInferenceCandidates(pair.Value);
-            state.TryBind(pair.Key, combined);
+            var combined = pair.Value.GetCovariantInference(
+                CombineInferenceCandidatesAsUnion,
+                CombineInferenceCandidates,
+                // Widening stays centralized in InferenceState.TryBind with the branch
+                // deferWidening flag, so literal unions collected from branches remain exact.
+                static candidate => candidate);
+            if (combined is not null)
+            {
+                state.TryBind(pair.Key, combined);
+            }
         }
+    }
+
+    // Provenance: upstream getCovariantInference (internal/checker/inference.go) uses
+    // getUnionTypeEx(baseCandidates, UnionReductionSubtype, ...) when the candidate priority
+    // intersects PriorityImpliesCombination (ReturnType | MappedTypeConstraint | LiteralKeyof).
+    private static TsType CombineInferenceCandidatesAsUnion(IReadOnlyList<TsType> candidates)
+    {
+        if (candidates.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0];
+        }
+
+        if (candidates.Any(static candidate => candidate is PrimitiveType { IsAny: true }))
+        {
+            return PrimitiveType.Any;
+        }
+
+        var distinct = new List<TsType>(candidates.Count);
+        foreach (var candidate in candidates)
+        {
+            if (!distinct.Any(existing => ReferenceEquals(existing, candidate) || AreKnownIdentical(existing, candidate)))
+            {
+                distinct.Add(candidate);
+            }
+        }
+
+        var reduced = new List<TsType>(distinct.Count);
+        foreach (var candidate in distinct)
+        {
+            var subsumed = false;
+            for (var i = 0; i < reduced.Count; i++)
+            {
+                var existing = reduced[i];
+                if (!TypeRelations.IsAssignableTo(existing, candidate))
+                {
+                    continue;
+                }
+
+                if (!TypeRelations.IsAssignableTo(candidate, existing))
+                {
+                    reduced[i] = candidate;
+                }
+
+                subsumed = true;
+                break;
+            }
+
+            if (!subsumed &&
+                !reduced.Any(existing => TypeRelations.IsAssignableTo(candidate, existing)))
+            {
+                reduced.Add(candidate);
+            }
+        }
+
+        return reduced.Count switch
+        {
+            0 => PrimitiveType.Unknown,
+            1 => reduced[0],
+            _ => new UnionType(reduced),
+        };
     }
 
     private static TsType CombineInferenceCandidates(IReadOnlyList<TsType> candidates)
@@ -6773,7 +6936,13 @@ public sealed partial class Checker
         var argumentState = new InferenceState(mapping, argumentFunction.TypeParameters, 1024);
         if (!ContainsUnmappedInferenceTypeParameter(contextualFunction.ReturnType, calleeState))
         {
-            InferTypeArgumentsCore(argumentFunction.ReturnType, contextualFunction.ReturnType, argumentState, 1);
+            // Provenance: upstream instantiateSignatureInContextOf
+            // (internal/checker/checker.go) infers contextual return types with
+            // InferencePriorityReturnType when there is no outer inference context.
+            using (argumentState.WithPriority(InferencePriority.ReturnType))
+            {
+                InferTypeArgumentsCore(argumentFunction.ReturnType, contextualFunction.ReturnType, argumentState, 1);
+            }
         }
 
         var parameterCount = Math.Min(argumentFunction.Parameters.Count, contextualFunction.Parameters.Count);
@@ -7669,6 +7838,16 @@ public sealed partial class Checker
             return GetResolvedPropertyReadType(resolvedProperty);
         }
 
+        // A private/protected member declared on distinct constituents is intentionally
+        // withheld by createUnionOrIntersectionProperty. Do not let the bootstrap per-member
+        // fallback re-expose it; match the pinned checker's single TS2339 diagnostic when the
+        // union has no common non-public declaration.
+        if (nonNullishMembers.Any(member => HasNonPublicPropertyDeclaration(member, propertyName)))
+        {
+            Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, union.DisplayName));
+            return ErrorType.Instance;
+        }
+
         var propertyTypes = new List<TsType>();
         var missingMembers = new List<TsType>();
         foreach (var member in nonNullishMembers)
@@ -7852,6 +8031,18 @@ public sealed partial class Checker
         return resolvedProperty.Property.IsOptional
             ? new UnionType([propertyType, PrimitiveType.Undefined])
             : propertyType;
+    }
+
+    private bool HasNonPublicPropertyDeclaration(TsType type, string propertyName)
+    {
+        if (GetApparentTypeForUnionOrIntersection(type) is not ObjectType objectType)
+        {
+            return false;
+        }
+
+        var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        return property is not null &&
+            property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected);
     }
 
     private bool TryGetPropertyType(TsType rawType, string propertyName, out TsType propertyType)
@@ -8821,7 +9012,15 @@ public sealed partial class Checker
 
                 if (contextualType is not null)
                 {
-                    InferTypeArguments(classSymbol.Type, contextualType, bound, typeParameters, preserveGenericFunctionParameters: true);
+                    // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+                    // infers contextual instance types with InferencePriorityReturnType.
+                    InferTypeArguments(
+                        classSymbol.Type,
+                        contextualType,
+                        bound,
+                        typeParameters,
+                        preserveGenericFunctionParameters: true,
+                        priority: InferencePriority.ReturnType);
                 }
 
                 CompleteGenericMapping(bound, typeParameters);

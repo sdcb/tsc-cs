@@ -1867,7 +1867,16 @@ public sealed class TypeResolver
                             inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
                         }
 
-                        AddOrReplaceProperty(properties, baseProperty.Name, baseProperty.Type, baseProperty.IsOptional, baseProperty.IsReadonly);
+                        AddOrReplaceProperty(
+                            properties,
+                            baseProperty.Name,
+                            baseProperty.Type,
+                            baseProperty.IsOptional,
+                            baseProperty.IsReadonly,
+                            baseProperty.CheckFlags,
+                            baseProperty.DeclarationName,
+                            baseProperty.NameSpan,
+                            baseProperty.TypeSpan);
                     }
 
                     indexSignatures.AddRange(baseType.IndexSignatures);
@@ -1931,7 +1940,16 @@ public sealed class TypeResolver
 
             foreach (var property in own.Properties)
             {
-                AddOrReplaceProperty(properties, property.Name, property.Type, property.IsOptional, property.IsReadonly);
+                AddOrReplaceProperty(
+                    properties,
+                    property.Name,
+                    property.Type,
+                    property.IsOptional,
+                    property.IsReadonly,
+                    property.CheckFlags,
+                    property.DeclarationName,
+                    property.NameSpan,
+                    property.TypeSpan);
             }
 
             indexSignatures.AddRange(own.IndexSignatures);
@@ -2060,7 +2078,16 @@ public sealed class TypeResolver
                     {
                         foreach (var baseProperty in baseType.Properties)
                         {
-                            AddOrReplaceProperty(properties, baseProperty.Name, baseProperty.Type, baseProperty.IsOptional, baseProperty.IsReadonly);
+                            AddOrReplaceProperty(
+                                properties,
+                                baseProperty.Name,
+                                baseProperty.Type,
+                                baseProperty.IsOptional,
+                                baseProperty.IsReadonly,
+                                baseProperty.CheckFlags,
+                                baseProperty.DeclarationName,
+                                baseProperty.NameSpan,
+                                baseProperty.TypeSpan);
                         }
 
                         indexSignatures.AddRange(baseType.IndexSignatures);
@@ -2091,7 +2118,8 @@ public sealed class TypeResolver
                             ResolvePropertyName(property.Name),
                             propertyType,
                             property.IsOptional,
-                            (property.Modifiers & SyntaxModifiers.Readonly) != 0);
+                            (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                            GetAccessibilityCheckFlags(property.Modifiers));
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
@@ -2123,7 +2151,8 @@ public sealed class TypeResolver
                                 typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters),
                                 typePredicate: methodPredicate),
                             method.IsOptional,
-                            isReadonly: false);
+                            isReadonly: false,
+                            GetAccessibilityCheckFlags(method.Modifiers));
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
                         var getterType = getter.ReturnType is null
@@ -2134,7 +2163,8 @@ public sealed class TypeResolver
                             ResolvePropertyName(getter.Name),
                             getterType,
                             isOptional: false,
-                            isReadonly: false);
+                            isReadonly: false,
+                            GetAccessibilityCheckFlags(getter.Modifiers));
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
                         var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } setterParameterType
@@ -2143,7 +2173,12 @@ public sealed class TypeResolver
                         var setterName = ResolvePropertyName(setter.Name);
                         if (!properties.Any(property => property.Name == setterName))
                         {
-                            properties.Add(new TsProperty(setterName, setterType, false, false));
+                            properties.Add(new TsProperty(
+                                setterName,
+                                setterType,
+                                false,
+                                false,
+                                CheckFlags: GetAccessibilityCheckFlags(setter.Modifiers)));
                         }
 
                         break;
@@ -2172,7 +2207,8 @@ public sealed class TypeResolver
                                 parameterName.Value,
                                 parameterType,
                                 parameter.IsOptional,
-                                (parameter.Modifiers & SyntaxModifiers.Readonly) != 0);
+                                (parameter.Modifiers & SyntaxModifiers.Readonly) != 0,
+                                GetAccessibilityCheckFlags(parameter.Modifiers));
                         }
 
                         break;
@@ -3292,10 +3328,27 @@ public sealed class TypeResolver
         return TypeMapper.Create(sources, targets);
     }
 
-    private static void AddOrReplaceProperty(List<TsProperty> properties, string name, TsType type, bool isOptional, bool isReadonly)
+    private static void AddOrReplaceProperty(
+        List<TsProperty> properties,
+        string name,
+        TsType type,
+        bool isOptional,
+        bool isReadonly,
+        CheckFlags checkFlags = CheckFlags.None,
+        string? declarationName = null,
+        TextSpan? nameSpan = null,
+        TextSpan? typeSpan = null)
     {
         var index = properties.FindIndex(property => property.Name == name);
-        var property = new TsProperty(name, type, isOptional, isReadonly);
+        var property = new TsProperty(
+            name,
+            type,
+            isOptional,
+            isReadonly,
+            declarationName,
+            nameSpan,
+            typeSpan,
+            checkFlags);
         if (index >= 0)
         {
             properties[index] = property;
@@ -3304,6 +3357,30 @@ public sealed class TypeResolver
         {
             properties.Add(property);
         }
+    }
+
+    private static CheckFlags GetAccessibilityCheckFlags(SyntaxModifiers modifiers)
+    {
+        var flags = CheckFlags.None;
+        if ((modifiers & SyntaxModifiers.Private) != 0)
+        {
+            flags |= CheckFlags.ContainsPrivate;
+        }
+        else if ((modifiers & SyntaxModifiers.Protected) != 0)
+        {
+            flags |= CheckFlags.ContainsProtected;
+        }
+        else
+        {
+            flags |= CheckFlags.ContainsPublic;
+        }
+
+        if ((modifiers & SyntaxModifiers.Static) != 0)
+        {
+            flags |= CheckFlags.ContainsStatic;
+        }
+
+        return flags;
     }
 
     private TsType ResolveQualifiedTypeReference(
