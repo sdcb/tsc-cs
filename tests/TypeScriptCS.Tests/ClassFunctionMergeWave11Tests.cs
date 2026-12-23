@@ -62,6 +62,10 @@ public sealed class ClassFunctionMergeWave11Tests
             const reversedValue: number = new Reversed().w;
             const reversedCalled: string = Reversed();
             const reversedExtra: number = Reversed.extra;
+            declare class Generic<T> { value: T; }
+            declare function Generic<T>(value: T): Generic<T>;
+            const genericCall: number = Generic(1).value;
+            const genericNew: string = new Generic<string>().value;
             """;
 
         var (diagnostics, result) = Compile(source, strict: true);
