@@ -61,6 +61,7 @@ public sealed partial class Checker
     private readonly ModuleLinkContext? _linkContext;
     private readonly BundledLibraryLoader? _libraries;
     private TsType _currentReturnType = PrimitiveType.Any;
+    private TsType? _currentAsyncReturnType;
     private bool _currentReturnTypeIsContextual;
     private bool _hasReturnValue;
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
@@ -1125,6 +1126,11 @@ public sealed partial class Checker
         var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
+        var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
+        if (isAsync && declaration.ReturnType is not null && asyncReturnType is null)
+        {
+            Report(declaration.ReturnType.Span, 1064, DiagnosticMessages.Format(1064, parameters.ReturnType.DisplayName));
+        }
         if (Strict)
         {
             var contextualParameterIndex = 0;
@@ -1169,6 +1175,7 @@ public sealed partial class Checker
         _typeEnvironments.Push(environment);
         var previousFlow = _flow;
         var previousReturn = _currentReturnType;
+        var previousAsyncReturn = _currentAsyncReturnType;
         var previousContextualReturn = _currentReturnTypeIsContextual;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
@@ -1179,6 +1186,7 @@ public sealed partial class Checker
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _flow = functionFlow;
         _currentReturnType = isConstructor ? PrimitiveType.Any : bodyReturnType;
+        _currentAsyncReturnType = isConstructor ? null : asyncReturnType;
         _currentReturnTypeIsContextual = false;
         _inGeneratorFunction = declaration.IsGenerator;
         _currentGeneratorHasReturnType = declaration.IsGenerator && declaration.ReturnType is not null;
@@ -1218,6 +1226,7 @@ public sealed partial class Checker
 
             _flow = previousFlow;
             _currentReturnType = previousReturn;
+            _currentAsyncReturnType = previousAsyncReturn;
             _currentReturnTypeIsContextual = previousContextualReturn;
             _hasReturnValue = previousHasReturn;
             _currentThisType = previousThis;
@@ -1266,6 +1275,18 @@ public sealed partial class Checker
             {
                 ["T"] = awaited,
             });
+    }
+
+    private static bool IsPromiseReturnType(TsType rawType)
+    {
+        if (TypeRelations.Materialize(rawType) is not ObjectType { Name: { } name })
+        {
+            return false;
+        }
+
+        var genericStart = name.IndexOf('<');
+        var baseName = genericStart < 0 ? name : name[..genericStart];
+        return baseName == "Promise";
     }
 
     private TsType ResolveImplicitArgumentsType()
@@ -2109,9 +2130,15 @@ public sealed partial class Checker
         var expressionType = _currentReturnType.IsAny
             ? CheckExpression(statement.Expression)
             : CheckExpressionWithContextPropagated(statement.Expression, _currentReturnType).Type;
-        if (hasReliableReturnType && !TypeRelations.IsAssignableTo(expressionType, _currentReturnType))
+        var matchesDeclaredReturn = TypeRelations.IsAssignableTo(expressionType, _currentReturnType);
+        var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
+            TypeRelations.IsAssignableTo(expressionType, _currentAsyncReturnType);
+        if (hasReliableReturnType && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
         {
-            ReportRelationFailure(expressionType, _currentReturnType, statement.Span, 2322);
+            var failureType = _currentAsyncReturnType is not null && IsPromiseReturnType(expressionType)
+                ? UnwrapAwaitType(expressionType)
+                : expressionType;
+            ReportRelationFailure(WidenType(failureType), _currentReturnType, statement.Span, 2322);
         }
     }
 
@@ -6950,6 +6977,10 @@ public sealed partial class Checker
         }
 
         var explicitReturnType = arrow.ReturnType is null ? null : _resolver.ResolveType(arrow.ReturnType, environment);
+        if (isAsync && arrow.ReturnType is not null && explicitReturnType is not null && !IsPromiseReturnType(explicitReturnType))
+        {
+            Report(arrow.ReturnType.Span, 1064, DiagnosticMessages.Format(1064, explicitReturnType.DisplayName));
+        }
         TypePredicateInfo? typePredicate = null;
         if (arrow.ReturnType is TypePredicateSyntax predicate)
         {
@@ -6959,6 +6990,7 @@ public sealed partial class Checker
         }
 
         var previousReturn = _currentReturnType;
+        var previousAsyncReturn = _currentAsyncReturnType;
         var previousContextualReturn = _currentReturnTypeIsContextual;
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
@@ -6973,6 +7005,9 @@ public sealed partial class Checker
             ? UnwrapAwaitType(declaredReturnType)
             : declaredReturnType ?? PrimitiveType.Any;
         _currentReturnType = bodyReturnType;
+        _currentAsyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
+            ? declaredReturnType
+            : null;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         _inGeneratorFunction = false;
         _currentGeneratorHasReturnType = false;
@@ -7001,13 +7036,9 @@ public sealed partial class Checker
 
                     returnType = explicitReturnType;
                 }
-                else if (isAsync && contextualType?.ReturnType is not null)
-                {
-                    returnType = contextualType.ReturnType;
-                }
                 else
                 {
-                    returnType = isAsync ? WrapPromiseType(expressionType) : expressionType;
+                    returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
                 }
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
@@ -7058,6 +7089,7 @@ public sealed partial class Checker
 
             _flow = previousFlow;
             _currentReturnType = previousReturn;
+            _currentAsyncReturnType = previousAsyncReturn;
             _currentReturnTypeIsContextual = previousContextualReturn;
             _hasReturnValue = previousHasReturn;
             _inStaticBlockControlContext = previousStaticBlockControlContext;

@@ -29,7 +29,7 @@ public sealed class AsyncReturnWave4Tests
         var diagnostics = CompileCheck(source);
         var diagnostic = Assert.Single(diagnostics);
         Assert.Equal(2322, diagnostic.Code);
-        Assert.Contains("\"wrong\"", diagnostic.Message);
+        Assert.Contains("string", diagnostic.Message);
         Assert.Contains("number", diagnostic.Message);
     }
 
@@ -45,6 +45,23 @@ public sealed class AsyncReturnWave4Tests
         var diagnostics = CompileCheck(source);
         var diagnostic = Assert.Single(diagnostics);
         Assert.Equal(2355, diagnostic.Code);
+    }
+
+    [Fact]
+    public void ReportsNonPromiseAsyncAnnotationAndAcceptsPromiseReturns()
+    {
+        const string source = """
+            async function invalidAnnotation(): number {
+              return 1;
+            }
+            async function validPromiseReturn(): Promise<number> {
+              return Promise.resolve(1);
+            }
+            const invalidCallback: () => Promise<number> = async () => "wrong";
+            """;
+
+        var diagnostics = CompileCheck(source);
+        Assert.Equal([1064, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
