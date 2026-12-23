@@ -248,6 +248,26 @@ public sealed class RealProjectSemanticWave2Tests
     }
 
     [Fact]
+    public void InstantiatesNestedGenericDefaultsAndSubstitutesFunctionConstraints()
+    {
+        const string source = """
+            interface Wrapper<T> { value: T }
+            interface Box<T = [string, Wrapper<number>]> { item: T }
+            declare const box: Box
+            const text: string = box.item[0]
+            const number: number = box.item[1].value
+
+            interface Holder<T> {
+              call: <U extends T>(value: U) => U
+            }
+            declare const holder: Holder<number>
+            const call: <U extends number>(value: U) => U = holder.call
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
+    [Fact]
     public void ResolvesPolymorphicThisAndConstructSignatureInference()
     {
         const string source = """

@@ -81,7 +81,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         {
             if (_declaration.TypeParameters.Count > 0 &&
                 _declaration.TypeParameters.All(static parameter =>
-                    parameter.Default is KeywordTypeSyntax or LiteralTypeSyntax))
+                    IsSafeDefaultType(parameter.Default)))
             {
                 if (_instances.TryGetValue(string.Empty, out var cachedDefault))
                 {
@@ -123,6 +123,25 @@ public sealed class InterfaceSymbol : TypeSymbol
         var instance = CreateObjectType(displayName, environment);
         _instances[key] = instance;
         return instance;
+    }
+
+    private static bool IsSafeDefaultType(TypeSyntax? type, int depth = 0)
+    {
+        if (type is null || depth > 3)
+        {
+            return false;
+        }
+
+        return type switch
+        {
+            KeywordTypeSyntax or LiteralTypeSyntax => true,
+            TypeReferenceSyntax reference =>
+                reference.TypeArguments.Count == 0 || reference.TypeArguments.All(argument => IsSafeDefaultType(argument, depth + 1)),
+            ArrayTypeSyntax array => IsSafeDefaultType(array.ElementType, depth + 1),
+            TupleTypeSyntax tuple => tuple.Elements.All(element => IsSafeDefaultType(element, depth + 1)),
+            ParenthesizedTypeSyntax parenthesized => IsSafeDefaultType(parenthesized.Type, depth + 1),
+            _ => false,
+        };
     }
 
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)

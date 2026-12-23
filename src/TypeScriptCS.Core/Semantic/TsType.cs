@@ -2067,9 +2067,23 @@ public static class TypeRelations
 
             FunctionType? result = null;
             var typeParameters = function.TypeParameters
-                .Select(parameter => mapping.TryGetValue(parameter.Identity, out var replacement)
-                    ? replacement as TypeParameterType ?? parameter
-                    : parameter)
+                .Select(parameter =>
+                {
+                    if (mapping.TryGetValue(parameter.Identity, out var replacement))
+                    {
+                        return replacement as TypeParameterType ?? parameter;
+                    }
+
+                    if (parameter.Constraint is null)
+                    {
+                        return parameter;
+                    }
+
+                    var substitutedConstraint = Apply(parameter.Constraint);
+                    return ReferenceEquals(substitutedConstraint, parameter.Constraint)
+                        ? parameter
+                        : parameter.WithConstraint(substitutedConstraint);
+                })
                 .ToArray();
             result = new FunctionType(
                 function.Parameters.Select(parameter => parameter with { Type = Apply(parameter.Type) }).ToArray(),

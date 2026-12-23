@@ -175,7 +175,9 @@ internal static class TypeSubstitutionHelpers
                 UnionType union => union.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
                 FunctionType function => ContainsIdentity(function.ReturnType, mapping, active, depth + 1) ||
-                    function.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)),
+                    function.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)) ||
+                    function.TypeParameters.Any(parameter => parameter.Constraint is not null &&
+                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)),
                 ConstructorType constructor => ContainsIdentity(constructor.InstanceType, mapping, active, depth + 1) ||
                     constructor.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)),
                 NamedObjectReference reference => ContainsIdentity(reference.Target, mapping, active, depth + 1),
