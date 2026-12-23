@@ -4265,11 +4265,26 @@ public static class TypeRelations
                         ? array
                         : new ArrayType(substitutedElement, array.IsReadonly);
                 case TupleType tuple:
-                    var substitutedTupleElements = tuple.ElementTypes.Select(Apply).ToArray();
-                    var substitutedDeclaredElements = tuple.DeclaredElementTypes?.Select(Apply).ToArray();
-                    if (substitutedTupleElements.Zip(tuple.ElementTypes).All(static pair => ReferenceEquals(pair.First, pair.Second)) &&
-                        (tuple.DeclaredElementTypes is null ||
-                         substitutedDeclaredElements!.Zip(tuple.DeclaredElementTypes).All(static pair => ReferenceEquals(pair.First, pair.Second))))
+                    var tupleChanged = false;
+                    var substitutedTupleElements = new TsType[tuple.ElementTypes.Count];
+                    for (var i = 0; i < substitutedTupleElements.Length; i++)
+                    {
+                        substitutedTupleElements[i] = Apply(tuple.ElementTypes[i]);
+                        tupleChanged |= !ReferenceEquals(substitutedTupleElements[i], tuple.ElementTypes[i]);
+                    }
+
+                    TsType[]? substitutedDeclaredElements = null;
+                    if (tuple.DeclaredElementTypes is { } declaredElements)
+                    {
+                        substitutedDeclaredElements = new TsType[declaredElements.Count];
+                        for (var i = 0; i < substitutedDeclaredElements.Length; i++)
+                        {
+                            substitutedDeclaredElements[i] = Apply(declaredElements[i]);
+                            tupleChanged |= !ReferenceEquals(substitutedDeclaredElements[i], declaredElements[i]);
+                        }
+                    }
+
+                    if (!tupleChanged)
                     {
                         return tuple;
                     }
@@ -4280,8 +4295,15 @@ public static class TypeRelations
                         tuple.OptionalElements,
                         substitutedDeclaredElements);
                 case UnionType union:
-                    var substitutedUnionTypes = union.Types.Select(Apply).ToArray();
-                    if (substitutedUnionTypes.Zip(union.Types).All(static pair => ReferenceEquals(pair.First, pair.Second)))
+                    var unionChanged = false;
+                    var substitutedUnionTypes = new TsType[union.Types.Count];
+                    for (var i = 0; i < substitutedUnionTypes.Length; i++)
+                    {
+                        substitutedUnionTypes[i] = Apply(union.Types[i]);
+                        unionChanged |= !ReferenceEquals(substitutedUnionTypes[i], union.Types[i]);
+                    }
+
+                    if (!unionChanged)
                     {
                         return union;
                     }
@@ -4290,8 +4312,15 @@ public static class TypeRelations
                     substitutedUnion.AliasDisplayName = union.AliasDisplayName;
                     return substitutedUnion;
                 case IntersectionType intersection:
-                    var substitutedIntersectionTypes = intersection.Types.Select(Apply).ToArray();
-                    if (substitutedIntersectionTypes.Zip(intersection.Types).All(static pair => ReferenceEquals(pair.First, pair.Second)))
+                    var intersectionChanged = false;
+                    var substitutedIntersectionTypes = new TsType[intersection.Types.Count];
+                    for (var i = 0; i < substitutedIntersectionTypes.Length; i++)
+                    {
+                        substitutedIntersectionTypes[i] = Apply(intersection.Types[i]);
+                        intersectionChanged |= !ReferenceEquals(substitutedIntersectionTypes[i], intersection.Types[i]);
+                    }
+
+                    if (!intersectionChanged)
                     {
                         return intersection;
                     }
@@ -4411,33 +4440,103 @@ public static class TypeRelations
                 IReadOnlyList<TsProperty> ResolveProperties()
                 {
                     var properties = obj.Properties;
-                    return ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance)
-                        ? properties
-                        : properties.Select(property => property with { Type = Apply(property.Type) }).ToArray();
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                    {
+                        return properties;
+                    }
+
+                    TsProperty[]? substitutedProperties = null;
+                    for (var i = 0; i < properties.Count; i++)
+                    {
+                        var property = properties[i];
+                        var substitutedType = Apply(property.Type);
+                        if (ReferenceEquals(substitutedType, property.Type))
+                        {
+                            if (substitutedProperties is not null)
+                            {
+                                substitutedProperties[i] = property;
+                            }
+
+                            continue;
+                        }
+
+                        if (substitutedProperties is null)
+                        {
+                            substitutedProperties = new TsProperty[properties.Count];
+                            for (var previous = 0; previous < i; previous++)
+                            {
+                                substitutedProperties[previous] = properties[previous];
+                            }
+                        }
+
+                        substitutedProperties[i] = property with { Type = substitutedType };
+                    }
+
+                    return substitutedProperties ?? properties;
                 }
 
                 IReadOnlyList<ConstructorType> ResolveConstructSignatures()
                 {
                     var signatures = obj.ConstructSignatures;
-                    return ReferenceEquals(signatures, ProvisionalTypeList<ConstructorType>.Instance)
-                        ? signatures
-                        : signatures.Select(ApplyConstructor).ToArray();
+                    if (ReferenceEquals(signatures, ProvisionalTypeList<ConstructorType>.Instance))
+                    {
+                        return signatures;
+                    }
+
+                    var changed = false;
+                    var substituted = new ConstructorType[signatures.Count];
+                    for (var i = 0; i < substituted.Length; i++)
+                    {
+                        substituted[i] = ApplyConstructor(signatures[i]);
+                        changed |= !ReferenceEquals(substituted[i], signatures[i]);
+                    }
+
+                    return changed ? substituted : signatures;
                 }
 
                 IReadOnlyList<FunctionType> ResolveCallSignatures()
                 {
                     var signatures = obj.CallSignatures;
-                    return ReferenceEquals(signatures, ProvisionalTypeList<FunctionType>.Instance)
-                        ? signatures
-                        : signatures.Select(ApplyFunction).ToArray();
+                    if (ReferenceEquals(signatures, ProvisionalTypeList<FunctionType>.Instance))
+                    {
+                        return signatures;
+                    }
+
+                    var changed = false;
+                    var substituted = new FunctionType[signatures.Count];
+                    for (var i = 0; i < substituted.Length; i++)
+                    {
+                        substituted[i] = ApplyFunction(signatures[i]);
+                        changed |= !ReferenceEquals(substituted[i], signatures[i]);
+                    }
+
+                    return changed ? substituted : signatures;
                 }
 
                 IReadOnlyList<IndexSignatureType> ResolveIndexSignatures()
                 {
                     var signatures = obj.IndexSignatures;
-                    return ReferenceEquals(signatures, ProvisionalTypeList<IndexSignatureType>.Instance)
-                        ? signatures
-                        : signatures.Select(signature => new IndexSignatureType(Apply(signature.KeyType), Apply(signature.ValueType))).ToArray();
+                    if (ReferenceEquals(signatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+                    {
+                        return signatures;
+                    }
+
+                    var changed = false;
+                    var substituted = new IndexSignatureType[signatures.Count];
+                    for (var i = 0; i < substituted.Length; i++)
+                    {
+                        var signature = signatures[i];
+                        var keyType = Apply(signature.KeyType);
+                        var valueType = Apply(signature.ValueType);
+                        var signatureChanged = !ReferenceEquals(keyType, signature.KeyType) ||
+                            !ReferenceEquals(valueType, signature.ValueType);
+                        changed |= signatureChanged;
+                        substituted[i] = signatureChanged
+                            ? new IndexSignatureType(keyType, valueType)
+                            : signature;
+                    }
+
+                    return changed ? substituted : signatures;
                 }
 
                 result = new ObjectType(
@@ -4472,32 +4571,98 @@ public static class TypeRelations
                 return existing;
             }
 
-            FunctionType? result = null;
-            var typeParameters = function.TypeParameters
-                .Where(parameter => !mapping.ContainsKey(parameter.Identity))
-                .Select(parameter =>
+            var changed = false;
+            var originalTypeParameters = function.TypeParameters;
+            TypeParameterType[]? typeParameters = null;
+            var typeParameterCount = 0;
+            for (var i = 0; i < originalTypeParameters.Count; i++)
+            {
+                var parameter = originalTypeParameters[i];
+                var removed = mapping.ContainsKey(parameter.Identity);
+                var substitutedParameter = parameter;
+                if (!removed && parameter.Constraint is not null)
                 {
-                    if (parameter.Constraint is null)
+                    var substitutedConstraint = Apply(parameter.Constraint);
+                    if (!ReferenceEquals(substitutedConstraint, parameter.Constraint))
                     {
-                        return parameter;
+                        substitutedParameter = parameter.WithConstraint(substitutedConstraint);
+                    }
+                }
+
+                if (removed || !ReferenceEquals(substitutedParameter, parameter))
+                {
+                    if (typeParameters is null)
+                    {
+                        typeParameters = new TypeParameterType[originalTypeParameters.Count];
+                        for (var previous = 0; previous < i; previous++)
+                        {
+                            typeParameters[previous] = originalTypeParameters[previous];
+                        }
+
+                        typeParameterCount = i;
                     }
 
-                    var substitutedConstraint = Apply(parameter.Constraint);
-                    return ReferenceEquals(substitutedConstraint, parameter.Constraint)
-                        ? parameter
-                        : parameter.WithConstraint(substitutedConstraint);
-                })
-                .ToArray();
-            result = new FunctionType(
-                function.Parameters.Select(parameter => parameter with { Type = Apply(parameter.Type) }).ToArray(),
-                Apply(function.ReturnType),
-                function.Name,
-                typeParameterNames: typeParameters.Select(static parameter => parameter.Name).ToArray(),
-                typeParameters: typeParameters,
-                typePredicate: function.TypePredicate is null
-                    ? null
-                    : new TypePredicateInfo(function.TypePredicate.ParameterName, Apply(function.TypePredicate.AssertedType)),
-                aliasDisplayName: function.AliasDisplayName);
+                    changed = true;
+                }
+
+                if (removed)
+                {
+                    continue;
+                }
+
+                if (typeParameters is not null)
+                {
+                    typeParameters[typeParameterCount++] = substitutedParameter;
+                }
+            }
+
+            IReadOnlyList<TypeParameterType> effectiveTypeParameters = originalTypeParameters;
+            if (typeParameters is not null)
+            {
+                if (typeParameterCount != typeParameters.Length)
+                {
+                    var trimmed = new TypeParameterType[typeParameterCount];
+                    Array.Copy(typeParameters, trimmed, typeParameterCount);
+                    typeParameters = trimmed;
+                }
+
+                effectiveTypeParameters = typeParameters;
+            }
+
+            var parameters = new ParameterType[function.Parameters.Count];
+            for (var i = 0; i < parameters.Length; i++)
+            {
+                var parameter = function.Parameters[i];
+                var parameterType = Apply(parameter.Type);
+                parameters[i] = ReferenceEquals(parameterType, parameter.Type)
+                    ? parameter
+                    : parameter with { Type = parameterType };
+                changed |= !ReferenceEquals(parameters[i], parameter);
+            }
+
+            var returnType = Apply(function.ReturnType);
+            changed |= !ReferenceEquals(returnType, function.ReturnType);
+            TypePredicateInfo? typePredicate = function.TypePredicate;
+            if (typePredicate is not null)
+            {
+                var assertedType = Apply(typePredicate.AssertedType);
+                if (!ReferenceEquals(assertedType, typePredicate.AssertedType))
+                {
+                    typePredicate = new TypePredicateInfo(typePredicate.ParameterName, assertedType);
+                    changed = true;
+                }
+            }
+
+            var result = changed
+                ? new FunctionType(
+                    parameters,
+                    returnType,
+                    function.Name,
+                    typeParameterNames: effectiveTypeParameters.Select(static parameter => parameter.Name).ToArray(),
+                    typeParameters: effectiveTypeParameters,
+                    typePredicate: typePredicate,
+                    aliasDisplayName: function.AliasDisplayName)
+                : function;
             _functions[function] = result;
             return result;
         }
@@ -4509,15 +4674,80 @@ public static class TypeRelations
                 return existing;
             }
 
-            ConstructorType? result = null;
-            result = new ConstructorType(
-                constructor.Parameters.Select(parameter => parameter with { Type = Apply(parameter.Type) }).ToArray(),
-                Apply(constructor.InstanceType),
-                constructor.Name,
-                constructor.TypeParameters
-                    .Where(parameter => !mapping.ContainsKey(parameter.Identity))
-                    .Select(parameter => parameter.WithConstraint(parameter.Constraint is null ? null : Apply(parameter.Constraint)))
-                    .ToArray());
+            var changed = false;
+            var parameters = new ParameterType[constructor.Parameters.Count];
+            for (var i = 0; i < parameters.Length; i++)
+            {
+                var parameter = constructor.Parameters[i];
+                var parameterType = Apply(parameter.Type);
+                parameters[i] = ReferenceEquals(parameterType, parameter.Type)
+                    ? parameter
+                    : parameter with { Type = parameterType };
+                changed |= !ReferenceEquals(parameters[i], parameter);
+            }
+
+            var originalTypeParameters = constructor.TypeParameters;
+            TypeParameterType[]? typeParameters = null;
+            var typeParameterCount = 0;
+            for (var i = 0; i < originalTypeParameters.Count; i++)
+            {
+                var parameter = originalTypeParameters[i];
+                var removed = mapping.ContainsKey(parameter.Identity);
+                var substitutedParameter = parameter;
+                if (!removed && parameter.Constraint is not null)
+                {
+                    var substitutedConstraint = Apply(parameter.Constraint);
+                    if (!ReferenceEquals(substitutedConstraint, parameter.Constraint))
+                    {
+                        substitutedParameter = parameter.WithConstraint(substitutedConstraint);
+                    }
+                }
+
+                if (removed || !ReferenceEquals(substitutedParameter, parameter))
+                {
+                    if (typeParameters is null)
+                    {
+                        typeParameters = new TypeParameterType[originalTypeParameters.Count];
+                        for (var previous = 0; previous < i; previous++)
+                        {
+                            typeParameters[previous] = originalTypeParameters[previous];
+                        }
+
+                        typeParameterCount = i;
+                    }
+
+                    changed = true;
+                }
+
+                if (removed)
+                {
+                    continue;
+                }
+
+                if (typeParameters is not null)
+                {
+                    typeParameters[typeParameterCount++] = substitutedParameter;
+                }
+            }
+
+            IReadOnlyList<TypeParameterType> effectiveTypeParameters = originalTypeParameters;
+            if (typeParameters is not null)
+            {
+                if (typeParameterCount != typeParameters.Length)
+                {
+                    var trimmed = new TypeParameterType[typeParameterCount];
+                    Array.Copy(typeParameters, trimmed, typeParameterCount);
+                    typeParameters = trimmed;
+                }
+
+                effectiveTypeParameters = typeParameters;
+            }
+
+            var instanceType = Apply(constructor.InstanceType);
+            changed |= !ReferenceEquals(instanceType, constructor.InstanceType);
+            var result = changed
+                ? new ConstructorType(parameters, instanceType, constructor.Name, effectiveTypeParameters)
+                : constructor;
             _constructors[constructor] = result;
             return result;
         }
