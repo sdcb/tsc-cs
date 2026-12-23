@@ -276,10 +276,31 @@ public sealed partial class Checker
         {
             null => false,
             LiteralType => true,
-            UnionType union => union.Types.Count > 0 && union.Types.All(static member => member is LiteralType),
+            UnionType union => ShouldPreserveLiteralInUnion(union),
             TypeParameterType or DeferredType => true,
             _ => false,
         };
+    }
+
+    private static bool ShouldPreserveLiteralInUnion(UnionType union)
+    {
+        var hasPreservable = false;
+        foreach (var member in union.Types)
+        {
+            if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
+            if (!ShouldPreserveLiteral(member))
+            {
+                return false;
+            }
+
+            hasPreservable = true;
+        }
+
+        return hasPreservable;
     }
 
     internal static TsType WidenType(TsType type)
@@ -452,8 +473,14 @@ public sealed partial class Checker
         return new ContextCheckResult(CheckExpression(expression), false);
     }
 
-    private static FunctionType? FindContextualFunctionType(TsType materializedContext)
+    private static FunctionType? FindContextualFunctionType(TsType rawContext)
     {
+        var materializedContext = TypeRelations.Materialize(rawContext);
+        if (materializedContext is TypeParameterType { Constraint: { } constraint })
+        {
+            materializedContext = TypeRelations.Materialize(constraint);
+        }
+
         if (materializedContext is FunctionType function)
         {
             return function;
@@ -1833,7 +1860,7 @@ public sealed partial class Checker
             mapping[signature.TypeParameters[i].Identity] = explicitTypeArguments[i];
         }
 
-        InferTypeArguments(propsParameter, rawAttributesType, mapping);
+        InferTypeArguments(propsParameter, rawAttributesType, mapping, signature.TypeParameters);
         foreach (var typeParameter in signature.TypeParameters)
         {
             if (!mapping.ContainsKey(typeParameter.Identity))

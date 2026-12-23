@@ -147,7 +147,7 @@ internal static class TypeSubstitutionHelpers
         return TypeRelations.Substitute(type, mapping);
     }
 
-    private static bool ContainsIdentity(TsType rawType, IReadOnlyDictionary<object, TsType> mapping, HashSet<TsType> active, int depth)
+    internal static bool ContainsIdentity(TsType rawType, IReadOnlyDictionary<object, TsType> mapping, HashSet<TsType> active, int depth)
     {
         if (depth > 16)
         {
@@ -173,6 +173,13 @@ internal static class TypeSubstitutionHelpers
 
         try
         {
+            if (type.InstantiationIdentity is { } instantiationIdentity &&
+                instantiationIdentity.Arguments.Any(argument =>
+                    ContainsIdentity(argument, mapping, active, depth + 1)))
+            {
+                return true;
+            }
+
             return type switch
             {
                 KeyOfType keyOf => ContainsIdentity(keyOf.Target, mapping, active, depth + 1),
@@ -202,17 +209,34 @@ internal static class TypeSubstitutionHelpers
                 TupleType tuple => tuple.ElementTypes.Any(element => ContainsIdentity(element, mapping, active, depth + 1)),
                 UnionType union => union.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
-                FunctionType function => ContainsIdentity(function.ReturnType, mapping, active, depth + 1) ||
+                FunctionType function => function.TypeParameters.Any(parameter => mapping.ContainsKey(parameter.Identity)) ||
+                    ContainsIdentity(function.ReturnType, mapping, active, depth + 1) ||
                     function.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)) ||
+                    (function.TypePredicate is { } predicate &&
+                        ContainsIdentity(predicate.AssertedType, mapping, active, depth + 1)) ||
                     function.TypeParameters.Any(parameter => parameter.Constraint is not null &&
                         ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)),
-                ConstructorType constructor => ContainsIdentity(constructor.InstanceType, mapping, active, depth + 1) ||
-                    constructor.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)),
+                ConstructorType constructor => constructor.TypeParameters.Any(parameter => mapping.ContainsKey(parameter.Identity)) ||
+                    ContainsIdentity(constructor.InstanceType, mapping, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)) ||
+                    constructor.TypeParameters.Any(parameter => parameter.Constraint is not null &&
+                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)),
                 NamedObjectReference reference => ContainsIdentity(reference.Target, mapping, active, depth + 1),
                 DeferredTypeReference deferredReference => ContainsIdentity(deferredReference.Target, mapping, active, depth + 1),
-                ObjectType obj => (obj.TypeArguments is { Count: > 0 } args &&
-                        args.Values.Any(value => ContainsIdentity(value, mapping, active, depth + 1))) ||
-                    (depth < 6 && obj.Properties.Any(property => ContainsIdentity(property.Type, mapping, active, depth + 1))),
+                ObjectType obj => obj.GenericArguments is { Count: > 0 } genericArguments
+                    ? genericArguments.Any(value => ContainsIdentity(value, mapping, active, depth + 1))
+                    : obj.TypeArguments is { Count: > 0 } args
+                        ? args.Values.Any(value => ContainsIdentity(value, mapping, active, depth + 1))
+                        : obj.Name is null &&
+                            depth < 6 &&
+                            (obj.Properties.Any(property => ContainsIdentity(property.Type, mapping, active, depth + 1)) ||
+                             obj.IndexSignatures.Any(signature => ContainsIdentity(signature.ValueType, mapping, active, depth + 1)) ||
+                             obj.CallSignatures.Any(signature =>
+                                 ContainsIdentity(signature.ReturnType, mapping, active, depth + 1) ||
+                                 signature.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1))) ||
+                             obj.ConstructSignatures.Any(signature =>
+                                 ContainsIdentity(signature.InstanceType, mapping, active, depth + 1) ||
+                                 signature.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)))),
                 DeferredType => true,
                 _ => false,
             };
@@ -712,6 +736,12 @@ internal sealed class InferenceConditionalType(
 
         if (pattern is FunctionType patternFunction && check is FunctionType checkFunction)
         {
+            if (patternFunction.TypePredicate is { } patternPredicate &&
+                checkFunction.TypePredicate is { } checkPredicate)
+            {
+                BindInferTypes(checkPredicate.AssertedType, patternPredicate.AssertedType, bindings, visited, requiredIdentities, depth + 1);
+            }
+
             BindInferTypes(checkFunction.ReturnType, patternFunction.ReturnType, bindings, visited, requiredIdentities, depth + 1);
             for (var i = 0; i < Math.Min(patternFunction.Parameters.Count, checkFunction.Parameters.Count); i++)
             {
@@ -1110,7 +1140,7 @@ public sealed class TypeResolver
 
         foreach (var parameter in parameters)
         {
-            var placeholder = new TypeParameterType(parameter.Name.Value);
+            var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
             builder[parameter.Name.Value] = placeholder;
         }
 
@@ -1131,7 +1161,7 @@ public sealed class TypeResolver
         IReadOnlyList<TypeParameterSyntax> parameters) =>
         parameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var type) && type is TypeParameterType typeParameter
             ? typeParameter
-            : new TypeParameterType(parameter.Name.Value)).ToArray();
+            : new TypeParameterType(parameter.Name.Value, identity: parameter)).ToArray();
 
     internal ResolvedObjectMembers ResolveInterfaceMembers(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
@@ -2235,17 +2265,29 @@ public sealed class TypeResolver
 
         if (symbol is TypeAliasSymbol alias)
         {
-            return alias.Instantiate(arguments);
+            return TypeRelations.WithInstantiationIdentity(
+                alias.Instantiate(arguments),
+                alias,
+                alias.Declaration.TypeParameters,
+                arguments);
         }
 
         if (symbol is InterfaceSymbol interfaceSymbol)
         {
-            return interfaceSymbol.Instantiate(arguments);
+            return TypeRelations.WithInstantiationIdentity(
+                interfaceSymbol.Instantiate(arguments),
+                interfaceSymbol,
+                interfaceSymbol.Declaration.TypeParameters,
+                arguments);
         }
 
         if (symbol is ClassSymbol classSymbol)
         {
-            return classSymbol.Instantiate(arguments);
+            return TypeRelations.WithInstantiationIdentity(
+                classSymbol.Instantiate(arguments),
+                classSymbol,
+                classSymbol.Declaration.TypeParameters,
+                arguments);
         }
 
         if (symbol is EnumSymbol enumSymbol)
@@ -2709,7 +2751,7 @@ public sealed class TypeResolver
             builder[pair.Key] = pair.Value;
         }
 
-        var parameter = new TypeParameterType(mapped.TypeParameterName.Value, constraint);
+        var parameter = new TypeParameterType(mapped.TypeParameterName.Value, constraint, identity: mapped);
         builder[mapped.TypeParameterName.Value] = parameter;
         var nameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, builder);
         var valueType = mapped.Type is null ? PrimitiveType.Any : ResolveType(mapped.Type, builder);
@@ -2913,6 +2955,13 @@ public sealed class TypeResolver
                 if (infer.Constraint is not null)
                 {
                     CollectInferTypes(infer.Constraint, inferTypes);
+                }
+
+                break;
+            case TypePredicateSyntax predicate:
+                if (predicate.Type is not null)
+                {
+                    CollectInferTypes(predicate.Type, inferTypes);
                 }
 
                 break;
@@ -3514,7 +3563,7 @@ public sealed class TypeResolver
 
         foreach (var parameter in typeParameters)
         {
-            builder[parameter.Name.Value] = new TypeParameterType(parameter.Name.Value);
+            builder[parameter.Name.Value] = new TypeParameterType(parameter.Name.Value, identity: parameter);
         }
 
         foreach (var parameter in typeParameters)
@@ -3993,7 +4042,7 @@ public sealed class TypeResolver
             }
             else
             {
-                var placeholder = new TypeParameterType(parameter.Name.Value);
+                var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
                 values[parameter.Name.Value] = placeholder;
                 missingParameters.Add((parameter.Name.Value, parameter, placeholder));
             }
@@ -4043,7 +4092,7 @@ public sealed class TypeResolver
             }
             else
             {
-                var placeholder = new TypeParameterType(parameter.Name.Value);
+                var placeholder = new TypeParameterType(parameter.Name.Value, identity: parameter);
                 values[parameter.Name.Value] = placeholder;
                 missingParameters.Add((parameter.Name.Value, parameter, placeholder));
             }

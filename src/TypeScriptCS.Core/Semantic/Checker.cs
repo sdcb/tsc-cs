@@ -2522,12 +2522,12 @@ public sealed partial class Checker
         }
 
         var explicitTypeArguments = call.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
-        var argumentTypes = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
+        var (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
         var mismatchCode = IsImportedCallee(call.Expression) ? 2322 : 2345;
-        return CheckInvocation(callee, call.Span, GetCallErrorSpan(call.Expression), call.Arguments, argumentTypes, explicitTypeArguments, mismatchCode, isNew: false);
+        return CheckInvocation(callee, call.Span, GetCallErrorSpan(call.Expression), call.Arguments, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew: false);
     }
 
-    private TsType[] CheckArgumentsWithContext(
+    private (TsType[] ArgumentTypes, IReadOnlyDictionary<object, TsType> InferredTypeArguments) CheckArgumentsWithContext(
         TsType rawCallee,
         IReadOnlyList<ExpressionSyntax> arguments,
         IReadOnlyList<TsType> explicitTypeArguments,
@@ -2552,7 +2552,7 @@ public sealed partial class Checker
 
         if (signature is null)
         {
-            return arguments.Select(CheckExpression).ToArray();
+            return (arguments.Select(CheckExpression).ToArray(), new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance));
         }
 
         var (parameters, typeParameters, returnType) = signature.Value;
@@ -2566,15 +2566,42 @@ public sealed partial class Checker
 
             if (contextualReturnType is not null)
             {
-                InferTypeArguments(returnType, contextualReturnType, mapping);
+                InferTypeArguments(returnType, contextualReturnType, mapping, typeParameters);
             }
         }
 
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
+        var inferenceIdentities = typeParameters.Count > 0
+            ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
+            : null;
         var argumentTypes = new TsType[arguments.Count];
         for (var i = 0; i < arguments.Count; i++)
         {
             ParameterType? parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
+            if (parameter is { IsRest: true } && i == restParameterIndex && IsTupleRestParameter(parameter.Type))
+            {
+                for (var j = i; j < arguments.Count; j++)
+                {
+                    var elementContext = TryGetRestTupleElementType(parameter.Type, mapping, j - i);
+                    if (elementContext is not null && ContainsUnresolvedTypeParameter(elementContext, inferenceIdentities))
+                    {
+                        elementContext = null;
+                    }
+
+                    argumentTypes[j] = elementContext is not null
+                        ? CheckExpressionWithContextResult(arguments[j], elementContext).Type
+                        : CheckExpression(arguments[j]);
+                }
+
+                if (parameter is not null && typeParameters.Count > 0)
+                {
+                    InferTypeArguments(parameter.Type, new TupleType(argumentTypes[i..]), mapping, typeParameters);
+                }
+
+                break;
+            }
+
             TsType? parameterType = parameter is null
                 ? null
                 : TypeRelations.Materialize(parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type);
@@ -2583,7 +2610,7 @@ public sealed partial class Checker
                 parameterType = TypeRelations.Materialize(TypeRelations.Substitute(parameterType, mapping));
             }
 
-            if (parameterType is not null && ContainsUnresolvedTypeParameter(parameterType))
+            if (parameterType is not null && ContainsUnresolvedTypeParameter(parameterType, inferenceIdentities))
             {
                 if (parameterType is TypeParameterType { Constraint: TupleType } &&
                     UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax tupleLiteral &&
@@ -2595,14 +2622,14 @@ public sealed partial class Checker
                     argumentTypes[i] = new TupleType(tupleLiteral.Elements.Select(CheckExpression).ToArray());
                     if (parameter is not null && typeParameters.Count > 0)
                     {
-                        InferTypeArguments(parameter.Type, argumentTypes[i], mapping);
+                        InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
                     }
 
                     continue;
                 }
 
                 if (UnwrapParentheses(arguments[i]) is ArrowFunctionSyntax or FunctionExpressionSyntax &&
-                    FindContextualFunctionType(TypeRelations.Materialize(parameterType)) is { } functionContext)
+                    FindContextualFunctionType(parameterType) is { } functionContext)
                 {
                     // Generic callbacks such as Array<T>.map<U>((value: T) => U) can leave the
                     // return type parameter unspecified at this point; the parameter types
@@ -2625,13 +2652,12 @@ public sealed partial class Checker
                 var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                     ? restArray.ElementType
                     : parameter.Type;
-                InferTypeArguments(inferenceTarget, argumentTypes[i], mapping);
+                InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
             }
         }
 
-        return argumentTypes;
+        return (argumentTypes, mapping);
     }
-
     private static (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? FindContextualSignature(TsType rawCallee, bool isNew)
     {
         var callee = TypeRelations.Materialize(rawCallee);
@@ -2753,6 +2779,7 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode,
         bool isNew)
     {
@@ -2764,18 +2791,18 @@ public sealed partial class Checker
             case PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" }:
                 return PrimitiveType.Any;
             case FunctionType function when !isNew:
-                return InvokeFunction(function, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+                return InvokeFunction(function, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
             case ConstructorType constructor when isNew:
-                return InvokeConstructor(constructor, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+                return InvokeConstructor(constructor, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
             case ObjectType objectType:
                 if (!isNew && objectType.CallSignatures.Count > 0)
                 {
-                    return InvokeOverloads(objectType.CallSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+                    return InvokeOverloads(objectType.CallSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
                 }
 
                 if (isNew && objectType.ConstructSignatures.Count > 0)
                 {
-                    return InvokeConstructOverloads(objectType.ConstructSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+                    return InvokeConstructOverloads(objectType.ConstructSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
                 }
 
                 return PrimitiveType.Any;
@@ -2790,10 +2817,10 @@ public sealed partial class Checker
 
                 if (callables.Length == 1)
                 {
-                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode, isNew);
+                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew);
                 }
 
-                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode, isNew)));
+                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew)));
             default:
                 return PrimitiveType.Any;
         }
@@ -2806,9 +2833,10 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode)
     {
-        if (TryInvokeTupleRestFunction(function, argumentTypes, explicitTypeArguments, out var tupleRestReturnType))
+        if (TryInvokeTupleRestFunction(function, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var tupleRestReturnType))
         {
             return tupleRestReturnType;
         }
@@ -2817,7 +2845,7 @@ public sealed partial class Checker
         var returnType = function.ReturnType;
         if (function.TypeParameters.Count > 0)
         {
-            var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, parameters, argumentTypes);
+            var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, parameters, argumentTypes, inferredTypeArguments);
             parameters = parameters.Select(parameter => parameter with
             {
                 Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
@@ -2833,6 +2861,7 @@ public sealed partial class Checker
         FunctionType function,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         out TsType returnType)
     {
         returnType = PrimitiveType.Any;
@@ -2878,6 +2907,17 @@ public sealed partial class Checker
             }
 
             var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            if (inferredTypeArguments is not null)
+            {
+                foreach (var typeParameter in function.TypeParameters)
+                {
+                    if (inferredTypeArguments.TryGetValue(typeParameter.Identity, out var inferred))
+                    {
+                        mapping[typeParameter.Identity] = inferred;
+                    }
+                }
+            }
+
             for (var i = 0; i < function.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
             {
                 mapping[function.TypeParameters[i].Identity] = explicitTypeArguments[i];
@@ -2885,7 +2925,7 @@ public sealed partial class Checker
 
             for (var i = 0; i < argumentTypes.Count; i++)
             {
-                InferTypeArguments(candidate.ElementTypes[i], argumentTypes[i], mapping);
+                InferTypeArguments(candidate.ElementTypes[i], argumentTypes[i], mapping, function.TypeParameters);
             }
 
             foreach (var typeParameter in function.TypeParameters)
@@ -2926,13 +2966,14 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode)
     {
         var parameters = constructor.Parameters;
         var instanceType = constructor.InstanceType;
         if (constructor.TypeParameters.Count > 0)
         {
-            var mapping = BindGenericParameters(constructor.TypeParameters, explicitTypeArguments, parameters, argumentTypes);
+            var mapping = BindGenericParameters(constructor.TypeParameters, explicitTypeArguments, parameters, argumentTypes, inferredTypeArguments);
             parameters = parameters.Select(parameter => parameter with
             {
                 Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
@@ -2951,11 +2992,12 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode)
     {
         foreach (var signature in signatures)
         {
-            if (TryMatchSignature(signature.TypeParameters, signature.Parameters, argumentTypes, explicitTypeArguments, out var mapping, out var substitutedParameters) &&
+            if (TryMatchSignature(signature.TypeParameters, signature.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters) &&
                 ArgumentsAssignable(substitutedParameters, argumentTypes))
             {
                 return mapping is null
@@ -2967,7 +3009,7 @@ public sealed partial class Checker
         if (signatures.Count > 1)
         {
             var last = signatures[^1];
-            if (TryMatchSignature(last.TypeParameters, last.Parameters, argumentTypes, explicitTypeArguments, out var mapping, out var substitutedParameters))
+            if (TryMatchSignature(last.TypeParameters, last.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters))
             {
                 var returnType = mapping is null
                     ? TypeRelations.Materialize(last.ReturnType)
@@ -2977,7 +3019,7 @@ public sealed partial class Checker
             }
         }
 
-        return InvokeFunction(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+        return InvokeFunction(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
     }
 
     private void ReportLastOverloadFailure(
@@ -3032,11 +3074,12 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode)
     {
         foreach (var signature in signatures)
         {
-            if (TryMatchSignature(signature.TypeParameters, signature.Parameters, argumentTypes, explicitTypeArguments, out var mapping, out var substitutedParameters) &&
+            if (TryMatchSignature(signature.TypeParameters, signature.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters) &&
                 ArgumentsAssignable(substitutedParameters, argumentTypes))
             {
                 return mapping is null
@@ -3045,7 +3088,7 @@ public sealed partial class Checker
             }
         }
 
-        return InvokeConstructor(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, mismatchCode);
+        return InvokeConstructor(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
     }
 
     private bool TryMatchSignature(
@@ -3053,6 +3096,7 @@ public sealed partial class Checker
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         out IReadOnlyDictionary<object, TsType>? mapping,
         out IReadOnlyList<ParameterType> substitutedParameters)
     {
@@ -3066,7 +3110,7 @@ public sealed partial class Checker
         }
 
         mapping = typeParameters.Count > 0
-            ? BindGenericParameters(typeParameters, explicitTypeArguments, parameters, argumentTypes)
+            ? BindGenericParameters(typeParameters, explicitTypeArguments, parameters, argumentTypes, inferredTypeArguments)
             : null;
         var mappedParameters = mapping;
         substitutedParameters = mappedParameters is null
@@ -3100,9 +3144,21 @@ public sealed partial class Checker
         IReadOnlyList<TypeParameterType> typeParameters,
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyList<ParameterType> parameters,
-        IReadOnlyList<TsType> argumentTypes)
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments = null)
     {
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        if (inferredTypeArguments is not null)
+        {
+            foreach (var typeParameter in typeParameters)
+            {
+                if (inferredTypeArguments.TryGetValue(typeParameter.Identity, out var inferred))
+                {
+                    mapping[typeParameter.Identity] = inferred;
+                }
+            }
+        }
+
         for (var i = 0; i < typeParameters.Count && i < explicitTypeArguments.Count; i++)
         {
             mapping[typeParameters[i].Identity] = explicitTypeArguments[i];
@@ -3111,8 +3167,28 @@ public sealed partial class Checker
         for (var i = 0; i < parameters.Count && i < argumentTypes.Count; i++)
         {
             var parameter = parameters[i];
-            var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
-            InferTypeArguments(target, argumentTypes[i], mapping);
+            if (parameter.IsRest)
+            {
+                if (parameter.Type is ArrayType array)
+                {
+                    for (var j = i; j < argumentTypes.Count; j++)
+                    {
+                        InferTypeArguments(array.ElementType, argumentTypes[j], mapping, typeParameters);
+                    }
+                }
+                else if (IsTupleRestParameter(parameter.Type))
+                {
+                    InferTypeArguments(parameter.Type, new TupleType(argumentTypes.Skip(i).ToArray()), mapping, typeParameters);
+                }
+                else
+                {
+                    InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
+                }
+
+                break;
+            }
+
+            InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
         }
 
         foreach (var typeParameter in typeParameters)
@@ -3130,31 +3206,159 @@ public sealed partial class Checker
         return mapping;
     }
 
-    private static void InferTypeArguments(TsType parameterType, TsType argumentType, Dictionary<object, TsType> mapping)
-    {
-        InferTypeArguments(
-            parameterType,
-            argumentType,
-            mapping,
-            new HashSet<(TsType Parameter, TsType Argument)>(TypePairReferenceComparer.Instance),
-            0);
-    }
-
     private static void InferTypeArguments(
         TsType parameterType,
         TsType argumentType,
         Dictionary<object, TsType> mapping,
-        HashSet<(TsType Parameter, TsType Argument)> visited,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return;
+        }
+
+        var state = new InferenceState(mapping, typeParameters, 1024);
+        if (state.IsComplete)
+        {
+            return;
+        }
+
+        InferTypeArgumentsCore(parameterType, argumentType, state, 0);
+    }
+
+    private sealed class InferenceState
+    {
+        private int _remainingTargets;
+
+        public InferenceState(
+            Dictionary<object, TsType> mapping,
+            IReadOnlyList<TypeParameterType> typeParameters,
+            int stepBudget)
+        {
+            Mapping = mapping;
+            TargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            foreach (var parameter in typeParameters)
+            {
+                if (!TargetIdentities.Add(parameter.Identity))
+                {
+                    continue;
+                }
+
+                if (!mapping.ContainsKey(parameter.Identity))
+                {
+                    _remainingTargets++;
+                }
+            }
+
+            RemainingSteps = stepBudget;
+        }
+
+        public Dictionary<object, TsType> Mapping { get; }
+
+        public HashSet<object> TargetIdentities { get; }
+
+        public HashSet<TsType> ActiveChecks { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public HashSet<(TsType Parameter, TsType Argument)> Visited { get; } = new(TypePairReferenceComparer.Instance);
+
+        public int RemainingSteps { get; set; }
+
+        public bool IsComplete => _remainingTargets == 0;
+
+        public void TryBind(object identity, TsType argumentType)
+        {
+            if (!TargetIdentities.Contains(identity) || Mapping.ContainsKey(identity))
+            {
+                return;
+            }
+
+            Mapping[identity] = argumentType;
+            _remainingTargets--;
+        }
+    }
+
+    private static bool TryInferTypeAliasArguments(
+        TsType parameterType,
+        TsType argumentType,
+        InferenceState state,
         int depth)
     {
-        if (depth > 64)
+        if (parameterType is not TypeAliasReference parameterAlias ||
+            argumentType is not TypeAliasReference argumentAlias ||
+            !ReferenceEquals(parameterAlias.Alias, argumentAlias.Alias) ||
+            parameterAlias.Arguments.Count != argumentAlias.Arguments.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < parameterAlias.Arguments.Count; i++)
+        {
+            if (state.IsComplete || state.RemainingSteps <= 0)
+            {
+                break;
+            }
+
+            InferTypeArgumentsCore(parameterAlias.Arguments[i], argumentAlias.Arguments[i], state, depth + 1);
+        }
+
+        return true;
+    }
+
+    private static void InferTypeArgumentsCore(
+        TsType parameterType,
+        TsType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        if (state.IsComplete || depth > 64 || state.RemainingSteps <= 0)
+        {
+            return;
+        }
+
+        state.RemainingSteps--;
+        if (parameterType is TypeParameterType directParameter)
+        {
+            state.TryBind(directParameter.Identity, argumentType);
+            return;
+        }
+
+        if (!TypeRelations.MayContainUnmappedTypeParameter(
+                parameterType,
+                state.TargetIdentities,
+                state.Mapping,
+                state.ActiveChecks))
+        {
+            return;
+        }
+
+        if (TryInferTypeAliasArguments(parameterType, argumentType, state, depth))
         {
             return;
         }
 
         parameterType = TypeRelations.Materialize(parameterType);
+        if (parameterType is TypeParameterType materializedParameter)
+        {
+            state.TryBind(materializedParameter.Identity, argumentType);
+            return;
+        }
+
+        if (!TypeRelations.MayContainUnmappedTypeParameter(
+                parameterType,
+                state.TargetIdentities,
+                state.Mapping,
+                state.ActiveChecks))
+        {
+            return;
+        }
+
+        if (TryInferTypeAliasArguments(parameterType, argumentType, state, depth))
+        {
+            return;
+        }
+
         argumentType = TypeRelations.Materialize(argumentType);
-        if (!visited.Add((parameterType, argumentType)))
+        if (!state.Visited.Add((parameterType, argumentType)))
         {
             return;
         }
@@ -3163,7 +3367,7 @@ public sealed partial class Checker
         {
             if (argumentType is TypeParameterType argumentParameter && argumentParameter.DeclaredConstraint is { } declaredConstraint)
             {
-                InferTypeArguments(parameterType, TypeRelations.Materialize(declaredConstraint), mapping, visited, depth + 1);
+                InferTypeArgumentsCore(parameterType, TypeRelations.Materialize(declaredConstraint), state, depth + 1);
                 return;
             }
 
@@ -3171,7 +3375,46 @@ public sealed partial class Checker
             {
                 foreach (var member in argumentUnion.Types)
                 {
-                    InferTypeArguments(parameterType, member, mapping, visited, depth + 1);
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(parameterType, member, state, depth + 1);
+                }
+
+                return;
+            }
+        }
+
+        if (parameterType.InstantiationIdentity is { } parameterIdentity &&
+            argumentType.InstantiationIdentity is { } argumentIdentity &&
+            ReferenceEquals(parameterIdentity.Symbol, argumentIdentity.Symbol) &&
+            !parameterIdentity.Equals(argumentIdentity))
+        {
+            var parameterCount = Math.Max(parameterIdentity.Parameters.Count, parameterIdentity.Arguments.Count);
+            var argumentCount = Math.Max(argumentIdentity.Parameters.Count, argumentIdentity.Arguments.Count);
+            var identityArgumentCount = Math.Max(parameterCount, argumentCount);
+            var completeIdentityArguments = true;
+            for (var i = 0; i < identityArgumentCount; i++)
+            {
+                if (!parameterIdentity.TryGetEffectiveArgument(i, out _) ||
+                    !argumentIdentity.TryGetEffectiveArgument(i, out _))
+                {
+                    completeIdentityArguments = false;
+                    break;
+                }
+            }
+
+            if (completeIdentityArguments)
+            {
+                for (var i = 0; i < identityArgumentCount; i++)
+                {
+                    if (parameterIdentity.TryGetEffectiveArgument(i, out var parameterArgument) &&
+                        argumentIdentity.TryGetEffectiveArgument(i, out var argumentArgument))
+                    {
+                        InferTypeArgumentsCore(parameterArgument, argumentArgument, state, depth + 1);
+                    }
                 }
 
                 return;
@@ -3181,26 +3424,27 @@ public sealed partial class Checker
         switch (parameterType)
         {
             case TypeParameterType typeParameter:
-                if (!mapping.ContainsKey(typeParameter.Identity))
-                {
-                    mapping[typeParameter.Identity] = argumentType;
-                }
-
+                state.TryBind(typeParameter.Identity, argumentType);
                 return;
             case ArrayType parameterArray when argumentType is ArrayType argumentArray:
-                InferTypeArguments(parameterArray.ElementType, argumentArray.ElementType, mapping, visited, depth + 1);
+                InferTypeArgumentsCore(parameterArray.ElementType, argumentArray.ElementType, state, depth + 1);
                 return;
             case ArrayType parameterArray when argumentType is TupleType argumentTuple:
                 if (argumentTuple.ElementTypes.Count > 0)
                 {
-                    InferTypeArguments(parameterArray.ElementType, new UnionType(argumentTuple.ElementTypes), mapping, visited, depth + 1);
+                    InferTypeArgumentsCore(parameterArray.ElementType, new UnionType(argumentTuple.ElementTypes), state, depth + 1);
                 }
 
                 return;
             case TupleType parameterTuple when argumentType is TupleType argumentTuple && parameterTuple.ElementTypes.Count == argumentTuple.ElementTypes.Count:
                 for (var i = 0; i < parameterTuple.ElementTypes.Count; i++)
                 {
-                    InferTypeArguments(parameterTuple.ElementTypes[i], argumentTuple.ElementTypes[i], mapping, visited, depth + 1);
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(parameterTuple.ElementTypes[i], argumentTuple.ElementTypes[i], state, depth + 1);
                 }
 
                 return;
@@ -3210,6 +3454,20 @@ public sealed partial class Checker
                     var remainingArguments = argumentUnion.Types.ToList();
                     foreach (var parameterMember in parameterUnion.Types)
                     {
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        if (!TypeRelations.MayContainUnmappedTypeParameter(
+                                parameterMember,
+                                state.TargetIdentities,
+                                state.Mapping,
+                                state.ActiveChecks))
+                        {
+                            continue;
+                        }
+
                         var matchIndex = remainingArguments.FindIndex(argumentMember =>
                             UnionMemberIdentity(parameterMember) == UnionMemberIdentity(argumentMember));
                         if (matchIndex < 0 && remainingArguments.Count > 0)
@@ -3221,7 +3479,7 @@ public sealed partial class Checker
                         {
                             var argumentMember = remainingArguments[matchIndex];
                             remainingArguments.RemoveAt(matchIndex);
-                            InferTypeArguments(parameterMember, argumentMember, mapping, visited, depth + 1);
+                            InferTypeArgumentsCore(parameterMember, argumentMember, state, depth + 1);
                         }
                     }
                 }
@@ -3229,12 +3487,82 @@ public sealed partial class Checker
                 {
                     foreach (var parameterMember in parameterUnion.Types)
                     {
-                        InferTypeArguments(parameterMember, argumentType, mapping, visited, depth + 1);
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
                     }
                 }
 
                 return;
+            case IntersectionType parameterIntersection when argumentType is IntersectionType argumentIntersection:
+                var remainingIntersectionArguments = argumentIntersection.Types.ToList();
+                foreach (var parameterMember in parameterIntersection.Types)
+                {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    if (!TypeRelations.MayContainUnmappedTypeParameter(
+                            parameterMember,
+                            state.TargetIdentities,
+                            state.Mapping,
+                            state.ActiveChecks))
+                    {
+                        continue;
+                    }
+
+                    var matchIndex = remainingIntersectionArguments.FindIndex(argumentMember =>
+                        UnionMemberIdentity(parameterMember) == UnionMemberIdentity(argumentMember));
+                    if (matchIndex < 0 && remainingIntersectionArguments.Count > 0)
+                    {
+                        matchIndex = 0;
+                    }
+
+                    if (matchIndex >= 0)
+                    {
+                        var argumentMember = remainingIntersectionArguments[matchIndex];
+                        remainingIntersectionArguments.RemoveAt(matchIndex);
+                        InferTypeArgumentsCore(parameterMember, argumentMember, state, depth + 1);
+                    }
+                }
+
+                return;
+            case IntersectionType parameterIntersection:
+                foreach (var parameterMember in parameterIntersection.Types)
+                {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
+                }
+
+                return;
             case ObjectType parameterObject when argumentType is ObjectType argumentObject:
+                if (parameterObject.GenericSymbol is not null &&
+                    ReferenceEquals(parameterObject.GenericSymbol, argumentObject.GenericSymbol) &&
+                    parameterObject.GenericArguments is { Count: > 0 } parameterGenericArguments &&
+                    argumentObject.GenericArguments is { Count: > 0 } argumentGenericArguments &&
+                    parameterGenericArguments.Count == argumentGenericArguments.Count)
+                {
+                    for (var i = 0; i < parameterGenericArguments.Count; i++)
+                    {
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        InferTypeArgumentsCore(parameterGenericArguments[i], argumentGenericArguments[i], state, depth + 1);
+                    }
+
+                    return;
+                }
+
                 if (parameterObject.TypeArguments is { Count: > 0 } parameterArguments &&
                     argumentObject.TypeArguments is { Count: > 0 } argumentArguments &&
                     parameterArguments.Count == argumentArguments.Count &&
@@ -3245,7 +3573,12 @@ public sealed partial class Checker
                     var right = argumentArguments.Values.ToArray();
                     for (var i = 0; i < left.Length; i++)
                     {
-                        InferTypeArguments(left[i], right[i], mapping, visited, depth + 1);
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        InferTypeArgumentsCore(left[i], right[i], state, depth + 1);
                     }
 
                     return;
@@ -3253,77 +3586,137 @@ public sealed partial class Checker
 
                 for (var i = 0; i < parameterObject.ConstructSignatures.Count && i < argumentObject.ConstructSignatures.Count; i++)
                 {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        return;
+                    }
+
                     var parameterConstructor = parameterObject.ConstructSignatures[i];
                     var argumentConstructor = argumentObject.ConstructSignatures[i];
-                    InferTypeArguments(parameterConstructor.InstanceType, argumentConstructor.InstanceType, mapping, visited, depth + 1);
+                    InferTypeArgumentsCore(parameterConstructor.InstanceType, argumentConstructor.InstanceType, state, depth + 1);
                     for (var j = 0; j < parameterConstructor.Parameters.Count && j < argumentConstructor.Parameters.Count; j++)
                     {
-                        InferTypeArguments(parameterConstructor.Parameters[j].Type, argumentConstructor.Parameters[j].Type, mapping, visited, depth + 1);
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        InferTypeArgumentsCore(parameterConstructor.Parameters[j].Type, argumentConstructor.Parameters[j].Type, state, depth + 1);
                     }
                 }
 
                 for (var i = 0; i < parameterObject.CallSignatures.Count && i < argumentObject.CallSignatures.Count; i++)
                 {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        return;
+                    }
+
                     var parameterCall = parameterObject.CallSignatures[i];
                     var argumentCall = argumentObject.CallSignatures[i];
-                    InferTypeArguments(parameterCall.ReturnType, argumentCall.ReturnType, mapping, visited, depth + 1);
+                    InferTypeArgumentsCore(parameterCall.ReturnType, argumentCall.ReturnType, state, depth + 1);
                     for (var j = 0; j < parameterCall.Parameters.Count && j < argumentCall.Parameters.Count; j++)
                     {
-                        InferTypeArguments(parameterCall.Parameters[j].Type, argumentCall.Parameters[j].Type, mapping, visited, depth + 1);
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
+
+                        InferTypeArgumentsCore(parameterCall.Parameters[j].Type, argumentCall.Parameters[j].Type, state, depth + 1);
                     }
                 }
 
                 foreach (var parameterProperty in parameterObject.Properties)
                 {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    if (!TypeRelations.MayContainUnmappedTypeParameter(
+                            parameterProperty.Type,
+                            state.TargetIdentities,
+                            state.Mapping,
+                            state.ActiveChecks))
+                    {
+                        continue;
+                    }
+
                     var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Name == parameterProperty.Name);
                     if (argumentProperty is not null)
                     {
-                        InferTypeArguments(parameterProperty.Type, argumentProperty.Type, mapping, visited, depth + 1);
+                        InferTypeArgumentsCore(parameterProperty.Type, argumentProperty.Type, state, depth + 1);
                     }
                 }
 
                 return;
             case ConstructorType parameterConstructor when argumentType is ConstructorType argumentConstructor:
-                InferTypeArguments(parameterConstructor.InstanceType, argumentConstructor.InstanceType, mapping, visited, depth + 1);
+                InferTypeArgumentsCore(parameterConstructor.InstanceType, argumentConstructor.InstanceType, state, depth + 1);
                 for (var i = 0; i < parameterConstructor.Parameters.Count && i < argumentConstructor.Parameters.Count; i++)
                 {
-                    InferTypeArguments(parameterConstructor.Parameters[i].Type, argumentConstructor.Parameters[i].Type, mapping, visited, depth + 1);
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(parameterConstructor.Parameters[i].Type, argumentConstructor.Parameters[i].Type, state, depth + 1);
                 }
 
                 return;
             case FunctionType parameterFunction when argumentType is FunctionType argumentFunction:
-                InferTypeArguments(parameterFunction.ReturnType, argumentFunction.ReturnType, mapping, visited, depth + 1);
-                if (parameterFunction.TypePredicate is { } parameterPredicate &&
-                    argumentFunction.TypePredicate is { } argumentPredicate)
+                var instantiatedArgument = argumentFunction;
+                if (argumentFunction.TypeParameters.Count > 0)
                 {
-                    InferTypeArguments(
+                    var contextualFunction = parameterFunction;
+                    if (state.Mapping.Count > 0)
+                    {
+                        var contextualParameters = parameterFunction.Parameters
+                            .Select(parameter => parameter with
+                            {
+                                Type = TypeSubstitutionHelpers.SubstituteIfAffected(parameter.Type, state.Mapping),
+                            })
+                            .ToArray();
+                        var contextualReturn = TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.ReturnType, state.Mapping);
+                        var contextualPredicate = parameterFunction.TypePredicate is null
+                            ? null
+                            : new TypePredicateInfo(
+                                parameterFunction.TypePredicate.ParameterName,
+                                TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.TypePredicate.AssertedType, state.Mapping));
+                        contextualFunction = new FunctionType(
+                            contextualParameters,
+                            contextualReturn,
+                            typePredicate: contextualPredicate);
+                    }
+
+                    instantiatedArgument = TypeRelations.InstantiateFunctionSignatureInContext(argumentFunction, contextualFunction);
+                }
+
+                InferTypeArgumentsCore(parameterFunction.ReturnType, instantiatedArgument.ReturnType, state, depth + 1);
+                if (parameterFunction.TypePredicate is { } parameterPredicate &&
+                    instantiatedArgument.TypePredicate is { } argumentPredicate)
+                {
+                    InferTypeArgumentsCore(
                         parameterPredicate.AssertedType,
                         argumentPredicate.AssertedType,
-                        mapping,
-                        visited,
+                        state,
                         depth + 1);
                 }
 
-                for (var i = 0; i < parameterFunction.Parameters.Count && i < argumentFunction.Parameters.Count; i++)
+                for (var i = 0; i < parameterFunction.Parameters.Count && i < instantiatedArgument.Parameters.Count; i++)
                 {
-                    InferTypeArguments(parameterFunction.Parameters[i].Type, argumentFunction.Parameters[i].Type, mapping, visited, depth + 1);
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(parameterFunction.Parameters[i].Type, instantiatedArgument.Parameters[i].Type, state, depth + 1);
                 }
 
                 return;
         }
     }
 
-    private static string UnionMemberIdentity(TsType type)
-    {
-        type = TypeRelations.Materialize(type);
-        return type switch
-        {
-            ObjectType { Name: not null } obj => "object:" + BaseGenericName(obj.Name),
-            LiteralType literal => "literal:" + literal.Value,
-            PrimitiveType primitive => "primitive:" + primitive.DisplayName,
-            _ => type.GetType().Name + ":" + type.DisplayName,
-        };
-    }
+    private static string UnionMemberIdentity(TsType type) => TypeRelations.InferenceTypeKey(type);
 
     private sealed class TypePairReferenceComparer : IEqualityComparer<(TsType Parameter, TsType Argument)>
     {
@@ -3342,6 +3735,60 @@ public sealed partial class Checker
         return angle >= 0 ? name[..angle] : name;
     }
 
+    private static bool IsTupleRestParameter(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        return type is TupleType ||
+            type is TypeParameterType { Constraint: { } constraint } &&
+            TypeRelations.Materialize(constraint) is TupleType;
+    }
+
+    private static TsType? TryGetRestTupleElementType(TsType parameterType, int index) =>
+        TryGetRestTupleElementType(parameterType, null, index);
+
+    private static TsType? TryGetRestTupleElementType(
+        TsType parameterType,
+        IReadOnlyDictionary<object, TsType>? mapping,
+        int index)
+    {
+        parameterType = TypeRelations.Materialize(parameterType);
+        if (parameterType is TypeParameterType { Constraint: { } constraint })
+        {
+            parameterType = TypeRelations.Materialize(constraint);
+        }
+
+        if (parameterType is not TupleType tuple)
+        {
+            return null;
+        }
+
+        TsType? elementType = null;
+        if (index < tuple.ElementTypes.Count)
+        {
+            elementType = tuple.ElementTypes[index];
+            if (index == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray)
+            {
+                elementType = restArray.ElementType;
+            }
+        }
+        else if (tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType trailingRest)
+        {
+            elementType = trailingRest.ElementType;
+        }
+
+        if (elementType is null)
+        {
+            return null;
+        }
+
+        if (mapping is { Count: > 0 })
+        {
+            elementType = TypeRelations.Materialize(TypeRelations.Substitute(elementType, mapping));
+        }
+
+        return elementType;
+    }
+
     private void CheckArguments(
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
@@ -3352,6 +3799,7 @@ public sealed partial class Checker
     {
         var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
         {
             if (argumentTypes.Count < required && hasRest)
@@ -3378,7 +3826,23 @@ public sealed partial class Checker
                 break;
             }
 
-            var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
+            TsType? target = parameter.Type;
+            if (parameter.IsRest)
+            {
+                if (IsTupleRestParameter(parameter.Type))
+                {
+                    target = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
+                    if (target is null)
+                    {
+                        continue;
+                    }
+                }
+                else if (parameter.Type is ArrayType array)
+                {
+                    target = array.ElementType;
+                }
+            }
+
             target = TypeRelations.Materialize(target);
             var contextualError = false;
             if (argumentExpressions[i] is ObjectLiteralExpressionSyntax literal &&
@@ -4092,6 +4556,7 @@ public sealed partial class Checker
                 expression.Arguments,
                 argumentTypes,
                 explicitTypeArguments,
+                null,
                 2345);
         }
 
@@ -4104,6 +4569,7 @@ public sealed partial class Checker
                 expression.Arguments,
                 argumentTypes,
                 explicitTypeArguments,
+                null,
                 2345);
         }
 

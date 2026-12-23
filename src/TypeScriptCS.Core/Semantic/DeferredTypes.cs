@@ -941,6 +941,13 @@ internal static class TypeOperations
 
         if (pattern is FunctionType patternFunction && checkType is FunctionType checkFunction)
         {
+            if (patternFunction.TypePredicate is { } patternPredicate &&
+                checkFunction.TypePredicate is { } checkPredicate &&
+                !InferFromPattern(checkPredicate.AssertedType, patternPredicate.AssertedType, bindings))
+            {
+                return false;
+            }
+
             if (!InferFromPattern(checkFunction.ReturnType, patternFunction.ReturnType, bindings))
             {
                 return false;
@@ -1035,7 +1042,9 @@ internal static class TypeOperations
     {
         var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, function.TypeParameters);
         return ContainsUnresolved(function.ReturnType, active, innerBound, depth + 1) ||
-            function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1));
+            function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1)) ||
+            (function.TypePredicate is { } predicate &&
+                ContainsUnresolved(predicate.AssertedType, active, innerBound, depth + 1));
     }
 
     private static bool ContainsUnresolvedConstructor(

@@ -16,15 +16,84 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
 {
     public abstract TsType Type { get; }
 
-    protected static string InstantiationKeyPart(TsType type) => type switch
+    internal static string BuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
-        TypeParameterType parameter => "tp:" + RuntimeHelpers.GetHashCode(parameter.Identity),
-        InferTypePlaceholder infer => "infer:" + RuntimeHelpers.GetHashCode(infer.Identity),
-        TupleType or ArrayType or ObjectType or FunctionType or ConstructorType or
-            UnionType or IntersectionType or DeferredType =>
-            type.GetType().Name + ":" + RuntimeHelpers.GetHashCode(type),
-        _ => type.DisplayName,
-    };
+        if (arguments.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var builder = new System.Text.StringBuilder();
+        foreach (var argument in arguments)
+        {
+            var part = InstantiationKeyPart(argument);
+            builder.Append(part.Length);
+            builder.Append(':');
+            builder.Append(part);
+            builder.Append(';');
+        }
+
+        return builder.ToString();
+    }
+
+    internal static string InstantiationKeyPart(TsType type) =>
+        InstantiationKeyPart(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+
+    private static string InstantiationKeyPart(TsType type, HashSet<TsType> active, int depth)
+    {
+        if (depth > 8 || !active.Add(type))
+        {
+            return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
+        }
+
+        try
+        {
+            return type switch
+            {
+                PrimitiveType primitive => "primitive:" + primitive.DisplayName,
+                LiteralType literal => "literal:" + literal.BaseType.DisplayName + ":" + literal.Value,
+                TypeParameterType parameter => "tp:" + parameter.Name + "@" + RuntimeHelpers.GetHashCode(parameter.Identity),
+                InferTypePlaceholder infer => "infer@" + RuntimeHelpers.GetHashCode(infer.Identity),
+                EnumType enumType => "enum:" + enumType.Name + "@" + RuntimeHelpers.GetHashCode(enumType),
+                ArrayType array => (array.IsReadonly ? "roarray<" : "array<") +
+                    InstantiationKeyPart(array.ElementType, active, depth + 1) + ">",
+                TupleType tuple => "tuple:" + (tuple.IsReadonly ? "r" : string.Empty) + "[" +
+                    string.Join(",", tuple.ElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1))) + "]" +
+                    (tuple.OptionalElements is null
+                        ? string.Empty
+                        : "?" + string.Concat(tuple.OptionalElements.Select(optional => optional ? "1" : "0"))) +
+                    (tuple.DeclaredElementTypes is null
+                        ? string.Empty
+                        : "=" + string.Join(",", tuple.DeclaredElementTypes.Select(element => InstantiationKeyPart(element, active, depth + 1)))),
+                UnionType union => "union:[" + string.Join(",", union.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
+                IntersectionType intersection => "inter:[" + string.Join(",", intersection.Types.Select(member => InstantiationKeyPart(member, active, depth + 1))) + "]",
+                ObjectType obj when obj.GenericSymbol is { } symbol && obj.GenericArguments is { Count: > 0 } genericArguments =>
+                    "iface:" + symbol.Name + "@" + RuntimeHelpers.GetHashCode(symbol) + "<" +
+                    string.Join(",", genericArguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
+                TypeAliasReference { Arguments.Count: > 0 } aliasReference =>
+                    "alias:" + aliasReference.Alias.Name + "@" + RuntimeHelpers.GetHashCode(aliasReference.Alias) + "<" +
+                    string.Join(",", aliasReference.Arguments.Select(argument => InstantiationKeyPart(argument, active, depth + 1))) + ">",
+                TypeAliasReference aliasReference => "alias:" + aliasReference.Alias.Name + "@" + RuntimeHelpers.GetHashCode(aliasReference.Alias),
+                ConditionalType or InferenceConditionalType => DeferredInstantiationKeyPart(type, active, depth),
+                _ => type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type),
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static string DeferredInstantiationKeyPart(TsType type, HashSet<TsType> active, int depth)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        if (!ReferenceEquals(materialized, type) && materialized is not DeferredType)
+        {
+            return InstantiationKeyPart(materialized, active, depth + 1);
+        }
+
+        return type.GetType().Name + "@" + RuntimeHelpers.GetHashCode(type);
+    }
 }
 
 public sealed class InterfaceSymbol : TypeSymbol
@@ -100,7 +169,11 @@ public sealed class InterfaceSymbol : TypeSymbol
                     var defaultEnvironment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
                     var defaultDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => defaultEnvironment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
                     var defaultInstance = CreateObjectType(defaultDisplayName, defaultEnvironment);
+                    var defaultCanonicalArguments = CanonicalArguments(defaultEnvironment);
+                    defaultInstance.GenericSymbol = this;
+                    defaultInstance.GenericArguments = defaultCanonicalArguments;
                     _instances[string.Empty] = defaultInstance;
+                    _instances.TryAdd(BuildInstantiationKey(defaultCanonicalArguments), defaultInstance);
                     return defaultInstance;
                 }
                 finally
@@ -112,18 +185,41 @@ public sealed class InterfaceSymbol : TypeSymbol
             return Type;
         }
 
-        var key = string.Join("|", arguments.Select(InstantiationKeyPart));
+        IReadOnlyDictionary<string, TsType>? environment = null;
+        TsType[] canonicalArguments;
+        if (arguments.Count == _declaration.TypeParameters.Count)
+        {
+            canonicalArguments = arguments as TsType[] ?? arguments.ToArray();
+            if (_instances.TryGetValue(BuildInstantiationKey(canonicalArguments), out var fullCached))
+            {
+                return fullCached;
+            }
+        }
+        else
+        {
+            environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+            canonicalArguments = CanonicalArguments(environment);
+        }
+
+        var key = BuildInstantiationKey(canonicalArguments);
         if (_instances.TryGetValue(key, out var cached))
         {
             return cached;
         }
 
-        var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+        environment ??= _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+        var displayName = $"{Name}<{string.Join(", ", canonicalArguments.Select(static argument => argument.DisplayName))}>";
         var instance = CreateObjectType(displayName, environment);
+        instance.GenericSymbol = this;
+        instance.GenericArguments = canonicalArguments;
         _instances[key] = instance;
         return instance;
     }
+
+    private TsType[] CanonicalArguments(IReadOnlyDictionary<string, TsType> environment) =>
+        _declaration.TypeParameters
+            .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument : PrimitiveType.Unknown)
+            .ToArray();
 
     private static bool IsSafeDefaultType(TypeSyntax? type, int depth = 0)
     {
@@ -211,6 +307,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private TsType? _type;
     private bool _resolving;
     private int _instantiationDepth;
+    private Dictionary<string, TsType>? _instantiationCache;
 
     [ThreadStatic]
     private static HashSet<string>? t_activeInstantiations;
@@ -311,7 +408,15 @@ public sealed class TypeAliasSymbol : TypeSymbol
         }
 
         var active = t_activeInstantiations ??= new HashSet<string>(StringComparer.Ordinal);
-        var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this)}:{string.Join(",", arguments.Select(InstantiationKeyPart))}";
+        var argumentsKey = BuildInstantiationKey(arguments);
+        var key = $"{RuntimeHelpers.GetHashCode(this)}:{argumentsKey}";
+        if (_instantiationDepth == 0 &&
+            _instantiationCache is not null &&
+            _instantiationCache.TryGetValue(argumentsKey, out var cached))
+        {
+            return cached;
+        }
+
         if (active.Contains(key))
         {
             if (!_resolver.TryReportCircularMappedProperty())
@@ -344,6 +449,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 }
             }
 
+            if (result is ObjectType { GenericSymbol: null } aliasObject && _declaration.TypeParameters.Count > 0)
+            {
+                aliasObject.GenericSymbol = this;
+                aliasObject.GenericArguments = _declaration.TypeParameters
+                    .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument : PrimitiveType.Unknown)
+                    .ToArray();
+            }
+
             if (_declaration.TypeParameters.Count > 0 && _declaration.Type is not ConditionalTypeSyntax)
             {
                 string? aliasDisplayName = null;
@@ -368,6 +481,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 }
             }
 
+            _instantiationCache ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
+            _instantiationCache[argumentsKey] = result;
             return result;
         }
         finally
