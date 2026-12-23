@@ -54,7 +54,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitAwaiterHelperIfNeeded()
     {
-        if (!_needsAwaiterHelper)
+        if (!_needsAwaiterHelper || _options.NoEmitHelpers)
         {
             return;
         }
@@ -74,7 +74,13 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private static bool ContainsDirectArguments(BlockSyntax body)
+    private static bool ContainsDirectArguments(SyntaxNode body) =>
+        ContainsDirectMatching(body, static current => current is IdentifierExpressionSyntax { Value: "arguments" });
+
+    private static bool ContainsDirectThis(SyntaxNode body) =>
+        ContainsDirectMatching(body, static current => current is ThisExpressionSyntax);
+
+    private static bool ContainsDirectMatching(SyntaxNode body, Func<SyntaxNode, bool> predicate)
     {
         var found = false;
         Walk(body, current =>
@@ -86,7 +92,7 @@ public sealed partial class JavaScriptEmitter
                 return false;
             }
 
-            if (current is IdentifierExpressionSyntax { Value: "arguments" })
+            if (predicate(current))
             {
                 found = true;
                 return false;
@@ -125,35 +131,27 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine(" {");
         _writer.Indent();
         PushCjsShadowScope(function.Parameters);
-        var argumentsCapture = ContainsDirectArguments(function.Body)
-            ? AllocateAsyncArgumentsName()
-            : null;
-        if (argumentsCapture is not null)
-        {
-            _writer.Write("var ");
-            _writer.Write(argumentsCapture);
-            _writer.WriteLine(" = arguments;");
-        }
-
-        _writer.WriteLine("return __awaiter(this, void 0, void 0, function* () {");
-        _writer.Indent();
-        EmitDeferredClassScopeTempDeclarations(function.Body.Statements);
-        var previousCapture = _asyncArgumentsCaptureName;
-        _asyncArgumentsCaptureName = argumentsCapture;
-        _asyncAwaitDownlevelDepth++;
+        _legacyFunctionBodyDepth++;
         try
         {
-            EmitStatementList(function.Body.Statements, isTopLevel: false);
+            var argumentsCapture = ContainsDirectArguments(function.Body)
+                ? AllocateAsyncArgumentsName()
+                : null;
+            if (argumentsCapture is not null)
+            {
+                _writer.Write("var ");
+                _writer.Write(argumentsCapture);
+                _writer.WriteLine(" = arguments;");
+            }
+
+            WriteAsyncAwaiterCall("this", function.Body, argumentsCapture);
         }
         finally
         {
-            _asyncAwaitDownlevelDepth--;
-            _asyncArgumentsCaptureName = previousCapture;
+            _legacyFunctionBodyDepth--;
+            PopCjsShadowScope();
         }
 
-        _writer.Unindent();
-        _writer.WriteLine("});");
-        PopCjsShadowScope();
         _writer.Unindent();
         _writer.Write('}');
     }

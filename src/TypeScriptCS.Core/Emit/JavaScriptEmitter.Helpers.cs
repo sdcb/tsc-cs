@@ -48,6 +48,7 @@ public sealed partial class JavaScriptEmitter
         PrepareJsxFeatures(sourceFile);
         PrepareUsingFeatures(sourceFile);
         PrepareCommonJsModule(sourceFile);
+        PrepareLegacyTransforms(sourceFile);
         PrepareLogicalAssignments(sourceFile);
     }
 

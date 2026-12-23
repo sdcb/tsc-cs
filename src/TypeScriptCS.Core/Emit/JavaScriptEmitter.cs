@@ -512,6 +512,20 @@ public sealed partial class JavaScriptEmitter
     private void WriteMethodDeclaration(MethodDeclarationSyntax method)
     {
         EnterNode(method);
+        if (ShouldDownlevelAsyncMethod(method))
+        {
+            if ((method.Modifiers & SyntaxModifiers.Static) != 0)
+            {
+                _writer.Write("static ");
+            }
+
+            WritePropertyName(method.Name);
+            WriteDownleveledMethodBody(method.Parameters, method.Body!);
+            ExitNode(method);
+            _writer.WriteLine();
+            return;
+        }
+
         WriteMemberModifiers(method.Modifiers);
         if (method.IsGenerator)
         {
@@ -1005,8 +1019,17 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.Write(' ');
             PushCjsShadowScope(function.Parameters);
-            EmitFunctionBody(function.Body);
-            PopCjsShadowScope();
+            _legacyFunctionBodyDepth++;
+            try
+            {
+                EmitFunctionBody(function.Body);
+            }
+            finally
+            {
+                _legacyFunctionBodyDepth--;
+                PopCjsShadowScope();
+            }
+
             ExitNode(function);
             _writer.WriteLine();
         }
@@ -1779,6 +1802,11 @@ public sealed partial class JavaScriptEmitter
                 WriteExpression(conditional.WhenFalse);
                 break;
             case CallExpressionSyntax call:
+                if (TryWriteDownleveledDynamicImport(call))
+                {
+                    break;
+                }
+
                 if (call.IsOptional && !_options.IsTargetAtLeast(2020) && IsSimpleCopiableExpression(call.Expression))
                 {
                     WriteLoweredOptionalCall(call);
@@ -1841,6 +1869,12 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case ArrowFunctionSyntax arrow:
+                if (ShouldDownlevelAsyncArrow(arrow))
+                {
+                    WriteDownleveledAsyncArrow(arrow);
+                    break;
+                }
+
                 if ((arrow.Modifiers & SyntaxModifiers.Async) != 0)
                 {
                     _writer.Write("async ");
@@ -1859,28 +1893,8 @@ public sealed partial class JavaScriptEmitter
                     WriteParameterListPreservingDecorators(arrow.Parameters);
                 }
 
-                var arrowStart = arrow.ReturnType is not null
-                    ? SourceMapRanges.GetEnd(arrow.ReturnType)
-                    : arrow.Parameters.Count > 0
-                        ? SourceMapRanges.GetEnd(arrow.Parameters[^1])
-                        : arrow.Span.Start;
-                var arrowPos = SourceMapRanges.FindToken(
-                    arrow.Source,
-                    arrowStart,
-                    arrow.Body.Span.Start,
-                    "=>");
                 _writer.Write(' ');
-                if (arrowPos >= 0)
-                {
-                    MapSourcePosition(arrowPos);
-                    _writer.Write("=>");
-                    MapSourcePosition(arrowPos + 2);
-                }
-                else
-                {
-                    _writer.Write("=>");
-                }
-
+                WriteArrowToken(arrow);
                 _writer.Write(' ');
                 PushCjsShadowScope(arrow.Parameters);
                 EnterNamespaceFunctionBody();
@@ -1935,7 +1949,15 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case FunctionExpressionSyntax functionExpression:
-                WriteFunctionExpression(functionExpression.Declaration);
+                if (ShouldDownlevelAsyncFunction(functionExpression.Declaration))
+                {
+                    WriteDownleveledAsyncFunctionExpression(functionExpression.Declaration);
+                }
+                else
+                {
+                    WriteFunctionExpression(functionExpression.Declaration);
+                }
+
                 break;
             case JsxElementSyntax jsxElement:
                 if (!_jsxTransformEnabled)
@@ -2158,6 +2180,10 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write("...");
                     WriteExpression(spread.Expression);
                     break;
+                case MethodDeclarationSyntax method when ShouldDownlevelAsyncMethod(method):
+                    WritePropertyName(method.Name);
+                    WriteDownleveledMethodBody(method.Parameters, method.Body!);
+                    break;
                 case MethodDeclarationSyntax method:
                     WriteMemberModifiers(method.Modifiers);
                     if (method.IsGenerator)
@@ -2262,16 +2288,29 @@ public sealed partial class JavaScriptEmitter
         WriteParameterListPreservingDecorators(function.Parameters);
         _writer.Write(' ');
         PushCjsShadowScope(function.Parameters);
-        if (function.Body is not null)
+        try
         {
-            EmitFunctionBody(function.Body, allowCompact: true);
+            if (function.Body is not null)
+            {
+                _legacyFunctionBodyDepth++;
+                try
+                {
+                    EmitFunctionBody(function.Body, allowCompact: true);
+                }
+                finally
+                {
+                    _legacyFunctionBodyDepth--;
+                }
+            }
+            else
+            {
+                _writer.Write("{ }");
+            }
         }
-        else
+        finally
         {
-            _writer.Write("{ }");
+            PopCjsShadowScope();
         }
-
-        PopCjsShadowScope();
     }
 
     private void WriteExpressionList(IReadOnlyList<ExpressionSyntax> expressions)
