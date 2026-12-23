@@ -1793,10 +1793,35 @@ public sealed partial class JavaScriptEmitter
         EmitDeferredClassScopeTempDeclarations(body.Statements);
         PushCjsShadowScope(constructor.Parameters);
         var firstStatement = firstBodyStatement;
-        var hasSuperCall = isDerived && firstStatement is ExpressionStatementSyntax { Expression: CallExpressionSyntax { Expression: SuperExpressionSyntax } };
-        if (hasSuperCall)
+        var superStatementIndex = -1;
+        if (isDerived)
         {
-            EmitStatement(firstStatement!);
+            for (var i = 0; i < body.Statements.Count; i++)
+            {
+                if (body.Statements[i] is ExpressionStatementSyntax { Expression: CallExpressionSyntax { Expression: SuperExpressionSyntax } })
+                {
+                    superStatementIndex = i;
+                    break;
+                }
+            }
+        }
+
+        if (superStatementIndex == 0)
+        {
+            EmitStatement(body.Statements[0]);
+        }
+        else if (superStatementIndex > 0)
+        {
+            for (var i = 0; i < superStatementIndex; i++)
+            {
+                WriteLeadingLineComments(body.Statements[i]);
+                EmitStatement(body.Statements[i]);
+                WriteTrailingLineComment(body.Statements[i]);
+            }
+
+            WriteLeadingLineComments(body.Statements[superStatementIndex]);
+            EmitStatement(body.Statements[superStatementIndex]);
+            WriteTrailingLineComment(body.Statements[superStatementIndex]);
         }
 
         foreach (var parameter in constructor.Parameters)
@@ -1822,7 +1847,7 @@ public sealed partial class JavaScriptEmitter
             EmitInstanceFieldInitializer(field, isPrivate, plan);
         }
 
-        var start = hasSuperCall ? 1 : 0;
+        var start = superStatementIndex >= 0 ? superStatementIndex + 1 : 0;
         for (var i = start; i < body.Statements.Count; i++)
         {
             WriteLeadingLineComments(body.Statements[i]);

@@ -148,6 +148,22 @@ public sealed class ModuleEmitterGroundTruthTests
         Assert.Contains("exports.value = (0, lit_js_1.directive)();", emitted);
     }
 
+    [Fact]
+    public void EsmRetainsImportReferencedByInterfaceComputedPropertyName()
+    {
+        const string source =
+            "import { matcher } from './patterns';\n" +
+            "import { unused } from './unused';\n" +
+            "export interface Matcher { [matcher](): void; }\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var emitted = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "esnext")).Emit(syntax);
+        Assert.Contains("import { matcher } from './patterns';", emitted);
+        Assert.DoesNotContain("unused", emitted);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory) => Directory = directory;

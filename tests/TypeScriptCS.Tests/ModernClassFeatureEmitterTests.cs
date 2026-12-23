@@ -136,6 +136,33 @@ public sealed class ModernClassFeatureEmitterTests
     }
 
     [Fact]
+    public void InitializesParameterPropertiesImmediatelyAfterLateSuperCall()
+    {
+        const string source = """
+            class C extends Base {
+              constructor(public value: number) {
+                let x = 1;
+                super();
+                console.log(x);
+              }
+            }
+            """;
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "class C extends Base {\n" +
+            "    value;\n" +
+            "    constructor(value) {\n" +
+            "        let x = 1;\n" +
+            "        super();\n" +
+            "        this.value = value;\n" +
+            "        console.log(x);\n" +
+            "    }\n" +
+            "}\n",
+            Emit(source, "esnext"));
+    }
+
+    [Fact]
     public void DownlevelsPrivateInstanceFieldsToWeakMaps()
     {
         const string source =

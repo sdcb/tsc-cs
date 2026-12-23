@@ -1159,6 +1159,12 @@ public sealed partial class JavaScriptEmitter
             case ClassDeclarationSyntax classDeclaration:
                 CollectValueClass(classDeclaration.HeritageClauses, classDeclaration.Members, names);
                 break;
+            case InterfaceDeclarationSyntax interfaceDeclaration:
+                CollectComputedNamesFromTypeMembers(interfaceDeclaration.Members, names);
+                break;
+            case TypeAliasDeclarationSyntax typeAlias:
+                CollectComputedNamesFromType(typeAlias.Type, names);
+                break;
             case EnumDeclarationSyntax enumDeclaration:
                 foreach (var member in enumDeclaration.Members) CollectValueExpression(member.Initializer, names);
                 break;
@@ -1249,6 +1255,133 @@ public sealed partial class JavaScriptEmitter
             {
                 foreach (var decorator in parameter.Decorators) CollectValueExpression(decorator.Expression, names);
             }
+        }
+    }
+
+    private static void CollectComputedNamesFromTypeMembers(IReadOnlyList<TypeElementSyntax> members, HashSet<string> names)
+    {
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax property:
+                    CollectValueName(property.Name, names);
+                    CollectComputedNamesFromType(property.Type, names);
+                    break;
+                case MethodSignatureSyntax method:
+                    CollectValueName(method.Name, names);
+                    foreach (var parameter in method.Parameters)
+                    {
+                        CollectComputedNamesFromType(parameter.Type, names);
+                    }
+
+                    CollectComputedNamesFromType(method.ReturnType, names);
+                    break;
+                case CallSignatureSyntax call:
+                    foreach (var parameter in call.Parameters)
+                    {
+                        CollectComputedNamesFromType(parameter.Type, names);
+                    }
+
+                    CollectComputedNamesFromType(call.ReturnType, names);
+                    break;
+                case ConstructSignatureSyntax construct:
+                    foreach (var parameter in construct.Parameters)
+                    {
+                        CollectComputedNamesFromType(parameter.Type, names);
+                    }
+
+                    CollectComputedNamesFromType(construct.ReturnType, names);
+                    break;
+                case IndexSignatureSyntax index:
+                    CollectComputedNamesFromType(index.KeyType, names);
+                    CollectComputedNamesFromType(index.ValueType, names);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectComputedNamesFromType(TypeSyntax? type, HashSet<string> names)
+    {
+        if (type is null)
+        {
+            return;
+        }
+
+        switch (type)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectComputedNamesFromType(parenthesized.Type, names);
+                break;
+            case ArrayTypeSyntax array:
+                CollectComputedNamesFromType(array.ElementType, names);
+                break;
+            case TupleTypeSyntax tuple:
+                foreach (var element in tuple.Elements) CollectComputedNamesFromType(element, names);
+                break;
+            case UnionTypeSyntax union:
+                foreach (var member in union.Types) CollectComputedNamesFromType(member, names);
+                break;
+            case IntersectionTypeSyntax intersection:
+                foreach (var member in intersection.Types) CollectComputedNamesFromType(member, names);
+                break;
+            case ObjectTypeSyntax objectType:
+                CollectComputedNamesFromTypeMembers(objectType.Members, names);
+                break;
+            case TypeReferenceSyntax reference:
+                foreach (var argument in reference.TypeArguments) CollectComputedNamesFromType(argument, names);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CollectComputedNamesFromType(typeOperator.Type, names);
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectComputedNamesFromType(keyOf.Type, names);
+                break;
+            case IndexedAccessTypeSyntax indexed:
+                CollectComputedNamesFromType(indexed.ObjectType, names);
+                CollectComputedNamesFromType(indexed.IndexType, names);
+                break;
+            case ConditionalTypeSyntax conditional:
+                CollectComputedNamesFromType(conditional.CheckType, names);
+                CollectComputedNamesFromType(conditional.ExtendsType, names);
+                CollectComputedNamesFromType(conditional.TrueType, names);
+                CollectComputedNamesFromType(conditional.FalseType, names);
+                break;
+            case MappedTypeSyntax mapped:
+                CollectComputedNamesFromType(mapped.Constraint, names);
+                CollectComputedNamesFromType(mapped.NameType, names);
+                CollectComputedNamesFromType(mapped.Type, names);
+                break;
+            case FunctionTypeSyntax function:
+                foreach (var parameter in function.Parameters) CollectComputedNamesFromType(parameter.Type, names);
+                CollectComputedNamesFromType(function.ReturnType, names);
+                break;
+            case RestTypeSyntax rest:
+                CollectComputedNamesFromType(rest.Type, names);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectComputedNamesFromType(optional.Type, names);
+                break;
+            case NamedTupleMemberSyntax namedTuple:
+                CollectComputedNamesFromType(namedTuple.Type, names);
+                break;
+            case TypePredicateSyntax predicate:
+                CollectComputedNamesFromType(predicate.Type, names);
+                break;
+            case InferTypeSyntax infer:
+                CollectComputedNamesFromType(infer.Constraint, names);
+                break;
+            case ImportTypeSyntax importType:
+                CollectComputedNamesFromType(importType.Argument, names);
+                CollectComputedNamesFromType(importType.Attributes, names);
+                foreach (var argument in importType.TypeArguments) CollectComputedNamesFromType(argument, names);
+                break;
+            case TypeQuerySyntax query:
+                foreach (var argument in query.TypeArguments) CollectComputedNamesFromType(argument, names);
+                break;
+            case TemplateLiteralTypeSyntax template:
+                foreach (var span in template.Spans) CollectComputedNamesFromType(span.Type, names);
+                break;
         }
     }
 
