@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "name": "ten-hour-real-projects-20261223",
+  "frozenAtUtc": "2026-12-23T05:44:08.8339600+00:00",
+  "toolchain": {
+    "dotnetSdk": "11.0.101",
+    "dotnetRuntime": "Microsoft.NETCore.App 11.0.1 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]",
+    "typescriptGoCommit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "typescriptSubmoduleCommit": "5848bc5157b22ff7f4e3369f4645a514a433b15f",
+    "goOracleToolchain": "go1.26.3 (from upstream.lock.json)"
+  },
+  "projects": [
+    {
+      "id": "ts-pattern",
+      "repoUrl": "https://github.com/gvergnaud/ts-pattern.git",
+      "tag": "v5.9.2",
+      "commit": "f11be73acb18e1d653d4f252e7d75981d873a2e6",
+      "checkoutDirectory": "ts-pattern",
+      "rationale": "Small, strict, type-level exhaustive pattern-matching library; runtime and types are self-contained.",
+      "materializedDirectory": "artifacts/real-projects/ts-pattern",
+      "sourceManifest": "sources/ts-pattern.json",
+      "sourceManifestSha256": "8EF26BC794D742058819F219B63884C90B3B185C4360A09BE96D366CBAD04EE5",
+      "fileCount": 21,
+      "totalBytes": 138332,
+      "treeDigest": "7C6994E26C3D27EDBBD12F14FC7FEC442F321110E926314F656438D3C91D6498",
+      "configs": {
+        "check": {
+          "path": "configs/ts-pattern/check.tsconfig.json",
+          "sha256": "A49945F8DD5FFF90C204AB286592F5860ABC0AB3400F35E56405583BDCF19AF9"
+        },
+        "emit": {
+          "path": "configs/ts-pattern/emit.tsconfig.json",
+          "sha256": "D559C8EF11637E5A5B931DD0B206B8AA3C311ADF3689E915E1D8B5314AAB4E67"
+        }
+      }
+    },
+    {
+      "id": "type-fest",
+      "repoUrl": "https://github.com/sindresorhus/type-fest.git",
+      "tag": "v5.9.0",
+      "commit": "3919b6481ab4c7a1316a6fed9da20b58e470e6a4",
+      "checkoutDirectory": "type-fest",
+      "rationale": "Medium declaration-only utility-type library exercising mapped, conditional, template-literal, and recursive types.",
+      "materializedDirectory": "artifacts/real-projects/type-fest",
+      "sourceManifest": "sources/type-fest.json",
+      "sourceManifestSha256": "ABC7D34C534BC09B687EC7FAE199B3F010ABE74F1EE40B315329ED0C6CE537DE",
+      "fileCount": 218,
+      "totalBytes": 503137,
+      "treeDigest": "E41FDAB09C051FB33D34B53E134B041A6327B92D8ADCD2DFE850C62C5FACB5FC",
+      "configs": {
+        "check": {
+          "path": "configs/type-fest/check.tsconfig.json",
+          "sha256": "4C069F88903149D1DA76C3B208FF935F643D8716E1C12061D1EC17C1C35CE835"
+        }
+      }
+    },
+    {
+      "id": "zod",
+      "repoUrl": "https://github.com/colinhacks/zod.git",
+      "tag": "v3.25.76",
+      "commit": "463f03eb8183dcdcdf735b180f2bf40883e66220",
+      "checkoutDirectory": "zod",
+      "rationale": "Medium-large real schema library; v3+v4 non-test source under NodeNext with strict exact optional property checks.",
+      "materializedDirectory": "artifacts/real-projects/zod",
+      "sourceManifest": "sources/zod.json",
+      "sourceManifestSha256": "23C75320DD0A70954A668746E10AC5D848366075104E4ED8A153C6D9321CC2E1",
+      "fileCount": 89,
+      "totalBytes": 856086,
+      "treeDigest": "6F603C37DC7449732980E872671CAFCE60D93903A6AC048555F2474F544942C2",
+      "configs": {
+        "check": {
+          "path": "configs/zod/check.tsconfig.json",
+          "sha256": "4ACE7B5E75D875E7CAFEF8A64ACFE3C0CB3571582E46EF6769958B33ABDA2C82"
+        },
+        "emit": {
+          "path": "configs/zod/emit.tsconfig.json",
+          "sha256": "84314C0469DCD60D5799CCF1BC603FBAEAAB4658C3C576EEECCCD8ACDD0AF80C"
+        }
+      }
+    },
+    {
+      "id": "fp-ts",
+      "repoUrl": "https://github.com/gcanti/fp-ts.git",
+      "tag": "2.16.9",
+      "commit": "669cd3ed7cb5726024331a7a1cf35125669feb30",
+      "checkoutDirectory": "fp-ts",
+      "rationale": "Largest source subset here: 123-module algebraic functional-programming library with heavy higher-kinded generics.",
+      "materializedDirectory": "artifacts/real-projects/fp-ts",
+      "sourceManifest": "sources/fp-ts.json",
+      "sourceManifestSha256": "7F813EDE9D0EB83488BB4C80F62272285A56D15A636D2080E52AA43B58B9FBBD",
+      "fileCount": 124,
+      "totalBytes": 1756774,
+      "treeDigest": "D834A01E9C0CF5F3A26594FFC492193D2D8E3D202AB8F3C3B355BC0A2B58A254",
+      "configs": {
+        "check": {
+          "path": "configs/fp-ts/check.tsconfig.json",
+          "sha256": "AED956BE563A982A3AB4428B2252F8D1B4C06D0815DE365DC1057E27D55AFA3A"
+        },
+        "emit": {
+          "path": "configs/fp-ts/emit.tsconfig.json",
+          "sha256": "E4EAA197FBAF8A220A46B332012E71665B31D215230BB71A767A58D41D260918"
+        }
+      }
+    }
+  ]
+}

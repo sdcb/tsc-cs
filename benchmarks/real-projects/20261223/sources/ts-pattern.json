@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "projectId": "ts-pattern",
+  "commit": "f11be73acb18e1d653d4f252e7d75981d873a2e6",
+  "fileCount": 21,
+  "totalBytes": 138332,
+  "treeDigest": "7C6994E26C3D27EDBBD12F14FC7FEC442F321110E926314F656438D3C91D6498",
+  "files": [
+    {
+      "path": "package.json",
+      "bytes": 2712,
+      "sha256": "4C470B8D8429C875A52BEEEC1CBA7904C882306C86426DBD40AC4EE0729E905A"
+    },
+    {
+      "path": "src/errors.ts",
+      "bytes": 438,
+      "sha256": "2B4EC145C6D0F65C173DC6D91951305AF665AC2F0189154D1E601AE393423948"
+    },
+    {
+      "path": "src/index.ts",
+      "bytes": 204,
+      "sha256": "876CED6B7F026987DDD0D0598AE020110149D4A113922DD29BB9712B70BCF16C"
+    },
+    {
+      "path": "src/internals/helpers.ts",
+      "bytes": 4079,
+      "sha256": "AB943929A0ACDDBA9F7544ECA1CCB245F14DEC26EE5375FC2ABB20E3CCA18E6B"
+    },
+    {
+      "path": "src/internals/symbols.ts",
+      "bytes": 1112,
+      "sha256": "B1BBF6DC8029D90C0185028E96295585AB379AD93F82A453578B67BB49F37A0C"
+    },
+    {
+      "path": "src/is-matching.ts",
+      "bytes": 2237,
+      "sha256": "3E9992C00DD55A7C6EE4E42E8B7834A19D8CFEC03AFF7F2F3C8D5579402F6C47"
+    },
+    {
+      "path": "src/match.ts",
+      "bytes": 3943,
+      "sha256": "AFFA2E75FA5227FF349282E2D073463F245DE9B0439F1B17976B2EAF58D0EA97"
+    },
+    {
+      "path": "src/patterns.ts",
+      "bytes": 41391,
+      "sha256": "AE341459B7A0D63FEF29B2D896635D84871C1C67B4A0FD9D995169E87BEE6634"
+    },
+    {
+      "path": "src/types/BuildMany.ts",
+      "bytes": 1592,
+      "sha256": "19B039C06668DA3A3A151105F7A56D91EFF707CD930B8EFF098C2C7F99DD2232"
+    },
+    {
+      "path": "src/types/DeepExclude.ts",
+      "bytes": 693,
+      "sha256": "7E72F42492D0EB3B626E427CC231EA10989F1DD0AA4B2F87EEA3AC752B0CF930"
+    },
+    {
+      "path": "src/types/DistributeUnions.ts",
+      "bytes": 6061,
+      "sha256": "C67F6D07C800E4A4D9EFB1AFFFFD26A9ACF50006988723199BC890DE10BE0968"
+    },
+    {
+      "path": "src/types/ExtractPreciseValue.ts",
+      "bytes": 5441,
+      "sha256": "71964B106E8257D8B179EF4BBCFA8B67BB01BD8ED6409D6C78F181C9FBC2B7EC"
+    },
+    {
+      "path": "src/types/FindSelected.ts",
+      "bytes": 6621,
+      "sha256": "AEECC119CFC55356CA079A976F336910BFA5150BA0702B3E745A4121780F979F"
+    },
+    {
+      "path": "src/types/helpers.ts",
+      "bytes": 7151,
+      "sha256": "24332EDCA32EEF0027FB27C9CE9B4514B6010F48352D793574F6960D57B49C3C"
+    },
+    {
+      "path": "src/types/index.ts",
+      "bytes": 26,
+      "sha256": "F817D8A9ABA72824B765B7D1C2C8CA16B13B3B5B9B4C0169924AF82BF9F0E1AB"
+    },
+    {
+      "path": "src/types/InvertPattern.ts",
+      "bytes": 13036,
+      "sha256": "70A57809DEAC4A7FE890C7D4A7A0C98BBCF9587D9CF7B87CE44895E71ABBD149"
+    },
+    {
+      "path": "src/types/IsMatching.ts",
+      "bytes": 3357,
+      "sha256": "8E75E3B05F7643929C0680C5E10213DE16DDB8D36018F67F14C7965DDB17FBEA"
+    },
+    {
+      "path": "src/types/KnownPattern.ts",
+      "bytes": 1675,
+      "sha256": "601E5A84B16E7C5FFF73890C6EA4EF6832E22B456B354A33FFB96247FDACE228"
+    },
+    {
+      "path": "src/types/Match.ts",
+      "bytes": 12925,
+      "sha256": "20C6B2B58F93E8C2022CDBB4CF3F1CCF456F6CC6FBA870605C2CC3AFAA108BB0"
+    },
+    {
+      "path": "src/types/Pattern.ts",
+      "bytes": 22906,
+      "sha256": "6E8805C7151922A3CA3AC20F2C0088BC7C62C84CF2F40DCC231328AAB359401B"
+    },
+    {
+      "path": "src/types/PrimitivePattern.ts",
+      "bytes": 732,
+      "sha256": "4B40DDCA97AA733C92173E223EE3C160DEC15CA73B65CF3C1E9F57E5EC1DB456"
+    }
+  ]
+}

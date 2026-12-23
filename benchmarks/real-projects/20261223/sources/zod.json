@@ -1,0 +1,455 @@
+{
+  "schemaVersion": 1,
+  "projectId": "zod",
+  "commit": "463f03eb8183dcdcdf735b180f2bf40883e66220",
+  "fileCount": 89,
+  "totalBytes": 856086,
+  "treeDigest": "6F603C37DC7449732980E872671CAFCE60D93903A6AC048555F2474F544942C2",
+  "files": [
+    {
+      "path": "package.json",
+      "bytes": 2708,
+      "sha256": "440A4BA3ADBF2CEE48988AA13FD4AC4BFE3ADDCE86828D7A0DD7CAA4DF126AD8"
+    },
+    {
+      "path": "packages/zod/src/v3/errors.ts",
+      "bytes": 318,
+      "sha256": "03C190916D921DCA9C35A32B2CB1FC308BF1A31C144CFFACB6CA74DFE01F39F4"
+    },
+    {
+      "path": "packages/zod/src/v3/external.ts",
+      "bytes": 211,
+      "sha256": "D4D4950F504FC04A86B2E370CC143E535248B6B21E6968438627410F94BB7F44"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/enumUtil.ts",
+      "bytes": 621,
+      "sha256": "422459A86FE9AC2780CEAA083D973B75E69E8FC66C8E2C12DDEE79C58C143D74"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/errorUtil.ts",
+      "bytes": 416,
+      "sha256": "EEF263D2FA225C18A96EB67766595625D4CA29BB0DF88E94B05D9B5B9F9D8D9E"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/parseUtil.ts",
+      "bytes": 5455,
+      "sha256": "C916EA807016FD02782CF4629D28E440C1D73885905F9388E401DF01C0BAB562"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/partialUtil.ts",
+      "bytes": 1053,
+      "sha256": "2CF6977FF8C79C0E3EEBC1910122DE2C41A51586E8061F2F19F20C85134147EF"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/typeAliases.ts",
+      "bytes": 137,
+      "sha256": "687F071A52851104BFC46C6208F4E612FBAA676810282F46764F3EFCAC59A2EC"
+    },
+    {
+      "path": "packages/zod/src/v3/helpers/util.ts",
+      "bytes": 6430,
+      "sha256": "4A723D1FB67CF0AFAEEDAC1813735FEEAA642C459FFAF763F49D9582F7637F38"
+    },
+    {
+      "path": "packages/zod/src/v3/index.ts",
+      "bytes": 103,
+      "sha256": "675A48066027F3DFE223C4876713CD1C81EAA44E30FD8EF8342245A030231352"
+    },
+    {
+      "path": "packages/zod/src/v3/locales/en.ts",
+      "bytes": 5258,
+      "sha256": "90E8A8D76CA70CDDAE3538E8AFBE90BF06085F2EE73B3093FF1F686D3F1FDD80"
+    },
+    {
+      "path": "packages/zod/src/v3/standard-schema.ts",
+      "bytes": 2791,
+      "sha256": "63A8C986B76C09779198B439A4355E3C0B46DC63038265894A2420783654D731"
+    },
+    {
+      "path": "packages/zod/src/v3/types.ts",
+      "bytes": 165430,
+      "sha256": "19CF609E1F7BED84FD713EEB46C33D152972C7DAB9A316C4BA952CEEA9374FA1"
+    },
+    {
+      "path": "packages/zod/src/v3/ZodError.ts",
+      "bytes": 9321,
+      "sha256": "2BF427BFEFBCF204ADDD631FFA7D2F7A45C3FF2A8AB00220306478CE5F3D3EC4"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/checks.ts",
+      "bytes": 728,
+      "sha256": "3F225D69B7F94CC0582DC04EF575B29887699BA8B3F237064E54D9EFA8308858"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/coerce.ts",
+      "bytes": 1530,
+      "sha256": "7D87B683F541FDC7FBF0753E8259FDD8F833FD1DDDF74E853BAEFBBEFD33FED0"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/compat.ts",
+      "bytes": 2071,
+      "sha256": "506DB976D8D6A34A0BBB573C601CFECE4213B841E06EE52FC703043860B9EEAB"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/errors.ts",
+      "bytes": 2739,
+      "sha256": "28CA9988903AAD1993C17B1060E7F56D34F92FB1BD576609A4BA7925F7E32AFA"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/external.ts",
+      "bytes": 1116,
+      "sha256": "35C27617DCDA8064A5B5CC0B3A8D215F4B09D363BAB75422FFB306FD056E38E4"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/index.ts",
+      "bytes": 105,
+      "sha256": "FEA6CF1F41D65B44419EDE0251377E1C52EBAFA7EA6FA47A90FD09D3A4A5160D"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/iso.ts",
+      "bytes": 3272,
+      "sha256": "539C5809C5C0E97F9C8D77DBB33DD9BDBDCD0FE30BF0C1208D3B208505AE068E"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/parse.ts",
+      "bytes": 1472,
+      "sha256": "DD5996E406822DFED7E009C1A128700E874BABA3E0B517807EFD4F43FCD89130"
+    },
+    {
+      "path": "packages/zod/src/v4/classic/schemas.ts",
+      "bytes": 73983,
+      "sha256": "CDB62D9B95A49A4E7DFDF594284016A81CC138A01A7FB50A3A7934219B88C8D9"
+    },
+    {
+      "path": "packages/zod/src/v4/core/api.ts",
+      "bytes": 49102,
+      "sha256": "40FE281DBBCDD02A010213EDBEF7A98223F07117B88DE73E4DCAAA52C4D58E9C"
+    },
+    {
+      "path": "packages/zod/src/v4/core/checks.ts",
+      "bytes": 38584,
+      "sha256": "9063EA7C174A2EFDFC486CDF71DDEE215EAA522BE82E3FBB35E3A81517462752"
+    },
+    {
+      "path": "packages/zod/src/v4/core/config.ts",
+      "bytes": 487,
+      "sha256": "EAD49CB325DD47CC28B183C3E952AA9B15CF23A3961A124F5D3E9FEA0E7A6486"
+    },
+    {
+      "path": "packages/zod/src/v4/core/core.ts",
+      "bytes": 4890,
+      "sha256": "EC74854668B760947C8DE733F7F6A3F5272A0618148D02FED3F268691E58EB3F"
+    },
+    {
+      "path": "packages/zod/src/v4/core/doc.ts",
+      "bytes": 1236,
+      "sha256": "E5AE5995C473AB74F33A53D76A9DBEB0D9DEDCB1C2309BE4DCFE1BF357DDBF87"
+    },
+    {
+      "path": "packages/zod/src/v4/core/errors.ts",
+      "bytes": 13578,
+      "sha256": "1BB89BBB8E2DBF02E306497AF3EF39A1AB3C03461EFAAB9614AF91F076E0203F"
+    },
+    {
+      "path": "packages/zod/src/v4/core/function.ts",
+      "bytes": 6461,
+      "sha256": "1A2E76855210BB435FA03110BA0667A6D06C3E41B48EDCC1C4221B0890CD65EE"
+    },
+    {
+      "path": "packages/zod/src/v4/core/index.ts",
+      "bytes": 514,
+      "sha256": "1D18E2A2EAA3D8F508967950B97E49749E9463EE878AE580CABF6197DE7B4A2F"
+    },
+    {
+      "path": "packages/zod/src/v4/core/json-schema.ts",
+      "bytes": 3852,
+      "sha256": "4E105815EB77B6B339C95BD24D20719C5F63C7CF9EE1A19F42CB36904ECE2529"
+    },
+    {
+      "path": "packages/zod/src/v4/core/parse.ts",
+      "bytes": 3916,
+      "sha256": "7113CADC0CC0924B2948A6096EC3B1A056D622713D319C1E17693EDDCAFBE0C5"
+    },
+    {
+      "path": "packages/zod/src/v4/core/regexes.ts",
+      "bytes": 7088,
+      "sha256": "5CF05B8642DA9C2EE76CD607B792B9FAEFAADB6EE489EA4DA5A214F78200B880"
+    },
+    {
+      "path": "packages/zod/src/v4/core/registries.ts",
+      "bytes": 2795,
+      "sha256": "91146436074337900487732078F4189498AEB7CACB6870B1C9F1252CCB6AC90C"
+    },
+    {
+      "path": "packages/zod/src/v4/core/schemas.ts",
+      "bytes": 122263,
+      "sha256": "9508D9893C337A608020EB0756091D011D4F4D6C75C74AFB27563B65757C7C99"
+    },
+    {
+      "path": "packages/zod/src/v4/core/standard-schema.ts",
+      "bytes": 2391,
+      "sha256": "3881F27A1C59CE85CF1C0221B556900AFF71D3D130A4F2D06ED53D98E9DF8399"
+    },
+    {
+      "path": "packages/zod/src/v4/core/to-json-schema.ts",
+      "bytes": 33400,
+      "sha256": "B497D5A2871CDBDBA2FA615BAA1893C20AD0D59393D4E7C197FFB7A1C18AABD6"
+    },
+    {
+      "path": "packages/zod/src/v4/core/util.ts",
+      "bytes": 23588,
+      "sha256": "A2BEE2EF59409DDC9EEF7E34656C71EC41554E9772723290425FB7A0C95358B8"
+    },
+    {
+      "path": "packages/zod/src/v4/core/versions.ts",
+      "bytes": 88,
+      "sha256": "6CF5005E4B74B30E27E949B4495C28E2A572BD2B9E7FA29D424E1548DD6C81B2"
+    },
+    {
+      "path": "packages/zod/src/v4/core/zsf.ts",
+      "bytes": 7000,
+      "sha256": "0E0EC013B3A53366377457CC310E94BBF9175BA615B9E3C3C90C248BE610B8F7"
+    },
+    {
+      "path": "packages/zod/src/v4/index.ts",
+      "bytes": 97,
+      "sha256": "EE3681521F2E9CAA3D5345AA0EA0FF468688D197D73F558782C9A9D23AA0B8B3"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ar.ts",
+      "bytes": 5110,
+      "sha256": "8BCFAB0708E9023E6B6B0232B2D35068F567D2479107053C90D115C352955948"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/az.ts",
+      "bytes": 4455,
+      "sha256": "CF32B0FA710E2822857F8F83D9D620DF9B1C2B6A94498003537638F722C80BE5"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/be.ts",
+      "bytes": 6426,
+      "sha256": "473CC71C96DE5B995B58D0177A7CCDA5E7980A8BBD7715FD2C9860C925642DAD"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ca.ts",
+      "bytes": 4781,
+      "sha256": "668BAA6C7382FB5D72B2959D7AE371E5CA0B5F587CB85A7A473235E7DAD83CF2"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/cs.ts",
+      "bytes": 4976,
+      "sha256": "094309F62018319FEC61D087B1C07B226EDFE159A5014FA6256EC45C89B1BBD7"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/de.ts",
+      "bytes": 4493,
+      "sha256": "44EFB3E272F49A67CAE2DC0E905D64327251F353448661C40D06B9E67EC1EB71"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/en.ts",
+      "bytes": 4340,
+      "sha256": "475AB44F990D662892B414D9145D89B83BA20BB9CB75BF776CBAD3CD10FCF933"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/eo.ts",
+      "bytes": 4455,
+      "sha256": "D145A81348414BEB985E3F2A5F8FF90B4AF8E7E94DDF74BE32203324835B8251"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/es.ts",
+      "bytes": 4660,
+      "sha256": "7C27464FA4AEDF1A1D4F991F4D4E02111013A131650E5AF77628CE3D51A7E3C6"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/fa.ts",
+      "bytes": 5007,
+      "sha256": "AD5DB1155F9037E34275B5860F7A73C7E88D4CE44AFC1AF58A8FB7391828EE15"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/fi.ts",
+      "bytes": 4775,
+      "sha256": "3D3572054C2BCD824706A0E816F2AD6D4DDA227B08CB9C427DCB56098503F61D"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/fr-CA.ts",
+      "bytes": 4518,
+      "sha256": "882D5B0C23DF0A573B5D6ED7AD1ED0708423E8B6A500606CCAD3E24A237B02BC"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/fr.ts",
+      "bytes": 4495,
+      "sha256": "03009C06C8C8BD41FD192B067D5E98062FD4CC400EAA3A1E8D75DF4CAABD8F9E"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/he.ts",
+      "bytes": 4895,
+      "sha256": "9798777FBBB7B3BE097037AB8F0849F9F0493E79A813EDD29B0FB0D2AC0AC96F"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/hu.ts",
+      "bytes": 4701,
+      "sha256": "DD916B3228F00323ACF389829670EFAF58240A8E86C73909C32B062ABE3CD569"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/id.ts",
+      "bytes": 4542,
+      "sha256": "F82F6931176FEAA9A19F5FBEE33F2DB0F01E7431B131D62EC9BDF958F371F6D9"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/index.ts",
+      "bytes": 1655,
+      "sha256": "49DAD06238134964A6913CB37100F3687042AA363E636447D6A945AC47B72F25"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/it.ts",
+      "bytes": 4589,
+      "sha256": "302C37104AF23009D068262F9DD2F8FA68FD91BD9D2906B0788C415B314152FF"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ja.ts",
+      "bytes": 4730,
+      "sha256": "83F9FFC8D4F0E49666A48099E93EAAFC3AEE4C5F2B764E3D334E59F9A2BF34D2"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/kh.ts",
+      "bytes": 6051,
+      "sha256": "FC0A90ECB71DD4801BB1A5B06A6B017F8D63D25FDB63951103899B4392DDA0F9"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ko.ts",
+      "bytes": 4839,
+      "sha256": "1E44F9E375E582ED771B05C81A8B639EBD299531169C96596348D163390D15A0"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/mk.ts",
+      "bytes": 5153,
+      "sha256": "AAAC0AA44141C6CD6FD7F7A6580EB6D512409EDB210B112B928C7962F85FAFEA"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ms.ts",
+      "bytes": 4423,
+      "sha256": "70730D23D1FB1091D965B7B2A41F25A22248178E8C07EBB938873FBD36B0D77B"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/nl.ts",
+      "bytes": 4332,
+      "sha256": "C79077B10BF730DBC1D2B90293D6EA3D5142695925FE84BD2C084465B00DAE57"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/no.ts",
+      "bytes": 4419,
+      "sha256": "2A40A0503F94A8217F4C8F11F885CD8B3DEAC90D19477247C0DAB7D14FA4E714"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ota.ts",
+      "bytes": 4520,
+      "sha256": "BBEB37053AD193813CDC07C4A98E59CC3A63B37F230C5961D9E0DF8356087FA2"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/pl.ts",
+      "bytes": 4869,
+      "sha256": "FCB68A3DED1F90327C934466CFE499FC84E3F00C73F81E0F6A44FB6523648083"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ps.ts",
+      "bytes": 4799,
+      "sha256": "2D435CCC0510449EEFA18A85B62344BE4DEE8A8D916EAF17A6F4345A906897CE"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/pt.ts",
+      "bytes": 4477,
+      "sha256": "717044AE7C70BB70F27B1F7F4C69722EA9970CCB2E9F70A021E2391A18E752B7"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ru.ts",
+      "bytes": 6514,
+      "sha256": "BCCD011F6957D801EABFCACC6A2C3AFACED2465DCC52808B59609CF364211896"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/sl.ts",
+      "bytes": 4485,
+      "sha256": "D57F6865A66EC1915780FBC1186003977F04685D972F0EEA201C132611CA2DA7"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/sv.ts",
+      "bytes": 4576,
+      "sha256": "D83AE5B76F5ADBCF71E49AA16FCE4EDD25BB387D467EC1E8D058C7BB4DBF5345"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ta.ts",
+      "bytes": 6180,
+      "sha256": "5C8507A986D8D78C1AAFB629B9EDB4EA277799D397F1B4833D5A164926EE9597"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/th.ts",
+      "bytes": 6137,
+      "sha256": "5ED736F48FD60B6410B82E5565834B532C644ED40D442239CFF80BCF20742363"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/tr.ts",
+      "bytes": 4373,
+      "sha256": "C4E0AB66120F949B98502C511E9B50D26F12316557A82E6C3AA7B2668E7F0271"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ua.ts",
+      "bytes": 5458,
+      "sha256": "1082FA385003A7E3EB958B12C9A487E6481EECC396940AB0EC22B0FF7AFAA48B"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/ur.ts",
+      "bytes": 5141,
+      "sha256": "9575A2B43692B7434F979B4B68766A5C961098587CC4C6D72923ECB0F69A43A8"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/vi.ts",
+      "bytes": 4667,
+      "sha256": "94DD29F6AB019CF61465A87FCECF50BD75D3D4757BF09E98B6E21D50C462C8A7"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/zh-CN.ts",
+      "bytes": 4346,
+      "sha256": "13157EC1DAC6CAA4CF2714CF5BC0634265BD4FB4B266DC633D64AEE2F85F3E1B"
+    },
+    {
+      "path": "packages/zod/src/v4/locales/zh-TW.ts",
+      "bytes": 4451,
+      "sha256": "A3E5F6E21BBD8E640307E5C24D2B3A61FF986E34843F8E82782EB07FB5D7CF5B"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/checks.ts",
+      "bytes": 768,
+      "sha256": "5057ACA0A6DFF8C3C194D0F32AE821990873540649575DD90532715437AFD2DB"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/coerce.ts",
+      "bytes": 1084,
+      "sha256": "43288D4E4B333F7CEF18607C9C0EA926DAC42BEA8308F19A70D6F072574B763E"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/external.ts",
+      "bytes": 806,
+      "sha256": "C295F5621DCED5C86BE5347692B9FB5D5E7B85214B72115609ECCA8DD5CC4772"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/index.ts",
+      "bytes": 84,
+      "sha256": "BFB934B949DDBD64104763915047799C3F9084C651BB745A2A0C0631C0A5348D"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/iso.ts",
+      "bytes": 2193,
+      "sha256": "EA6F6E5643A74C941F8C48F8EBDA1EDDD85C61B6712710F7FD91759CC5352100"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/parse.ts",
+      "bytes": 82,
+      "sha256": "B59FBAFFDBBC97A19F6D88E5469F98820F6A6FE309B881771E5079911A6A782A"
+    },
+    {
+      "path": "packages/zod/src/v4/mini/schemas.ts",
+      "bytes": 50658,
+      "sha256": "28BE6C982B489DD0E21FD5C0A9B9A25CA06EBB735D0CC2D13F2C79CFCBD5EDEC"
+    }
+  ]
+}
