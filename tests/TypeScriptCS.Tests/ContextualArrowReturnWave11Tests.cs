@@ -62,6 +62,20 @@ public sealed class ContextualArrowReturnWave11Tests
         Assert.StartsWith("Type '{ a: string; } | { a: number; }' is not assignable to type '{ a: number; }'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void ChecksAnnotatedConditionalReturnBranchesWithoutDuplicateReturnError()
+    {
+        const string source = """
+            function f(): { a: number } {
+              return true ? { a: "wrong" } : { a: 1 };
+            }
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source, strict: true));
+        Assert.Equal((2, 19, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source, bool strict)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

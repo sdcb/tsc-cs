@@ -2338,13 +2338,31 @@ public sealed partial class Checker
             returnExpression = parenthesized.Expression;
         }
 
-        var expressionType = _currentReturnType.IsAny ||
-            _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual
-            ? CheckExpression(statement.Expression)
-            : CheckExpressionWithContextPropagated(
+        var checkExpressionDirectly = _currentReturnType.IsAny ||
+            _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual;
+        var returnCheckHadError = false;
+        TsType expressionType;
+        if (checkExpressionDirectly)
+        {
+            expressionType = CheckExpression(statement.Expression);
+        }
+        else if (!_currentReturnTypeIsContextual &&
+                 _currentAsyncReturnType is null &&
+                 returnExpression is ConditionalExpressionSyntax)
+        {
+            var conditionalResult = CheckReturnExpressionAgainstType(returnExpression, _currentReturnType);
+            expressionType = conditionalResult.Type;
+            returnCheckHadError = conditionalResult.HadError;
+        }
+        else
+        {
+            var contextualResult = CheckExpressionWithContextPropagated(
                 statement.Expression,
                 _currentReturnType,
-                reportContextualMismatches: !_currentReturnTypeIsContextual).Type;
+                reportContextualMismatches: !_currentReturnTypeIsContextual);
+            expressionType = contextualResult.Type;
+            returnCheckHadError = contextualResult.HadError;
+        }
         if (_currentReturnTypeWasInferred && _returnTypeCollectors.Count > 0)
         {
             _returnTypeCollectors.Peek().Add(expressionType is LiteralType ? WidenType(expressionType) : expressionType);
@@ -2353,7 +2371,7 @@ public sealed partial class Checker
         var matchesDeclaredReturn = TypeRelations.IsAssignableTo(expressionType, _currentReturnType);
         var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
             TypeRelations.IsAssignableTo(expressionType, _currentAsyncReturnType);
-        if (hasReliableReturnType && !_currentReturnTypeWasInferred && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
+        if (hasReliableReturnType && !_currentReturnTypeWasInferred && !returnCheckHadError && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
         {
             var failureType = _currentAsyncReturnType is not null && IsPromiseReturnType(expressionType)
                 ? UnwrapAwaitType(expressionType)

@@ -595,6 +595,40 @@ public sealed partial class Checker
         return new ContextCheckResult(CheckExpression(expression), false);
     }
 
+    private ContextCheckResult CheckReturnExpressionAgainstType(ExpressionSyntax expression, TsType returnType)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is ConditionalExpressionSyntax conditional)
+        {
+            CheckExpression(conditional.Condition);
+            var afterCondition = _flow.Clone();
+            _flow = NarrowStateForCondition(afterCondition, conditional.Condition, true);
+            var whenTrue = CheckReturnExpressionAgainstType(conditional.WhenTrue, returnType);
+            var trueExit = _flow.Clone();
+            _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
+            var whenFalse = CheckReturnExpressionAgainstType(conditional.WhenFalse, returnType);
+            var falseExit = _flow.Clone();
+            _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
+            var resultType = ContainsAnyType(whenTrue.Type) || ContainsAnyType(whenFalse.Type)
+                ? PrimitiveType.Any
+                : CreateCollapsedUnion([whenTrue.Type, whenFalse.Type]);
+            return new ContextCheckResult(resultType, whenTrue.HadError || whenFalse.HadError);
+        }
+
+        var result = CheckExpressionWithContextPropagated(expression, returnType, reportContextualMismatches: true);
+        if (!result.HadError && !TypeRelations.IsAssignableTo(result.Type, returnType))
+        {
+            ReportRelationFailure(WidenType(result.Type), returnType, expression.Span, 2322);
+            return new ContextCheckResult(result.Type, true);
+        }
+
+        return result;
+    }
+
     private static FunctionType AdoptContextualTypeParameters(
         FunctionType result,
         FunctionType contextual,
