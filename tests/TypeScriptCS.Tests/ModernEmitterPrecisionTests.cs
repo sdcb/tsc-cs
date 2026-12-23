@@ -284,6 +284,73 @@ public sealed class ModernEmitterPrecisionTests
             new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
     }
 
+    [Fact]
+    public void PreservesTrailingCommaInSingleLineObjectLiteral()
+    {
+        const string source = "const o = { a: 1, b: 2, };\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\nconst o = { a: 1, b: 2, };\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
+    [Fact]
+    public void PreservesTrailingCommaOnlyWhenLastNamedImportIsEmitted()
+    {
+        const string source = "import { util, type T } from './m';\nimport { a, b, } from './n';\nexport { util, type T, };\nexport { a, b };\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "import { util } from './m';\n" +
+            "import { a, b, } from './n';\n" +
+            "export { util };\n" +
+            "export { a, b };\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
+    [Fact]
+    public void EmitsAsyncModifierOnAsyncFunctionExpression()
+    {
+        const string source = "const f = async function (x: number) { return await Promise.resolve(x); };\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var output = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax);
+        Assert.Contains("const f = async function (x) {", output);
+    }
+
+    [Fact]
+    public void ScopesNullishAssignmentTemporariesToEnclosingFunction()
+    {
+        const string source = "function f(curr: any, el: string) {\n  curr.properties[el] ??= { errors: [] };\n  return curr;\n}\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var output = new JavaScriptEmitter(new JavaScriptEmitOptions("commonjs", "es2020")).Emit(syntax);
+        Assert.Contains("function f(curr, el) {\n    var _a;\n", output);
+        Assert.DoesNotContain("var _a;\nfunction f", output);
+    }
+
+    [Fact]
+    public void PreservesPureAnnotationsOnExpressions()
+    {
+        const string source = "const x = /* @__PURE__ */ make();\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\nconst x = /* @__PURE__ */ make();\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
     private static JavaScriptEmitResult EmitWithMap(string source, string fileName, string sourceFileNameInMap)
     {
         var diagnostics = new DiagnosticBag();

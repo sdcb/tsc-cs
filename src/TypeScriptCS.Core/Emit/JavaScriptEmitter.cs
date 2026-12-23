@@ -160,14 +160,22 @@ public sealed partial class JavaScriptEmitter
 
                 EmitCommonJsTopLevelStatement(statement);
                 WriteTrailingLineComment(statement);
-                emittedRuntimeStatement = true;
+                if (statement is not ModuleDeclarationSyntax ||
+                    ShouldEmitNamespaceDeclaration((ModuleDeclarationSyntax)statement))
+                {
+                    emittedRuntimeStatement = true;
+                }
                 continue;
             }
 
             WriteLeadingLineComments(statement);
             EmitStatement(statement);
             WriteTrailingLineComment(statement);
-            emittedRuntimeStatement = true;
+            if (statement is not ModuleDeclarationSyntax ||
+                ShouldEmitNamespaceDeclaration((ModuleDeclarationSyntax)statement))
+            {
+                emittedRuntimeStatement = true;
+            }
         }
 
         EmitCjsExportEqualsIfNeeded();
@@ -1116,6 +1124,8 @@ public sealed partial class JavaScriptEmitter
         }
 
         if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022) || _classStaticBlockAwaitDepth > 0) &&
+            !_scopedNullishTempDeclarations.ContainsKey(block) &&
+            !_scopedLogicalTempDeclarations.ContainsKey(block) &&
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
@@ -1139,6 +1149,7 @@ public sealed partial class JavaScriptEmitter
         // is emitted as a token and therefore carries start/end mappings.
         _writer.WriteLine("{");
         _writer.Indent();
+        EmitScopedLogicalTempDeclarations(block);
         EmitDeferredClassScopeTempDeclarations(block.Statements);
         EmitStatementList(block.Statements, isTopLevel: false);
         if (block.Statements.Count == 0)
@@ -1651,6 +1662,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteExpression(ExpressionSyntax expression)
     {
+        TryWritePureAnnotationBefore(expression);
         EnterNode(expression);
         switch (expression)
         {
@@ -2100,6 +2112,49 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private bool TryWritePureAnnotationBefore(ExpressionSyntax expression)
+    {
+        var bytes = expression.Source.Bytes;
+        var position = Math.Clamp(expression.Span.Start, 0, bytes.Length);
+        while (position > 0 && bytes[position - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            position--;
+        }
+
+        if (position < 2 || bytes[position - 2] != (byte)'*' || bytes[position - 1] != (byte)'/')
+        {
+            return false;
+        }
+
+        var search = position - 2;
+        while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
+        {
+            search--;
+        }
+
+        if (search < 2)
+        {
+            return false;
+        }
+
+        var start = search - 2;
+        if (_emittedLeadingComments.Contains(start))
+        {
+            return false;
+        }
+
+        var comment = expression.Source.ToString(start, position - start);
+        if (!comment.Contains("@__PURE__", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _emittedLeadingComments.Add(start);
+        _writer.Write(comment);
+        _writer.Write(' ');
+        return true;
+    }
+
     private void WriteObjectLiteral(ObjectLiteralExpressionSyntax literal)
     {
         if (literal.Properties.Count == 0)
@@ -2122,6 +2177,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write("{ ");
+        var trailingComma = HasTrailingCommaAfterItem(literal, literal.Properties[^1]);
         for (var i = 0; i < literal.Properties.Count; i++)
         {
             if (i > 0)
@@ -2165,6 +2221,11 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
+        if (trailingComma)
+        {
+            _writer.Write(',');
+        }
+
         _writer.Write(" }");
     }
 
@@ -2172,7 +2233,7 @@ public sealed partial class JavaScriptEmitter
     {
         _writer.WriteLine("{");
         _writer.Indent();
-        var trailingComma = HasTrailingCommaBeforeClose(literal);
+        var trailingComma = HasTrailingCommaAfterItem(literal, literal.Properties[^1]);
         for (var i = 0; i < literal.Properties.Count; i++)
         {
             switch (literal.Properties[i])
@@ -2222,28 +2283,24 @@ public sealed partial class JavaScriptEmitter
         _writer.Write('}');
     }
 
-    private static bool HasTrailingCommaBeforeClose(ObjectLiteralExpressionSyntax literal)
+    private static bool HasTrailingCommaAfterItem(SyntaxNode container, SyntaxNode lastItem)
     {
-        var bytes = literal.Source.Bytes;
-        var position = Math.Min(bytes.Length - 1, literal.Span.End - 1);
-        if (position >= 0 && bytes[position] == (byte)'}')
+        var bytes = container.Source.Bytes;
+        var position = Math.Clamp(lastItem.Span.End, 0, bytes.Length);
+        var end = Math.Clamp(container.Span.End, position, bytes.Length);
+        while (position < end && bytes[position] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
         {
-            position--;
+            position++;
         }
 
-        while (position >= 0 && bytes[position] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
-        {
-            position--;
-        }
-
-        return position >= 0 && bytes[position] == (byte)',';
+        return position < end && bytes[position] == (byte)',';
     }
 
     private void WriteObjectLiteralWithMembers(ObjectLiteralExpressionSyntax literal)
     {
         _writer.WriteLine("{");
         _writer.Indent();
-        var trailingComma = HasTrailingCommaBeforeClose(literal);
+        var trailingComma = HasTrailingCommaAfterItem(literal, literal.Properties[^1]);
         for (var i = 0; i < literal.Properties.Count; i++)
         {
             var property = literal.Properties[i];
@@ -2337,6 +2394,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteFunctionExpression(FunctionDeclarationSyntax function)
     {
+        if ((function.Modifiers & SyntaxModifiers.Async) != 0)
+        {
+            _writer.Write("async ");
+        }
+
         _writer.Write("function");
         if (function.IsGenerator)
         {
@@ -2534,6 +2596,12 @@ public sealed partial class JavaScriptEmitter
                 }
             }
 
+            if (ReferenceEquals(import.NamedImports[^1], valueImports[^1]) &&
+                HasTrailingCommaAfterItem(import, valueImports[^1]))
+            {
+                _writer.Write(',');
+            }
+
             _writer.Write(" }");
         }
 
@@ -2604,6 +2672,12 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(" as ");
                 WriteIdentifier(valueExports[i].ExportedName);
             }
+        }
+
+        if (ReferenceEquals(export.NamedExports[^1], valueExports[^1]) &&
+            HasTrailingCommaAfterItem(export, valueExports[^1]))
+        {
+            _writer.Write(',');
         }
 
         _writer.Write(" }");

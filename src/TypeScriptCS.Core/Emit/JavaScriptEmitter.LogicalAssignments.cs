@@ -11,6 +11,10 @@ public sealed partial class JavaScriptEmitter
     private readonly List<AssignmentExpressionSyntax> _pendingNullishAssignments = [];
     private readonly List<ExpressionSyntax> _pendingLogicalCaptures = [];
     private readonly HashSet<SyntaxNode> _pendingLogicalCaptureSet = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BlockSyntax, List<string>> _scopedNullishTempDeclarations = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations = new(ReferenceEqualityComparer.Instance);
+    private BlockSyntax? _logicalFunctionScope;
 
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
     {
@@ -21,6 +25,10 @@ public sealed partial class JavaScriptEmitter
         _pendingNullishAssignments.Clear();
         _pendingLogicalCaptures.Clear();
         _pendingLogicalCaptureSet.Clear();
+        _logicalPendingScopes.Clear();
+        _scopedNullishTempDeclarations.Clear();
+        _scopedLogicalTempDeclarations.Clear();
+        _logicalFunctionScope = null;
 
         // The pinned estransforms chain applies the ES2021 logical-assignment transformer for
         // targets below ES2021, so &&=, ||=, and ??= all need lowering in that range.
@@ -41,7 +49,15 @@ public sealed partial class JavaScriptEmitter
             foreach (var assignment in _pendingNullishAssignments)
             {
                 var temp = AllocateTempName();
-                _nullishTempDeclarations.Add(temp);
+                if (_logicalPendingScopes.TryGetValue(assignment, out var scope) && scope is not null)
+                {
+                    AddScopedTemp(_scopedNullishTempDeclarations, scope, temp);
+                }
+                else
+                {
+                    _nullishTempDeclarations.Add(temp);
+                }
+
                 _logicalResultTemps[assignment] = temp;
             }
         }
@@ -49,9 +65,53 @@ public sealed partial class JavaScriptEmitter
         foreach (var expression in _pendingLogicalCaptures)
         {
             var temp = AllocateTempName();
-            _logicalAssignmentTempDeclarations.Add(temp);
+            if (_logicalPendingScopes.TryGetValue(expression, out var scope) && scope is not null)
+            {
+                AddScopedTemp(_scopedLogicalTempDeclarations, scope, temp);
+            }
+            else
+            {
+                _logicalAssignmentTempDeclarations.Add(temp);
+            }
+
             _logicalCaptureTemps[expression] = temp;
         }
+    }
+
+    private static void AddScopedTemp(Dictionary<BlockSyntax, List<string>> scopes, BlockSyntax block, string temp)
+    {
+        if (!scopes.TryGetValue(block, out var names))
+        {
+            names = [];
+            scopes[block] = names;
+        }
+
+        names.Add(temp);
+    }
+
+    private void EmitScopedLogicalTempDeclarations(BlockSyntax block)
+    {
+        _scopedNullishTempDeclarations.TryGetValue(block, out var nullish);
+        _scopedLogicalTempDeclarations.TryGetValue(block, out var logical);
+        if (nullish is null && logical is null)
+        {
+            return;
+        }
+
+        var names = new List<string>((nullish?.Count ?? 0) + (logical?.Count ?? 0));
+        if (nullish is not null)
+        {
+            names.AddRange(nullish);
+        }
+
+        if (logical is not null)
+        {
+            names.AddRange(logical);
+        }
+
+        _writer.Write("var ");
+        _writer.Write(string.Join(", ", names));
+        _writer.WriteLine(";");
     }
 
     private void EmitLogicalTempDeclarations()
@@ -320,8 +380,11 @@ public sealed partial class JavaScriptEmitter
                 if (tryStatement.FinallyBlock is not null) VisitLogicalStatement(tryStatement.FinallyBlock);
                 break;
             case FunctionDeclarationSyntax function:
-                VisitLogicalParameters(function.Parameters);
-                if (function.Body is not null) VisitLogicalStatement(function.Body);
+                VisitLogicalInFunctionScope(function.Body, () =>
+                {
+                    VisitLogicalParameters(function.Parameters);
+                    if (function.Body is not null) VisitLogicalStatement(function.Body);
+                });
                 break;
             case ClassDeclarationSyntax classDeclaration:
                 VisitLogicalClass(classDeclaration.HeritageClauses, classDeclaration.Members);
@@ -397,26 +460,38 @@ public sealed partial class JavaScriptEmitter
                     if (property.Initializer is not null) VisitLogicalExpression(property.Initializer);
                     break;
                 case ConstructorDeclarationSyntax constructor:
-                    VisitLogicalParameters(constructor.Parameters);
-                    if (constructor.Body is not null) VisitLogicalStatement(constructor.Body);
+                    VisitLogicalInFunctionScope(constructor.Body, () =>
+                    {
+                        VisitLogicalParameters(constructor.Parameters);
+                        if (constructor.Body is not null) VisitLogicalStatement(constructor.Body);
+                    });
                     break;
                 case MethodDeclarationSyntax method:
                     VisitLogicalName(method.Name);
-                    VisitLogicalParameters(method.Parameters);
-                    if (method.Body is not null) VisitLogicalStatement(method.Body);
+                    VisitLogicalInFunctionScope(method.Body, () =>
+                    {
+                        VisitLogicalParameters(method.Parameters);
+                        if (method.Body is not null) VisitLogicalStatement(method.Body);
+                    });
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     VisitLogicalName(getter.Name);
-                    VisitLogicalParameters(getter.Parameters);
-                    if (getter.Body is not null) VisitLogicalStatement(getter.Body);
+                    VisitLogicalInFunctionScope(getter.Body, () =>
+                    {
+                        VisitLogicalParameters(getter.Parameters);
+                        if (getter.Body is not null) VisitLogicalStatement(getter.Body);
+                    });
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     VisitLogicalName(setter.Name);
-                    VisitLogicalParameters(setter.Parameters);
-                    if (setter.Body is not null) VisitLogicalStatement(setter.Body);
+                    VisitLogicalInFunctionScope(setter.Body, () =>
+                    {
+                        VisitLogicalParameters(setter.Parameters);
+                        if (setter.Body is not null) VisitLogicalStatement(setter.Body);
+                    });
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
-                    VisitLogicalStatement(staticBlock.Body);
+                    VisitLogicalInFunctionScope(staticBlock.Body, () => VisitLogicalStatement(staticBlock.Body));
                     break;
             }
         }
@@ -456,6 +531,24 @@ public sealed partial class JavaScriptEmitter
         foreach (var attribute in attributes.Attributes)
         {
             VisitLogicalExpression(attribute.Value);
+        }
+    }
+
+    private void VisitLogicalInFunctionScope(BlockSyntax? body, Action visit)
+    {
+        var previous = _logicalFunctionScope;
+        if (body is not null)
+        {
+            _logicalFunctionScope = body;
+        }
+
+        try
+        {
+            visit();
+        }
+        finally
+        {
+            _logicalFunctionScope = previous;
         }
     }
 
@@ -536,13 +629,27 @@ public sealed partial class JavaScriptEmitter
                 VisitLogicalExpression(tagged.Template);
                 break;
             case ArrowFunctionSyntax arrow:
-                VisitLogicalParameters(arrow.Parameters);
-                if (arrow.Body is ExpressionSyntax arrowExpression) VisitLogicalExpression(arrowExpression);
-                else if (arrow.Body is BlockSyntax arrowBlock) VisitLogicalStatement(arrowBlock);
+                if (arrow.Body is BlockSyntax arrowBlock)
+                {
+                    VisitLogicalInFunctionScope(arrowBlock, () =>
+                    {
+                        VisitLogicalParameters(arrow.Parameters);
+                        VisitLogicalStatement(arrowBlock);
+                    });
+                }
+                else
+                {
+                    VisitLogicalParameters(arrow.Parameters);
+                    if (arrow.Body is ExpressionSyntax arrowExpression) VisitLogicalExpression(arrowExpression);
+                }
+
                 break;
             case FunctionExpressionSyntax function:
-                VisitLogicalParameters(function.Declaration.Parameters);
-                if (function.Declaration.Body is not null) VisitLogicalStatement(function.Declaration.Body);
+                VisitLogicalInFunctionScope(function.Declaration.Body, () =>
+                {
+                    VisitLogicalParameters(function.Declaration.Parameters);
+                    if (function.Declaration.Body is not null) VisitLogicalStatement(function.Declaration.Body);
+                });
                 break;
             case ClassExpressionSyntax classExpression:
                 VisitLogicalClass(classExpression.HeritageClauses, classExpression.Members);
@@ -629,6 +736,7 @@ public sealed partial class JavaScriptEmitter
             !IsSimpleCopiableExpression(left))
         {
             _pendingNullishAssignments.Add(assignment);
+            _logicalPendingScopes[assignment] = _logicalFunctionScope;
         }
     }
 
@@ -640,5 +748,6 @@ public sealed partial class JavaScriptEmitter
         }
 
         _pendingLogicalCaptures.Add(expression);
+        _logicalPendingScopes[expression] = _logicalFunctionScope;
     }
 }

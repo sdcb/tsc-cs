@@ -304,6 +304,14 @@ public sealed class NamespaceEmitterWave6Tests
         Assert.DoesNotContain("const a = 1", output);
     }
 
+    [Fact]
+    public void EmitsModuleMarkerWhenExportedNamespaceIsTypeOnly()
+    {
+        const string source = "export namespace Types { export type Value = number; }\n";
+
+        Assert.Equal("export {};\n", Emit(source));
+    }
+
     private static string Emit(string source, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();
