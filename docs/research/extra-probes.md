@@ -31,15 +31,16 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
 
 - The JSX probe originally exposed a generated-diagnostic crash for literal braces
   (TS1381/TS1382); this was fixed in `7420910`, and TSX scanner/closing-tag recovery was
-  aligned in `171dfba`. Ten of the fifteen non-skipped configurations now pass directly;
-  five are retained oracle-vs-historical-baseline differences, and one malformed
-  JSX/type-assertion stress case has a single extra EOF expression-recovery diagnostic.
+  aligned in `171dfba`. After parser await/recovery alignment (`86fb69f`), **10 passed /
+  5 failed / 1 skipped**, with **zero candidate-oracle mismatches**; all five remaining
+  failures are retained oracle-vs-historical-baseline differences.
 - The classes/enums probe started at 4/33 passing and drove enum constant folding,
   string/template emission, merged-enum shared state, `let` block-scoped enums,
   TS2477/TS2478/TS18033/TS2432/TS1107/TS2729/TS18013/TS18037/TS18038/TS18041 diagnostics,
-  and dotted-namespace emission fixes. Remaining failures are emission lowering edge cases
-  (class static block comments/private lowerings and one merged-namespace shape) plus parser
-  recovery cases for `await` inside static blocks.
+  dotted-namespace emission, and parser await-context recovery. It is now **18 passed /
+  14 failed / 1 skipped**, with **zero candidate-diagnostic mismatches**; the remaining
+  failures are emission lowering/printer edge cases plus retained oracle-baseline
+  discrepancies. Enum-extra probe is **6/6 passed**.
 - The declaration portability probe is 3 passed / 2 failed / 4 skipped at the latest run.
   `declarationEmitUnsafeImportSymbolName`, `declarationEmitCommonJsModuleReferencedType`,
   and `declarationEmitUsingTypeAlias1` match the oracle including TS2883, source locations,
