@@ -1012,8 +1012,7 @@ public sealed partial class JavaScriptEmitter
                 EmitNamespaceExportAssignment(blockInfo, classDeclaration.Name, classDeclaration.Span.End);
                 break;
             case EnumDeclarationSyntax enumDeclaration when exported:
-                WriteEnumDeclaration(enumDeclaration, suppressExport: true);
-                EmitNamespaceExportAssignment(blockInfo, enumDeclaration.Name, enumDeclaration.Span.End);
+                WriteEnumDeclaration(enumDeclaration, suppressExport: true, namespaceContainer: blockInfo.ContainerName);
                 break;
             default:
                 EmitStatement(statement);

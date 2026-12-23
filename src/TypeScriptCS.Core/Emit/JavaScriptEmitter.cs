@@ -567,7 +567,10 @@ public sealed partial class JavaScriptEmitter
         WriteIdentifier(name);
     }
 
-    private void WriteEnumDeclaration(EnumDeclarationSyntax declaration, bool suppressExport = false)
+    private void WriteEnumDeclaration(
+        EnumDeclarationSyntax declaration,
+        bool suppressExport = false,
+        string? namespaceContainer = null)
     {
         if ((declaration.Modifiers & SyntaxModifiers.Const) != 0 && !_options.PreserveConstEnums)
         {
@@ -687,10 +690,26 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Unindent();
         _writer.Write("})(");
-        WriteIdentifier(declaration.Name);
-        _writer.Write(" || (");
-        WriteIdentifier(declaration.Name);
-        _writer.WriteLine(" = {}));");
+        if (namespaceContainer is not null)
+        {
+            WriteIdentifier(declaration.Name);
+            _writer.Write(" = ");
+            _writer.Write(namespaceContainer);
+            _writer.Write('.');
+            WriteIdentifier(declaration.Name);
+            _writer.Write(" || (");
+            _writer.Write(namespaceContainer);
+            _writer.Write('.');
+            WriteIdentifier(declaration.Name);
+            _writer.WriteLine(" = {}));");
+        }
+        else
+        {
+            WriteIdentifier(declaration.Name);
+            _writer.Write(" || (");
+            WriteIdentifier(declaration.Name);
+            _writer.WriteLine(" = {}));");
+        }
     }
 
     private static string GetEnumMemberName(NameSyntax name) =>
