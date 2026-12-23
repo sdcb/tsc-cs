@@ -95,6 +95,7 @@ public sealed partial class Checker
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
+    private readonly UnionOrIntersectionPropertyResolver _unionOrIntersectionPropertyResolver;
     private TypeResolver? _silentDefaultTypeResolver;
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
@@ -113,6 +114,7 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+        _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
     internal Checker(SourceModule module, ModuleLinkContext linkContext, BundledLibraryLoader? libraries)
@@ -128,6 +130,7 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+        _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
     internal TypeResolver Resolver => _resolver;
@@ -7649,6 +7652,23 @@ public sealed partial class Checker
             return ErrorType.Instance;
         }
 
+        var effectiveUnion = nonNullishMembers.Length == union.Types.Count
+            ? union
+            : new UnionType(nonNullishMembers);
+        var resolvedProperty = _unionOrIntersectionPropertyResolver
+            .GetPropertyOfUnionOrIntersectionType(effectiveUnion, propertyName);
+        if (resolvedProperty is not null)
+        {
+            if (StrictNullChecks && nullishMembers.Length > 0)
+            {
+                var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
+                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
+                return ErrorType.Instance;
+            }
+
+            return GetResolvedPropertyReadType(resolvedProperty);
+        }
+
         var propertyTypes = new List<TsType>();
         var missingMembers = new List<TsType>();
         foreach (var member in nonNullishMembers)
@@ -7682,6 +7702,156 @@ public sealed partial class Checker
         }
 
         return propertyTypes.Count == 1 ? propertyTypes[0] : new UnionType(propertyTypes);
+    }
+
+    private UnionOrIntersectionPropertyResolver CreateUnionOrIntersectionPropertyResolver() =>
+        new(
+            lookupConstituentProperty: LookupConstituentPropertyForUnionOrIntersection,
+            lookupApplicableIndex: LookupApplicableIndexForUnionOrIntersection,
+            isMethod: static property => property.CheckFlags.IsSyntheticMethod() ||
+                (property.DeclarationName is null && property.NameSpan is null &&
+                 TypeRelations.Materialize(property.Type) is FunctionType),
+            getApparentType: GetApparentTypeForUnionOrIntersection);
+
+    private TsType GetApparentTypeForUnionOrIntersection(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is TypeParameterType { Constraint: { } constraint }
+            ? TypeRelations.Materialize(constraint)
+            : type;
+    }
+
+    private TsProperty? LookupConstituentPropertyForUnionOrIntersection(
+        TsType rawType,
+        string propertyName,
+        bool skipObjectFunctionPropertyAugment)
+    {
+        _ = skipObjectFunctionPropertyAugment;
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType { Constraint: { } constraint })
+        {
+            type = TypeRelations.Materialize(constraint);
+        }
+
+        if (type is UnionType or IntersectionType)
+        {
+            return null;
+        }
+
+        if (type is ObjectType objectType)
+        {
+            var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+            if (property is not null)
+            {
+                var boundType = WithResolvedDeclaredDefaults(
+                    TypeRelations.SubstituteThis(property.Type, type),
+                    type);
+                return ReferenceEquals(boundType, property.Type)
+                    ? property
+                    : property with { Type = boundType };
+            }
+
+            if (propertyName == "prototype" && objectType.ConstructSignatures.Count > 0)
+            {
+                return new TsProperty(propertyName, objectType.ConstructSignatures[0].InstanceType, false, false);
+            }
+
+            if (TryGetObjectPrototypePropertyType(propertyName, out var objectPrototypeType))
+            {
+                return new TsProperty(propertyName, objectPrototypeType, false, false);
+            }
+
+            return null;
+        }
+
+        if (type is MappedType mappedType &&
+            TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty))
+        {
+            return mappedProperty;
+        }
+
+        if (type is ArrayType or TupleType or PrimitiveType or LiteralType or FunctionType or ConstructorType or EnumType)
+        {
+            if (!TryGetPropertyType(type, propertyName, out var propertyType))
+            {
+                return null;
+            }
+
+            var isReadonly = type is ArrayType { IsReadonly: true } or TupleType { IsReadonly: true };
+            return new TsProperty(propertyName, propertyType, false, isReadonly);
+        }
+
+        return null;
+    }
+
+    private IndexSignatureType? LookupApplicableIndexForUnionOrIntersection(
+        TsType apparentType,
+        string propertyName)
+    {
+        var type = GetApparentTypeForUnionOrIntersection(apparentType);
+        switch (type)
+        {
+            case ObjectType objectType:
+                if (IsNumericLiteralPropertyName(propertyName))
+                {
+                    var numberIndex = objectType.IndexSignatures.FirstOrDefault(signature =>
+                        TypeRelations.Materialize(signature.KeyType).DisplayName == "number");
+                    if (numberIndex is not null)
+                    {
+                        return numberIndex;
+                    }
+                }
+
+                var stringIndex = objectType.IndexSignatures.FirstOrDefault(signature =>
+                    TypeRelations.Materialize(signature.KeyType).DisplayName == "string");
+                if (stringIndex is not null)
+                {
+                    return stringIndex;
+                }
+
+                return objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType
+                    ? new IndexSignatureType(PrimitiveType.String, indexValueType)
+                    : null;
+            case ArrayType arrayType when IsNumericLiteralPropertyName(propertyName):
+                return new IndexSignatureType(PrimitiveType.Number, arrayType.ElementType, arrayType.IsReadonly);
+            case TupleType tupleType when IsNumericLiteralPropertyName(propertyName):
+                var restElementType = tupleType.ElementTypes.Count > 0 && tupleType.ElementTypes[^1] is ArrayType rest
+                    ? rest.ElementType
+                    : PrimitiveType.Undefined;
+                return new IndexSignatureType(PrimitiveType.Number, restElementType, tupleType.IsReadonly);
+            default:
+                return null;
+        }
+    }
+
+    private static bool IsNumericLiteralPropertyName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        if (name is "Infinity" or "-Infinity" or "NaN")
+        {
+            return true;
+        }
+
+        return double.TryParse(
+            name,
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out var number) &&
+            !double.IsNaN(number) &&
+            !double.IsInfinity(number) &&
+            (number != 0d || name == "0");
+    }
+
+    private static TsType GetResolvedPropertyReadType(UnionOrIntersectionPropertyResult resolvedProperty)
+    {
+        var propertyType = resolvedProperty.ResolveType();
+        return resolvedProperty.Property.IsOptional
+            ? new UnionType([propertyType, PrimitiveType.Undefined])
+            : propertyType;
     }
 
     private bool TryGetPropertyType(TsType rawType, string propertyName, out TsType propertyType)
@@ -7783,6 +7953,14 @@ public sealed partial class Checker
             case TypeParameterType parameter when parameter.Constraint is not null:
                 return TryGetPropertyType(parameter.Constraint, propertyName, out propertyType);
             case IntersectionType intersection:
+                var resolvedIntersectionProperty = _unionOrIntersectionPropertyResolver
+                    .GetPropertyOfUnionOrIntersectionType(intersection, propertyName);
+                if (resolvedIntersectionProperty is not null)
+                {
+                    propertyType = GetResolvedPropertyReadType(resolvedIntersectionProperty);
+                    return true;
+                }
+
                 foreach (var member in intersection.Types)
                 {
                     if (TryGetPropertyType(member, propertyName, out propertyType))
@@ -7798,6 +7976,23 @@ public sealed partial class Checker
                 {
                     propertyType = PrimitiveType.Any;
                     return true;
+                }
+
+                var nonNullishMembers = union.Types
+                    .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                    .ToArray();
+                if (nonNullishMembers.Length > 0)
+                {
+                    var effectiveUnion = nonNullishMembers.Length == union.Types.Count
+                        ? union
+                        : new UnionType(nonNullishMembers);
+                    var resolvedUnionProperty = _unionOrIntersectionPropertyResolver
+                        .GetPropertyOfUnionOrIntersectionType(effectiveUnion, propertyName);
+                    if (resolvedUnionProperty is not null)
+                    {
+                        propertyType = GetResolvedPropertyReadType(resolvedUnionProperty);
+                        return true;
+                    }
                 }
 
                 var types = new List<TsType>();
