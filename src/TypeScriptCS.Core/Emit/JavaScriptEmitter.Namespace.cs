@@ -64,6 +64,8 @@ public sealed partial class JavaScriptEmitter
 
         public string ContainerName { get; set; } = string.Empty;
 
+        public bool PreferVarDeclaration { get; set; }
+
         public HashSet<string> LocalBindings { get; } = new(StringComparer.Ordinal);
     }
 
@@ -123,12 +125,22 @@ public sealed partial class JavaScriptEmitter
         NamespaceSymbol? parent,
         NamespaceBlock? enclosingBlock,
         bool exported,
-        Dictionary<string, NamespaceSymbol> rootNamespaces)
+        Dictionary<string, NamespaceSymbol> rootNamespaces,
+        bool preferVarDeclaration = false)
     {
         if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
             declaration.Keyword == SyntaxKind.GlobalKeyword ||
-            declaration.Name is not IdentifierNameSyntax { Span.Length: > 0 } name ||
-            declaration.Body is not ModuleBlockSyntax block)
+            declaration.Name is not IdentifierNameSyntax { Span.Length: > 0 } name)
+        {
+            return;
+        }
+
+        var dottedBody = declaration.Body as ModuleDeclarationSyntax;
+        var block = declaration.Body as ModuleBlockSyntax ??
+            (dottedBody is not null
+                ? new ModuleBlockSyntax(declaration.Source, declaration.Span, [dottedBody])
+                : null);
+        if (block is null)
         {
             return;
         }
@@ -141,7 +153,10 @@ public sealed partial class JavaScriptEmitter
             _namespaceSymbols.Add(symbol);
         }
 
-        var namespaceBlock = new NamespaceBlock(declaration, block, symbol);
+        var namespaceBlock = new NamespaceBlock(declaration, block, symbol)
+        {
+            PreferVarDeclaration = preferVarDeclaration,
+        };
         symbol.Blocks.Add(namespaceBlock);
         _namespaceBlocks[declaration] = namespaceBlock;
 
@@ -164,7 +179,13 @@ public sealed partial class JavaScriptEmitter
                     // Nested namespaces are emitted as a local `let S;` declaration inside
                     // the enclosing IIFE, regardless of whether they are exported.
                     namespaceBlock.LocalBindings.Add(nestedName.Value);
-                    CollectNamespaceDeclaration(nested, symbol, namespaceBlock, nestedExported, rootNamespaces);
+                    CollectNamespaceDeclaration(
+                        nested,
+                        symbol,
+                        namespaceBlock,
+                        dottedBody is not null || nestedExported,
+                        rootNamespaces,
+                        preferVarDeclaration: dottedBody is not null);
                 }
 
                 continue;
@@ -244,6 +265,19 @@ public sealed partial class JavaScriptEmitter
         ModuleDeclarationSyntax module => (module.Modifiers & SyntaxModifiers.Export) != 0,
         _ => false,
     };
+
+    private static bool IsExportedNamespaceStatement(StatementSyntax statement, NamespaceBlock blockInfo)
+    {
+        if (IsExportedDeclaration(statement))
+        {
+            return true;
+        }
+
+        return statement is ModuleDeclarationSyntax module &&
+               module.Name is IdentifierNameSyntax name &&
+               blockInfo.Symbol.ExportedMembers.TryGetValue(name.Value, out var member) &&
+               member.DeclaredBlocks.Contains(blockInfo);
+    }
 
     private static void RegisterNamespaceMember(NamespaceSymbol symbol, string name, NamespaceBlock block)
     {
@@ -773,11 +807,19 @@ public sealed partial class JavaScriptEmitter
 
     private bool ShouldEmitNamespaceDeclaration(ModuleDeclarationSyntax declaration)
     {
-        return (declaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
-               declaration.Keyword != SyntaxKind.GlobalKeyword &&
-               declaration.Name is IdentifierNameSyntax { Span.Length: > 0 } &&
-               declaration.Body is ModuleBlockSyntax block &&
-               block.Statements.Any(HasRuntimeNamespaceStatement);
+        if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
+            declaration.Keyword == SyntaxKind.GlobalKeyword ||
+            declaration.Name is not IdentifierNameSyntax { Span.Length: > 0 })
+        {
+            return false;
+        }
+
+        return declaration.Body switch
+        {
+            ModuleBlockSyntax block => block.Statements.Any(HasRuntimeNamespaceStatement),
+            ModuleDeclarationSyntax nested => HasRuntimeNamespaceStatement(nested),
+            _ => false,
+        };
     }
 
     private static bool HasRuntimeNamespaceStatement(StatementSyntax statement) => statement switch
@@ -788,10 +830,11 @@ public sealed partial class JavaScriptEmitter
         FunctionDeclarationSyntax function => (function.Modifiers & SyntaxModifiers.Declare) == 0 && function.Body is not null,
         ClassDeclarationSyntax classDeclaration => (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0,
         EnumDeclarationSyntax enumDeclaration => (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 && enumDeclaration.Members.Count > 0,
-        ModuleDeclarationSyntax module => (module.Modifiers & SyntaxModifiers.Declare) == 0 &&
-            module.Keyword != SyntaxKind.GlobalKeyword &&
-            module.Body is ModuleBlockSyntax block &&
-            block.Statements.Any(HasRuntimeNamespaceStatement),
+        ModuleDeclarationSyntax module when (module.Modifiers & SyntaxModifiers.Declare) == 0 &&
+            module.Keyword != SyntaxKind.GlobalKeyword =>
+            module.Body is ModuleBlockSyntax block
+                ? block.Statements.Any(HasRuntimeNamespaceStatement)
+                : module.Body is ModuleDeclarationSyntax nested && HasRuntimeNamespaceStatement(nested),
         ExpressionStatementSyntax => true,
         ImportDeclarationSyntax => false,
         ImportEqualsDeclarationSyntax => false,
@@ -807,11 +850,12 @@ public sealed partial class JavaScriptEmitter
     {
         if (!ShouldEmitNamespaceDeclaration(declaration) ||
             declaration.Name is not IdentifierNameSyntax name ||
-            declaration.Body is not ModuleBlockSyntax block ||
             !_namespaceBlocks.TryGetValue(declaration, out var blockInfo))
         {
             return;
         }
+
+        var block = blockInfo.Block;
 
         var exportToCommonJs = !nestedScope && parentNamespace is null &&
                                _cjsPlan?.IsActive == true &&
@@ -838,7 +882,7 @@ public sealed partial class JavaScriptEmitter
                 EnterNode(declaration);
             }
 
-            _writer.Write(nestedScope ? "let " : "var ");
+            _writer.Write(nestedScope && !blockInfo.PreferVarDeclaration ? "let " : "var ");
             WriteIdentifier(name);
             _writer.Write(';');
             MapSourcePosition(namespaceEnd);
@@ -977,7 +1021,7 @@ public sealed partial class JavaScriptEmitter
         NamespaceBlock blockInfo,
         HashSet<string> nestedDeclarations)
     {
-        var exported = IsExportedDeclaration(statement);
+        var exported = IsExportedNamespaceStatement(statement, blockInfo);
         switch (statement)
         {
             case ModuleDeclarationSyntax nested when nested.Name is IdentifierNameSyntax:

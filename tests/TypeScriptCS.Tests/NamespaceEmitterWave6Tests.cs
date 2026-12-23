@@ -242,6 +242,49 @@ public sealed class NamespaceEmitterWave6Tests
         Assert.Equal(expected + "\n", Emit(source));
     }
 
+    [Fact]
+    public void EmitsDottedNamespacePrefixAndExplicitNamespaceAsMergedBlocks()
+    {
+        const string source =
+            "namespace M6.A {\n" +
+            "    export enum Color { Red, Green, Blue }\n" +
+            "}\n" +
+            "namespace M6 {\n" +
+            "    export namespace A { export enum Color { Yellow = 1 } }\n" +
+            "    var t = A.Color.Yellow;\n" +
+            "    t = A.Color.Red;\n" +
+            "}\n";
+
+        const string expected = """
+            "use strict";
+            var M6;
+            (function (M6) {
+                var A;
+                (function (A) {
+                    let Color;
+                    (function (Color) {
+                        Color[Color["Red"] = 0] = "Red";
+                        Color[Color["Green"] = 1] = "Green";
+                        Color[Color["Blue"] = 2] = "Blue";
+                    })(Color = A.Color || (A.Color = {}));
+                })(A = M6.A || (M6.A = {}));
+            })(M6 || (M6 = {}));
+            (function (M6) {
+                let A;
+                (function (A) {
+                    let Color;
+                    (function (Color) {
+                        Color[Color["Yellow"] = 1] = "Yellow";
+                    })(Color = A.Color || (A.Color = {}));
+                })(A = M6.A || (M6.A = {}));
+                var t = A.Color.Yellow;
+                t = A.Color.Red;
+            })(M6 || (M6 = {}));
+            """;
+
+        Assert.Equal(expected + "\n", Emit(source));
+    }
+
     private static string Emit(string source, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();
