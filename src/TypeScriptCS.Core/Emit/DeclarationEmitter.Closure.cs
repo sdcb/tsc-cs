@@ -322,7 +322,25 @@ public sealed partial class DeclarationEmitter
                 CollectTypeReferences(syntax.Syntax, references, bound, localValues);
                 break;
             case NamedDeclaredType named:
-                if (!bound.Contains(named.Name)) references.Add(named.Name);
+                if (bound.Contains(named.Name))
+                {
+                    break;
+                }
+
+                if (_sourceFile is not null &&
+                    named.SourceFile is not null &&
+                    !IsSameSourceFile(_sourceFile, named.SourceFile))
+                {
+                    if (TryResolveLocalTypeReference(named, _sourceFile, out var localReference, out _))
+                    {
+                        references.Add(localReference);
+                    }
+                }
+                else
+                {
+                    references.Add(named.Name);
+                }
+
                 break;
             case ArrayDeclaredType array:
                 CollectDeclaredTypeReferences(array.ElementType, references, bound, localValues);

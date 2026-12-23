@@ -74,7 +74,7 @@ public sealed partial class DeclarationEmitter
         }
 
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
-        _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter);
+        _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter, ResolveDeclaredTypeName);
     }
 
     public string Emit(SourceFileSyntax sourceFile)

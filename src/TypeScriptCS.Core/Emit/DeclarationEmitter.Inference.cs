@@ -616,6 +616,171 @@ public sealed partial class DeclarationEmitter
         }
     }
 
+    private static bool IsSameSourceFile(SourceFileSyntax left, SourceFileSyntax right) =>
+        ReferenceEquals(left, right) ||
+        string.Equals(
+            NormalizeProjectPath(left.Source.FilePath),
+            NormalizeProjectPath(right.Source.FilePath),
+            StringComparison.OrdinalIgnoreCase);
+
+    private string ResolveDeclaredTypeName(NamedDeclaredType named)
+    {
+        var current = _sourceFile;
+        if (current is null ||
+            named.SourceFile is null ||
+            IsSameSourceFile(current, named.SourceFile))
+        {
+            return named.Name;
+        }
+
+        if (TryResolveLocalTypeReference(named, current, out _, out var displayName))
+        {
+            return displayName;
+        }
+
+        var specifier = GetRelativeModuleSpecifier(current, named.SourceFile);
+        return specifier is null
+            ? named.Name
+            : $"import({specifier}).{named.Name}";
+    }
+
+    private bool TryResolveLocalTypeReference(
+        NamedDeclaredType named,
+        SourceFileSyntax file,
+        out string referenceName,
+        out string displayName)
+    {
+        referenceName = string.Empty;
+        displayName = string.Empty;
+        if (named.SourceFile is null)
+        {
+            return false;
+        }
+
+        foreach (var import in file.Statements.OfType<ImportDeclarationSyntax>())
+        {
+            var targetFile = ResolveImportedFile(file, import.ModuleSpecifier);
+            if (targetFile is null || !IsSameSourceFile(targetFile, named.SourceFile))
+            {
+                continue;
+            }
+
+            if (import.NamespaceImport is not null)
+            {
+                var localName = import.NamespaceImport.Value;
+                if (IsSameDeclaredSymbol(ResolveExportedDeclaration(targetFile, named.Name, []), named))
+                {
+                    referenceName = localName;
+                    displayName = localName + "." + named.Name;
+                    return true;
+                }
+            }
+
+            if (import.DefaultImport is not null &&
+                IsSameDeclaredSymbol(ResolveExportedDeclaration(targetFile, "default", []), named))
+            {
+                var localName = import.DefaultImport.Value;
+                referenceName = localName;
+                displayName = localName;
+                return true;
+            }
+
+            foreach (var specifier in import.NamedImports)
+            {
+                if (IsSameDeclaredSymbol(ResolveExportedDeclaration(targetFile, specifier.ImportedName.Value, []), named))
+                {
+                    var localName = specifier.LocalName.Value;
+                    referenceName = localName;
+                    displayName = localName;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSameDeclaredSymbol(ResolvedDeclaration? resolved, NamedDeclaredType named)
+    {
+        if (resolved is null)
+        {
+            return false;
+        }
+
+        if (named.ClassDeclaration is not null)
+        {
+            return ReferenceEquals(resolved.Declaration.Statement, named.ClassDeclaration);
+        }
+
+        return string.Equals(resolved.Declaration.Name, named.Name, StringComparison.Ordinal);
+    }
+
+    private static string? GetRelativeModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
+    {
+        var fromPath = fromFile.Source.FilePath;
+        var targetPath = targetFile.Source.FilePath;
+        if (string.IsNullOrEmpty(fromPath) || string.IsNullOrEmpty(targetPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            var baseDirectory = Path.GetDirectoryName(Path.GetFullPath(fromPath));
+            if (string.IsNullOrEmpty(baseDirectory))
+            {
+                baseDirectory = ".";
+            }
+
+            var relative = Path.GetRelativePath(baseDirectory, Path.GetFullPath(targetPath)).Replace('\\', '/');
+            relative = MapEmittedModuleExtension(relative);
+            if (!relative.StartsWith("./", StringComparison.Ordinal) &&
+                !relative.StartsWith("../", StringComparison.Ordinal))
+            {
+                relative = "./" + relative;
+            }
+
+            return "\"" + relative + "\"";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string MapEmittedModuleExtension(string path)
+    {
+        var lower = path.ToLowerInvariant();
+        if (lower.EndsWith(".d.ts", StringComparison.Ordinal))
+        {
+            return path[..^5] + ".js";
+        }
+
+        if (lower.EndsWith(".d.mts", StringComparison.Ordinal))
+        {
+            return path[..^6] + ".mjs";
+        }
+
+        if (lower.EndsWith(".d.cts", StringComparison.Ordinal))
+        {
+            return path[..^6] + ".cjs";
+        }
+
+        var extension = Path.GetExtension(path);
+        if (extension.Length == 0)
+        {
+            return path;
+        }
+
+        return extension.ToLowerInvariant() switch
+        {
+            ".ts" or ".tsx" => path[..^extension.Length] + ".js",
+            ".mts" => path[..^extension.Length] + ".mjs",
+            ".cts" => path[..^extension.Length] + ".cjs",
+            _ => path,
+        };
+    }
+
     private SourceFileSyntax? SourceFileForNode(SyntaxNode node)
     {
         if (_sourceFile is not null && ReferenceEquals(node.Source, _sourceFile.Source))
@@ -701,9 +866,250 @@ public sealed partial class DeclarationEmitter
             calleeType = InferExpressionType(call.Expression, scope);
         }
 
-        return calleeType is FunctionDeclaredType function
+        if (calleeType is not FunctionDeclaredType function)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        if (function.TypeParameters.Count == 0)
+        {
+            return function.ReturnType;
+        }
+
+        var typeParameterNames = new HashSet<string>(
+            function.TypeParameters.Select(static parameter => parameter.Name.Value),
+            StringComparer.Ordinal);
+        var bindings = new Dictionary<string, DeclaredType>(StringComparer.Ordinal);
+        for (var i = 0; i < call.TypeArguments.Count && i < function.TypeParameters.Count; i++)
+        {
+            bindings[function.TypeParameters[i].Name.Value] = new SyntaxDeclaredType(call.TypeArguments[i], MapSource: false);
+        }
+
+        for (var i = 0; i < call.Arguments.Count && i < function.Parameters.Count; i++)
+        {
+            var parameterType = function.Parameters[i].Type;
+            if (parameterType is null)
+            {
+                continue;
+            }
+
+            var argumentType = InferExpressionType(call.Arguments[i], scope);
+            InferTypeParameterBindings(parameterType, argumentType, typeParameterNames, bindings);
+        }
+
+        return bindings.Count == 0
             ? function.ReturnType
-            : new KeywordDeclaredType("any");
+            : SubstituteDeclaredType(function.ReturnType, bindings);
+    }
+
+    private void InferTypeParameterBindings(
+        TypeSyntax parameterType,
+        DeclaredType argumentType,
+        HashSet<string> typeParameterNames,
+        Dictionary<string, DeclaredType> bindings)
+    {
+        switch (parameterType)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                InferTypeParameterBindings(parenthesized.Type, argumentType, typeParameterNames, bindings);
+                break;
+            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }:
+                if (typeParameterNames.Contains(identifier.Value) &&
+                    !bindings.ContainsKey(identifier.Value))
+                {
+                    bindings[identifier.Value] = argumentType;
+                }
+
+                break;
+            case ArrayTypeSyntax array:
+                switch (argumentType)
+                {
+                    case ArrayDeclaredType arrayArgument:
+                        InferTypeParameterBindings(array.ElementType, arrayArgument.ElementType, typeParameterNames, bindings);
+                        break;
+                    case SyntaxDeclaredType { Syntax: ArrayTypeSyntax syntaxArgument }:
+                        InferTypeParameterBindings(
+                            array.ElementType,
+                            new SyntaxDeclaredType(syntaxArgument.ElementType, MapSource: false),
+                            typeParameterNames,
+                            bindings);
+                        break;
+                }
+
+                break;
+            case ObjectTypeSyntax objectType:
+                if (argumentType is not ObjectDeclaredType objectArgument)
+                {
+                    break;
+                }
+
+                foreach (var member in objectType.Members)
+                {
+                    if (member is not PropertySignatureSyntax property || property.Type is null)
+                    {
+                        continue;
+                    }
+
+                    var propertyName = GetPropertyNameText(property.Name);
+                    var matching = objectArgument.Properties.FirstOrDefault(
+                        candidate => string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
+                    if (matching is not null)
+                    {
+                        InferTypeParameterBindings(property.Type, matching.Type, typeParameterNames, bindings);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static string GetPropertyNameText(NameSyntax name) => name switch
+    {
+        IdentifierNameSyntax identifier => identifier.Value,
+        _ => name.Source.ToString(name.Span),
+    };
+
+    private DeclaredType SubstituteDeclaredType(DeclaredType type, Dictionary<string, DeclaredType> bindings)
+    {
+        if (bindings.Count == 0)
+        {
+            return type;
+        }
+
+        switch (type)
+        {
+            case SyntaxDeclaredType syntax:
+                return TrySubstituteSyntaxDeclaredType(syntax.Syntax, syntax.MapSource, bindings) ?? syntax;
+            case ArrayDeclaredType array:
+            {
+                var elementType = SubstituteDeclaredType(array.ElementType, bindings);
+                return ReferenceEquals(elementType, array.ElementType) ? array : new ArrayDeclaredType(elementType);
+            }
+            case ObjectDeclaredType objectType:
+            {
+                List<DeclaredProperty>? properties = null;
+                for (var i = 0; i < objectType.Properties.Count; i++)
+                {
+                    var property = objectType.Properties[i];
+                    var propertyType = SubstituteDeclaredType(property.Type, bindings);
+                    if (ReferenceEquals(propertyType, property.Type))
+                    {
+                        properties?.Add(property);
+                        continue;
+                    }
+
+                    if (properties is null)
+                    {
+                        properties = new List<DeclaredProperty>(objectType.Properties.Count);
+                        for (var j = 0; j < i; j++)
+                        {
+                            properties.Add(objectType.Properties[j]);
+                        }
+                    }
+
+                    properties.Add(new DeclaredProperty(property.Name, property.Optional, propertyType, property.NameNode));
+                }
+
+                return properties is null ? objectType : new ObjectDeclaredType(properties);
+            }
+            case UnionDeclaredType union:
+            {
+                List<DeclaredType>? members = null;
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    var member = SubstituteDeclaredType(union.Types[i], bindings);
+                    if (ReferenceEquals(member, union.Types[i]))
+                    {
+                        members?.Add(member);
+                        continue;
+                    }
+
+                    if (members is null)
+                    {
+                        members = new List<DeclaredType>(union.Types.Count);
+                        for (var j = 0; j < i; j++)
+                        {
+                            members.Add(union.Types[j]);
+                        }
+                    }
+
+                    members.Add(member);
+                }
+
+                return members is null ? union : new UnionDeclaredType(members);
+            }
+            case FunctionDeclaredType function:
+            {
+                var activeBindings = bindings;
+                if (function.TypeParameters.Count > 0)
+                {
+                    activeBindings = new Dictionary<string, DeclaredType>(bindings, StringComparer.Ordinal);
+                    foreach (var typeParameter in function.TypeParameters)
+                    {
+                        activeBindings.Remove(typeParameter.Name.Value);
+                    }
+                }
+
+                var returnType = SubstituteDeclaredType(function.ReturnType, activeBindings);
+                return ReferenceEquals(returnType, function.ReturnType)
+                    ? function
+                    : new FunctionDeclaredType(function.TypeParameters, function.Parameters, returnType);
+            }
+            default:
+                return type;
+        }
+    }
+
+    private DeclaredType? TrySubstituteSyntaxDeclaredType(
+        TypeSyntax syntax,
+        bool mapSource,
+        Dictionary<string, DeclaredType> bindings)
+    {
+        switch (syntax)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                return TrySubstituteSyntaxDeclaredType(parenthesized.Type, mapSource, bindings);
+            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }:
+                return bindings.TryGetValue(identifier.Value, out var replacement) ? replacement : null;
+            case ArrayTypeSyntax array:
+            {
+                var elementType = TrySubstituteSyntaxDeclaredType(array.ElementType, mapSource, bindings);
+                return elementType is null ? null : new ArrayDeclaredType(elementType);
+            }
+            case UnionTypeSyntax union:
+            {
+                List<DeclaredType>? substituted = null;
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    var member = TrySubstituteSyntaxDeclaredType(union.Types[i], mapSource, bindings);
+                    if (member is null)
+                    {
+                        substituted?.Add(new SyntaxDeclaredType(union.Types[i], mapSource));
+                        continue;
+                    }
+
+                    if (substituted is null)
+                    {
+                        substituted = new List<DeclaredType>(union.Types.Count);
+                        for (var j = 0; j < i; j++)
+                        {
+                            substituted.Add(new SyntaxDeclaredType(union.Types[j], mapSource));
+                        }
+                    }
+
+                    substituted.Add(member);
+                }
+
+                if (substituted is null)
+                {
+                    return null;
+                }
+
+                return substituted.Count == 1 ? substituted[0] : new UnionDeclaredType(substituted);
+            }
+            default:
+                return null;
+        }
     }
 
     private DeclaredType InferNewExpressionType(NewExpressionSyntax newExpression, InferenceScope? scope)

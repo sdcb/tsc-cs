@@ -27,7 +27,10 @@ internal sealed record FunctionDeclaredType(
 
 internal sealed record DeclaredProperty(string Name, bool Optional, DeclaredType Type, NameSyntax? NameNode = null);
 
-internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePrinter)
+internal sealed class DeclaredTypePrinter(
+    CodeWriter writer,
+    TypePrinter typePrinter,
+    Func<NamedDeclaredType, string>? resolveNamedType = null)
 {
     public void Print(DeclaredType type, TypePrintContext? context = null)
     {
@@ -45,7 +48,12 @@ internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePri
 
                 break;
             case NamedDeclaredType named:
-                writer.Write(named.Name);
+                if (named.IsClassReference)
+                {
+                    writer.Write("typeof ");
+                }
+
+                writer.Write(resolveNamedType?.Invoke(named) ?? named.Name);
                 break;
             case KeywordDeclaredType keyword:
                 writer.Write(keyword.Keyword);

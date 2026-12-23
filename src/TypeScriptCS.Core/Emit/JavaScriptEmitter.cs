@@ -1722,6 +1722,13 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        var endOffset = literal.Span.Length > 0 ? literal.Span.End - 1 : literal.Span.Start;
+        if (literal.Source.GetLinePosition(literal.Span.Start).Line != literal.Source.GetLinePosition(endOffset).Line)
+        {
+            WriteMultilineObjectLiteral(literal);
+            return;
+        }
+
         _writer.Write("{ ");
         for (var i = 0; i < literal.Properties.Count; i++)
         {
@@ -1759,6 +1766,69 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write(" }");
+    }
+
+    private void WriteMultilineObjectLiteral(ObjectLiteralExpressionSyntax literal)
+    {
+        _writer.WriteLine("{");
+        _writer.Indent();
+        var trailingComma = HasTrailingCommaBeforeClose(literal);
+        for (var i = 0; i < literal.Properties.Count; i++)
+        {
+            switch (literal.Properties[i])
+            {
+                case PropertyAssignmentSyntax property:
+                    WriteIdentifier(property.Name);
+                    _writer.Write(": ");
+                    WriteExpression(property.Initializer);
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthand:
+                    if (_cjsPlan?.IsActive == true && !IsCjsShadowed(shorthand.Name.Value) &&
+                        _cjsPlan.IdentifierReplacements.TryGetValue(shorthand.Name.Value, out var replacement))
+                    {
+                        _writer.Write(shorthand.Name.Value);
+                        _writer.Write(": ");
+                        _writer.Write(replacement);
+                    }
+                    else
+                    {
+                        WriteIdentifier(shorthand.Name);
+                    }
+
+                    break;
+                case SpreadAssignmentSyntax spread:
+                    _writer.Write("...");
+                    WriteExpression(spread.Expression);
+                    break;
+            }
+
+            if (i + 1 < literal.Properties.Count || trailingComma)
+            {
+                _writer.Write(',');
+            }
+
+            _writer.WriteLine();
+        }
+
+        _writer.Unindent();
+        _writer.Write('}');
+    }
+
+    private static bool HasTrailingCommaBeforeClose(ObjectLiteralExpressionSyntax literal)
+    {
+        var bytes = literal.Source.Bytes;
+        var position = Math.Min(bytes.Length - 1, literal.Span.End - 1);
+        if (position >= 0 && bytes[position] == (byte)'}')
+        {
+            position--;
+        }
+
+        while (position >= 0 && bytes[position] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+        {
+            position--;
+        }
+
+        return position >= 0 && bytes[position] == (byte)',';
     }
 
     private void WriteObjectLiteralWithMembers(ObjectLiteralExpressionSyntax literal)
@@ -1920,6 +1990,11 @@ public sealed partial class JavaScriptEmitter
 
     private static bool ArrowParametersUseParentheses(ArrowFunctionSyntax arrow)
     {
+        if (arrow.TypeParameters.Count > 0)
+        {
+            return true;
+        }
+
         var bytes = arrow.Source.Bytes;
         var start = Math.Clamp(arrow.Span.Start, 0, bytes.Length);
         if ((arrow.Modifiers & SyntaxModifiers.Async) != 0 && start + 5 <= bytes.Length)
