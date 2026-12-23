@@ -56,6 +56,7 @@ public sealed partial class Checker
             _currentThisType = staticType ?? previousThis;
             _currentStaticBlockClass = classDeclaration;
             _inStaticBlockControlContext = true;
+            _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
             try
             {
                 var staticBlockResult = CheckStatement(staticBlock.Body);
@@ -63,6 +64,7 @@ public sealed partial class Checker
             }
             finally
             {
+                _jumpContexts.Pop();
                 _currentThisType = previousThis;
                 _currentStaticBlockClass = previousStaticBlockClass;
                 _inStaticBlockControlContext = previousStaticBlockControlContext;

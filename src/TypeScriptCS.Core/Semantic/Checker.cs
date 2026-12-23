@@ -1003,6 +1003,7 @@ public sealed partial class Checker
         _inStaticBlockControlContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
+        _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         try
         {
             var bodyResult = CheckStatement(declaration.Body);
@@ -1021,6 +1022,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _jumpContexts.Pop();
             _functionNestingDepth--;
             if (_iifeCallDepth > 0)
             {
@@ -1171,6 +1173,10 @@ public sealed partial class Checker
             case ClassDeclarationSyntax nestedClass:
                 CheckClassStaticBlocks(nestedClass);
                 return FlowResult.FallThrough(_flow.Clone());
+            case LabeledStatementSyntax labeledStatement:
+                return CheckLabeledStatement(labeledStatement);
+            case SwitchStatementSyntax switchStatement:
+                return CheckSwitchStatement(switchStatement);
             case ReturnStatementSyntax returnStatement:
                 CheckReturnStatement(returnStatement);
                 return FlowResult.Terminate(_flow.Clone());
@@ -1189,9 +1195,11 @@ public sealed partial class Checker
                 return CheckForInStatement(forInStatement);
             case ForOfStatementSyntax forOfStatement:
                 return CheckForOfStatement(forOfStatement);
-            case BreakStatementSyntax:
+            case BreakStatementSyntax breakStatement:
+                ValidateJumpStatement(breakStatement, breakStatement.Label, isContinue: false);
                 return new FlowResult { Breaks = { _flow.Clone() } };
-            case ContinueStatementSyntax:
+            case ContinueStatementSyntax continueStatement:
+                ValidateJumpStatement(continueStatement, continueStatement.Label, isContinue: true);
                 return new FlowResult { Continues = { _flow.Clone() } };
             default:
                 return FlowResult.FallThrough(_flow.Clone());
@@ -1263,27 +1271,35 @@ public sealed partial class Checker
 
     private FlowResult CheckWhileStatement(WhileStatementSyntax whileStatement)
     {
-        var loopEntry = ComputeWhileLoopEntry(_flow.Clone(), whileStatement);
-        _flow = loopEntry.Clone();
-        CheckExpression(whileStatement.Condition);
-        var afterCondition = _flow.Clone();
-        _flow = NarrowState(afterCondition, whileStatement.Condition, true);
-        var bodyResult = CheckStatement(whileStatement.Statement);
-        var result = new FlowResult();
-        result.Terminating.AddRange(bodyResult.Terminating);
-        result.Breaks.AddRange(bodyResult.Breaks);
-        result.Normals.AddRange(bodyResult.Normals);
-        result.Normals.AddRange(bodyResult.Breaks);
-        foreach (var continueState in bodyResult.Continues)
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Iteration));
+        try
         {
-            _flow = continueState.Clone();
+            var loopEntry = ComputeWhileLoopEntry(_flow.Clone(), whileStatement);
+            _flow = loopEntry.Clone();
             CheckExpression(whileStatement.Condition);
-            result.Normals.Add(_flow.Clone());
-        }
+            var afterCondition = _flow.Clone();
+            _flow = NarrowState(afterCondition, whileStatement.Condition, true);
+            var bodyResult = CheckStatement(whileStatement.Statement);
+            var result = new FlowResult();
+            result.Terminating.AddRange(bodyResult.Terminating);
+            result.Breaks.AddRange(bodyResult.Breaks);
+            result.Normals.AddRange(bodyResult.Normals);
+            result.Normals.AddRange(bodyResult.Breaks);
+            foreach (var continueState in bodyResult.Continues)
+            {
+                _flow = continueState.Clone();
+                CheckExpression(whileStatement.Condition);
+                result.Normals.Add(_flow.Clone());
+            }
 
-        result.Normals.Add(NarrowState(afterCondition, whileStatement.Condition, false));
-        _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
-        return result;
+            result.Normals.Add(NarrowState(afterCondition, whileStatement.Condition, false));
+            _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            return result;
+        }
+        finally
+        {
+            _jumpContexts.Pop();
+        }
     }
 
     private FlowState ComputeWhileLoopEntry(FlowState entryState, WhileStatementSyntax whileStatement)
@@ -1396,31 +1412,40 @@ public sealed partial class Checker
 
     private FlowResult CheckDoStatement(DoStatementSyntax doStatement)
     {
-        _flow = _flow.Clone();
-        var bodyResult = CheckStatement(doStatement.Statement);
-        var result = new FlowResult();
-        result.Terminating.AddRange(bodyResult.Terminating);
-        result.Normals.AddRange(bodyResult.Breaks);
-        foreach (var state in bodyResult.Normals.Concat(bodyResult.Continues))
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Iteration));
+        try
         {
-            _flow = state.Clone();
-            CheckExpression(doStatement.Condition);
-            var afterCondition = _flow.Clone();
-            result.Normals.Add(NarrowState(afterCondition, doStatement.Condition, false));
-            var truthy = NarrowState(afterCondition, doStatement.Condition, true);
-            if (!truthy.IsUnreachable)
+            _flow = _flow.Clone();
+            var bodyResult = CheckStatement(doStatement.Statement);
+            var result = new FlowResult();
+            result.Terminating.AddRange(bodyResult.Terminating);
+            result.Normals.AddRange(bodyResult.Breaks);
+            foreach (var state in bodyResult.Normals.Concat(bodyResult.Continues))
             {
-                result.Normals.Add(truthy);
+                _flow = state.Clone();
+                CheckExpression(doStatement.Condition);
+                var afterCondition = _flow.Clone();
+                result.Normals.Add(NarrowState(afterCondition, doStatement.Condition, false));
+                var truthy = NarrowState(afterCondition, doStatement.Condition, true);
+                if (!truthy.IsUnreachable)
+                {
+                    result.Normals.Add(truthy);
+                }
             }
-        }
 
-        _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
-        return result;
+            _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            return result;
+        }
+        finally
+        {
+            _jumpContexts.Pop();
+        }
     }
 
     private FlowResult CheckForStatement(ForStatementSyntax forStatement)
     {
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Iteration));
         try
         {
             _flow = _flow.Clone();
@@ -1470,6 +1495,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _jumpContexts.Pop();
             _localScopes.Pop();
         }
     }
@@ -1477,6 +1503,7 @@ public sealed partial class Checker
     private FlowResult CheckForInStatement(ForInStatementSyntax forInStatement)
     {
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Iteration));
         try
         {
             _flow = _flow.Clone();
@@ -1517,6 +1544,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _jumpContexts.Pop();
             _localScopes.Pop();
         }
     }
@@ -1529,6 +1557,7 @@ public sealed partial class Checker
         }
 
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Iteration));
         try
         {
             _flow = _flow.Clone();
@@ -1577,6 +1606,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _jumpContexts.Pop();
             _localScopes.Pop();
         }
     }
@@ -3910,6 +3940,7 @@ public sealed partial class Checker
         _inStaticBlockControlContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
+        _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         TsType returnType;
         FlowState? propagationFlow = null;
         try
@@ -3970,6 +4001,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _jumpContexts.Pop();
             _functionNestingDepth--;
             if (_iifeCallDepth > 0)
             {

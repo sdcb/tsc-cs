@@ -100,6 +100,78 @@ public sealed class EnumSemanticWaveTests
     }
 
     [Fact]
+    public void ReportsStaticBlockJumpsCrossingFunctionBoundary()
+    {
+        var diagnostics = CompileCheck("""
+            function foo(v: number) {
+                label: while (v) {
+                    class C {
+                        static {
+                            if (v === 1) {
+                                break label;
+                            }
+                            if (v === 2) {
+                                continue label;
+                            }
+                            if (v === 3) {
+                                break;
+                            }
+                            if (v === 4) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (v === 5) {
+                        break label;
+                    }
+                    if (v === 6) {
+                        continue label;
+                    }
+                    if (v === 7) {
+                        break;
+                    }
+                    if (v === 8) {
+                        continue;
+                    }
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [(6, 21, 1107), (9, 21, 1107), (12, 21, 1107), (15, 21, 1107)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.All(
+            diagnostics,
+            static diagnostic => Assert.Equal("Jump target cannot cross function boundary.", diagnostic.Message));
+    }
+
+    [Fact]
+    public void AcceptsJumpsTargetedWithinStaticBlock()
+    {
+        var diagnostics = CompileCheck("""
+            function foo(v: number) {
+                class C {
+                    static {
+                        outer: break outer;
+                        loop: while (v) {
+                            if (v === 1) break loop;
+                            if (v === 2) continue loop;
+                            if (v === 3) break;
+                            if (v === 4) continue;
+                        }
+                        switch (v) {
+                            default: break;
+                        }
+                    }
+                }
+            }
+            """);
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
     public void ReportsRestrictedStaticBlockStatementsInNestedClasses()
     {
         var diagnostics = CompileCheck("""
