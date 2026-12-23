@@ -4337,8 +4337,7 @@ public sealed partial class Checker
             var target = TypeRelations.Materialize(parameter.IsRest && parameter.Type is ArrayType array
                 ? array.ElementType
                 : parameter.Type);
-            var acceptsOptionalUndefined = parameter.IsOptional && StrictNullChecks &&
-                TypeRelations.Materialize(argumentTypes[i]) is PrimitiveType { DisplayName: "undefined" };
+            var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (acceptsOptionalUndefined ||
                 TypeRelations.IsAssignableTo(argumentTypes[i], target) ||
                 AreKnownIdentical(argumentTypes[i], target) ||
@@ -4526,8 +4525,7 @@ public sealed partial class Checker
             }
 
             var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
-            var acceptsOptionalUndefined = parameter.IsOptional && StrictNullChecks &&
-                TypeRelations.Materialize(argumentTypes[i]) is PrimitiveType { DisplayName: "undefined" };
+            var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (!acceptsOptionalUndefined &&
                 !TypeRelations.IsAssignableTo(argumentTypes[i], target) &&
                 !AreKnownIdentical(argumentTypes[i], target) &&
@@ -4538,6 +4536,39 @@ public sealed partial class Checker
         }
 
         return true;
+    }
+
+    private bool AcceptsOptionalUndefinedArgument(ParameterType parameter, TsType rawArgumentType, TsType target)
+    {
+        if (!parameter.IsOptional || !StrictNullChecks)
+        {
+            return false;
+        }
+
+        var argumentType = TypeRelations.Materialize(rawArgumentType);
+        if (argumentType is PrimitiveType { DisplayName: "undefined" })
+        {
+            return true;
+        }
+
+        if (argumentType is not UnionType union ||
+            !union.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return false;
+        }
+
+        var remaining = union.Types
+            .Where(static type => type is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        if (remaining.Length == 0)
+        {
+            return true;
+        }
+
+        var presentType = remaining.Length == 1 ? remaining[0] : new UnionType(remaining);
+        return TypeRelations.IsAssignableTo(presentType, target) ||
+            AreKnownIdentical(presentType, target) ||
+            IsGenericFunctionAssignableToTarget(presentType, target);
     }
 
     private static bool AreKnownIdentical(TsType left, TsType right)
@@ -5741,8 +5772,7 @@ public sealed partial class Checker
                 contextualError = ValidateObjectLiteralArgument(literal, sourceObject, targetObject);
             }
 
-            var acceptsOptionalUndefined = parameter.IsOptional && StrictNullChecks &&
-                TypeRelations.Materialize(argumentTypes[i]) is PrimitiveType { DisplayName: "undefined" };
+            var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (!contextualError &&
                 !acceptsOptionalUndefined &&
                 !TypeRelations.IsAssignableTo(argumentTypes[i], target) &&
