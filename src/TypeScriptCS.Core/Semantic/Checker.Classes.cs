@@ -134,9 +134,11 @@ public sealed partial class Checker
         }
 
         var type = TypeRelations.Materialize(expressionType);
+        var staticClassName = $"typeof {className.Value}";
         if (type is not ObjectType objectType ||
             objectType.Name is null ||
             objectType.Name == className.Value ||
+            objectType.Name == staticClassName ||
             !objectType.Properties.Any(property => property.Name == access.Name.Value))
         {
             return;
@@ -218,6 +220,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
     {
+        CheckClassDecorators(declaration.Decorators);
         if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
         {
             return;

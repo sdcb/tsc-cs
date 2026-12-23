@@ -782,8 +782,9 @@ public sealed partial class Checker
 
     private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression, FunctionType? contextualType = null)
     {
-        CheckFunctionDeclaration(expression.Declaration, contextualType: contextualType);
-        return ResolveFunctionSignature(expression.Declaration, out _, contextualType: contextualType);
+        var outerEnvironment = CurrentTypeEnvironment;
+        CheckFunctionDeclaration(expression.Declaration, outerEnvironment, contextualType);
+        return ResolveFunctionSignature(expression.Declaration, out _, outerEnvironment, contextualType);
     }
 
     private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
@@ -1167,7 +1168,7 @@ public sealed partial class Checker
                 }
 
                 _flow.Assigned[symbol] = true;
-                CheckFunctionDeclaration(nestedFunction);
+                CheckFunctionDeclaration(nestedFunction, CurrentTypeEnvironment);
                 return FlowResult.FallThrough(_flow.Clone());
             case ExpressionStatementSyntax expressionStatement:
                 CheckExpression(expressionStatement.Expression);
@@ -1749,7 +1750,15 @@ public sealed partial class Checker
         }
 
         _hasReturnValue = true;
-        var expressionType = CheckExpression(statement.Expression);
+        var returnExpression = statement.Expression;
+        while (returnExpression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            returnExpression = parenthesized.Expression;
+        }
+
+        var expressionType = returnExpression is FunctionExpressionSyntax or ArrowFunctionSyntax
+            ? CheckExpressionWithContextResult(statement.Expression, _currentReturnType).Type
+            : CheckExpression(statement.Expression);
         if (!TypeRelations.IsAssignableTo(expressionType, _currentReturnType))
         {
             ReportRelationFailure(expressionType, _currentReturnType, statement.Span, 2322);
@@ -4268,6 +4277,7 @@ public sealed partial class Checker
 
     private TsType CheckClassExpression(ClassExpressionSyntax expression)
     {
+        CheckClassDecorators(expression.Decorators);
         return _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
     }
 
