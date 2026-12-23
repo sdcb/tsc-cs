@@ -6,6 +6,32 @@ namespace TypeScriptCS.Tests;
 public sealed class DeclarationComputedProbeTests
 {
     [Fact]
+    public void ExpandsExternalMappedIntersectionForDefaultPropertyExport()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            { "compilerOptions": { "target": "es2015", "module": "commonjs", "declaration": true },
+              "files": ["locale.d.ts", "instance.d.ts", "app.ts"] }
+            """,
+            ("locale.d.ts", "export type Locale = { weekdays: string };\nexport type CustomLocale = { weekdays: string };\nexport type key = \"ar\" | \"bg\";\n"),
+            ("instance.d.ts", "import { Locale, CustomLocale, key as LocaleKey } from \"./locale\";\nexport interface FlatpickrFn { l10ns: { [k in LocaleKey]?: CustomLocale } & { default: Locale }; }\n"),
+            ("app.ts", "import { FlatpickrFn } from \"./instance\";\nconst fp = { l10ns: {} } as FlatpickrFn;\nexport default fp.l10ns;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(
+            "declare const _default: {\n" +
+            "    ar?: import(\"./locale\").CustomLocale | undefined;\n" +
+            "    bg?: import(\"./locale\").CustomLocale | undefined;\n" +
+            "} & {\n" +
+            "    default: import(\"./locale\").Locale;\n" +
+            "};\n" +
+            "export default _default;\n",
+            File.ReadAllText(Path.Combine(project.Directory, "app.d.ts")));
+    }
+
+    [Fact]
     public void PreservesUntypedAmbientImportAndAnyComputedMethodShape()
     {
         using var project = TemporaryProject.Create(

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -124,9 +125,136 @@ public sealed partial class DeclarationEmitter
                 return new IntersectionDeclaredType(intersection.Types
                     .Select(type => ConvertExternalDeclarationType(type, owner))
                     .ToArray());
+            case ObjectTypeSyntax objectType:
+                return ConvertExternalObjectType(objectType, owner);
+            case MappedTypeSyntax mapped:
+                return ConvertExternalMappedType(mapped, owner);
             default:
                 return new SyntaxDeclaredType(syntax, MapSource: false);
         }
+    }
+
+    private DeclaredType ConvertExternalObjectType(ObjectTypeSyntax objectType, SourceFileSyntax owner)
+    {
+        var properties = new List<DeclaredProperty>();
+        foreach (var member in objectType.Members)
+        {
+            if (member is not PropertySignatureSyntax property)
+            {
+                continue;
+            }
+
+            var name = GetPropertyNameText(property.Name);
+            if (!IsSimpleDeclaredPropertyName(name))
+            {
+                name = JsStringCodec.Quote(name);
+            }
+
+            properties.Add(new DeclaredProperty(
+                name,
+                property.IsOptional,
+                property.Type is not null
+                    ? ConvertExternalDeclarationType(property.Type, owner)
+                    : new KeywordDeclaredType("any")));
+        }
+
+        return new ObjectDeclaredType(properties);
+    }
+
+    private DeclaredType ConvertExternalMappedType(MappedTypeSyntax mapped, SourceFileSyntax owner)
+    {
+        var keys = ExpandMappedKeyNames(ConvertExternalDeclarationType(mapped.Constraint, owner), 0);
+        if (keys.Count == 0)
+        {
+            return new SyntaxDeclaredType(mapped, MapSource: false);
+        }
+
+        var valueType = mapped.Type is not null
+            ? ConvertExternalDeclarationType(mapped.Type, owner)
+            : new KeywordDeclaredType("any");
+        var optional = mapped.QuestionToken is not null;
+        if (optional && valueType is not KeywordDeclaredType { Keyword: "undefined" })
+        {
+            valueType = new UnionDeclaredType([valueType, new KeywordDeclaredType("undefined")]);
+        }
+
+        var properties = new List<DeclaredProperty>(keys.Count);
+        foreach (var key in keys)
+        {
+            var name = IsSimpleDeclaredPropertyName(key) ? key : JsStringCodec.Quote(key);
+            properties.Add(new DeclaredProperty(name, optional, valueType));
+        }
+
+        return new ObjectDeclaredType(properties);
+    }
+
+    private IReadOnlyList<string> ExpandMappedKeyNames(DeclaredType type, int depth)
+    {
+        if (depth > 8)
+        {
+            return [];
+        }
+
+        switch (type)
+        {
+            case NamedDeclaredType { TypeAlias: { } alias, SourceFile: { } owner }:
+                return ExpandMappedKeyNames(ConvertExternalDeclarationType(alias.Type, owner), depth + 1);
+            case UnionDeclaredType union:
+                var names = new List<string>();
+                foreach (var member in union.Types)
+                {
+                    foreach (var name in ExpandMappedKeyNames(member, depth + 1))
+                    {
+                        if (!names.Contains(name, StringComparer.Ordinal))
+                        {
+                            names.Add(name);
+                        }
+                    }
+                }
+
+                return names;
+            case SyntaxDeclaredType { Syntax: LiteralTypeSyntax literal }:
+                return [literal.Literal is LiteralExpressionSyntax expression
+                    ? expression.CookedValue
+                    : literal.Literal.Text];
+            default:
+                return [];
+        }
+    }
+
+    private static bool IsSimpleDeclaredPropertyName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !(char.IsLetter(name[0]) || name[0] is '_' or '$'))
+        {
+            return false;
+        }
+
+        for (var i = 1; i < name.Length; i++)
+        {
+            if (!(char.IsLetterOrDigit(name[i]) || name[i] is '_' or '$'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool ShouldExpandDefaultExport(ExpressionSyntax expression, out DeclaredType type)
+    {
+        type = new KeywordDeclaredType("any");
+        if (expression is IdentifierExpressionSyntax)
+        {
+            return false;
+        }
+
+        type = InferExpressionType(expression, scope: null);
+        if (expression is PropertyAccessExpressionSyntax)
+        {
+            return type is ObjectDeclaredType or IntersectionDeclaredType or ArrayDeclaredType or TupleDeclaredType or FunctionDeclaredType;
+        }
+
+        return true;
     }
 
     private DeclaredType ConvertExternalTypeReference(TypeReferenceSyntax reference, SourceFileSyntax owner)
@@ -955,6 +1083,7 @@ public sealed partial class DeclarationEmitter
 
     private string? GetPreferredModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
     {
+        var resolvedTargetPath = NormalizeProjectPath(targetFile.Source.FilePath);
         var relative = GetRelativeModuleSpecifier(fromFile, targetFile);
         if (relative is null)
         {
@@ -966,6 +1095,19 @@ public sealed partial class DeclarationEmitter
         var nodeModulesIndex = unquoted.IndexOf(nodeModulesSegment, StringComparison.Ordinal);
         if (nodeModulesIndex < 0)
         {
+            if (_moduleKind == "commonjs" &&
+                targetFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
+                unquoted.EndsWith(".js", StringComparison.Ordinal))
+            {
+                var extensionlessRelative = unquoted[..^3];
+                var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, extensionlessRelative);
+                if (resolved is not null &&
+                    string.Equals(NormalizeProjectPath(resolved.FilePath), NormalizeProjectPath(targetFile.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                {
+                    return "\"" + extensionlessRelative + "\"";
+                }
+            }
+
             return relative;
         }
 
@@ -996,7 +1138,7 @@ public sealed partial class DeclarationEmitter
             candidates.Add(suffix);
         }
 
-        var targetPath = NormalizeProjectPath(targetFile.Source.FilePath);
+        var targetPath = resolvedTargetPath;
         foreach (var candidate in candidates)
         {
             if (string.IsNullOrEmpty(candidate) || candidate.Contains("..", StringComparison.Ordinal))
@@ -1830,7 +1972,9 @@ public sealed partial class DeclarationEmitter
             {
                 case PropertySignatureSyntax property when NameMatches(property.Name, name):
                     return property.Type is not null
-                        ? new SyntaxDeclaredType(property.Type, MapSource: false)
+                        ? _sourceFile is not null && !IsSameSourceFile(file, _sourceFile)
+                            ? ConvertExternalDeclarationType(property.Type, file)
+                            : new SyntaxDeclaredType(property.Type, MapSource: false)
                         : new KeywordDeclaredType("any");
                 case MethodSignatureSyntax method when NameMatches(method.Name, name):
                     return new FunctionDeclaredType(

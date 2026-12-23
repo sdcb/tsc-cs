@@ -49,8 +49,12 @@ public sealed partial class DeclarationEmitter
                 }
 
                 break;
-            case ExportAssignmentSyntax assignment:
-                references.UnionWith(CollectExpressionReferences(assignment.Expression));
+                case ExportAssignmentSyntax assignment:
+                    if (!ShouldExpandDefaultExport(assignment.Expression, out _))
+                    {
+                        references.UnionWith(CollectExpressionReferences(assignment.Expression));
+                    }
+
                 break;
             case ExportDeclarationSyntax exportDeclaration when exportDeclaration.ModuleSpecifier is null:
                 foreach (var specifier in exportDeclaration.NamedExports)
