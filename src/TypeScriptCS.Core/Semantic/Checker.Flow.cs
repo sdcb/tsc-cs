@@ -327,6 +327,7 @@ public sealed partial class Checker
                     ApplyInNarrowing(state, binary, whenTrue);
                     return;
                 case SyntaxKind.InstanceOfKeyword:
+                    ApplyInstanceofNarrowing(state, binary, whenTrue);
                     return;
                 case SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
                     SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken:
@@ -376,6 +377,358 @@ public sealed partial class Checker
             ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
         }
     }
+
+    private void ApplyInstanceofNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
+    {
+        if (!TryGetInstanceofTargetType(state, binary.Right, out var instanceType))
+        {
+            return;
+        }
+
+        instanceType = TypeRelations.Materialize(instanceType);
+        if (!IsUsableInstanceofTarget(instanceType) ||
+            !conditionTrue && !CanNarrowInstanceofFalseBranch(instanceType))
+        {
+            return;
+        }
+
+        ApplyNarrowingToPath(
+            state,
+            binary.Left,
+            (type, keep) => NarrowTypeForInstanceof(type, instanceType, keep),
+            conditionTrue);
+    }
+
+    private bool TryGetInstanceofTargetType(FlowState state, ExpressionSyntax expression, out TsType instanceType)
+    {
+        expression = UnwrapParentheses(expression);
+        TsType? constructorType;
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            constructorType = symbol.Type;
+        }
+        else
+        {
+            // The condition was already checked normally. Reuse the expression checker for
+            // qualified constructors while keeping flow and diagnostics untouched by this probe.
+            var previousFlow = _flow;
+            _flow = state.Clone();
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                constructorType = CheckExpression(expression);
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+                _flow = previousFlow;
+            }
+        }
+
+        return TryGetInstanceofInstanceType(constructorType, out instanceType);
+    }
+
+    // Mirrors getInstanceType in the pinned typescript-go flow checker: prefer the constructor's
+    // prototype instance type and otherwise use the return types of its construct signatures.
+    private static bool TryGetInstanceofInstanceType(TsType rawConstructor, out TsType instanceType)
+    {
+        var constructorType = TypeRelations.Materialize(rawConstructor);
+        switch (constructorType)
+        {
+            case ConstructorType constructor:
+                instanceType = GetErasedConstructorInstanceType(constructor);
+                return IsUsableInstanceofTarget(instanceType);
+
+            case ObjectType constructorObject:
+                var prototype = constructorObject.Properties.FirstOrDefault(static property => property.Name == "prototype");
+                if (prototype is not null)
+                {
+                    var prototypeType = TypeRelations.Materialize(prototype.Type);
+                    if (IsUsableInstanceofTarget(prototypeType))
+                    {
+                        instanceType = prototypeType;
+                        return true;
+                    }
+                }
+
+                var constructed = constructorObject.ConstructSignatures
+                    .Select(GetErasedConstructorInstanceType)
+                    .Where(IsUsableInstanceofTarget)
+                    .ToArray();
+                if (constructed.Length > 0)
+                {
+                    instanceType = CombineFlowTypes(constructed);
+                    return true;
+                }
+
+                break;
+
+            case TypeParameterType { Constraint: not null } constrained:
+                return TryGetInstanceofInstanceType(constrained.Constraint, out instanceType);
+
+            case UnionType constructorUnion:
+                var constructedParts = new List<TsType>(constructorUnion.Types.Count);
+                foreach (var member in constructorUnion.Types)
+                {
+                    if (!TryGetInstanceofInstanceType(member, out var memberInstance))
+                    {
+                        instanceType = null!;
+                        return false;
+                    }
+
+                    constructedParts.Add(memberInstance);
+                }
+
+                if (constructedParts.Count > 0)
+                {
+                    instanceType = CombineFlowTypes(constructedParts);
+                    return true;
+                }
+
+                break;
+        }
+
+        instanceType = null!;
+        return false;
+    }
+
+    private static TsType GetErasedConstructorInstanceType(ConstructorType constructor)
+    {
+        if (constructor.TypeParameters.Count == 0)
+        {
+            return constructor.InstanceType;
+        }
+
+        var substitutions = new Dictionary<object, TsType>(constructor.TypeParameters.Count);
+        foreach (var parameter in constructor.TypeParameters)
+        {
+            substitutions[parameter.Identity] = PrimitiveType.Any;
+        }
+
+        return TypeRelations.Substitute(constructor.InstanceType, substitutions);
+    }
+
+    private static bool IsUsableInstanceofTarget(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ErrorType or DeferredType => false,
+            PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" or "never" } => false,
+            TypeParameterType { Constraint: not null } constrained => IsUsableInstanceofTarget(constrained.Constraint),
+            TypeParameterType => false,
+            UnionType union => union.Types.Count > 0 && union.Types.All(IsUsableInstanceofTarget),
+            IntersectionType intersection => intersection.Types.Count > 0 && intersection.Types.Any(IsUsableInstanceofTarget),
+            _ => type.IsObjectLike,
+        };
+    }
+
+    private static bool CanNarrowInstanceofFalseBranch(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType obj => obj.Name is not null || obj.AliasDisplayName is not null ||
+                obj.Properties.Count > 0 || obj.IndexSignatures.Count > 0 ||
+                obj.CallSignatures.Count > 0 || obj.ConstructSignatures.Count > 0,
+            ArrayType or TupleType or FunctionType => true,
+            TypeParameterType { Constraint: not null } constrained => CanNarrowInstanceofFalseBranch(constrained.Constraint),
+            _ => false,
+        };
+    }
+
+    // Mirrors narrowTypeByInstanceof in the pinned typescript-go flow checker: keep the most
+    // specific directly related union constituent in the true branch, and exclude constituents
+    // derived from the instance type in the false branch. Class identity comes first so a base
+    // class or an equally shaped class is not structurally misclassified as a subclass.
+    private static TsType NarrowTypeForInstanceof(TsType rawType, TsType rawInstanceType, bool whenTrue)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var instanceType = TypeRelations.Materialize(rawInstanceType);
+        if (!IsUsableInstanceofTarget(instanceType) || type is ErrorType or DeferredType)
+        {
+            return type;
+        }
+
+        if (type is PrimitiveType { DisplayName: "never" })
+        {
+            return type;
+        }
+
+        if (type.IsAny)
+        {
+            if (!whenTrue || IsGlobalObjectOrFunctionInstance(instanceType))
+            {
+                return type;
+            }
+
+            return instanceType;
+        }
+
+        if (type is PrimitiveType { DisplayName: "unknown" })
+        {
+            return whenTrue ? instanceType : type;
+        }
+
+        if (type is UnionType union)
+        {
+            if (!whenTrue)
+            {
+                var remaining = new List<TsType>();
+                foreach (var member in union.Types)
+                {
+                    var narrowedMember = NarrowTypeForInstanceof(member, instanceType, whenTrue: false);
+                    if (!narrowedMember.IsNever)
+                    {
+                        remaining.Add(narrowedMember);
+                    }
+                }
+
+                return CombineFlowTypes(remaining);
+            }
+
+            var matched = new List<TsType>();
+            var parameterFallback = new List<TsType>();
+            foreach (var member in union.Types)
+            {
+                if (member is UnionType)
+                {
+                    var narrowedMember = NarrowTypeForInstanceof(member, instanceType, whenTrue: true);
+                    if (!narrowedMember.IsNever)
+                    {
+                        matched.Add(narrowedMember);
+                    }
+
+                    continue;
+                }
+
+                switch (GetInstanceofRelation(member, instanceType))
+                {
+                    case InstanceofRelation.MemberDerivedFromTarget:
+                        matched.Add(member);
+                        break;
+                    case InstanceofRelation.TargetDerivedFromMember:
+                    case InstanceofRelation.Equivalent:
+                        matched.Add(instanceType);
+                        break;
+                    default:
+                        if (member is TypeParameterType)
+                        {
+                            var narrowedMember = NarrowTypeForInstanceof(member, instanceType, whenTrue: true);
+                            if (!narrowedMember.IsNever)
+                            {
+                                parameterFallback.Add(narrowedMember);
+                            }
+                        }
+
+                        break;
+                }
+            }
+
+            return matched.Count > 0
+                ? CombineFlowTypes(matched)
+                : parameterFallback.Count > 0
+                    ? CombineFlowTypes(parameterFallback)
+                    : PrimitiveType.Never;
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            if (parameter.Constraint is not null)
+            {
+                var narrowedConstraint = NarrowTypeForInstanceof(parameter.Constraint, instanceType, whenTrue);
+                if (narrowedConstraint is PrimitiveType { IsNever: true })
+                {
+                    return PrimitiveType.Never;
+                }
+
+                return FlowTypesMatch(narrowedConstraint, parameter.Constraint)
+                    ? type
+                    : parameter.Narrow(narrowedConstraint);
+            }
+
+            return whenTrue ? new IntersectionType([type, instanceType]) : type;
+        }
+
+        var relation = GetInstanceofRelation(type, instanceType);
+        if (!whenTrue)
+        {
+            return relation == InstanceofRelation.MemberDerivedFromTarget ? PrimitiveType.Never : type;
+        }
+
+        return relation switch
+        {
+            InstanceofRelation.MemberDerivedFromTarget => type,
+            InstanceofRelation.TargetDerivedFromMember or InstanceofRelation.Equivalent => instanceType,
+            _ => new IntersectionType([type, instanceType]),
+        };
+    }
+
+    private enum InstanceofRelation
+    {
+        Unrelated,
+        MemberDerivedFromTarget,
+        TargetDerivedFromMember,
+        Equivalent,
+    }
+
+    private static InstanceofRelation GetInstanceofRelation(TsType rawMember, TsType rawTarget)
+    {
+        var member = TypeRelations.Materialize(rawMember);
+        var target = TypeRelations.Materialize(rawTarget);
+        var memberBaseName = GetInstanceofBaseName(member);
+        var targetBaseName = GetInstanceofBaseName(target);
+        if (memberBaseName is not null &&
+            string.Equals(memberBaseName, targetBaseName, StringComparison.Ordinal))
+        {
+            // Generic instantiations of the same class are all instances of that constructor.
+            return InstanceofRelation.MemberDerivedFromTarget;
+        }
+
+        var memberToTarget = TypeRelations.IsAssignableTo(member, target);
+        var targetToMember = TypeRelations.IsAssignableTo(target, member);
+        if (memberToTarget && !targetToMember)
+        {
+            return InstanceofRelation.MemberDerivedFromTarget;
+        }
+
+        if (targetToMember && !memberToTarget)
+        {
+            return InstanceofRelation.TargetDerivedFromMember;
+        }
+
+        return memberToTarget ? InstanceofRelation.Equivalent : InstanceofRelation.Unrelated;
+    }
+
+    private static string? GetInstanceofBaseName(TsType type) =>
+        TypeRelations.Materialize(type) switch
+        {
+            ObjectType { Name: { } name } => GetGenericBaseName(name),
+            ObjectType { AliasDisplayName: { } alias } => GetGenericBaseName(alias),
+            _ => null,
+        };
+
+    private static string GetGenericBaseName(string name)
+    {
+        var genericStart = name.IndexOf('<');
+        return genericStart < 0 ? name : name[..genericStart];
+    }
+
+    private static bool IsGlobalObjectOrFunctionInstance(TsType type) =>
+        TypeRelations.Materialize(type) is ObjectType { Name: "Object" or "Function" };
+
+    private static TsType CombineFlowTypes(IReadOnlyList<TsType> types) => types.Count switch
+    {
+        0 => PrimitiveType.Never,
+        1 => types[0],
+        _ => new UnionType(types),
+    };
 
     private void ApplySwitchCaseNarrowing(FlowState state, ExpressionSyntax discriminant, TsType caseValue, bool equal)
     {
