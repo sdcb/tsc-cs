@@ -1671,7 +1671,7 @@ public sealed partial class Checker
         }
         if (!exists && rootType is not UnionType)
         {
-            currentPathType = PrimitiveType.Undefined;
+            return;
         }
 
         var nextPathType = narrow(currentPathType);
