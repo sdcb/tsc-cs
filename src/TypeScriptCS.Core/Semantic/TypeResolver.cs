@@ -23,9 +23,36 @@ internal sealed record ResolvedObjectMembers(
     IReadOnlyList<TsProperty> Properties,
     IReadOnlyList<IndexSignatureType> IndexSignatures,
     IReadOnlyList<FunctionType> CallSignatures,
-    IReadOnlyList<ConstructorType> ConstructSignatures)
+    IReadOnlyList<ConstructorType> ConstructSignatures,
+    bool IsProvisional = false)
 {
     public static readonly ResolvedObjectMembers Empty = new([], [], [], []);
+
+    // Recursive lookups return a marker that ObjectType and InterfaceSymbol must not memoize.
+    // A later lookup after the active declaration finishes can produce the real member set.
+    public static readonly ResolvedObjectMembers Provisional = new(
+        ProvisionalTypeList<TsProperty>.Instance,
+        ProvisionalTypeList<IndexSignatureType>.Instance,
+        ProvisionalTypeList<FunctionType>.Instance,
+        ProvisionalTypeList<ConstructorType>.Instance,
+        IsProvisional: true);
+}
+
+internal sealed class ProvisionalTypeList<T> : IReadOnlyList<T>
+{
+    public static readonly ProvisionalTypeList<T> Instance = new();
+
+    private ProvisionalTypeList()
+    {
+    }
+
+    public int Count => 0;
+
+    public T this[int index] => throw new ArgumentOutOfRangeException(nameof(index));
+
+    public IEnumerator<T> GetEnumerator() => Enumerable.Empty<T>().GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
 internal sealed class TypeParameterEnvironment(Dictionary<string, TsType> values, IReadOnlyDictionary<string, TsType> constraints)
@@ -1109,7 +1136,7 @@ public sealed class TypeResolver
     {
         if (!_resolvingInterfaces.Add(declaration))
         {
-            return ResolvedObjectMembers.Empty;
+            return ResolvedObjectMembers.Provisional;
         }
 
         var pushedNamespace = PushDeclarationNamespace(declaration);
@@ -1262,7 +1289,7 @@ public sealed class TypeResolver
     {
         if (!_resolvingClasses.Add(declaration))
         {
-            return ResolvedObjectMembers.Empty;
+            return ResolvedObjectMembers.Provisional;
         }
 
         var pushedNamespace = PushDeclarationNamespace(declaration);

@@ -155,9 +155,20 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
 
             var members = _resolver.ResolveInterfaceMembers(_declaration, environment);
+            if (members.IsProvisional)
+            {
+                return members;
+            }
+
             foreach (var merged in _mergedDeclarations)
             {
-                members = MergeObjectMembers(members, merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment));
+                var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
+                if (additional.IsProvisional)
+                {
+                    return additional;
+                }
+
+                members = MergeObjectMembers(members, additional);
             }
 
             return resolved = members;
@@ -420,9 +431,20 @@ public sealed class ClassSymbol : TypeSymbol
             }
 
             var members = _resolver.ResolveClassMembers(_declaration, environment);
+            if (members.IsProvisional)
+            {
+                return members;
+            }
+
             foreach (var merged in _mergedInterfaces)
             {
-                members = InterfaceSymbol.MergeObjectMembers(members, merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment));
+                var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
+                if (additional.IsProvisional)
+                {
+                    return additional;
+                }
+
+                members = InterfaceSymbol.MergeObjectMembers(members, additional);
             }
 
             return resolved = members;

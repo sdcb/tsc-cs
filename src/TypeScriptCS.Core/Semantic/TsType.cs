@@ -328,9 +328,11 @@ public sealed class ObjectType : TsType
 
     public bool IsArrayDerived { get; }
 
-    public IReadOnlyList<ConstructorType> ConstructSignatures => _constructSignatures ??= _constructSignatureResolver?.Invoke() ?? [];
+    public IReadOnlyList<ConstructorType> ConstructSignatures =>
+        GetOrCache(ref _constructSignatures, _constructSignatureResolver);
 
-    public IReadOnlyList<FunctionType> CallSignatures => _callSignatures ??= _callSignatureResolver?.Invoke() ?? [];
+    public IReadOnlyList<FunctionType> CallSignatures =>
+        GetOrCache(ref _callSignatures, _callSignatureResolver);
 
     public IReadOnlyList<IndexSignatureType> IndexSignatures
     {
@@ -348,7 +350,7 @@ public sealed class ObjectType : TsType
 
             if (_indexSignatureResolver is not null)
             {
-                return _indexSignatures = _indexSignatureResolver.Invoke();
+                return GetOrCache(ref _indexSignatures, _indexSignatureResolver);
             }
 
             if (IndexValueType is { } indexValueType)
@@ -400,7 +402,23 @@ public sealed class ObjectType : TsType
 
     public override bool IsObjectLike => true;
 
-    public IReadOnlyList<TsProperty> Properties => _properties ??= _propertyResolver?.Invoke() ?? [];
+    public IReadOnlyList<TsProperty> Properties => GetOrCache(ref _properties, _propertyResolver);
+
+    private static IReadOnlyList<T> GetOrCache<T>(ref IReadOnlyList<T>? cache, Func<IReadOnlyList<T>>? resolver)
+    {
+        if (cache is not null)
+        {
+            return cache;
+        }
+
+        var resolved = resolver?.Invoke() ?? [];
+        if (ReferenceEquals(resolved, ProvisionalTypeList<T>.Instance))
+        {
+            return resolved;
+        }
+
+        return cache = resolved;
+    }
 
     public override string DisplayName
     {
@@ -2043,17 +2061,49 @@ public static class TypeRelations
                 displayName = $"{BaseGenericName(displayName)}<{string.Join(", ", typeArguments.Values.Select(static argument => argument.DisplayName))}>";
             }
 
+            IReadOnlyList<TsProperty> ResolveProperties()
+            {
+                var properties = obj.Properties;
+                return ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance)
+                    ? properties
+                    : properties.Select(property => property with { Type = Apply(property.Type) }).ToArray();
+            }
+
+            IReadOnlyList<ConstructorType> ResolveConstructSignatures()
+            {
+                var signatures = obj.ConstructSignatures;
+                return ReferenceEquals(signatures, ProvisionalTypeList<ConstructorType>.Instance)
+                    ? signatures
+                    : signatures.Select(ApplyConstructor).ToArray();
+            }
+
+            IReadOnlyList<FunctionType> ResolveCallSignatures()
+            {
+                var signatures = obj.CallSignatures;
+                return ReferenceEquals(signatures, ProvisionalTypeList<FunctionType>.Instance)
+                    ? signatures
+                    : signatures.Select(ApplyFunction).ToArray();
+            }
+
+            IReadOnlyList<IndexSignatureType> ResolveIndexSignatures()
+            {
+                var signatures = obj.IndexSignatures;
+                return ReferenceEquals(signatures, ProvisionalTypeList<IndexSignatureType>.Instance)
+                    ? signatures
+                    : signatures.Select(signature => new IndexSignatureType(Apply(signature.KeyType), Apply(signature.ValueType))).ToArray();
+            }
+
             result = new ObjectType(
                 displayName,
-                () => obj.Properties.Select(property => property with { Type = Apply(property.Type) }).ToArray(),
+                ResolveProperties,
                 typeArguments,
                 obj.IndexValueType is null ? null : Apply(obj.IndexValueType),
-                obj.ConstructSignatures.Select(ApplyConstructor).ToArray(),
-                obj.CallSignatures.Select(ApplyFunction).ToArray(),
-                obj.ArrayElementType is null ? null : Apply(obj.ArrayElementType),
-                obj.IsArrayDerived,
-                obj.AliasDisplayName,
-                obj.IndexSignatures.Select(signature => new IndexSignatureType(Apply(signature.KeyType), Apply(signature.ValueType))).ToArray());
+                arrayElementType: obj.ArrayElementType is null ? null : Apply(obj.ArrayElementType),
+                isArrayDerived: obj.IsArrayDerived,
+                aliasDisplayName: obj.AliasDisplayName,
+                indexSignatureResolver: ResolveIndexSignatures,
+                callSignatureResolver: ResolveCallSignatures,
+                constructSignatureResolver: ResolveConstructSignatures);
             _objects[obj] = result;
             return result;
         }
