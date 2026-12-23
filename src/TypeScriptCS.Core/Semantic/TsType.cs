@@ -4345,6 +4345,17 @@ public static class TypeRelations
         return substituter.Apply(type);
     }
 
+    /// <summary>
+    /// Instantiation entry point backed by the upstream-shaped 
+    /// <see cref="TypeMapper"/> model (provenance: internal/checker/types.go
+    /// instantiateType / internal/checker/mapper.go).</summary>
+    public static TsType Substitute(TsType type, TypeMapper mapper)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentNullException.ThrowIfNull(mapper);
+        return TypeMapper.InstantiateWithMapper(type, mapper);
+    }
+
     internal static TsType SubstituteThis(TsType type, TsType receiver)
     {
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)

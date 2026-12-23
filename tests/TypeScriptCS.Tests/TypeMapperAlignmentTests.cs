@@ -418,6 +418,27 @@ public sealed class TypeMapperAlignmentTests
         Assert.Throws<ArgumentException>(() => new DeferredTypeMapper([t, u], [() => t]));
     }
 
+    [Fact]
+    public void TypeRelationsSubstituteOverloadUsesMapperIdentityAndDefersUnrelatedSources()
+    {
+        var t = new TypeParameterType("T");
+        var u = new TypeParameterType("U");
+
+        var mapped = TypeRelations.Substitute(new ArrayType(t), TypeMapper.Simple(t, PrimitiveType.String));
+        var mappedArray = Assert.IsType<ArrayType>(mapped);
+        Assert.Same(PrimitiveType.String, mappedArray.ElementType);
+
+        var calls = 0;
+        var deferred = TypeMapper.Deferred([t], [() =>
+        {
+            calls++;
+            return PrimitiveType.Number;
+        }]);
+        var unrelated = TypeRelations.Substitute(new ArrayType(u), deferred);
+        Assert.IsType<ArrayType>(unrelated);
+        Assert.Equal(0, calls);
+    }
+
     private static TypeParameterType ResolveThisType()
     {
         var diagnostics = new DiagnosticBag();
