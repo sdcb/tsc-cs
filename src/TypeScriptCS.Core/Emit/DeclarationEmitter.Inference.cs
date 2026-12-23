@@ -63,6 +63,25 @@ public sealed partial class DeclarationEmitter
                 : new SyntaxDeclaredType(declaration.Type);
         }
 
+        if (declaration.Name is ArrayBindingPatternSyntax)
+        {
+            if (declaration.Initializer is ArrayLiteralExpressionSyntax arrayLiteral)
+            {
+                return InferArrayBindingLiteralType(arrayLiteral, scope);
+            }
+
+            return declaration.Initializer is not null
+                ? InferExpressionType(declaration.Initializer, scope)
+                : new KeywordDeclaredType("any");
+        }
+
+        if (declaration.Name is ObjectBindingPatternSyntax)
+        {
+            return declaration.Initializer is not null
+                ? InferExpressionType(declaration.Initializer, scope)
+                : new KeywordDeclaredType("any");
+        }
+
         if (declaration.Name is not IdentifierNameSyntax)
         {
             return new KeywordDeclaredType("any");
@@ -634,6 +653,28 @@ public sealed partial class DeclarationEmitter
         return new ArrayDeclaredType(CombineTypes(elementTypes));
     }
 
+    private DeclaredType InferArrayBindingLiteralType(ArrayLiteralExpressionSyntax literal, InferenceScope? scope)
+    {
+        var types = new List<DeclaredType>();
+        foreach (var element in literal.Elements)
+        {
+            if (element is OmittedExpressionSyntax)
+            {
+                types.Add(new KeywordDeclaredType("undefined"));
+                continue;
+            }
+
+            if (element is SpreadElementSyntax)
+            {
+                return InferArrayLiteralType(literal, scope);
+            }
+
+            types.Add(InferExpressionType(element, scope));
+        }
+
+        return new TupleDeclaredType(types);
+    }
+
     private DeclaredType InferBinaryExpressionType(BinaryExpressionSyntax binary, InferenceScope? scope)
     {
         switch (binary.OperatorToken)
@@ -710,8 +751,33 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        return unique.Count == 1 ? unique[0] : new UnionDeclaredType(unique);
+        var ordered = unique
+            .OrderBy(static type => GetUnionRank(type))
+            .ThenBy(TypeFingerprint, StringComparer.Ordinal)
+            .ToList();
+        return ordered.Count == 1 ? ordered[0] : new UnionDeclaredType(ordered);
     }
+
+    private static double GetUnionRank(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "any" or "unknown" } => -2,
+        KeywordDeclaredType { Keyword: "void" } => -1,
+        KeywordDeclaredType { Keyword: "string" } => 0,
+        KeywordDeclaredType { Keyword: "number" } => 1,
+        KeywordDeclaredType { Keyword: "bigint" } => 2,
+        KeywordDeclaredType { Keyword: "boolean" } => 3,
+        KeywordDeclaredType { Keyword: "symbol" } => 4,
+        KeywordDeclaredType { Keyword: "object" } => 6,
+        NamedDeclaredType => 8,
+        ObjectDeclaredType => 9,
+        ArrayDeclaredType => 10,
+        TupleDeclaredType => 11,
+        FunctionDeclaredType => 12,
+        IntersectionDeclaredType => 13,
+        KeywordDeclaredType { Keyword: "null" } => 30,
+        KeywordDeclaredType { Keyword: "undefined" } => 31,
+        _ => 14,
+    };
 
     private string TypeFingerprint(DeclaredType type) => type switch
     {

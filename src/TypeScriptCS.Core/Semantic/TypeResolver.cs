@@ -1985,6 +1985,16 @@ public sealed class TypeResolver
                 {
                     return valueInstance;
                 }
+
+                // A heritage value that evaluates to `any` (for example `const base = class {} as any`)
+                // is a valid base expression and must not fall through to a misleading TS2304. The
+                // same applies to values that already produced an error; avoid a duplicate cascade.
+                if (valueType.IsAny || valueType is ErrorType)
+                {
+                    return valueType;
+                }
+
+                return PrimitiveType.Any;
             }
 
             if (HeritageExpressionEvaluator is not null)
@@ -1993,6 +2003,11 @@ public sealed class TypeResolver
                 if (TryExtractHeritageInstanceType(evaluated, arguments, out var evaluatedInstance))
                 {
                     return evaluatedInstance;
+                }
+
+                if (evaluated is not null && (evaluated.IsAny || evaluated is ErrorType))
+                {
+                    return evaluated;
                 }
             }
 

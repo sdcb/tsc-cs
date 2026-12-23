@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Project;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -902,6 +903,14 @@ public sealed partial class DeclarationEmitter
 
     private void EmitVariable(VariableStatementSyntax statement, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
+        var declarations = statement.DeclarationList.Declarations
+            .Where(static declaration => IntroducesBindingName(declaration.Name))
+            .ToArray();
+        if (declarations.Length == 0)
+        {
+            return;
+        }
+
         EnterNode(statement);
         EmitDeclarationPrefix(
             statement.Modifiers,
@@ -929,20 +938,23 @@ public sealed partial class DeclarationEmitter
         var declarationKind = statement.DeclarationList.IsUsing ? "const" : statement.DeclarationList.DeclarationKind.GetText();
         _writer.Write(declarationKind);
         _writer.Write(' ');
-        for (var i = 0; i < statement.DeclarationList.Declarations.Count; i++)
+        for (var i = 0; i < declarations.Length; i++)
         {
             if (i > 0)
             {
                 _writer.Write(", ");
             }
 
-            var declaration = statement.DeclarationList.Declarations[i];
+            var declaration = declarations[i];
             EnterNode(declaration);
             WriteBindingName(declaration.Name);
-            if (declaration.Type is null && declarationKind == "const" && declaration.Initializer is not null && IsLiteralInitializer(declaration.Initializer))
+            if (declaration.Type is null &&
+                declarationKind == "const" &&
+                declaration.Initializer is not null &&
+                TryGetConstantLiteralText(declaration.Initializer, scope: null, out var literalText))
             {
                 _writer.Write(" = ");
-                _writer.WriteUtf8(declaration.Initializer.Source.Slice(declaration.Initializer.Span));
+                _writer.Write(literalText);
                 ExitNode(declaration);
                 continue;
             }
@@ -972,14 +984,79 @@ public sealed partial class DeclarationEmitter
         _writer.WriteLine();
     }
 
-    private static bool IsLiteralInitializer(ExpressionSyntax expression) => expression switch
+    private static bool IntroducesBindingName(NameSyntax name) => name switch
     {
-        LiteralExpressionSyntax literal => literal.Kind is SyntaxKind.NumericLiteralExpression or SyntaxKind.StringLiteralExpression or
-            SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression or SyntaxKind.BigIntLiteralExpression or
-            SyntaxKind.NoSubstitutionTemplateLiteral,
-        PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.MinusToken or SyntaxKind.PlusToken, Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } } => true,
-        _ => false,
+        IdentifierNameSyntax => true,
+        ObjectBindingPatternSyntax objectPattern => objectPattern.Elements.Any(
+            static element => IntroducesBindingName(element.Name)),
+        ArrayBindingPatternSyntax arrayPattern => arrayPattern.Elements.Any(
+            static element => !DeclaredBindingPattern.IsOmittedArrayElement(element) && IntroducesBindingName(element.Name)),
+        _ => true,
     };
+
+    private bool TryGetConstantLiteralText(ExpressionSyntax expression, InferenceScope? scope, out string text) =>
+        TryGetConstantLiteralText(expression, scope, new HashSet<VariableDeclarationSyntax>(ReferenceEqualityComparer.Instance), out text);
+
+    private bool TryGetConstantLiteralText(
+        ExpressionSyntax expression,
+        InferenceScope? scope,
+        HashSet<VariableDeclarationSyntax> active,
+        out string text)
+    {
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.StringLiteralExpression:
+                text = JsStringCodec.Quote(literal.CookedValue);
+                return true;
+            case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.NumericLiteralExpression or
+                SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression or SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.NoSubstitutionTemplateLiteral:
+                text = literal.Source.ToString(literal.Span);
+                return true;
+            case PrefixUnaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.MinusToken or SyntaxKind.PlusToken,
+                Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } numeric,
+            } prefix:
+                text = (prefix.OperatorToken == SyntaxKind.MinusToken ? "-" : "+") + numeric.Source.ToString(numeric.Span);
+                return true;
+            case IdentifierExpressionSyntax identifier:
+                if (scope?.TryGetLocal(identifier.Value, out _) == true)
+                {
+                    text = string.Empty;
+                    return false;
+                }
+
+                var resolved = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
+                if (resolved is null ||
+                    resolved.Declaration.Statement is not VariableStatementSyntax variableStatement ||
+                    variableStatement.DeclarationList.DeclarationKind != SyntaxKind.ConstKeyword ||
+                    resolved.Declaration.VariableDeclaration is not { } variableDeclaration ||
+                    variableDeclaration.Type is not null ||
+                    variableDeclaration.Initializer is not { } initializer ||
+                    !active.Add(variableDeclaration))
+                {
+                    text = string.Empty;
+                    return false;
+                }
+
+                try
+                {
+                    return TryGetConstantLiteralText(
+                        initializer,
+                        new InferenceScope { SourceFile = resolved.File },
+                        active,
+                        out text);
+                }
+                finally
+                {
+                    active.Remove(variableDeclaration);
+                }
+            default:
+                text = string.Empty;
+                return false;
+        }
+    }
 
     private void EmitFunction(FunctionDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
@@ -1098,6 +1175,10 @@ public sealed partial class DeclarationEmitter
         else if (parameter.Initializer is not null)
         {
             type = InferExpressionType(parameter.Initializer, scope);
+        }
+        else if (parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+        {
+            type = DeclaredBindingPattern.InferType(parameter.Name);
         }
         else if (parameter.IsRest)
         {
@@ -1368,6 +1449,19 @@ public sealed partial class DeclarationEmitter
 
                 if ((property.Modifiers & SyntaxModifiers.Private) != 0)
                 {
+                    _writer.Write(';');
+                    ExitNode(property);
+                    _writer.WriteLine();
+                    break;
+                }
+
+                if (property.Type is null &&
+                    (property.Modifiers & SyntaxModifiers.Readonly) != 0 &&
+                    property.Initializer is not null &&
+                    TryGetConstantLiteralText(property.Initializer, classScope, out var propertyLiteral))
+                {
+                    _writer.Write(" = ");
+                    _writer.Write(propertyLiteral);
                     _writer.Write(';');
                     ExitNode(property);
                     _writer.WriteLine();
@@ -2358,59 +2452,13 @@ public sealed partial class DeclarationEmitter
 
     private void WriteBindingName(NameSyntax name)
     {
-        switch (name)
+        if (name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
         {
-            case ObjectBindingPatternSyntax objectPattern:
-                if (objectPattern.Elements.Count == 0)
-                {
-                    _writer.Write("{}");
-                    break;
-                }
-
-                _writer.Write("{ ");
-                for (var i = 0; i < objectPattern.Elements.Count; i++)
-                {
-                    if (i > 0) _writer.Write(", ");
-                    var element = objectPattern.Elements[i];
-                    if (element.IsRest) _writer.Write("...");
-                    if (element.PropertyName is not null)
-                    {
-                        WriteBindingName(element.PropertyName);
-                        _writer.Write(": ");
-                    }
-
-                    WriteBindingName(element.Name);
-                    if (element.Initializer is not null)
-                    {
-                        _writer.Write(" = ");
-                        _writer.WriteUtf8(element.Initializer.Source.Slice(element.Initializer.Span));
-                    }
-                }
-
-                _writer.Write(" }");
-                break;
-            case ArrayBindingPatternSyntax arrayPattern:
-                _writer.Write('[');
-                for (var i = 0; i < arrayPattern.Elements.Count; i++)
-                {
-                    if (i > 0) _writer.Write(", ");
-                    var element = arrayPattern.Elements[i];
-                    if (element.IsRest) _writer.Write("...");
-                    if (element.Name.Span.Length == 0 && element.PropertyName is null && element.Initializer is null) continue;
-                    WriteBindingName(element.Name);
-                    if (element.Initializer is not null)
-                    {
-                        _writer.Write(" = ");
-                        _writer.WriteUtf8(element.Initializer.Source.Slice(element.Initializer.Span));
-                    }
-                }
-
-                _writer.Write(']');
-                break;
-            default:
-                WriteIdentifier(name);
-                break;
+            DeclaredBindingPattern.Write(_writer, name);
+            return;
         }
+
+        WriteIdentifier(name);
     }
 
     private void PrintName(NameSyntax name)

@@ -3959,7 +3959,10 @@ public sealed partial class Checker
 
     private FunctionType CheckArrow(ArrowFunctionSyntax arrow, FunctionType? contextualType = null)
     {
-        var environment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters);
+        // Arrow type parameters are lexically nested inside any enclosing generic function,
+        // method, or outer arrow. Keep the active type-parameter environment so a nested
+        // arrow's return annotation can name the outer type parameters.
+        var environment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters, CurrentTypeEnvironment);
         if (Strict)
         {
             for (var i = 0; i < arrow.Parameters.Count; i++)
