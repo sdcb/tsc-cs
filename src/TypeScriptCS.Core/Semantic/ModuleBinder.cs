@@ -112,12 +112,12 @@ internal sealed class ModuleLinkContext
                 if (statement is not ModuleDeclarationSyntax
                     {
                         Name: LiteralExpressionSyntax literal,
-                        ModuleBlock: { } block,
-                    })
+                    } moduleDeclaration)
                 {
                     continue;
                 }
 
+                var block = moduleDeclaration.ModuleBlock;
                 var name = literal.CookedValue;
                 if (string.IsNullOrEmpty(name))
                 {
@@ -129,6 +129,7 @@ internal sealed class ModuleLinkContext
                 // Otherwise it contributes declarations to an ambient external module, which may
                 // be assembled from several files (mirroring the oracle's ambient module merging).
                 if (module.Syntax.IsExternalModule &&
+                    block is not null &&
                     resolver.Resolve(module.FilePath, name) is { } resolved &&
                     _modules.TryGetValue(resolved.FilePath, out var targetModule) &&
                     targetModule.Syntax.IsExternalModule)
@@ -146,7 +147,10 @@ internal sealed class ModuleLinkContext
                     ambientBuilders[name] = builder;
                 }
 
-                builder.AddStatements(module.FilePath, block.Statements);
+                if (block is not null)
+                {
+                    builder.AddStatements(module.FilePath, block.Statements);
+                }
             }
         }
 

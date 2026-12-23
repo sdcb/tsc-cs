@@ -1535,6 +1535,8 @@ public sealed partial class JavaScriptEmitter
 
                     break;
                 case SemicolonClassElementSyntax:
+                    _writer.WriteLine(";");
+                    break;
                 case ClassIndexSignatureSyntax:
                     break;
                 case ConstructorDeclarationSyntax constructorDeclaration when constructorDeclaration.Body is not null:
@@ -1582,6 +1584,7 @@ public sealed partial class JavaScriptEmitter
         PropertyDeclarationSyntax property => ShouldEmitPropertyInClassBody(property, plan),
         ConstructorDeclarationSyntax constructor => constructor.Body is not null,
         MethodDeclarationSyntax method => method.Body is not null,
+        SemicolonClassElementSyntax => true,
         GetAccessorDeclarationSyntax getter => getter.Body is not null,
         SetAccessorDeclarationSyntax setter => setter.Body is not null,
         ClassStaticBlockDeclarationSyntax => plan?.TransformPrivate != true,

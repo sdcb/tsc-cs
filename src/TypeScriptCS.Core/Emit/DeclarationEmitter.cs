@@ -1518,7 +1518,14 @@ public sealed partial class DeclarationEmitter
                 }
 
                 var methodContext = PrintTypeParameters(method.TypeParameters, classContext);
-                _writer.Write('(');
+                var methodReturn = method.ReturnType is not null
+                    ? new SyntaxDeclaredType(method.ReturnType)
+                    : method.Body is not null
+                        ? InferMethodReturnType(method, classScope)
+                        : new KeywordDeclaredType("any");
+                var computedAnyMethod = method.Name is ComputedPropertyNameSyntax computedMethodName &&
+                    InferExpressionType(computedMethodName.Expression, classScope) is KeywordDeclaredType { Keyword: "any" };
+                _writer.Write(computedAnyMethod ? ": (" : "(");
                 for (var i = 0; i < method.Parameters.Count; i++)
                 {
                     if (i > 0)
@@ -1536,12 +1543,7 @@ public sealed partial class DeclarationEmitter
                 }
 
                 _writer.Write(')');
-                var methodReturn = method.ReturnType is not null
-                    ? new SyntaxDeclaredType(method.ReturnType)
-                    : method.Body is not null
-                        ? InferMethodReturnType(method, classScope)
-                        : new KeywordDeclaredType("any");
-                _writer.Write(": ");
+                _writer.Write(computedAnyMethod ? " => " : ": ");
                 _declaredTypePrinter.Print(methodReturn, methodContext);
                 _writer.Write(';');
                 ExitNode(method);

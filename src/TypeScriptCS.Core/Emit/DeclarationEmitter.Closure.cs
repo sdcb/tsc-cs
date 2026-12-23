@@ -163,6 +163,11 @@ public sealed partial class DeclarationEmitter
                     break;
                 case MethodDeclarationSyntax method:
                     var methodBound = new HashSet<string>(bound, StringComparer.Ordinal);
+                    if (method.Name is ComputedPropertyNameSyntax methodComputed)
+                    {
+                        CollectExpressionReferences(methodComputed.Expression, references, [], []);
+                    }
+
                     foreach (var parameter in method.TypeParameters)
                     {
                         methodBound.Add(parameter.Name.Value);
@@ -187,6 +192,11 @@ public sealed partial class DeclarationEmitter
                     CollectDeclaredTypeReferences(methodReturn, references, methodBound, localValues);
                     break;
                 case GetAccessorDeclarationSyntax getter:
+                    if (getter.Name is ComputedPropertyNameSyntax getterComputed)
+                    {
+                        CollectExpressionReferences(getterComputed.Expression, references, [], []);
+                    }
+
                     if (getter.ReturnType is not null)
                     {
                         CollectTypeReferences(getter.ReturnType, references, bound, []);
@@ -198,6 +208,11 @@ public sealed partial class DeclarationEmitter
 
                     break;
                 case SetAccessorDeclarationSyntax setter:
+                    if (setter.Name is ComputedPropertyNameSyntax setterComputed)
+                    {
+                        CollectExpressionReferences(setterComputed.Expression, references, [], []);
+                    }
+
                     foreach (var parameter in setter.Parameters)
                     {
                         if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, []);
