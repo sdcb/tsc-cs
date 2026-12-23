@@ -13,8 +13,11 @@ public sealed class Parser
     private Token _current;
     private int _lastEnd;
     private bool _inGenerator;
+    private bool _awaitContext;
     private bool _disallowIn;
     private int _functionBodyDepth;
+    private int _diagnosticCountAtStart;
+    private List<TextSpan>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
@@ -27,6 +30,7 @@ public sealed class Parser
     public Parser(SourceText source, DiagnosticBag diagnostics, bool isJsx)
     {
         _source = source;
+        _diagnosticCountAtStart = diagnostics.Count;
         _diagnostics = new DiagnosticSink(diagnostics);
         _isJsx = isJsx;
         _scanner = new Scanner(source, diagnostics, isJsx: isJsx);
@@ -62,7 +66,28 @@ public sealed class Parser
             }
         }
 
+        FlushReservedWordDiagnostics();
         return new SourceFileSyntax(_source, statements, isExternalModule, hasAnyExport);
+    }
+
+    // Mirrors the pinned binder's contextual identifier check for `await` inside an
+    // [Await] context (class static blocks, async function signatures and bodies).
+    // The binder reports these only when the file has no parse diagnostics, so they
+    // are buffered during parsing and flushed once a clean parse completes.
+    private void RecordReservedAwaitIdentifier(TextSpan span) => (_pendingReservedWordDiagnostics ??= []).Add(span);
+
+    private void FlushReservedWordDiagnostics()
+    {
+        if (_pendingReservedWordDiagnostics is not { Count: > 0 } pending ||
+            _diagnostics.Count != _diagnosticCountAtStart)
+        {
+            return;
+        }
+
+        foreach (var span in pending)
+        {
+            _diagnostics.ReportError(_source, span, 1359, DiagnosticMessages.Format(1359, "await"));
+        }
     }
 
     private StatementSyntax ParseStatement()
@@ -471,27 +496,66 @@ public sealed class Parser
         return result.ToList();
     }
 
-    private FunctionDeclarationSyntax ParseFunctionDeclaration(int start, SyntaxModifiers modifiers, bool allowAnonymous = false)
+    private FunctionDeclarationSyntax ParseFunctionDeclaration(
+        int start,
+        SyntaxModifiers modifiers,
+        bool allowAnonymous = false,
+        bool isFunctionExpression = false)
     {
         Expect(SyntaxKind.FunctionKeyword, 1005, "'function' expected.");
         var isGenerator = Take(SyntaxKind.AsteriskToken);
-        var name = At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) || At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.ColonToken)
-            ? MissingIdentifier("function name", reportError: !allowAnonymous)
-            : ParseBindingIdentifier("function name");
+        var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
+        IdentifierNameSyntax name;
+        if (isFunctionExpression)
+        {
+            // Mirrors parseFunctionExpression: async/generator expression names are parsed
+            // in their own [Await]/[Yield] context, while plain expression names keep the
+            // enclosing context (so `(function await() {})` inside a static block reports).
+            var previousGenerator = _inGenerator;
+            var previousAwait = _awaitContext;
+            if (isGenerator)
+            {
+                _inGenerator = true;
+            }
+
+            if (isAsync)
+            {
+                _awaitContext = true;
+            }
+
+            try
+            {
+                name = At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) || At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.ColonToken)
+                    ? MissingIdentifier("function name", reportError: !allowAnonymous)
+                    : ParseBindingIdentifier("function name", recordReservedAwait: true);
+            }
+            finally
+            {
+                _inGenerator = previousGenerator;
+                _awaitContext = previousAwait;
+            }
+        }
+        else
+        {
+            name = At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) || At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.ColonToken)
+                ? MissingIdentifier("function name", reportError: !allowAnonymous)
+                : ParseBindingIdentifier("function name", recordReservedAwait: true);
+        }
+
         var typeParameters = ParseTypeParameters();
-        var parameters = ParseParameters();
+        var parameters = ParseParameters(isGenerator, isAsync);
         TypeSyntax? returnType = null;
         if (Take(SyntaxKind.ColonToken))
         {
             returnType = ParseReturnType();
         }
 
-        var body = ParseFunctionBlock(isGenerator);
+        var body = ParseFunctionBlock(isGenerator, isAsync);
 
         return new FunctionDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, name, typeParameters, parameters, returnType, body);
     }
 
-    private BlockSyntax? ParseFunctionBlock(bool isGenerator)
+    private BlockSyntax? ParseFunctionBlock(bool isGenerator, bool isAsync = false)
     {
         if (!At(SyntaxKind.OpenBraceToken))
         {
@@ -500,7 +564,9 @@ public sealed class Parser
         }
 
         var previous = _inGenerator;
+        var previousAwait = _awaitContext;
         _inGenerator = isGenerator;
+        _awaitContext = isAsync;
         _functionBodyDepth++;
         try
         {
@@ -510,30 +576,64 @@ public sealed class Parser
         {
             _functionBodyDepth--;
             _inGenerator = previous;
+            _awaitContext = previousAwait;
         }
     }
 
-    private IReadOnlyList<ParameterSyntax> ParseParameters()
+    private BlockSyntax ParseClassStaticBlockBody()
+    {
+        // Mirrors parseClassStaticBlockBody: static block bodies are parsed in an
+        // [Await] context with [Yield] disabled.
+        var previousGenerator = _inGenerator;
+        var previousAwait = _awaitContext;
+        _inGenerator = false;
+        _awaitContext = true;
+        _functionBodyDepth++;
+        try
+        {
+            return ParseBlock();
+        }
+        finally
+        {
+            _functionBodyDepth--;
+            _inGenerator = previousGenerator;
+            _awaitContext = previousAwait;
+        }
+    }
+
+    private IReadOnlyList<ParameterSyntax> ParseParameters(bool isGenerator = false, bool isAsync = false)
     {
         var result = new SyntaxListBuilder<ParameterSyntax>();
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
-        while (!At(SyntaxKind.CloseParenToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousGenerator = _inGenerator;
+        var previousAwait = _awaitContext;
+        _inGenerator = isGenerator;
+        _awaitContext = isAsync;
+        try
         {
-            var before = _current.Start;
-            result.Add(ParseParameter());
-            if (!Take(SyntaxKind.CommaToken))
+            while (!At(SyntaxKind.CloseParenToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken))
+                var before = _current.Start;
+                result.Add(ParseParameter());
+                if (!Take(SyntaxKind.CommaToken))
                 {
-                    break;
-                }
+                    if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken))
+                    {
+                        break;
+                    }
 
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
-                if (_current.Start == before)
-                {
-                    NextToken();
+                    _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
+                    if (_current.Start == before)
+                    {
+                        NextToken();
+                    }
                 }
             }
+        }
+        finally
+        {
+            _inGenerator = previousGenerator;
+            _awaitContext = previousAwait;
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
@@ -580,7 +680,7 @@ public sealed class Parser
         }
         else
         {
-            name = ParseBindingIdentifier("class name");
+            name = ParseBindingIdentifier("class name", recordReservedAwait: true);
         }
 
         var typeParameters = ParseTypeParameters();
@@ -596,7 +696,7 @@ public sealed class Parser
         IdentifierNameSyntax? name = null;
         if (!At(SyntaxKind.OpenBraceToken) && !At(SyntaxKind.ExtendsKeyword) && !At(SyntaxKind.ImplementsKeyword) && !At(SyntaxKind.LessThanToken))
         {
-            name = ParseBindingIdentifier("class name");
+            name = ParseBindingIdentifier("class name", recordReservedAwait: true);
         }
 
         var typeParameters = ParseTypeParameters();
@@ -805,7 +905,7 @@ public sealed class Parser
         if (At(SyntaxKind.StaticKeyword) && PeekKind(1) == SyntaxKind.OpenBraceToken)
         {
             NextToken();
-            var body = ParseFunctionBlock(isGenerator: false)!;
+            var body = ParseClassStaticBlockBody();
             if (decorators.Count > 0)
             {
                 _diagnostics.ReportError(_source, decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
@@ -872,15 +972,16 @@ public sealed class Parser
         var hasExclamation = !isOptional && !_current.PrecedingLineBreak && Take(SyntaxKind.ExclamationToken);
         if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
         {
+            var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
             var typeParameters = ParseTypeParameters();
-            var parameters = ParseParameters();
+            var parameters = ParseParameters(isGenerator, isAsync);
             TypeSyntax? returnType = null;
             if (Take(SyntaxKind.ColonToken))
             {
                 returnType = ParseReturnType();
             }
 
-            var body = ParseClassFunctionBody(isGenerator);
+            var body = ParseClassFunctionBody(isGenerator, isAsync);
             return WithDecorators(new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body), decorators);
         }
 
@@ -893,16 +994,33 @@ public sealed class Parser
         ExpressionSyntax? initializer = null;
         if (Take(SyntaxKind.EqualsToken))
         {
-            initializer = ParseAssignmentExpression();
+            // Mirrors parsePropertyDeclaration: initializers are parsed with an implicit
+            // function boundary (Yield/Await/DisallowIn cleared).
+            var previousGenerator = _inGenerator;
+            var previousAwait = _awaitContext;
+            var previousDisallowIn = _disallowIn;
+            _inGenerator = false;
+            _awaitContext = false;
+            _disallowIn = false;
+            try
+            {
+                initializer = ParseAssignmentExpression();
+            }
+            finally
+            {
+                _disallowIn = previousDisallowIn;
+                _inGenerator = previousGenerator;
+                _awaitContext = previousAwait;
+            }
         }
 
         ConsumeMemberTerminator();
         return WithDecorators(new PropertyDeclarationSyntax(_source, SpanFrom(start), modifiers, memberName, isOptional, hasExclamation, type, initializer), decorators);
     }
 
-    private BlockSyntax? ParseClassFunctionBody(bool isGenerator)
+    private BlockSyntax? ParseClassFunctionBody(bool isGenerator, bool isAsync = false)
     {
-        return ParseFunctionBlock(isGenerator);
+        return ParseFunctionBlock(isGenerator, isAsync);
     }
 
     private void ConsumeMemberTerminator()
@@ -1257,7 +1375,7 @@ public sealed class Parser
         var declarationList = ParseVariableDeclarationList();
         if (consumeSemicolon)
         {
-            MatchSemicolon();
+            ParseSemicolon();
         }
 
         return new VariableStatementSyntax(_source, SpanFrom(start), modifiers, declarationList);
@@ -1355,6 +1473,17 @@ public sealed class Parser
         var statements = new SyntaxListBuilder<StatementSyntax>();
         while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
         {
+            // Mirrors PCBlockStatements list recovery in parseListIndex /
+            // abortParsingListOrMoveToNextToken: tokens that cannot start a statement
+            // report TS1128 (deduplicated at the previous diagnostic's position) and are
+            // skipped without synthesizing an empty statement.
+            if (!IsStartOfStatement())
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                NextToken();
+                continue;
+            }
+
             var previous = _current.Start;
             statements.Add(ParseStatement());
             if (_current.Start == previous && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -1505,16 +1634,39 @@ public sealed class Parser
         var start = _current.Start;
         NextToken();
         IdentifierNameSyntax? label = null;
-        if (!_current.PrecedingLineBreak && At(SyntaxKind.Identifier))
+        if (!CanParseSemicolon())
         {
-            label = ParseIdentifierName("label");
+            label = ParseLabelIdentifier();
         }
 
-        MatchSemicolon();
+        ParseSemicolon();
         var span = SpanFrom(start);
         return kind == SyntaxKind.BreakStatement
             ? new BreakStatementSyntax(_source, span, label)
             : new ContinueStatementSyntax(_source, span, label);
+    }
+
+    private IdentifierNameSyntax ParseLabelIdentifier()
+    {
+        // Mirrors parseIdentifierUnlessAtSemicolon followed by createIdentifierWithDiagnostic:
+        // `await` in an [Await] context reports TS1003 and is left unconsumed.
+        if (IsIdentifier(_current.Kind))
+        {
+            var token = ConsumeToken();
+            return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
+        }
+
+        if (_current.Kind.IsReservedWord())
+        {
+            var text = _source.ToString(_current.Span);
+            _diagnostics.ReportError(_source, _current.Span, 1359, DiagnosticMessages.Format(1359, text));
+        }
+        else
+        {
+            _diagnostics.ReportError(_source, _current.Span, 1003, DiagnosticMessages.Format(1003));
+        }
+
+        return new IdentifierNameSyntax(_source, new TextSpan(_current.Start, 0), isKeyword: false);
     }
 
     private WithStatementSyntax ParseWithStatement()
@@ -2741,19 +2893,19 @@ public sealed class Parser
     private ArrowFunctionSyntax? TryParseArrowFunction()
     {
         var start = _current.Start;
-        if (IsIdentifierToken(_current.Kind) && PeekKind(1) == SyntaxKind.EqualsGreaterThanToken)
+        if (IsIdentifier(_current.Kind) && PeekKind(1) == SyntaxKind.EqualsGreaterThanToken)
         {
-            var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter"), false, null, null);
+            var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter", recordReservedAwait: true), false, null, null);
             NextToken();
             return ParseArrowBody(start, SyntaxModifiers.None, [parameter]);
         }
 
         if (At(SyntaxKind.AsyncKeyword))
         {
-            if (IsIdentifierToken(PeekKind(1)) && PeekKind(2) == SyntaxKind.EqualsGreaterThanToken)
+            if (IsIdentifier(PeekKind(1)) && PeekKind(2) == SyntaxKind.EqualsGreaterThanToken)
             {
                 NextToken();
-                var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter"), false, null, null);
+                var parameter = new ParameterSyntax(_source, _current.Span, SyntaxModifiers.None, false, ParseBindingIdentifier("parameter", recordReservedAwait: true), false, null, null);
                 NextToken();
                 return ParseArrowBody(start, SyntaxModifiers.Async, [parameter]);
             }
@@ -2775,7 +2927,7 @@ public sealed class Parser
                 if (looksLikeArrow)
                 {
                     NextToken();
-                    var asyncParameters = ParseParameters();
+                    var asyncParameters = ParseParameters(isGenerator: false, isAsync: true);
                     TypeSyntax? asyncReturnType = null;
                     if (Take(SyntaxKind.ColonToken))
                     {
@@ -2805,7 +2957,7 @@ public sealed class Parser
                 {
                     NextToken();
                     var asyncTypeParameters = ParseTypeParameters();
-                    var asyncParameters = ParseParameters();
+                    var asyncParameters = ParseParameters(isGenerator: false, isAsync: true);
                     TypeSyntax? asyncReturnType = null;
                     if (Take(SyntaxKind.ColonToken))
                     {
@@ -2897,6 +3049,17 @@ public sealed class Parser
         var depth = 0;
         try
         {
+            // Mirrors nextIsParenthesizedArrowFunctionExpression: a parameter list must
+            // begin with an identifier (in the current context), destructuring, rest, or
+            // `this`. In an [Await]/[Yield] context, `(await) =>` and `(yield) =>` are
+            // parenthesized expressions rather than arrow functions.
+            var first = PeekToken(1);
+            if (first.Kind is not (SyntaxKind.CloseParenToken or SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or SyntaxKind.DotDotDotToken) &&
+                !IsIdentifier(first.Kind) && first.Kind != SyntaxKind.ThisKeyword)
+            {
+                return false;
+            }
+
             while (!At(SyntaxKind.EndOfFileToken))
             {
                 if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenBraceToken))
@@ -2977,7 +3140,9 @@ public sealed class Parser
         IReadOnlyList<TypeParameterSyntax>? typeParameters = null)
     {
         var previous = _inGenerator;
+        var previousAwait = _awaitContext;
         _inGenerator = false;
+        _awaitContext = (modifiers & SyntaxModifiers.Async) != 0;
         var isBlockBody = At(SyntaxKind.OpenBraceToken);
         if (isBlockBody)
         {
@@ -2997,6 +3162,7 @@ public sealed class Parser
             }
 
             _inGenerator = previous;
+            _awaitContext = previousAwait;
         }
     }
 
@@ -3009,7 +3175,15 @@ public sealed class Parser
         }
 
         var whenTrue = ParseAssignmentExpression();
-        Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+        if (!Take(SyntaxKind.ColonToken))
+        {
+            // Mirrors parseConditionalExpressionRest: when the ':' is missing, the false
+            // branch is a missing identifier rather than a parsed expression.
+            Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+            var missingFalse = new IdentifierExpressionSyntax(_source, new TextSpan(_current.Start, 0));
+            return new ConditionalExpressionSyntax(_source, TextSpan.FromBounds(condition.Span.Start, missingFalse.Span.End), condition, whenTrue, missingFalse);
+        }
+
         var whenFalse = ParseAssignmentExpression();
         return new ConditionalExpressionSyntax(_source, TextSpan.FromBounds(condition.Span.Start, whenFalse.Span.End), condition, whenTrue, whenFalse);
     }
@@ -3091,8 +3265,16 @@ public sealed class Parser
             return new YieldExpressionSyntax(_source, SpanFrom(start), isStar, operand);
         }
 
+        if (At(SyntaxKind.AwaitKeyword) && IsAwaitExpression())
+        {
+            var operatorToken = _current.Kind;
+            NextToken();
+            var operand = ParseUnaryExpression();
+            return new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+        }
+
         if (_current.Kind is SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.ExclamationToken or
-            SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken or SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword or SyntaxKind.AwaitKeyword)
+            SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken or SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword)
         {
             var operatorToken = _current.Kind;
             NextToken();
@@ -3282,7 +3464,7 @@ public sealed class Parser
             return ParseLiteralExpression(allowNull: true);
         }
 
-        if (IsIdentifierToken(_current.Kind))
+        if (IsIdentifier(_current.Kind))
         {
             var token = ConsumeToken();
             return new IdentifierExpressionSyntax(_source, token.Span);
@@ -3471,6 +3653,7 @@ public sealed class Parser
                 }
 
                 var isGenerator = !startsWithIdentifier && Take(SyntaxKind.AsteriskToken);
+                var tokenIsIdentifier = IsIdentifier(_current.Kind);
                 var name = ParsePropertyName();
                 var isOptional = Take(SyntaxKind.QuestionToken);
                 if (!isOptional && !_current.PrecedingLineBreak)
@@ -3480,15 +3663,16 @@ public sealed class Parser
 
                 if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
                 {
+                    var isAsync = (modifiers & SyntaxModifiers.Async) != 0;
                     var typeParameters = ParseTypeParameters();
-                    var parameters = ParseParameters();
+                    var parameters = ParseParameters(isGenerator, isAsync);
                     TypeSyntax? returnType = null;
                     if (Take(SyntaxKind.ColonToken))
                     {
                         returnType = ParseReturnType();
                     }
 
-                    var body = ParseClassFunctionBody(isGenerator);
+                    var body = ParseClassFunctionBody(isGenerator, isAsync);
                     var method = new MethodDeclarationSyntax(
                         _source,
                         SpanFrom(propertyStart),
@@ -3504,12 +3688,10 @@ public sealed class Parser
                     goto MemberParsed;
                 }
 
-                if (Take(SyntaxKind.ColonToken))
-                {
-                    var initializer = ParseAssignmentExpressionAllowIn();
-                    properties.Add(WithDecorators(new PropertyAssignmentSyntax(_source, SpanFrom(propertyStart), name, initializer), decorators));
-                }
-                else
+                // Mirrors parseObjectLiteralElement: only an identifier token can start a
+                // shorthand property; `{ await }` inside an [Await] context requires a `:`.
+                var isShorthandPropertyAssignment = tokenIsIdentifier && !At(SyntaxKind.ColonToken);
+                if (isShorthandPropertyAssignment)
                 {
                     var identifier = name as IdentifierNameSyntax;
                     if (identifier is null)
@@ -3528,6 +3710,12 @@ public sealed class Parser
                     properties.Add(WithDecorators(
                         new ShorthandPropertyAssignmentSyntax(_source, SpanFrom(propertyStart), identifier, initializer, hasEquals),
                         decorators));
+                }
+                else
+                {
+                    Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
+                    var initializer = ParseAssignmentExpressionAllowIn();
+                    properties.Add(WithDecorators(new PropertyAssignmentSyntax(_source, SpanFrom(propertyStart), name, initializer), decorators));
                 }
             }
 
@@ -3579,7 +3767,7 @@ public sealed class Parser
             modifiers |= ConsumeModifier(SyntaxModifiers.Async);
         }
 
-        var declaration = ParseFunctionDeclaration(start, modifiers, allowAnonymous: true);
+        var declaration = ParseFunctionDeclaration(start, modifiers, allowAnonymous: true, isFunctionExpression: true);
         return new FunctionExpressionSyntax(_source, declaration.Span, declaration);
     }
 
@@ -3705,6 +3893,24 @@ public sealed class Parser
         return kind.IsIdentifierKind();
     }
 
+    private bool IsStartOfStatement()
+    {
+        if (LooksLikeDeclarationStart())
+        {
+            return true;
+        }
+
+        if (_current.Kind is SyntaxKind.ReturnKeyword or SyntaxKind.IfKeyword or SyntaxKind.WhileKeyword or SyntaxKind.ForKeyword or
+            SyntaxKind.DoKeyword or SyntaxKind.ThrowKeyword or SyntaxKind.WithKeyword or SyntaxKind.SwitchKeyword or SyntaxKind.TryKeyword or
+            SyntaxKind.CatchKeyword or SyntaxKind.FinallyKeyword or SyntaxKind.DebuggerKeyword or SyntaxKind.BreakKeyword or
+            SyntaxKind.ContinueKeyword or SyntaxKind.SemicolonToken)
+        {
+            return true;
+        }
+
+        return IsStartOfExpressionKind(_current.Kind);
+    }
+
     private bool CanStartEnclosingStatement()
     {
         if (LooksLikeDeclarationStart())
@@ -3729,11 +3935,16 @@ public sealed class Parser
         return MissingIdentifier(expected);
     }
 
-    private IdentifierNameSyntax ParseBindingIdentifier(string expected)
+    private IdentifierNameSyntax ParseBindingIdentifier(string expected, bool recordReservedAwait = false)
     {
         if (IsIdentifierToken(_current.Kind))
         {
             var token = ConsumeToken();
+            if (recordReservedAwait && _awaitContext && token.Kind == SyntaxKind.AwaitKeyword)
+            {
+                RecordReservedAwaitIdentifier(token.Span);
+            }
+
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
@@ -3752,7 +3963,7 @@ public sealed class Parser
             return ParseArrayBindingPattern();
         }
 
-        return ParseBindingIdentifier(expected);
+        return ParseBindingIdentifier(expected, recordReservedAwait: true);
     }
 
     private ObjectBindingPatternSyntax ParseObjectBindingPattern()
@@ -3782,6 +3993,10 @@ public sealed class Parser
                 else if (first is IdentifierNameSyntax identifier)
                 {
                     name = identifier;
+                    if (_awaitContext && identifier.Value == "await")
+                    {
+                        RecordReservedAwaitIdentifier(identifier.Span);
+                    }
                 }
                 else
                 {
@@ -4532,6 +4747,60 @@ public sealed class Parser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIdentifierToken(SyntaxKind kind) => kind.IsIdentifierKind();
 
+    // Mirrors the pinned parser's isIdentifier(): `await` and `yield` are keywords, not
+    // identifiers, while their respective context flags are active.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsIdentifier(SyntaxKind kind) => kind.IsIdentifierKind() &&
+        !(kind == SyntaxKind.AwaitKeyword && _awaitContext) &&
+        !(kind == SyntaxKind.YieldKeyword && _inGenerator);
+
+    // Mirrors the pinned parser's isAwaitExpression(): `await` is always an await
+    // expression inside an [Await] context, and otherwise only when followed on the
+    // same line by an identifier, keyword, or literal.
+    private bool IsAwaitExpression()
+    {
+        if (!At(SyntaxKind.AwaitKeyword))
+        {
+            return false;
+        }
+
+        if (_awaitContext)
+        {
+            return true;
+        }
+
+        var next = PeekToken(1);
+        return !next.PrecedingLineBreak &&
+            (next.Kind == SyntaxKind.Identifier || next.Kind.IsKeyword() ||
+             next.Kind is SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.StringLiteral);
+    }
+
+    private bool CanParseSemicolon() =>
+        At(SyntaxKind.SemicolonToken) || At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.EndOfFileToken) || _current.PrecedingLineBreak;
+
+    private bool TryParseSemicolon()
+    {
+        if (!CanParseSemicolon())
+        {
+            return false;
+        }
+
+        if (At(SyntaxKind.SemicolonToken))
+        {
+            ConsumeToken();
+        }
+
+        return true;
+    }
+
+    private void ParseSemicolon()
+    {
+        if (!TryParseSemicolon())
+        {
+            Expect(SyntaxKind.SemicolonToken, 1005, "';' expected.");
+        }
+    }
+
     // Mirrors the pinned parser's isUsingDeclaration / isAwaitUsingDeclaration
     // lookahead. A bare 'using' remains an identifier unless a binding identifier
     // or object binding pattern follows on the same line.
@@ -4794,6 +5063,8 @@ public sealed class Parser
         private int _speculativeDepth;
 
         public int ReportCount { get; private set; }
+
+        public int Count => _bag.Count;
 
         public DiagnosticSink(DiagnosticBag bag)
         {
