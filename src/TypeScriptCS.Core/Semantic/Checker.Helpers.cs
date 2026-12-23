@@ -496,8 +496,17 @@ public sealed partial class Checker
         return ContainsUnresolvedTypeParameter(rawType, identities, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
     }
 
-    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities, HashSet<TsType> active)
+    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities, HashSet<TsType> active, int depth = 0)
     {
+        if (depth > 96)
+        {
+            // Lazily materialized recursive object types can create fresh wrapper instances
+            // on each property access, defeating the reference-identity cycle set. Bound the
+            // traversal conservatively so contextual generic inference cannot overflow the
+            // native stack; callers fall back to uncontextualized checking.
+            return true;
+        }
+
         var type = TypeRelations.Materialize(rawType);
         if (!active.Add(type))
         {
@@ -509,16 +518,16 @@ public sealed partial class Checker
             return type switch
             {
                 TypeParameterType parameter => identities is null || identities.Contains(parameter.Identity),
-                ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType, identities, active),
-                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolvedTypeParameter(element, identities, active)),
-                UnionType union => union.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active)),
-                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active)),
-                FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType, identities, active) ||
-                    function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active)),
-                ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, identities, active) ||
-                    constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active)),
-                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, identities, active)) ||
-                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, identities, active)),
+                ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType, identities, active, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolvedTypeParameter(element, identities, active, depth + 1)),
+                UnionType union => union.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active, depth + 1)),
+                FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType, identities, active, depth + 1) ||
+                    function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth + 1)),
+                ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, identities, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active, depth + 1)),
+                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, identities, active, depth + 1)) ||
+                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, identities, active, depth + 1)),
                 DeferredType => true,
                 _ => false,
             };

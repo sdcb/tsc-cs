@@ -15,6 +15,8 @@ public abstract class TsType
     public virtual bool IsObjectLike => false;
 
     public override string ToString() => DisplayName;
+
+    protected static object DistinctKey(TsType type) => type is TupleType ? type : type.DisplayName;
 }
 
 /// <summary>
@@ -117,7 +119,10 @@ public sealed class TupleType(
 
     public override bool IsObjectLike => true;
 
-    public override string DisplayName => $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select(static type => type.DisplayName))}]";
+    private string? _displayName;
+
+    public override string DisplayName => _displayName ??=
+        $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select(static type => type.DisplayName))}]";
 }
 
 public sealed class UnionType : TsType
@@ -153,7 +158,7 @@ public sealed class UnionType : TsType
         // constituents follow TypeFlags order (for example `object | U`), named objects sort by
         // name ahead of anonymous object literals, and null/undefined print last.
         Types = flattened
-            .DistinctBy(static type => type.DisplayName)
+            .DistinctBy(DistinctKey)
             .OrderBy(static type => GetUnionRank(type))
             .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
             .ToImmutableArray();
@@ -240,7 +245,7 @@ public sealed class IntersectionType : TsType
             }
         }
 
-        Types = flattened.DistinctBy(static type => type.DisplayName).ToArray();
+        Types = flattened.DistinctBy(DistinctKey).ToArray();
     }
 
     public IReadOnlyList<TsType> Types { get; }

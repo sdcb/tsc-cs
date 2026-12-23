@@ -10,6 +10,8 @@ internal sealed class NamespaceScope(string name)
 {
     public string Name { get; } = name;
 
+    public NamespaceScope? Parent { get; init; }
+
     public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
@@ -837,7 +839,7 @@ public sealed class TypeResolver
         {
             if (!scope.Namespaces.TryGetValue(namespacePath[i], out var nested))
             {
-                nested = new NamespaceScope(namespacePath[i]);
+                nested = new NamespaceScope(namespacePath[i]) { Parent = scope };
                 scope.Namespaces[namespacePath[i]] = nested;
             }
 
@@ -2083,7 +2085,38 @@ public sealed class TypeResolver
     {
         var segments = GetQualifiedNameSegments(qualifiedName);
         var root = segments[0];
-        if (_namespaces.TryGetValue(root, out var localScope))
+        NamespaceScope? localScope = null;
+        if (_namespaces.TryGetValue(root, out var topLevelScope))
+        {
+            localScope = topLevelScope;
+        }
+        else
+        {
+            foreach (var declarationScope in _namespaceScopes)
+            {
+                for (var candidate = declarationScope; candidate is not null; candidate = candidate.Parent)
+                {
+                    if (string.Equals(candidate.Name, root, StringComparison.Ordinal))
+                    {
+                        localScope = candidate;
+                        break;
+                    }
+
+                    if (candidate.Namespaces.TryGetValue(root, out var nestedScope))
+                    {
+                        localScope = nestedScope;
+                        break;
+                    }
+                }
+
+                if (localScope is not null)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (localScope is not null)
         {
             for (var i = 1; i < segments.Count; i++)
             {
@@ -2418,8 +2451,6 @@ public sealed class TypeResolver
                 this);
         }
 
-        var trueType = ResolveType(conditional.TrueType, conditionalEnvironment);
-        var falseType = ResolveType(conditional.FalseType, environment);
         object? checkParameterIdentity = null;
         if (conditional.CheckType is TypeReferenceSyntax checkReference &&
             checkReference.TypeArguments.Count == 0 &&
@@ -2429,8 +2460,27 @@ public sealed class TypeResolver
             checkParameterIdentity = checkTypeParameter.Identity;
         }
 
+        if (HasUnresolvedEnvironment(environment))
+        {
+            return new ConditionalType(
+                checkType,
+                extendsType,
+                trueType: null,
+                falseType: null,
+                checkParameterIdentity,
+                () => ResolveType(conditional.TrueType, conditionalEnvironment),
+                () => ResolveType(conditional.FalseType, environment),
+                trueDisplayText: conditional.TrueType.Text,
+                falseDisplayText: conditional.FalseType.Text);
+        }
+
+        var trueType = ResolveType(conditional.TrueType, conditionalEnvironment);
+        var falseType = ResolveType(conditional.FalseType, environment);
         return new ConditionalType(checkType, extendsType, trueType, falseType, checkParameterIdentity);
     }
+
+    private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
+        environment.Values.Any(static type => type is TypeParameterType or InferTypePlaceholder);
 
     private static void CollectInferTypes(TypeSyntax type, List<InferTypeSyntax> inferTypes)
     {
@@ -2470,6 +2520,29 @@ public sealed class TypeResolver
                 break;
             case ParenthesizedTypeSyntax parenthesized:
                 CollectInferTypes(parenthesized.Type, inferTypes);
+                break;
+            case RestTypeSyntax rest:
+                CollectInferTypes(rest.Type, inferTypes);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectInferTypes(optional.Type, inferTypes);
+                break;
+            case NamedTupleMemberSyntax namedTupleMember:
+                CollectInferTypes(namedTupleMember.Type, inferTypes);
+                break;
+            case TemplateLiteralTypeSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    CollectInferTypes(span.Type, inferTypes);
+                }
+
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectInferTypes(keyOf.Type, inferTypes);
+                break;
+            case IndexedAccessTypeSyntax indexedAccess:
+                CollectInferTypes(indexedAccess.ObjectType, inferTypes);
+                CollectInferTypes(indexedAccess.IndexType, inferTypes);
                 break;
             case TypeOperatorSyntax typeOperator:
                 CollectInferTypes(typeOperator.Type, inferTypes);
@@ -2701,6 +2774,11 @@ public sealed class TypeResolver
         }
 
         var name = query.ExpressionName.Value;
+        if (name == "globalThis")
+        {
+            return PrimitiveType.Any;
+        }
+
         if (LocalValueLookup?.Invoke(name) is { } localValue)
         {
             if (!localValue.IsTypeResolved && _resolveValueType is not null)

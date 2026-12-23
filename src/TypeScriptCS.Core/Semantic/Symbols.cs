@@ -15,6 +15,16 @@ public abstract class TsSymbol(string name, TextSpan span)
 public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, span)
 {
     public abstract TsType Type { get; }
+
+    protected static string InstantiationKeyPart(TsType type) => type switch
+    {
+        TypeParameterType parameter => "tp:" + RuntimeHelpers.GetHashCode(parameter.Identity),
+        InferTypePlaceholder infer => "infer:" + RuntimeHelpers.GetHashCode(infer.Identity),
+        TupleType or ArrayType or ObjectType or FunctionType or ConstructorType or
+            UnionType or IntersectionType or DeferredType =>
+            type.GetType().Name + ":" + RuntimeHelpers.GetHashCode(type),
+        _ => type.DisplayName,
+    };
 }
 
 public sealed class InterfaceSymbol : TypeSymbol
@@ -69,12 +79,7 @@ public sealed class InterfaceSymbol : TypeSymbol
             return Type;
         }
 
-        var key = string.Join("|", arguments.Select(static argument => argument switch
-        {
-            TypeParameterType parameter => "tp:" + RuntimeHelpers.GetHashCode(parameter.Identity),
-            InferTypePlaceholder infer => "infer:" + RuntimeHelpers.GetHashCode(infer.Identity),
-            _ => argument.DisplayName,
-        }));
+        var key = string.Join("|", arguments.Select(InstantiationKeyPart));
         if (_instances.TryGetValue(key, out var cached))
         {
             return cached;
@@ -240,7 +245,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         }
 
         var active = t_activeInstantiations ??= new HashSet<string>(StringComparer.Ordinal);
-        var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this)}:{string.Join(",", arguments.Select(static argument => argument.DisplayName))}";
+        var key = $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this)}:{string.Join(",", arguments.Select(InstantiationKeyPart))}";
         if (active.Contains(key))
         {
             if (!_resolver.TryReportCircularMappedProperty())
@@ -263,7 +268,6 @@ public sealed class TypeAliasSymbol : TypeSymbol
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-            var aliasDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
             var result = _resolver.ResolveTypeAlias(_declaration, environment);
             if (result is DeferredType)
             {
@@ -276,21 +280,25 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
             if (_declaration.TypeParameters.Count > 0 && _declaration.Type is not ConditionalTypeSyntax)
             {
+                string? aliasDisplayName = null;
+                string GetAliasDisplayName() => aliasDisplayName ??=
+                    $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+
                 if (result is ObjectType { Name: null, AliasDisplayName: null } objectType)
                 {
-                    objectType.AliasDisplayName = aliasDisplayName;
+                    objectType.AliasDisplayName = GetAliasDisplayName();
                 }
                 else if (result is MappedType { AliasDisplayName: null } mappedType)
                 {
-                    mappedType.AliasDisplayName = aliasDisplayName;
+                    mappedType.AliasDisplayName = GetAliasDisplayName();
                 }
                 else if (result is UnionType { AliasDisplayName: null } unionType)
                 {
-                    unionType.AliasDisplayName = aliasDisplayName;
+                    unionType.AliasDisplayName = GetAliasDisplayName();
                 }
                 else if (result is IntersectionType { AliasDisplayName: null } intersectionType)
                 {
-                    intersectionType.AliasDisplayName = aliasDisplayName;
+                    intersectionType.AliasDisplayName = GetAliasDisplayName();
                 }
             }
 

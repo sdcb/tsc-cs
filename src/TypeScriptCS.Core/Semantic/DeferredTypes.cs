@@ -64,21 +64,36 @@ internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : D
 internal sealed class ConditionalType(
     TsType checkType,
     TsType extendsType,
-    TsType trueType,
-    TsType falseType,
-    object? checkParameterIdentity = null) : DeferredType
+    TsType? trueType,
+    TsType? falseType,
+    object? checkParameterIdentity = null,
+    Func<TsType>? trueTypeResolver = null,
+    Func<TsType>? falseTypeResolver = null,
+    string? displayText = null,
+    string? trueDisplayText = null,
+    string? falseDisplayText = null) : DeferredType
 {
+    private TsType? _trueType = trueType;
+    private TsType? _falseType = falseType;
+
     public TsType CheckType { get; } = checkType;
 
     public TsType ExtendsType { get; } = extendsType;
 
-    public TsType TrueType { get; } = trueType;
+    public TsType TrueType => _trueType ??= trueTypeResolver?.Invoke() ?? PrimitiveType.Any;
 
-    public TsType FalseType { get; } = falseType;
+    public TsType FalseType => _falseType ??= falseTypeResolver?.Invoke() ?? PrimitiveType.Any;
 
     public object? CheckParameterIdentity { get; } = checkParameterIdentity;
 
-    public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueType.DisplayName} : {FalseType.DisplayName}";
+    public string? DisplayText { get; } = displayText;
+
+    public string? TrueDisplayText { get; } = trueDisplayText;
+
+    public string? FalseDisplayText { get; } = falseDisplayText;
+
+    public override string DisplayName => DisplayText ??
+        $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueDisplayText ?? TrueType.DisplayName} : {FalseDisplayText ?? FalseType.DisplayName}";
 
     internal override TsType Materialize() => TypeOperations.ResolveConditional(this) ?? this;
 
@@ -87,7 +102,10 @@ internal sealed class ConditionalType(
         TypeRelations.Substitute(ExtendsType, mapping),
         TypeRelations.Substitute(TrueType, mapping),
         TypeRelations.Substitute(FalseType, mapping),
-        CheckParameterIdentity);
+        CheckParameterIdentity,
+        displayText: DisplayText,
+        trueDisplayText: TrueDisplayText,
+        falseDisplayText: FalseDisplayText);
 }
 
 internal sealed class MappedType(
