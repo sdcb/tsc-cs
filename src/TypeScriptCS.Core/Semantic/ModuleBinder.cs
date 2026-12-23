@@ -516,6 +516,37 @@ internal sealed class ModuleBinder
 
         CreateNestedNamespaceBinders();
 
+        var defaultFunctionsByName = new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
+        foreach (var statement in _module.Syntax.Statements)
+        {
+            if (statement is FunctionDeclarationSyntax { Name: { Value: var functionName } } functionDeclaration &&
+                (functionDeclaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) ==
+                    (SyntaxModifiers.Export | SyntaxModifiers.Default))
+            {
+                if (!defaultFunctionsByName.TryGetValue(functionName, out var declarations))
+                {
+                    declarations = [];
+                    defaultFunctionsByName[functionName] = declarations;
+                }
+
+                declarations.Add(functionDeclaration);
+            }
+        }
+
+        foreach (var declarations in defaultFunctionsByName.Values)
+        {
+            if (declarations.Count <= 1)
+            {
+                continue;
+            }
+
+            foreach (var declaration in declarations)
+            {
+                Report(declaration.Name.Span, 2323, DiagnosticMessages.Format(2323, "default"));
+                Report(declaration.Name.Span, 2393, DiagnosticMessages.Format(2393));
+            }
+        }
+
         foreach (var statement in _module.Syntax.Statements)
         {
             switch (statement)
