@@ -56,10 +56,14 @@ public sealed class Compiler
         var options = project.Options;
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
         var hasOptionErrors = projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        var allProjectDiagnostics = projectDiagnostics.ToList();
         // Checker resolves omitted/explicit values through the Effective* properties, keeping
         // CompilerProject.Options' raw omitted state intact.
-        var libraries = new BundledLibraryLoader(options);
         var graph = ModuleGraph.Build(project, new ModuleResolver(options));
+        IReadOnlyList<string> referencedLibraries = options.NoLib
+            ? Array.Empty<string>()
+            : ModuleGraph.GetReferencedLibraries(graph.Modules);
+        var libraries = new BundledLibraryLoader(options, referencedLibraries);
         var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
@@ -67,6 +71,26 @@ public sealed class Compiler
         if (!hasOptionErrors)
         {
             graph.Context.BindModules(libraries);
+        }
+
+        if (!hasOptionErrors && options.NoLib)
+        {
+            var declaredGlobalTypes = graph.Modules
+                .Where(static module => !module.Syntax.IsExternalModule)
+                .SelectMany(static module => module.Types.Keys)
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var globalType in new[] { "CallableFunction", "NewableFunction" })
+            {
+                if (!declaredGlobalTypes.Contains(globalType))
+                {
+                    allProjectDiagnostics.Add(new Diagnostic(
+                        string.Empty,
+                        default,
+                        DiagnosticSeverity.Error,
+                        2318,
+                        DiagnosticMessages.Format(2318, globalType)));
+                }
+            }
         }
 
         var checkedModules = new List<(SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(graph.Modules.Count);
@@ -116,7 +140,9 @@ public sealed class Compiler
             });
         }
 
-        var hasErrors = hasOptionErrors || files.Any(static file => file.Diagnostics.HasErrors);
+        var hasErrors = hasOptionErrors ||
+                        allProjectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
+                        files.Any(static file => file.Diagnostics.HasErrors);
         var emitted = new List<string>();
         if (emit && !project.Options.NoEmit && !(hasErrors && project.Options.NoEmitOnError))
         {
@@ -127,7 +153,7 @@ public sealed class Compiler
         {
             Project = project,
             Files = files,
-            ProjectDiagnostics = projectDiagnostics,
+            ProjectDiagnostics = allProjectDiagnostics,
             EmittedFiles = emitted,
             LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
         };

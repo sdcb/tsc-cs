@@ -1,5 +1,6 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.StringUtil;
+using TypeScriptCS.Diagnostics;
 using System.Text;
 
 namespace TypeScriptCS.Emit;
@@ -149,6 +150,8 @@ public sealed partial class JavaScriptEmitter
             _cjsBindings[pair.Key] = pair.Value;
         }
 
+        var usedImportNames = GetValueIdentifierNamesOutsideImports(sourceFile);
+        var allowUnusedImportElision = !_jsxTransformEnabled;
         foreach (var statement in sourceFile.Statements)
         {
             if (statement is not ImportDeclarationSyntax import || IsTypeOnlyImport(import))
@@ -162,6 +165,15 @@ public sealed partial class JavaScriptEmitter
             if (!hasDefault && !hasNamespace && namedValues.Length == 0)
             {
                 plan.Imports[import] = new CjsImportInfo { Import = import, IsSideEffect = true };
+                continue;
+            }
+
+            var localNames = new List<string>(1 + namedValues.Length);
+            if (import.DefaultImport is not null) localNames.Add(import.DefaultImport.Value);
+            if (import.NamespaceImport is not null) localNames.Add(import.NamespaceImport.Value);
+            localNames.AddRange(namedValues.Select(static specifier => specifier.LocalName.Value));
+            if (allowUnusedImportElision && !localNames.Any(usedImportNames.Contains))
+            {
                 continue;
             }
 
@@ -313,7 +325,8 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     break;
-                case VariableStatementSyntax variable when (variable.Modifiers & SyntaxModifiers.Export) != 0:
+                case VariableStatementSyntax variable when (variable.Modifiers & SyntaxModifiers.Export) != 0 &&
+                                                               (variable.Modifiers & SyntaxModifiers.Declare) == 0:
                     if (!plan.DirectExportedVariables.TryGetValue(variable, out var directNames))
                     {
                         directNames = new HashSet<string>(StringComparer.Ordinal);
@@ -331,7 +344,8 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     break;
-                case ClassDeclarationSyntax classDeclaration when (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                case ClassDeclarationSyntax classDeclaration when (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0 &&
+                                                                  (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
                 {
                     var isDefault = (classDeclaration.Modifiers & SyntaxModifiers.Default) != 0;
                     var localName = classDeclaration.Name?.Value ?? AllocateDefaultName();
@@ -348,7 +362,8 @@ public sealed partial class JavaScriptEmitter
 
                     break;
                 }
-                case FunctionDeclarationSyntax function when (function.Modifiers & SyntaxModifiers.Export) != 0:
+                case FunctionDeclarationSyntax function when (function.Modifiers & SyntaxModifiers.Export) != 0 &&
+                                                               (function.Modifiers & SyntaxModifiers.Declare) == 0:
                 {
                     var isDefault = (function.Modifiers & SyntaxModifiers.Default) != 0;
                     var localName = function.Name.Span.Length > 0 ? function.Name.Value : AllocateDefaultName();
@@ -356,7 +371,8 @@ public sealed partial class JavaScriptEmitter
                     AddExportedFunction(plan, new CjsExportName(isDefault ? "default" : localName, false), localName);
                     break;
                 }
-                case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
+                case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0 &&
+                                                                 (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
                     AddExportedName(plan, new CjsExportName(enumDeclaration.Name.Value, false));
                     AttachExport(plan, enumDeclaration, new CjsAttachedExport(enumDeclaration.Name.Value, false, enumDeclaration.Name.Value, null));
                     break;
@@ -533,12 +549,6 @@ public sealed partial class JavaScriptEmitter
         var raw = UnquoteString(moduleSpecifier);
         var lastSlash = raw.LastIndexOfAny(['/', '\\']);
         var baseName = lastSlash >= 0 ? raw[(lastSlash + 1)..] : raw;
-        var lastDot = baseName.LastIndexOf('.');
-        if (lastDot > 0)
-        {
-            baseName = baseName[..lastDot];
-        }
-
         var sanitized = SanitizeIdentifier(baseName);
         var suffix = 1;
         while (true)
@@ -927,6 +937,61 @@ public sealed partial class JavaScriptEmitter
         }
 
         return false;
+    }
+
+    private bool TryWriteCjsCallCallee(ExpressionSyntax expression)
+    {
+        if (_cjsPlan?.IsActive == true &&
+            expression is IdentifierExpressionSyntax identifier &&
+            !IsCjsShadowed(identifier.Value) &&
+            _cjsPlan.IdentifierReplacements.TryGetValue(identifier.Value, out var replacement) &&
+            replacement.Contains('.'))
+        {
+            _writer.Write("(0, ");
+            _writer.Write(replacement);
+            _writer.Write(')');
+            return true;
+        }
+
+        return false;
+    }
+
+    private static HashSet<string> GetValueIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
+    {
+        var importSpans = sourceFile.Statements
+            .OfType<ImportDeclarationSyntax>()
+            .Select(static import => import.Span)
+            .ToArray();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var scanner = new Scanner(sourceFile.Source, new DiagnosticBag());
+        var bytes = sourceFile.Source.Bytes;
+        scanner.NextToken();
+        while (scanner.Token.Kind != SyntaxKind.EndOfFileToken)
+        {
+            var token = scanner.Token;
+            if (token.Span.Length > 0 &&
+                bytes[token.Span.Start] is (byte)'_' or (byte)'$' or >= (byte)'a' and <= (byte)'z' or >= (byte)'A' and <= (byte)'Z')
+            {
+                var isPartOfImport = false;
+                foreach (var span in importSpans)
+                {
+                    if (token.Start >= span.Start && token.End <= span.End)
+                    {
+                        isPartOfImport = true;
+                        break;
+                    }
+                }
+
+                if (!isPartOfImport)
+                {
+                    names.Add(sourceFile.Source.ToString(token.Span));
+                }
+            }
+
+            scanner.NextToken();
+        }
+
+        return names;
     }
 
     private void EmitCjsExportEqualsIfNeeded()

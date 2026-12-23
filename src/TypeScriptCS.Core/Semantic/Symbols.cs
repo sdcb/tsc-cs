@@ -20,6 +20,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly InterfaceDeclarationSyntax _declaration;
+    private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedDeclarations = [];
     private ObjectType? _type;
 
     public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
@@ -32,6 +33,12 @@ public sealed class InterfaceSymbol : TypeSymbol
     public InterfaceDeclarationSyntax Declaration => _declaration;
 
     internal TypeResolver Resolver => _resolver;
+
+    internal void AddMergedDeclaration(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
+    {
+        _mergedDeclarations.Add((declaration, resolver));
+        _type = null;
+    }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
@@ -50,7 +57,21 @@ public sealed class InterfaceSymbol : TypeSymbol
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
     {
         ResolvedObjectMembers? resolved = null;
-        ResolvedObjectMembers GetMembers() => resolved ??= _resolver.ResolveInterfaceMembers(_declaration, environment);
+        ResolvedObjectMembers GetMembers()
+        {
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+
+            var members = _resolver.ResolveInterfaceMembers(_declaration, environment);
+            foreach (var merged in _mergedDeclarations)
+            {
+                members = MergeObjectMembers(members, merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment));
+            }
+
+            return resolved = members;
+        }
         return new ObjectType(
             displayName,
             () => GetMembers().Properties,
@@ -58,6 +79,24 @@ public sealed class InterfaceSymbol : TypeSymbol
             indexSignatureResolver: () => GetMembers().IndexSignatures,
             callSignatureResolver: () => GetMembers().CallSignatures,
             constructSignatureResolver: () => GetMembers().ConstructSignatures);
+    }
+
+    internal static ResolvedObjectMembers MergeObjectMembers(ResolvedObjectMembers primary, ResolvedObjectMembers additional)
+    {
+        var properties = new List<TsProperty>(primary.Properties);
+        foreach (var property in additional.Properties)
+        {
+            if (!properties.Any(existing => existing.Name == property.Name))
+            {
+                properties.Add(property);
+            }
+        }
+
+        return new ResolvedObjectMembers(
+            properties,
+            [.. primary.IndexSignatures, .. additional.IndexSignatures],
+            [.. primary.CallSignatures, .. additional.CallSignatures],
+            [.. primary.ConstructSignatures, .. additional.ConstructSignatures]);
     }
 }
 
@@ -231,6 +270,7 @@ public sealed class ClassSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly ClassDeclarationSyntax _declaration;
+    private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedInterfaces = [];
     private ObjectType? _type;
 
     public ClassSymbol(string name, ClassDeclarationSyntax declaration, TypeResolver resolver)
@@ -241,6 +281,12 @@ public sealed class ClassSymbol : TypeSymbol
     }
 
     public ClassDeclarationSyntax Declaration => _declaration;
+
+    internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
+    {
+        _mergedInterfaces.Add((declaration, resolver));
+        _type = null;
+    }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
@@ -259,7 +305,21 @@ public sealed class ClassSymbol : TypeSymbol
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
     {
         ResolvedObjectMembers? resolved = null;
-        ResolvedObjectMembers GetMembers() => resolved ??= _resolver.ResolveClassMembers(_declaration, environment);
+        ResolvedObjectMembers GetMembers()
+        {
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+
+            var members = _resolver.ResolveClassMembers(_declaration, environment);
+            foreach (var merged in _mergedInterfaces)
+            {
+                members = InterfaceSymbol.MergeObjectMembers(members, merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment));
+            }
+
+            return resolved = members;
+        }
         var arrayElementType = _resolver.ResolveClassArrayElementType(_declaration, environment);
         return new ObjectType(
             displayName,
@@ -267,6 +327,8 @@ public sealed class ClassSymbol : TypeSymbol
             environment,
             arrayElementType: arrayElementType,
             isArrayDerived: arrayElementType is not null,
+            callSignatureResolver: () => GetMembers().CallSignatures,
+            constructSignatureResolver: () => GetMembers().ConstructSignatures,
             indexSignatureResolver: () => GetMembers().IndexSignatures);
     }
 }

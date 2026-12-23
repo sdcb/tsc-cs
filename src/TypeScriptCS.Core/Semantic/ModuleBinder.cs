@@ -92,6 +92,7 @@ internal sealed class ModuleLinkContext
     public void BindModules(BundledLibraryLoader? libraries)
     {
         Libraries = libraries;
+        var resolver = new ModuleResolver(Options);
         var binders = new List<ModuleBinder>(_orderedModules.Count);
         foreach (var module in _orderedModules)
         {
@@ -103,6 +104,7 @@ internal sealed class ModuleLinkContext
         }
 
         var ambientBuilders = new Dictionary<string, AmbientModuleBuilder>(StringComparer.Ordinal);
+        var moduleAugmentations = new List<ModuleAugmentation>();
         foreach (var module in _orderedModules)
         {
             foreach (var statement in module.Syntax.Statements)
@@ -138,6 +140,20 @@ internal sealed class ModuleLinkContext
             var ambientBinders = new List<ModuleBinder>(ambientBuilders.Count);
             foreach (var builder in ambientBuilders.Values)
             {
+                var resolvedAugmentationTarget = resolver.Resolve(builder.OriginFilePath, builder.Name) is { } resolved
+                    ? GetModule(resolved.FilePath)
+                    : null;
+                if (resolvedAugmentationTarget is not null &&
+                    resolvedAugmentationTarget.Syntax.IsExternalModule &&
+                    _modules.TryGetValue(builder.OriginFilePath, out var originModule))
+                {
+                    moduleAugmentations.Add(new ModuleAugmentation(
+                        resolvedAugmentationTarget,
+                        originModule,
+                        builder.Statements));
+                    continue;
+                }
+
                 var syntax = new SourceFileSyntax(
                     builder.Source,
                     builder.Statements,
@@ -170,7 +186,6 @@ internal sealed class ModuleLinkContext
                 ambientBinders.Add(binder);
             }
 
-            var resolver = new ModuleResolver(Options);
             foreach (var binder in ambientBinders)
             {
                 PopulateAmbientEdges(binder.Module, ambientOrigins[binder.Module.FilePath], resolver);
@@ -196,6 +211,13 @@ internal sealed class ModuleLinkContext
         foreach (var binder in binders)
         {
             binder.BindExports();
+        }
+
+        foreach (var augmentation in moduleAugmentations)
+        {
+            augmentation.Target.Binder.MergeAugmentedModule(
+                augmentation.Statements,
+                augmentation.Origin.Checker.Resolver);
         }
 
         foreach (var binder in binders)
@@ -250,6 +272,11 @@ internal sealed class ModuleLinkContext
 
         public List<StatementSyntax> Statements { get; } = [];
     }
+
+    private sealed record ModuleAugmentation(
+        SourceModule Target,
+        SourceModule Origin,
+        IReadOnlyList<StatementSyntax> Statements);
 
     public ExportLookupResult LookupExport(ModuleBinder module, string exportName)
     {
@@ -2052,6 +2079,39 @@ internal sealed class ModuleBinder
         }
 
         _module.Types[symbol.Name] = symbol;
+    }
+
+    internal void MergeAugmentedModule(
+        IReadOnlyList<StatementSyntax> statements,
+        TypeResolver augmentationResolver)
+    {
+        foreach (var statement in statements)
+        {
+            if (statement is not InterfaceDeclarationSyntax declaration)
+            {
+                continue;
+            }
+
+            var name = declaration.Name.Value;
+            if (_module.Types.TryGetValue(name, out var existing))
+            {
+                switch (existing)
+                {
+                    case InterfaceSymbol interfaceSymbol:
+                        interfaceSymbol.AddMergedDeclaration(declaration, augmentationResolver);
+                        break;
+                    case ClassSymbol classSymbol:
+                        classSymbol.AddMergedInterface(declaration, augmentationResolver);
+                        break;
+                }
+
+                continue;
+            }
+
+            var symbol = new InterfaceSymbol(declaration, augmentationResolver);
+            _module.Types[name] = symbol;
+            AddDirectExport(name, symbol, valueSymbol: null);
+        }
     }
 
     private void RegisterNamespaceDeclarations(IReadOnlyList<string> namespacePath, ModuleBlockSyntax block)

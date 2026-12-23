@@ -13,8 +13,10 @@ namespace TypeScriptCS.Semantic;
 /// global that is not otherwise bound. This keeps projects that do not touch the library surface
 /// on the fast path while still allowing selected declarations to participate in checking.
 /// </summary>
-internal sealed class BundledLibraryLoader(CompilerOptions options)
+internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyList<string>? additionalLibs = null)
 {
+    private readonly IReadOnlyList<string> _additionalLibs = additionalLibs ?? [];
+
     internal CompilerOptions Options => options;
 
     private static readonly Regex ReferenceLibPattern = new(
@@ -269,9 +271,14 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
 
     private List<string> GetEnabledLibraryFiles()
     {
+        if (options.NoLib)
+        {
+            return [];
+        }
+
         var roots = options.Lib.Count > 0
-            ? options.Lib.Select(NormalizeLibraryName).ToArray()
-            : [GetDefaultLibraryName(options.Target)];
+            ? options.Lib.Select(NormalizeLibraryName).Concat(_additionalLibs.Select(NormalizeLibraryName)).ToArray()
+            : new[] { GetDefaultLibraryName(options.Target) }.Concat(_additionalLibs.Select(NormalizeLibraryName)).ToArray();
 
         var files = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
@@ -9,6 +10,14 @@ namespace TypeScriptCS.Compilation;
 
 internal sealed class ModuleGraph
 {
+    private static readonly Regex ReferencePathPattern = new(
+        "^\\s*///\\s*<reference\\s+path\\s*=\\s*(['\"])(?<path>[^'\"]+)\\1\\s*/>",
+        RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
+    private static readonly Regex ReferenceLibPattern = new(
+        "^\\s*///\\s*<reference\\s+lib\\s*=\\s*(['\"])(?<lib>[^'\"]+)\\1[^>]*/>",
+        RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
     private ModuleGraph(ModuleLinkContext context)
     {
         Context = context;
@@ -62,6 +71,23 @@ internal sealed class ModuleGraph
                 continue;
             }
 
+            foreach (Match match in ReferencePathPattern.Matches(source.ToString(new TextSpan(0, source.Length))))
+            {
+                var directory = Path.GetDirectoryName(filePath);
+                if (string.IsNullOrEmpty(directory))
+                {
+                    continue;
+                }
+
+                var referencedPath = Path.GetFullPath(Path.Combine(
+                    directory,
+                    match.Groups["path"].Value.Replace('/', Path.DirectorySeparatorChar)));
+                if (File.Exists(referencedPath) && queued.Add(referencedPath))
+                {
+                    queue.Enqueue(referencedPath);
+                }
+            }
+
             foreach (var statement in syntax.Statements)
             {
                 var rawSpecifier = statement switch
@@ -112,4 +138,24 @@ internal sealed class ModuleGraph
         value.Length >= 2 && (value[0] == '\'' || value[0] == '"') && value[^1] == value[0]
             ? value[1..^1]
             : value;
+
+    internal static IReadOnlyList<string> GetReferencedLibraries(IEnumerable<SourceModule> modules)
+    {
+        var libraries = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var module in modules)
+        {
+            var text = module.Source.ToString(new TextSpan(0, module.Source.Length));
+            foreach (Match match in ReferenceLibPattern.Matches(text))
+            {
+                var name = match.Groups["lib"].Value;
+                if (!string.IsNullOrWhiteSpace(name) && seen.Add(name))
+                {
+                    libraries.Add(name);
+                }
+            }
+        }
+
+        return libraries;
+    }
 }

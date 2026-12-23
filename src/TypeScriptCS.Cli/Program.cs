@@ -71,10 +71,16 @@ return CompilerExitCodes.FromResult(result, project.Options);
 
 static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
 {
+    var severity = diagnostic.Severity == DiagnosticSeverity.Error ? "error" : "warning";
+    if (string.IsNullOrEmpty(diagnostic.FilePath))
+    {
+        Console.WriteLine($"{severity} TS{diagnostic.Code}: {diagnostic.Message}");
+        return;
+    }
+
     var source = TypeScriptCS.Text.SourceText.FromFile(diagnostic.FilePath);
     var position = source.GetLinePosition(diagnostic.Span.Start);
     var displayPath = Path.GetRelativePath(projectDirectory, diagnostic.FilePath).Replace('\\', '/');
-    var severity = diagnostic.Severity == DiagnosticSeverity.Error ? "error" : "warning";
     Console.WriteLine($"{displayPath}({position.Line + 1},{position.Character + 1}): {severity} TS{diagnostic.Code}: {diagnostic.Message}");
 }
 

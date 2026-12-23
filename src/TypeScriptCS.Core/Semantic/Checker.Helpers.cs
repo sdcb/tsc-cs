@@ -479,23 +479,40 @@ public sealed partial class Checker
 
     private static bool ContainsUnresolvedTypeParameter(TsType rawType)
     {
+        return ContainsUnresolvedTypeParameter(rawType, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+    }
+
+    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<TsType> active)
+    {
         var type = TypeRelations.Materialize(rawType);
-        return type switch
+        if (!active.Add(type))
         {
-            TypeParameterType => true,
-            ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType),
-            TupleType tuple => tuple.ElementTypes.Any(ContainsUnresolvedTypeParameter),
-            UnionType union => union.Types.Any(ContainsUnresolvedTypeParameter),
-            IntersectionType intersection => intersection.Types.Any(ContainsUnresolvedTypeParameter),
-            FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType) ||
-                function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type)),
-            ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType) ||
-                constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type)),
-            ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type)) ||
-                obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType)),
-            DeferredType => true,
-            _ => false,
-        };
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                TypeParameterType => true,
+                ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType, active),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolvedTypeParameter(element, active)),
+                UnionType union => union.Types.Any(member => ContainsUnresolvedTypeParameter(member, active)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolvedTypeParameter(member, active)),
+                FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType, active) ||
+                    function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, active)),
+                ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, active) ||
+                    constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, active)),
+                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, active)) ||
+                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, active)),
+                DeferredType => true,
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
     }
 
     private ContextCheckResult CheckObjectLiteralWithContext(ObjectLiteralExpressionSyntax literal, ObjectType? context)

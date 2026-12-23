@@ -81,6 +81,7 @@ public static partial class ProjectLoader
         options.Composite = ReadOptionalBoolean(compilerOptions, "composite");
         options.CustomConditions = ReadStringArray(compilerOptions, "customConditions");
         options.SkipLibCheck = ReadBoolean(compilerOptions, "skipLibCheck", options.SkipLibCheck);
+        options.NoLib = ReadBoolean(compilerOptions, "noLib", options.NoLib);
         options.Declaration = ReadBoolean(compilerOptions, "declaration", options.Declaration);
         options.DeclarationMap = ReadBoolean(compilerOptions, "declarationMap", options.DeclarationMap);
         options.EmitDeclarationOnly = ReadBoolean(compilerOptions, "emitDeclarationOnly", options.EmitDeclarationOnly);

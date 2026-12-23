@@ -87,6 +87,8 @@ public sealed class CompilerOptions
 
     public bool SkipLibCheck { get; set; }
 
+    public bool NoLib { get; set; }
+
     public bool Declaration { get; set; }
 
     public bool DeclarationMap { get; set; }

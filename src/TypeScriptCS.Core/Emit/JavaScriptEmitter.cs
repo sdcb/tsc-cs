@@ -101,21 +101,25 @@ public sealed partial class JavaScriptEmitter
             var statement = sourceFile.Statements[statementIndex];
             if (statement is InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax)
             {
+                WriteLeadingLineComments(statement);
                 continue;
             }
 
             if (statement is ImportDeclarationSyntax import && IsTypeOnlyImport(import))
             {
+                WriteLeadingLineComments(statement);
                 continue;
             }
 
             if (statement is ExportDeclarationSyntax export && export.IsTypeOnly)
             {
+                WriteLeadingLineComments(statement);
                 continue;
             }
 
             if (ShouldSkipAmbientStatement(statement))
             {
+                WriteLeadingLineComments(statement);
                 continue;
             }
 
@@ -128,7 +132,11 @@ public sealed partial class JavaScriptEmitter
 
             if (_cjsPlan?.IsActive == true)
             {
-                WriteLeadingLineComments(statement);
+                if (statement is not ExportDeclarationSyntax { ModuleSpecifier: null, NamedExports.Count: 0, NamespaceExport: null })
+                {
+                    WriteLeadingLineComments(statement);
+                }
+
                 EmitCommonJsTopLevelStatement(statement);
                 WriteTrailingLineComment(statement);
                 emittedRuntimeStatement = true;
@@ -1453,7 +1461,11 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                WriteExpression(call.Expression);
+                if (call.IsOptional || !TryWriteCjsCallCallee(call.Expression))
+                {
+                    WriteExpression(call.Expression);
+                }
+
                 _writer.Write(call.IsOptional ? "?.(" : "(");
                 WriteExpressionList(call.Arguments);
                 _writer.Write(')');
