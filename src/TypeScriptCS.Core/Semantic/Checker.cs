@@ -3471,12 +3471,22 @@ public sealed partial class Checker
                 ContainsAnyTypeParameterIdentity(contextualReturnType, typeParameters);
             if (contextualReturnType is not null && !contextualReturnReferencesOwnParameter)
             {
-                InferTypeArguments(
-                    returnType,
-                    SelectMatchingGenericReturnContext(returnType, contextualReturnType),
-                    mapping,
-                    typeParameters,
-                    preserveGenericFunctionParameters: true);
+                var deferContextualReturnInference = callee is FunctionType directFunction &&
+                    typeParameters.Count == 1 &&
+                    parameters.Count == 1 &&
+                    parameters[0].Type is TypeParameterType directParameter &&
+                    ReferenceEquals(directParameter.Identity, typeParameters[0].Identity) &&
+                    FunctionReturnMetadataStore.Table.TryGetValue(directFunction, out var nonNullMetadata) &&
+                    nonNullMetadata.ParameterIdentities.Contains(typeParameters[0].Identity);
+                if (!deferContextualReturnInference)
+                {
+                    InferTypeArguments(
+                        returnType,
+                        SelectMatchingGenericReturnContext(returnType, contextualReturnType),
+                        mapping,
+                        typeParameters,
+                        preserveGenericFunctionParameters: true);
+                }
             }
         }
 
@@ -4357,7 +4367,33 @@ public sealed partial class Checker
             {
                 Type = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))),
             }).ToArray();
-            returnType = SubstituteFunctionResultType(returnType, mapping);
+            var returnMapping = mapping;
+            if (FunctionReturnMetadataStore.Table.TryGetValue(function, out var returnMetadata))
+            {
+                var adjusted = new Dictionary<object, TsType>(mapping, ReferenceEqualityComparer.Instance);
+                var changed = false;
+                foreach (var identity in returnMetadata.ParameterIdentities)
+                {
+                    if (!adjusted.TryGetValue(identity, out var mapped))
+                    {
+                        continue;
+                    }
+
+                    var nonNullish = RemoveNullish(mapped);
+                    if (!ReferenceEquals(nonNullish, mapped))
+                    {
+                        adjusted[identity] = nonNullish;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
+                    returnMapping = adjusted;
+                }
+            }
+
+            returnType = SubstituteFunctionResultType(returnType, returnMapping);
         }
 
         CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode);
