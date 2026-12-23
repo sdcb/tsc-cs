@@ -105,6 +105,18 @@ public sealed class EnumEmitterWaveTests
             EmitDeclaration(source));
     }
 
+    [Fact]
+    public void ReportsEnumMemberDelimiterDiagnostic()
+    {
+        var diagnostics = new DiagnosticBag();
+        _ = Parser.ParseSourceFile(
+            SourceText.FromString("enum BrokenEnum { A B, C = }\n", "index.ts"),
+            diagnostics);
+
+        Assert.Contains(diagnostics.Diagnostics, diagnostic => diagnostic.Code == 1357);
+        Assert.DoesNotContain(diagnostics.Diagnostics, diagnostic => diagnostic.Code == 1005 && diagnostic.Message == "',' expected.");
+    }
+
     private static string EmitJavaScript(string source)
     {
         var diagnostics = new DiagnosticBag();

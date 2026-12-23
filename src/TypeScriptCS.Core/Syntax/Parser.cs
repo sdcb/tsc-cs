@@ -735,7 +735,8 @@ public sealed class Parser
         try
         {
             if (_current.Kind is SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or SyntaxKind.ProtectedKeyword or
-                SyntaxKind.StaticKeyword or SyntaxKind.ReadonlyKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.AccessorKeyword)
+                SyntaxKind.StaticKeyword or SyntaxKind.ReadonlyKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.AccessorKeyword or
+                SyntaxKind.AsyncKeyword)
             {
                 return true;
             }
@@ -805,6 +806,16 @@ public sealed class Parser
         {
             NextToken();
             var body = ParseFunctionBlock(isGenerator: false)!;
+            if (decorators.Count > 0)
+            {
+                _diagnostics.ReportError(_source, decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
+            }
+
+            if (modifiers != SyntaxModifiers.None)
+            {
+                _diagnostics.ReportError(_source, new TextSpan(start, 0), 1184, DiagnosticMessages.Format(1184));
+            }
+
             return WithDecorators(new ClassStaticBlockDeclarationSyntax(_source, SpanFrom(start), modifiers, body), decorators);
         }
 
@@ -1152,7 +1163,7 @@ public sealed class Parser
                     break;
                 }
 
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "',' expected.");
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1357, DiagnosticMessages.Format(1357));
                 if (_current.Start == before)
                 {
                     NextToken();
