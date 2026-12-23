@@ -15,19 +15,22 @@ public sealed partial class Checker
 
         foreach (var statement in _sourceFile.Statements)
         {
-            CheckClassDeclarationStatement(statement);
+            CheckClassDeclarationStatement(statement, []);
         }
     }
 
-    private void CheckClassDeclarationStatement(StatementSyntax statement)
+    private void CheckClassDeclarationStatement(StatementSyntax statement, IReadOnlyList<string> namespacePath)
     {
         switch (statement)
         {
             case ClassDeclarationSyntax classDeclaration:
-                CheckClassDeclaration(classDeclaration);
+                CheckClassDeclaration(classDeclaration, ResolveClassSymbol(namespacePath, classDeclaration));
                 break;
             case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
                 var ambient = (module.Modifiers & SyntaxModifiers.Declare) != 0;
+                var nestedPath = module.Name is IdentifierNameSyntax moduleName
+                    ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
+                    : namespacePath;
                 foreach (var nested in moduleBlock.Statements)
                 {
                     if (ambient)
@@ -44,11 +47,29 @@ public sealed partial class Checker
                         }
                     }
 
-                    CheckClassDeclarationStatement(nested);
+                    CheckClassDeclarationStatement(nested, nestedPath);
                 }
 
                 break;
         }
+    }
+
+    private ClassSymbol? ResolveClassSymbol(IReadOnlyList<string> namespacePath, ClassDeclarationSyntax declaration)
+    {
+        if (declaration.Name is not { } name)
+        {
+            return null;
+        }
+
+        if (namespacePath.Count == 0)
+        {
+            return _types.TryGetValue(name.Value, out var typeSymbol) ? typeSymbol as ClassSymbol : null;
+        }
+
+        var scope = _resolver.FindNamespaceScope(namespacePath);
+        return scope is not null && scope.Types.TryGetValue(name.Value, out var scopedType)
+            ? scopedType as ClassSymbol
+            : null;
     }
 
     private static void CheckAmbientClassDeclarationStatement(StatementSyntax statement)
@@ -66,7 +87,7 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckClassDeclaration(ClassDeclarationSyntax declaration)
+    private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
     {
         if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
         {
@@ -74,6 +95,11 @@ public sealed partial class Checker
         }
 
         CheckInstanceFieldInitializerScoping(declaration);
+
+        var instanceType = classSymbol?.Type ??
+            (declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
+                ? typeSymbol.Type
+                : null);
 
         var assignedInConstructor = new HashSet<string>(StringComparer.Ordinal);
         foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
@@ -137,12 +163,31 @@ public sealed partial class Checker
                 method.Parameters,
                 method.ReturnType,
                 method.Body);
-            CheckFunctionDeclaration(function, typeEnvironment);
+            CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType);
         }
 
-        var instanceType = declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
-            ? typeSymbol.Type
-            : null;
+        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (constructor.Body is null ||
+                (constructor.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+            {
+                continue;
+            }
+
+            var constructorName = declaration.Name ?? new IdentifierNameSyntax(constructor.Source, constructor.Span);
+            var function = new FunctionDeclarationSyntax(
+                constructor.Source,
+                constructor.Span,
+                constructor.Modifiers,
+                isGenerator: false,
+                constructorName,
+                constructor.TypeParameters,
+                constructor.Parameters,
+                constructor.ReturnType,
+                constructor.Body);
+            CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType, isConstructor: true);
+        }
+
         foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
         {
             if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||

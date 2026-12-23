@@ -3859,6 +3859,7 @@ public sealed class Parser
         var start = _current.Start;
         var opening = ParseJsxOpeningOrSelfClosingElementOrOpeningFragment(inExpressionContext);
         ExpressionSyntax result;
+        var malformedClosingFragment = false;
         if (opening is JsxOpeningElementSyntax openingElement)
         {
             var children = ParseJsxChildren(openingElement);
@@ -3894,7 +3895,7 @@ public sealed class Parser
         else if (opening is JsxOpeningFragmentSyntax openingFragment)
         {
             var children = ParseJsxChildren(openingTag: null);
-            var closingFragment = ParseJsxClosingFragment(inExpressionContext);
+            var closingFragment = ParseJsxClosingFragment(inExpressionContext, out malformedClosingFragment);
             result = new JsxFragmentSyntax(_source, SpanFrom(start), openingFragment, children, closingFragment);
         }
         else
@@ -3902,7 +3903,7 @@ public sealed class Parser
             result = opening;
         }
 
-        if (!mustBeUnary && inExpressionContext && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
+        if (!mustBeUnary && !malformedClosingFragment && inExpressionContext && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
         {
             var invalidElement = ParseJsxElementOrSelfClosingElementOrFragment(
                 inExpressionContext: true,
@@ -4004,8 +4005,9 @@ public sealed class Parser
         return new JsxClosingElementSyntax(_source, SpanFrom(start), tagName);
     }
 
-    private JsxClosingFragmentSyntax ParseJsxClosingFragment(bool inExpressionContext)
+    private JsxClosingFragmentSyntax ParseJsxClosingFragment(bool inExpressionContext, out bool malformed)
     {
+        malformed = false;
         var start = _current.Start;
         if (At(SyntaxKind.EndOfFileToken))
         {
@@ -4026,10 +4028,12 @@ public sealed class Parser
         }
         else if (At(SyntaxKind.EndOfFileToken))
         {
+            malformed = true;
             _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "'</' expected.");
         }
         else
         {
+            malformed = true;
             _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 17015, DiagnosticMessages.Format(17015));
             while (!At(SyntaxKind.GreaterThanToken) && !At(SyntaxKind.EndOfFileToken))
             {

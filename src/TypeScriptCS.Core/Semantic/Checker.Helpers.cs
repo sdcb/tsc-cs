@@ -263,6 +263,7 @@ public sealed partial class Checker
         {
             var assigned = symbol.VariableDeclaration is not { } declaration ||
                 declaration.Initializer is not null ||
+                declaration.HasExclamation ||
                 (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
             _flow.Assigned[symbol] = assigned;
         }
@@ -383,6 +384,12 @@ public sealed partial class Checker
             {
                 var arrowType = CheckArrow(arrow, functionContext);
                 return new ContextCheckResult(arrowType, false);
+            }
+
+            if (expression is FunctionExpressionSyntax functionExpression && materializedContext is FunctionType functionExpressionContext)
+            {
+                var functionType = CheckFunctionExpression(functionExpression, functionExpressionContext);
+                return new ContextCheckResult(functionType, false);
             }
 
             if (expression is CallExpressionSyntax call)
@@ -1254,11 +1261,12 @@ public sealed partial class Checker
         }
 
         MarkJsxAliasReferenced(tagName, isOpeningFragment: false, elementSpan);
-        var rawAttributes = BuildJsxAttributes(attributes);
+        JsxAttributesResult? rawAttributes = null;
         if (IsJsxIntrinsicTagName(tagName))
         {
             var intrinsicProps = ResolveJsxIntrinsicAttributesType(tagName, elementSpan, reportDiagnostics: true);
-            CheckJsxAttributes(tagName, rawAttributes, intrinsicProps);
+            var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
+            CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
             return;
         }
 
@@ -1266,12 +1274,14 @@ public sealed partial class Checker
         var tagType = TypeRelations.Materialize(rawTagType);
         if (tagType is ErrorType || tagType.IsAny || tagType is PrimitiveType { DisplayName: "unknown" })
         {
+            _ = BuildJsxAttributes(attributes);
             return;
         }
 
         if (tagType is PrimitiveType { DisplayName: "string" })
         {
             // Dynamic string-typed tag names have an untyped JSX signature in the pinned checker.
+            _ = BuildJsxAttributes(attributes);
             return;
         }
 
@@ -1280,21 +1290,27 @@ public sealed partial class Checker
             var intrinsicElementsSymbol = GetJsxNamespaceType(GetJsxNamespaceScope(isOpeningFragment: false), "IntrinsicElements");
             if (intrinsicElementsSymbol is null)
             {
+                _ = BuildJsxAttributes(attributes);
                 return;
             }
 
             var intrinsicElementsType = TypeRelations.Materialize(intrinsicElementsSymbol.Type);
             var literalTagName = Unquote(stringLiteral.Value);
-            if (!TryFindJsxProperty(intrinsicElementsType, literalTagName, out var intrinsicProperty))
+            if (TryFindJsxProperty(intrinsicElementsType, literalTagName, out var intrinsicProperty))
             {
-                Report(elementSpan, 2339, DiagnosticMessages.Format(2339, literalTagName, "JSX.IntrinsicElements"));
+                var intrinsicProps = GetJsxAssignablePropertyType(intrinsicProperty);
+                var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
+                CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
                 return;
             }
 
-            CheckJsxAttributes(tagName, rawAttributes, GetJsxAssignablePropertyType(intrinsicProperty));
-            return;
+            rawAttributes = BuildJsxAttributes(attributes);
+            Report(elementSpan, 2339, DiagnosticMessages.Format(2339, literalTagName, "JSX.IntrinsicElements"));
+            // The pinned checker falls through to the signature check for string literal tag
+            // types, so an unconstructable literal reports TS2604 after TS2339.
         }
 
+        rawAttributes ??= BuildJsxAttributes(attributes);
         var signatures = GetJsxSignatures(tagType);
         if (signatures.Count == 0)
         {
@@ -1335,7 +1351,7 @@ public sealed partial class Checker
         CheckJsxReturnBound(tagName, rawTagType, elementType, jsxScope);
     }
 
-    private JsxAttributesResult BuildJsxAttributes(JsxAttributesSyntax attributes)
+    private JsxAttributesResult BuildJsxAttributes(JsxAttributesSyntax attributes, TsType? effectiveProps = null)
     {
         var result = new JsxAttributesResult();
         foreach (var element in attributes.Properties)
@@ -1344,7 +1360,15 @@ public sealed partial class Checker
             {
                 case JsxAttributeSyntax attribute:
                     var name = attribute.Name.Value;
-                    var rawType = EvaluateRawJsxAttribute(attribute);
+                    TsType? attributeContext = null;
+                    if (effectiveProps is not null &&
+                        !IsJsxUnconstrainedProps(effectiveProps) &&
+                        TryFindJsxProperty(effectiveProps, name, out var targetProperty))
+                    {
+                        attributeContext = GetFunctionAttributeContextType(targetProperty.Type);
+                    }
+
+                    var rawType = EvaluateRawJsxAttribute(attribute, attributeContext);
                     result.Direct.Add((attribute, name, attribute.Name.Span, rawType));
                     SetJsxAttributeProperty(result.RawProperties, new TsProperty(name, rawType, false, false));
                     break;
@@ -1374,7 +1398,29 @@ public sealed partial class Checker
         return result;
     }
 
-    private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute)
+    private static TsType? GetFunctionAttributeContextType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is FunctionType)
+        {
+            return type;
+        }
+
+        if (type is UnionType union)
+        {
+            var nonNullish = union.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            if (nonNullish.Length == 1 && TypeRelations.Materialize(nonNullish[0]) is FunctionType function)
+            {
+                return function;
+            }
+        }
+
+        return null;
+    }
+
+    private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute, TsType? contextualType = null)
     {
         if (attribute.Initializer is null)
         {
@@ -1384,7 +1430,18 @@ public sealed partial class Checker
         if (attribute.Initializer is JsxExpressionSyntax expression)
         {
             CheckGrammarJsxExpression(expression);
-            return expression.Expression is null ? ErrorType.Instance : CheckExpression(expression.Expression);
+            if (expression.Expression is null)
+            {
+                return ErrorType.Instance;
+            }
+
+            if (contextualType is not null &&
+                UnwrapParentheses(expression.Expression) is ArrowFunctionSyntax or FunctionExpressionSyntax)
+            {
+                return CheckExpressionWithContextResult(expression.Expression, contextualType).Type;
+            }
+
+            return CheckExpression(expression.Expression);
         }
 
         return CheckExpression(attribute.Initializer);

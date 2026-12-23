@@ -57,6 +57,8 @@ public sealed partial class Checker
     private TsType? _currentThisType;
     private int _iifeCallDepth;
     private int _diagnosticSuppressionDepth;
+    private int _topLevelInitializerFlowDepth;
+    private int _nonNullOperandDepth;
     private int _functionNestingDepth;
     private JsxPragmas? _jsxPragmas;
     private bool _jsxImplicitImportResolved;
@@ -530,6 +532,10 @@ public sealed partial class Checker
                     initializerType = contextual.Type;
                     hadContextualError = contextual.HadError;
                 }
+                else if (declaredType is FunctionType && initializer is FunctionExpressionSyntax or ArrowFunctionSyntax)
+                {
+                    initializerType = CheckExpressionWithContextResult(initializer, declaredType).Type;
+                }
                 else
                 {
                     initializerType = CheckExpression(initializer);
@@ -579,7 +585,12 @@ public sealed partial class Checker
     private void ResolveClassValueType(ValueSymbol symbol, ClassDeclarationSyntax declaration)
     {
         var instanceType = symbol.DeclarationTypeSymbol?.Type ?? PrimitiveType.Any;
-        var environment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        // Reuse the instance's type-argument environment so the constructor's type parameter
+        // identities match the ones referenced by the instance members. Heritage clauses that
+        // resolve a namespaced class value substitute through those identities.
+        var environment = instanceType is ObjectType { TypeArguments: { } instanceEnvironment }
+            ? instanceEnvironment
+            : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
         var parameters = ResolveClassConstructorParameters(declaration, environment, null);
         symbol.Type = new ConstructorType(
             parameters,
@@ -706,16 +717,27 @@ public sealed partial class Checker
     private FunctionType ResolveFunctionSignature(
         FunctionDeclarationSyntax declaration,
         out IReadOnlyDictionary<string, TsType> environment,
-        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
+        FunctionType? contextualType = null)
     {
         var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, outerEnvironment);
         environment = resolvedEnvironment;
         var parameters = declaration.Parameters
-            .Select(parameter => new ParameterType(
-                parameter.Name.Value,
-                parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, resolvedEnvironment),
-                parameter.IsOptional || parameter.Initializer is not null,
-                parameter.IsRest))
+            .Select((parameter, index) =>
+            {
+                var contextualParameter = contextualType is not null && index < contextualType.Parameters.Count
+                    ? contextualType.Parameters[index]
+                    : null;
+                var parameterType = parameter.Type is not null
+                    ? _resolver.ResolveType(parameter.Type, resolvedEnvironment)
+                    : contextualParameter?.Type ?? PrimitiveType.Any;
+                return new ParameterType(
+                    parameter.Name.Value,
+                    parameterType,
+                    parameter.IsOptional || parameter.Initializer is not null ||
+                        (parameter.Type is null && contextualParameter?.IsOptional == true),
+                    parameter.IsRest || (parameter.Type is null && contextualParameter?.IsRest == true));
+            })
             .ToArray();
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
@@ -741,10 +763,10 @@ public sealed partial class Checker
             typePredicate: typePredicate);
     }
 
-    private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression)
+    private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression, FunctionType? contextualType = null)
     {
-        CheckFunctionDeclaration(expression.Declaration);
-        return ResolveFunctionSignature(expression.Declaration, out _);
+        CheckFunctionDeclaration(expression.Declaration, contextualType: contextualType);
+        return ResolveFunctionSignature(expression.Declaration, out _, contextualType: contextualType);
     }
 
     private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
@@ -780,7 +802,10 @@ public sealed partial class Checker
                     }
 
                     break;
-                case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax or VariableStatementSyntax:
+                case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    CheckTopLevelVariableStatement(variableStatement);
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock }:
                     CheckNamespaceBlock(namespaceBlock, [namespaceName.Value]);
@@ -791,6 +816,39 @@ public sealed partial class Checker
                     _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
                     break;
             }
+        }
+    }
+
+    private void CheckTopLevelVariableStatement(VariableStatementSyntax statement)
+    {
+        _topLevelInitializerFlowDepth++;
+        try
+        {
+            foreach (var declaration in statement.DeclarationList.Declarations)
+            {
+                if (declaration.Initializer is { } initializer)
+                {
+                    _ = CheckExpression(initializer);
+                }
+
+                if (declaration.Name is IdentifierNameSyntax identifier &&
+                    _values.TryGetValue(identifier.Value, out var symbol) &&
+                    ReferenceEquals(symbol.VariableDeclaration, declaration))
+                {
+                    var assigned = declaration.Initializer is not null ||
+                        declaration.HasExclamation ||
+                        (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
+                    _flow.Assigned[symbol] = assigned;
+                    if (!assigned)
+                    {
+                        _flow.Narrowed.Remove(symbol);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _topLevelInitializerFlowDepth--;
         }
     }
 
@@ -866,20 +924,24 @@ public sealed partial class Checker
 
     private void CheckFunctionDeclaration(
         FunctionDeclarationSyntax declaration,
-        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
+        FunctionType? contextualType = null,
+        TsType? thisType = null,
+        bool isConstructor = false)
     {
         if (declaration.Body is null)
         {
             return;
         }
 
-        var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment);
+        var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
         if (Strict)
         {
             for (var i = 0; i < declaration.Parameters.Count; i++)
             {
                 var parameterSyntax = declaration.Parameters[i];
-                if (parameterSyntax.Type is null && parameterSyntax.Initializer is null && parameterSyntax.Name is IdentifierNameSyntax parameterName)
+                var hasContextualParameter = contextualType is not null && i < contextualType.Parameters.Count;
+                if (parameterSyntax.Type is null && parameterSyntax.Initializer is null && !hasContextualParameter && parameterSyntax.Name is IdentifierNameSyntax parameterName)
                 {
                     Report(parameterSyntax.Name.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
                 }
@@ -904,14 +966,15 @@ public sealed partial class Checker
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
         _flow = functionFlow;
-        _currentReturnType = parameters.ReturnType;
+        _currentReturnType = isConstructor ? PrimitiveType.Any : parameters.ReturnType;
+        _currentThisType = thisType ?? previousThis;
         _hasReturnValue = false;
         _functionNestingDepth++;
         try
         {
             var bodyResult = CheckStatement(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
-            if (!ReturnTypeAllowsMissingValue(parameters.ReturnType))
+            if (!isConstructor && !ReturnTypeAllowsMissingValue(parameters.ReturnType))
             {
                 if (!_hasReturnValue)
                 {
@@ -1493,6 +1556,10 @@ public sealed partial class Checker
                     initializerType = contextual.Type;
                     hadContextualError = contextual.HadError;
                 }
+                else if (declaredType is FunctionType && initializer is FunctionExpressionSyntax or ArrowFunctionSyntax)
+                {
+                    initializerType = CheckExpressionWithContextResult(initializer, declaredType).Type;
+                }
                 else
                 {
                     initializerType = CheckExpression(initializer);
@@ -1557,7 +1624,7 @@ public sealed partial class Checker
             }
             else
             {
-                _flow.Assigned[symbol] = false;
+                _flow.Assigned[symbol] = declaration.HasExclamation;
                 _flow.Narrowed.Remove(symbol);
             }
         }
@@ -1620,7 +1687,7 @@ public sealed partial class Checker
             AssignmentExpressionSyntax assignment => CheckAssignment(assignment),
             ArrowFunctionSyntax arrow => CheckArrow(arrow),
             AsExpressionSyntax assertion => CheckAssertion(assertion),
-            NonNullExpressionSyntax nonNull => RemoveNullish(CheckExpression(nonNull.Expression)),
+            NonNullExpressionSyntax nonNull => RemoveNullish(CheckNonNullAssertion(nonNull)),
             FunctionExpressionSyntax functionExpression => CheckFunctionExpression(functionExpression),
             TypeAssertionExpressionSyntax typeAssertion => CheckTypeAssertion(typeAssertion),
             ClassExpressionSyntax classExpression => CheckClassExpression(classExpression),
@@ -1664,7 +1731,7 @@ public sealed partial class Checker
                 return PrimitiveType.Any;
             }
 
-            if (_flow.Assigned.TryGetValue(symbol, out var assigned) && !assigned && !IsBenignUnassigned(symbol))
+            if (_nonNullOperandDepth == 0 && _flow.Assigned.TryGetValue(symbol, out var assigned) && !assigned && !IsBenignUnassigned(symbol))
             {
                 Report(identifier.Span, 2454, DiagnosticMessages.Format(2454, identifier.Value));
             }
@@ -1687,12 +1754,53 @@ public sealed partial class Checker
         return ErrorType.Instance;
     }
 
+    private TsType CheckNonNullAssertion(NonNullExpressionSyntax nonNull)
+    {
+        if (nonNull.Expression is not IdentifierExpressionSyntax)
+        {
+            return CheckExpression(nonNull.Expression);
+        }
+
+        _nonNullOperandDepth++;
+        try
+        {
+            return CheckExpression(nonNull.Expression);
+        }
+        finally
+        {
+            _nonNullOperandDepth--;
+        }
+    }
+
     private bool IsBenignUnassigned(ValueSymbol symbol)
     {
+        if (!StrictNullChecks || symbol.VariableDeclaration is { HasExclamation: true })
+        {
+            return true;
+        }
+
         var type = TypeRelations.Materialize(symbol.Type);
         if (type.IsAny || type is ErrorType)
         {
             return true;
+        }
+
+        if (type is PrimitiveType { DisplayName: "unknown" or "void" or "undefined" })
+        {
+            return true;
+        }
+
+        if (type is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return true;
+        }
+
+        // Top-level initializers are already type-checked before flow analysis runs; the
+        // flow pass emits only TS2454 and reports it for named object/array/tuple types too.
+        if (_topLevelInitializerFlowDepth > 0)
+        {
+            return false;
         }
 
         if (!_values.TryGetValue(symbol.Name, out var topLevel) || !ReferenceEquals(topLevel, symbol))
@@ -2120,15 +2228,15 @@ public sealed partial class Checker
                 var inferredIdentities = typeParameters.Count == 0
                     ? null
                     : new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity));
-                if (UnwrapParentheses(arguments[i]) is ArrowFunctionSyntax &&
+                if (UnwrapParentheses(arguments[i]) is ArrowFunctionSyntax or FunctionExpressionSyntax &&
                     TypeRelations.Materialize(parameterType) is FunctionType functionContext &&
                     (inferredIdentities is null ||
                      !functionContext.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, inferredIdentities))))
                 {
                     // Generic callbacks such as Array<T>.map<U>((value: T) => U) can leave the
                     // return type parameter unspecified at this point; the parameter types are
-                    // still valid contextual types for the arrow parameters as long as they do
-                    // not depend on a type parameter this call is still inferring (e.g. T in
+                    // still valid contextual types for the callback parameters as long as they
+                    // do not depend on a type parameter this call is still inferring (e.g. T in
                     // genericFunction<T>(object: GenericClass<T>, callback: (payload: T) => void)).
                     parameterType = new FunctionType(functionContext.Parameters, PrimitiveType.Any);
                 }
@@ -3054,8 +3162,7 @@ public sealed partial class Checker
                 propertyType = propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
                 return true;
             case PrimitiveType { DisplayName: "string" }:
-                propertyType = propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
-                return true;
+                return TryGetStringPropertyType(propertyName, out propertyType);
             case PrimitiveType { DisplayName: "number" or "boolean" or "bigint" or "symbol" or "object" }:
             case FunctionType:
             case ConstructorType:
@@ -3144,6 +3251,59 @@ public sealed partial class Checker
 
         propertyType = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryGetStringPropertyType(string propertyName, out TsType propertyType)
+    {
+        if (propertyName == "length")
+        {
+            propertyType = PrimitiveType.Number;
+            return true;
+        }
+
+        var hasWrapperInterface = false;
+        if (_types.TryGetValue("String", out var localString) &&
+            localString is InterfaceSymbol localStringInterface)
+        {
+            hasWrapperInterface = true;
+            if (TryGetInstantiatedInterfaceProperty(localStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (_libraries is not null && _libraries.TryGetType("String", out var libraryString))
+        {
+            hasWrapperInterface = true;
+            if (libraryString is InterfaceSymbol libraryStringInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryStringInterface, PrimitiveType.String, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (_types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_libraries is not null && _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, PrimitiveType.String, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (hasWrapperInterface || _types.ContainsKey("Object") || _libraries is not null && _libraries.TryGetType("Object", out _))
+        {
+            propertyType = PrimitiveType.Any;
+            return false;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return true;
     }
 
     private static bool TryGetInstantiatedInterfaceProperty(
@@ -4159,7 +4319,7 @@ public sealed partial class Checker
 
     private void Report(TextSpan span, int code, string message)
     {
-        if (_diagnosticSuppressionDepth > 0)
+        if (_diagnosticSuppressionDepth > 0 || (_topLevelInitializerFlowDepth > 0 && code != 2454))
         {
             return;
         }
