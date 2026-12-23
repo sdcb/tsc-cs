@@ -76,6 +76,20 @@ public sealed class ContextualArrowReturnWave11Tests
         Assert.Equal("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void ReportsConditionalArgumentMismatchAtTheArgumentExpression()
+    {
+        const string source = """
+            declare const cond: boolean;
+            declare function take(value: { a: number }): void;
+            take(cond ? { a: "wrong" } : { a: 1 });
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source, strict: true));
+        Assert.Equal((3, 6, 2345), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.StartsWith("Argument of type '{ a: string; } | { a: number; }'", diagnostic.Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source, bool strict)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
