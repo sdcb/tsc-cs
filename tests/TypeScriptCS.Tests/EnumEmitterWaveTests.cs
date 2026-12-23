@@ -62,6 +62,49 @@ public sealed class EnumEmitterWaveTests
             EmitDeclaration(source));
     }
 
+    [Fact]
+    public void FoldsRadixNegativeAndTemplateEnumValues()
+    {
+        const string source = """
+            enum G {
+                Hex = 0x10,
+                Bin = 0b10,
+                Neg = -3,
+                HexNext,
+                Tem = `a${2}b`,
+                NumStr = `${3}x`
+            }
+            """ + "\n";
+
+        Assert.Equal(
+            """
+            "use strict";
+            var G;
+            (function (G) {
+                G[G["Hex"] = 16] = "Hex";
+                G[G["Bin"] = 2] = "Bin";
+                G[G["Neg"] = -3] = "Neg";
+                G[G["HexNext"] = -2] = "HexNext";
+                G["Tem"] = "a2b";
+                G["NumStr"] = "3x";
+            })(G || (G = {}));
+            """ + "\n",
+            EmitJavaScript(source));
+
+        Assert.Equal(
+            """
+            declare enum G {
+                Hex = 16,
+                Bin = 2,
+                Neg = -3,
+                HexNext = -2,
+                Tem = "a2b",
+                NumStr = "3x"
+            }
+            """ + "\n",
+            EmitDeclaration(source));
+    }
+
     private static string EmitJavaScript(string source)
     {
         var diagnostics = new DiagnosticBag();
