@@ -41,6 +41,7 @@ public sealed partial class JavaScriptEmitter
     private bool _suppressClassAliasSubstitution;
     private bool _forceCompactFunctionBodies;
     private int _nextTempIndex;
+    private (IReadOnlyList<ClassElementSyntax> Members, ClassFieldPlan Plan, IdentifierNameSyntax? Name)? _deferredClassPostStatements;
 
     private void PrepareClassFeatures(SourceFileSyntax sourceFile)
     {
@@ -48,6 +49,7 @@ public sealed partial class JavaScriptEmitter
         _hoistedTempDeclarations.Clear();
         _reservedIdentifiers.Clear();
         _nextTempIndex = 0;
+        _deferredClassPostStatements = null;
         CollectReservedIdentifiers(sourceFile);
         foreach (var statement in sourceFile.Statements)
         {
@@ -1066,7 +1068,19 @@ public sealed partial class JavaScriptEmitter
 
                 if (plan is not null)
                 {
-                    EmitPostClassStatements(members, plan, name);
+                    if (_cjsPlan?.IsActive == true &&
+                        !isExpression &&
+                        classDeclaration is not null &&
+                        !legacyDecorated &&
+                        (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0 &&
+                        _cjsPlan.AttachedExports.ContainsKey(classDeclaration))
+                    {
+                        _deferredClassPostStatements = (members, plan, name);
+                    }
+                    else
+                    {
+                        EmitPostClassStatements(members, plan, name);
+                    }
                 }
 
                 if (legacyDecorated)

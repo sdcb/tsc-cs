@@ -378,6 +378,11 @@ public sealed partial class JavaScriptEmitter
                     AddExportedName(plan, new CjsExportName(enumDeclaration.Name.Value, false));
                     AttachExport(plan, enumDeclaration, new CjsAttachedExport(enumDeclaration.Name.Value, false, enumDeclaration.Name.Value, null));
                     break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, Body: ModuleBlockSyntax } namespaceDeclaration
+                    when (namespaceDeclaration.Modifiers & SyntaxModifiers.Export) != 0 &&
+                         (namespaceDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
+                    AddExportedName(plan, new CjsExportName(namespaceName.Value, false));
+                    break;
             }
         }
 
@@ -660,6 +665,7 @@ public sealed partial class JavaScriptEmitter
             case ClassDeclarationSyntax classDeclaration when plan.GeneratedClassNames.TryGetValue(classDeclaration, out var className):
                 WriteClassDeclaration(classDeclaration, suppressExport: true, nameOverride: className);
                 EmitAttachedExports(plan, classDeclaration);
+                EmitDeferredClassPostStatements();
                 break;
             case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
                 WriteEnumDeclaration(enumDeclaration, suppressExport: true);
@@ -668,6 +674,7 @@ public sealed partial class JavaScriptEmitter
             default:
                 EmitStatement(statement);
                 EmitAttachedExports(plan, statement);
+                EmitDeferredClassPostStatements();
                 break;
         }
     }
@@ -770,7 +777,15 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(" = require(");
             }
 
-            _writer.WriteUtf8(external.Expression.Source.Slice(external.Expression.Span));
+            if (external.Expression is LiteralExpressionSyntax literal)
+            {
+                _writer.Write(NormalizeModuleSpecifier(literal.Text));
+            }
+            else
+            {
+                _writer.WriteUtf8(external.Expression.Source.Slice(external.Expression.Span));
+            }
+
             _writer.WriteLine(");");
             EmitAttachedExports(plan, importEquals);
             return;
@@ -893,6 +908,17 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine(";");
             }
         }
+    }
+
+    private void EmitDeferredClassPostStatements()
+    {
+        if (_deferredClassPostStatements is not { } pending)
+        {
+            return;
+        }
+
+        _deferredClassPostStatements = null;
+        EmitPostClassStatements(pending.Members, pending.Plan, pending.Name);
     }
 
     private void PushCjsShadowScope(IReadOnlyList<ParameterSyntax> parameters)

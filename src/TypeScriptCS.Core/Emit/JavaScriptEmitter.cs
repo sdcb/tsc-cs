@@ -12,6 +12,7 @@ public sealed partial class JavaScriptEmitter
     private SourceFileSyntax? _sourceFile;
     private int _sourceIndex;
     private readonly HashSet<int> _emittedLeadingComments = [];
+    private readonly HashSet<string> _emittedNamespaceDeclarations = new(StringComparer.Ordinal);
 
     public JavaScriptEmitter()
         : this(new JavaScriptEmitOptions())
@@ -674,7 +675,12 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
-    private void EmitNamespaceDeclaration(ModuleDeclarationSyntax declaration, bool suppressExport = false)
+    private void EmitNamespaceDeclaration(
+        ModuleDeclarationSyntax declaration,
+        bool suppressExport = false,
+        string? parentNamespace = null,
+        HashSet<string>? nestedDeclarations = null,
+        bool nestedScope = false)
     {
         if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
             declaration.Name is not IdentifierNameSyntax name ||
@@ -684,30 +690,51 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!suppressExport)
+        var exportToCommonJs = !nestedScope && parentNamespace is null &&
+                               _cjsPlan?.IsActive == true &&
+                               (declaration.Modifiers & SyntaxModifiers.Export) != 0;
+        if (!suppressExport && !exportToCommonJs)
         {
             EmitExportPrefix(declaration.Modifiers, declaration);
         }
 
-        _writer.Write("var ");
-        WriteIdentifier(name);
-        _writer.Write(';');
         var closeBracePosition = SourceMapRanges.FindLastByte(
             declaration.Source,
             declaration.Span.Start,
             declaration.Span.End,
             (byte)'}');
         var namespaceEnd = closeBracePosition >= 0 ? closeBracePosition + 1 : declaration.Span.End;
-        MapSourcePosition(namespaceEnd);
-        _writer.WriteLine();
+        var declared = nestedScope
+            ? nestedDeclarations!.Contains(name.Value)
+            : _emittedNamespaceDeclarations.Contains(name.Value);
+        var previouslyDeclared = declared;
+        if (!declared)
+        {
+            _writer.Write(nestedScope ? "let " : "var ");
+            WriteIdentifier(name);
+            _writer.Write(';');
+            MapSourcePosition(namespaceEnd);
+            _writer.WriteLine();
+            if (nestedScope)
+            {
+                nestedDeclarations!.Add(name.Value);
+            }
+            else
+            {
+                _emittedNamespaceDeclarations.Add(name.Value);
+            }
+        }
+
         EnterNode(declaration);
         _writer.Write("(function (");
         WriteIdentifier(name);
         _writer.WriteLine(") {");
         _writer.Indent();
+        var childNamespace = parentNamespace is null ? name.Value : parentNamespace + "." + name.Value;
+        var childNestedDeclarations = new HashSet<string>(StringComparer.Ordinal);
         foreach (var statement in block.Statements)
         {
-            EmitNamespaceStatement(name, statement);
+            EmitNamespaceStatement(name, statement, childNamespace, childNestedDeclarations);
         }
 
         _writer.Unindent();
@@ -723,10 +750,38 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("})(");
         }
 
-        WriteIdentifier(name);
-        _writer.Write(" || (");
-        WriteIdentifier(name);
-        _writer.Write(" = {}));");
+        if (parentNamespace is not null)
+        {
+            WriteIdentifier(name);
+            _writer.Write(" = ");
+            _writer.Write(parentNamespace);
+            _writer.Write('.');
+            WriteIdentifier(name);
+            _writer.Write(" || (");
+            _writer.Write(parentNamespace);
+            _writer.Write('.');
+            WriteIdentifier(name);
+            _writer.Write(" = {}));");
+        }
+        else
+        {
+            WriteIdentifier(name);
+            _writer.Write(" || (");
+            if (exportToCommonJs && !previouslyDeclared)
+            {
+                _writer.Write("exports.");
+                WriteIdentifier(name);
+                _writer.Write(" = ");
+                WriteIdentifier(name);
+                _writer.Write(" = {}));");
+            }
+            else
+            {
+                WriteIdentifier(name);
+                _writer.Write(" = {}));");
+            }
+        }
+
         MapSourcePosition(namespaceEnd);
         _writer.WriteLine();
     }
@@ -741,7 +796,11 @@ public sealed partial class JavaScriptEmitter
         _ => false,
     };
 
-    private void EmitNamespaceStatement(IdentifierNameSyntax namespaceName, StatementSyntax statement)
+    private void EmitNamespaceStatement(
+        IdentifierNameSyntax namespaceName,
+        StatementSyntax statement,
+        string qualifiedNamespace,
+        HashSet<string> nestedDeclarations)
     {
         if (ShouldSkipAmbientStatement(statement))
         {
@@ -815,14 +874,12 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case ModuleDeclarationSyntax nested when nested.Name is IdentifierNameSyntax nestedName:
-                EmitNamespaceDeclaration(nested, suppressExport: true);
-                if (exported)
-                {
-                    WriteNamespaceMember(namespaceName, nestedName);
-                    _writer.Write(" = ");
-                    WriteIdentifier(nestedName);
-                    _writer.WriteLine(";");
-                }
+                EmitNamespaceDeclaration(
+                    nested,
+                    suppressExport: true,
+                    parentNamespace: exported ? qualifiedNamespace : null,
+                    nestedDeclarations: nestedDeclarations,
+                    nestedScope: true);
 
                 break;
         }

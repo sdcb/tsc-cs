@@ -39,6 +39,7 @@ public sealed partial class JavaScriptEmitter
         _requestedHelpers.Clear();
         _requestedHelperSet.Clear();
         _emittedLeadingComments.Clear();
+        _emittedNamespaceDeclarations.Clear();
         _sourceFile = sourceFile;
         PrepareClassFeatures(sourceFile);
         PrepareDecoratorFeatures(sourceFile);

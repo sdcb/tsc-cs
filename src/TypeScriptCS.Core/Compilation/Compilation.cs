@@ -162,10 +162,39 @@ public sealed class Compiler
     private static void EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var projectSyntax = files.Select(static file => file.Syntax).ToArray();
+        var resolveJsonModule = project.Options.ResolveJsonModule != false;
         foreach (var file in files)
         {
-            if (file.IsDeclarationFile || file.IsJsonFile)
+            if (file.IsDeclarationFile)
             {
+                continue;
+            }
+
+            if (file.IsJsonFile)
+            {
+                if (resolveJsonModule && project.Options.OutDir is not null)
+                {
+                    var relativeJson = GetRelativeSourcePath(project, files, file.Source.FilePath);
+                    var jsonOutputPath = Path.Combine(project.Options.OutDir, relativeJson);
+                    Directory.CreateDirectory(Path.GetDirectoryName(jsonOutputPath)!);
+                    if (!string.Equals(Path.GetFullPath(jsonOutputPath), Path.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                    {
+                        var jsonBytes = File.ReadAllBytes(file.Source.FilePath);
+                        if (jsonBytes.Length > 0 && jsonBytes[^1] != (byte)'\n')
+                        {
+                            var terminated = new byte[jsonBytes.Length + 1];
+                            jsonBytes.CopyTo(terminated, 0);
+                            terminated[^1] = (byte)'\n';
+                            jsonBytes = terminated;
+                        }
+
+                        File.WriteAllBytes(jsonOutputPath, jsonBytes);
+                    }
+
+                    emitted.Add(jsonOutputPath);
+                }
+
                 continue;
             }
 
@@ -220,7 +249,11 @@ public sealed class Compiler
                 {
                     // The pinned oracle ignores inlineSources for declaration maps
                     // (internal/compiler/emitter.go emitDeclarationFile).
-                    var emitResult = new DeclarationEmitter(strictNullChecks).EmitWithSourceMap(
+                    var emitResult = new DeclarationEmitter(
+                        strictNullChecks,
+                        projectSyntax,
+                        project.Options.Module,
+                        resolveJsonModule).EmitWithSourceMap(
                         file.Syntax,
                         declarationFileName,
                         sourcePathInMap);
@@ -241,7 +274,14 @@ public sealed class Compiler
                 }
                 else
                 {
-                    File.WriteAllText(declarationPath, new DeclarationEmitter(strictNullChecks).Emit(file.Syntax), utf8);
+                    File.WriteAllText(
+                        declarationPath,
+                        new DeclarationEmitter(
+                            strictNullChecks,
+                            projectSyntax,
+                            project.Options.Module,
+                            resolveJsonModule).Emit(file.Syntax),
+                        utf8);
                     emitted.Add(declarationPath);
                 }
             }
