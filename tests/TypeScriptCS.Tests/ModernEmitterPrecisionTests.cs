@@ -160,6 +160,56 @@ public sealed class ModernEmitterPrecisionTests
         Assert.Contains("\"sources\":[\"../options.ts\"]", mapRootResult.SourceMap);
     }
 
+    [Fact]
+    public void IgnoresCommentsWhenCollectingReservedIdentifiers()
+    {
+        const string source =
+            "// button_1 should not force a suffix\n" +
+            "import { x } from './button';\n" +
+            "export const y = x;\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var emitted = new JavaScriptEmitter(new JavaScriptEmitOptions("commonjs", "es2020")).Emit(syntax);
+        Assert.Contains("const button_1 = require(\"./button\");", emitted);
+        Assert.DoesNotContain("button_2", emitted);
+    }
+
+    [Fact]
+    public void KeepsDirectivePrologueBeforeAutomaticJsxRuntimeImport()
+    {
+        const string source =
+            "\"use client\";\n" +
+            "export const x = <div />;\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "file.tsx"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var emitted = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2015")
+        {
+            Jsx = "react-jsx",
+        }).Emit(syntax);
+        Assert.StartsWith(
+            "\"use client\";\nimport { jsx as _jsx } from \"react/jsx-runtime\";\n",
+            emitted);
+    }
+
+    [Fact]
+    public void PreservesStandaloneBlockCommentsBeforeStatements()
+    {
+        const string source = "/** doc */\nconst x = 1;\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "/** doc */\n" +
+            "const x = 1;\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
     private static JavaScriptEmitResult EmitWithMap(string source, string fileName, string sourceFileNameInMap)
     {
         var diagnostics = new DiagnosticBag();

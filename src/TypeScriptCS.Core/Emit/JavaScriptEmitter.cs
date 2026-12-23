@@ -29,6 +29,17 @@ public sealed partial class JavaScriptEmitter
         PreAnalyzeSourceFile(sourceFile);
         var emittedRuntimeStatement = false;
         var startIndex = 0;
+        if (sourceFile.IsExternalModule && !_options.IsCommonJs)
+        {
+            while (startIndex < sourceFile.Statements.Count &&
+                   sourceFile.Statements[startIndex] is ExpressionStatementSyntax { Expression: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } })
+            {
+                EmitStatement(sourceFile.Statements[startIndex]);
+                WriteTrailingLineComment(sourceFile.Statements[startIndex]);
+                startIndex++;
+            }
+        }
+
         var jsxRuntimeImport = _jsxAutoImport && !_options.IsCommonJs;
         if (jsxRuntimeImport)
         {
@@ -374,7 +385,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitVariableStatement(VariableStatementSyntax variable)
     {
-        EmitExportPrefix(variable.Modifiers);
+        EmitExportPrefix(variable.Modifiers, variable);
         if (variable.DeclarationList.IsAwaitUsing)
         {
             _writer.Write("await ");
@@ -523,7 +534,7 @@ public sealed partial class JavaScriptEmitter
     {
         if (!suppressExport)
         {
-            EmitExportPrefix(declaration.Modifiers);
+            EmitExportPrefix(declaration.Modifiers, declaration);
         }
         _writer.Write("var ");
         WriteIdentifier(declaration.Name);
@@ -651,7 +662,7 @@ public sealed partial class JavaScriptEmitter
 
         if (!suppressExport)
         {
-            EmitExportPrefix(declaration.Modifiers);
+            EmitExportPrefix(declaration.Modifiers, declaration);
         }
 
         _writer.Write("var ");
@@ -805,7 +816,7 @@ public sealed partial class JavaScriptEmitter
         EnterNode(function);
         if (!suppressExport)
         {
-            EmitExportPrefix(function.Modifiers);
+            EmitExportPrefix(function.Modifiers, function);
         }
         if ((function.Modifiers & SyntaxModifiers.Async) != 0)
         {
@@ -1003,7 +1014,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(';');
                 break;
             case VariableStatementSyntax variable:
-                EmitExportPrefix(variable.Modifiers);
+                EmitExportPrefix(variable.Modifiers, variable);
                 _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
                 _writer.Write(' ');
                 EmitVariableDeclarationsInline(variable.DeclarationList.Declarations);
@@ -1838,14 +1849,43 @@ public sealed partial class JavaScriptEmitter
         return start < bytes.Length && bytes[start] == (byte)'(';
     }
 
-    private void EmitExportPrefix(SyntaxModifiers modifiers)
+    private void EmitExportPrefix(SyntaxModifiers modifiers, SyntaxNode? node = null)
     {
         if ((modifiers & SyntaxModifiers.Export) != 0)
         {
-            _writer.Write("export ");
+            if (_sourceMap is not null && node is not null)
+            {
+                var exportPosition = SourceMapRanges.FindToken(node.Source, node.Span.Start, node.Span.End, "export");
+                _writer.Write("export");
+                if (exportPosition >= 0)
+                {
+                    MapSourcePosition(exportPosition + 6);
+                }
+
+                _writer.Write(' ');
+            }
+            else
+            {
+                _writer.Write("export ");
+            }
+
             if ((modifiers & SyntaxModifiers.Default) != 0)
             {
-                _writer.Write("default ");
+                if (_sourceMap is not null && node is not null)
+                {
+                    _writer.Write("default");
+                    var defaultPosition = SourceMapRanges.FindToken(node.Source, node.Span.Start, node.Span.End, "default");
+                    if (defaultPosition >= 0)
+                    {
+                        MapSourcePosition(defaultPosition + 7);
+                    }
+
+                    _writer.Write(' ');
+                }
+                else
+                {
+                    _writer.Write("default ");
+                }
             }
         }
     }
@@ -2205,42 +2245,55 @@ public sealed partial class JavaScriptEmitter
         List<(int Start, int End)>? comments = null;
         while (cursor > 0)
         {
+            var probe = cursor;
+            while (probe > 0 && bytes[probe - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                probe--;
+            }
+
+            if (probe == 0)
+            {
+                break;
+            }
+
+            cursor = probe;
+            if (probe >= 2 && bytes[probe - 2] == (byte)'*' && bytes[probe - 1] == (byte)'/')
+            {
+                var search = probe - 2;
+                while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
+                {
+                    search--;
+                }
+
+                if (search < 2)
+                {
+                    break;
+                }
+
+                var blockStart = search - 2;
+                if (!_emittedLeadingComments.Add(blockStart))
+                {
+                    break;
+                }
+
+                (comments ??= []).Add((blockStart, probe));
+                cursor = blockStart;
+                continue;
+            }
+
             var lineStart = cursor;
             while (lineStart > 0 && bytes[lineStart - 1] != (byte)'\n')
             {
                 lineStart--;
             }
 
-            if (lineStart == 0)
-            {
-                break;
-            }
-
-            var previousEnd = lineStart - 1;
-            if (previousEnd > 0 && bytes[previousEnd - 1] == (byte)'\r')
-            {
-                previousEnd--;
-            }
-
-            var previousStart = previousEnd;
-            while (previousStart > 0 && bytes[previousStart - 1] != (byte)'\n')
-            {
-                previousStart--;
-            }
-
-            var start = previousStart;
-            var end = previousEnd;
-            while (start < end && bytes[start] is (byte)' ' or (byte)'\t')
+            var start = lineStart;
+            while (start < cursor && bytes[start] is (byte)' ' or (byte)'\t' or (byte)'\r')
             {
                 start++;
             }
 
-            while (end > start && bytes[end - 1] is (byte)' ' or (byte)'\t')
-            {
-                end--;
-            }
-
-            if (end - start < 2 || bytes[start] != (byte)'/' || bytes[start + 1] != (byte)'/')
+            if (cursor - start < 2 || bytes[start] != (byte)'/' || bytes[start + 1] != (byte)'/')
             {
                 break;
             }
@@ -2250,8 +2303,8 @@ public sealed partial class JavaScriptEmitter
                 break;
             }
 
-            (comments ??= []).Add((start, end));
-            cursor = previousStart;
+            (comments ??= []).Add((start, cursor));
+            cursor = lineStart;
         }
 
         if (comments is null)

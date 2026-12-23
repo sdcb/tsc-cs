@@ -115,9 +115,7 @@ public sealed partial class JavaScriptEmitter
         _jsxImportBase = importBase;
         _jsxRuntimePath = importBase + (_jsxDevMode ? "/jsx-dev-runtime" : "/jsx-runtime");
 
-        // reactNamespace is not yet plumbed through JavaScriptEmitOptions; the oracle falls back
-        // to "React" when it is unset.
-        const string defaultReactNamespace = "React";
+        var defaultReactNamespace = string.IsNullOrEmpty(_options.ReactNamespace) ? "React" : _options.ReactNamespace;
 
         var factoryOption = _options.JsxFactory;
         if (pragmas.Jsx is not null && JsxEmitHelpers.TryParseEntityName(pragmas.Jsx, out var pragmaFactory))

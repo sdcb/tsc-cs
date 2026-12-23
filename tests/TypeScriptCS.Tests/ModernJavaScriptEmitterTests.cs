@@ -27,8 +27,9 @@ public sealed class ModernJavaScriptEmitterTests
 
         Assert.Equal(
             "export class Counter {\n" +
+            "    value = 0;\n" +
+            "    step;\n" +
             "    constructor(start) {\n" +
-            "        this.value = 0;\n" +
             "        this.step = 1;\n" +
             "    }\n" +
             "    increment(by = 1) {\n" +

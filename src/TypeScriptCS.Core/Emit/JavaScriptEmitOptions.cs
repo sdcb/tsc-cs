@@ -12,6 +12,8 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public string JsxImportSource { get; init; } = "react";
 
+    public string ReactNamespace { get; init; } = "React";
+
     public bool ExperimentalDecorators { get; init; }
 
     public bool EmitDecoratorMetadata { get; init; }

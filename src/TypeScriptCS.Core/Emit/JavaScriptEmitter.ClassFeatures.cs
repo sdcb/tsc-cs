@@ -1,4 +1,5 @@
 using TypeScriptCS.Emit.SourceMap;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -68,24 +69,33 @@ public sealed partial class JavaScriptEmitter
 
     private void CollectReservedIdentifiers(SourceFileSyntax sourceFile)
     {
+        // Use the scanner rather than raw source bytes so identifiers mentioned only in comments,
+        // strings, or other trivia do not force unnecessary temp-name suffixes.
+        var scanner = new Scanner(sourceFile.Source, new DiagnosticBag());
+        scanner.NextToken();
         var bytes = sourceFile.Source.Bytes;
-        var index = 0;
-        while (index < bytes.Length)
+        while (scanner.Token.Kind != SyntaxKind.EndOfFileToken)
         {
-            var value = bytes[index];
-            if (IsIdentifierStart(value))
+            var span = scanner.Token.Span;
+            if (span.Length > 0 && span.Start >= 0 && span.End <= bytes.Length && IsIdentifierStart(bytes[span.Start]))
             {
-                var start = index++;
-                while (index < bytes.Length && IsIdentifierPart(bytes[index]))
+                var isIdentifier = true;
+                for (var index = span.Start + 1; index < span.End; index++)
                 {
-                    index++;
+                    if (!IsIdentifierPart(bytes[index]))
+                    {
+                        isIdentifier = false;
+                        break;
+                    }
                 }
 
-                _reservedIdentifiers.Add(sourceFile.Source.ToString(start, index - start));
-                continue;
+                if (isIdentifier)
+                {
+                    _reservedIdentifiers.Add(sourceFile.Source.ToString(span));
+                }
             }
 
-            index++;
+            scanner.NextToken();
         }
     }
 
@@ -370,7 +380,7 @@ public sealed partial class JavaScriptEmitter
         var hasDecorators = node.HasDecorators || members.Any(static member => member.HasDecorators || ContainsParameterDecoratorsOnMember(member));
         var preserveNativeDecoratedFields = hasDecorators && !_options.ExperimentalDecorators;
         var emitStandardPublicFields = preserveNativeDecoratedFields ||
-            (targetAtLeast2022 && (explicitUseDefine == true || _options.IsTargetEsNext || hasDecorators));
+            (targetAtLeast2022 && (explicitUseDefine != false || hasDecorators));
         var movePublicInstanceFields = !emitStandardPublicFields;
         var transformPublicStaticFields = !targetAtLeast2022;
         var transformStaticFieldsToBlocks = targetAtLeast2022 && explicitUseDefine == false;
@@ -1009,7 +1019,7 @@ public sealed partial class JavaScriptEmitter
 
             if (!suppressExport && !isExpression && !legacyClassAlias)
             {
-                EmitExportPrefix(modifiers);
+                EmitExportPrefix(modifiers, node);
             }
 
             if (_preserveDecorators && isExpression && node.HasDecorators)
