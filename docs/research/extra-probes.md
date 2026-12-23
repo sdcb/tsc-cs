@@ -72,10 +72,11 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   with speculative type-grammar validation; parsing all 77 files in parse-only mode now
   completes in about **621 ms** on CoreCLR, and `checker.ts` parses cleanly in **150 ms**
   with zero diagnostics. Full semantic checking of that project remains future work.
-- A second exploratory declaration manifest (`probe-declarations-more2`) recorded **4
-  passed / 15 failed / 2 skipped** configurations on the first run. It seeds the next
+- A second exploratory declaration manifest (`probe-declarations-more2`) was expanded to
+  **6 passed / 13 failed / 2 skipped** after `8f88079` retained referenced classes in
+  expanded default exports and avoided `_default` temp-name collisions. It seeds the next
   wave with three diagnostic gaps (TS2300 destructuring, TS2304/TS2464 computed-enum cases)
-  and twelve declaration-emit mismatches across default-export, destructuring, computed-name,
+  and ten declaration-emit mismatches across alias inlining, destructuring, computed-name,
   and private/conflicting class-member cases; `declAliasInlining` also carries one retained
   oracle-vs-official-baseline discrepancy.
 

@@ -36,7 +36,7 @@ upstream-tracking commitment.
   TS5069 validation
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 480 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
+- 481 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
   oracle, and all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
@@ -45,8 +45,8 @@ upstream-tracking commitment.
   **179 passed / 27 failed / 3 skipped (86.9% executed pass rate)**. All 27 failures are
   retained oracle-vs-historical-baseline discrepancies; candidate-vs-pinned-oracle
   checks have **zero failures**, and the wave-6 regression gate passes with **zero
-  candidate regressions**. Clean Native AOT results for `2c0e8e3`:
-  `artifacts/conformance/final-2c0e8e3-aot/`.
+  candidate regressions**. Clean Native AOT results for `8f88079`:
+  `artifacts/conformance/final-8f88079-aot/`.
 - extra probe manifests beyond the curated slice: JSX is candidate-clean (10 pass / 5
   retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums is 28 pass / 4 retained
   baseline-only / 1 skip with zero candidate-vs-oracle failures, standard decorators is

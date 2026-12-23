@@ -262,7 +262,7 @@ any remaining uncommitted files belong to an active agent.
 All accepted mainline commits are pushed to `origin/main`; in-progress agent changes stay
 uncommitted until full review and differential verification.
 
-## Final clean verification — code head `2c0e8e3`
+## Final clean verification — code head `8f88079`
 
 - **Declaration and legacy emitter waves** (`d5d8277`, `45e9ab0`):
   - `d5d8277` fixed heritage-value `any`/error handling (TS2304 cascade), nested arrow
@@ -300,7 +300,12 @@ uncommitted until full review and differential verification.
   intact. `probe-declarations-more` is now **10 passed / 2 failed** (`11/12` candidate-vs-
   oracle clean; one failure is a retained official-baseline difference on
   `declDestructuringArray1`; only `declComputedMember` remains a real candidate gap).
-- **Authoritative clean Native AOT verification**: a detached worktree at `2c0e8e3`
+- **Default-export reference and naming follow-up** (`8f88079`): retained expression
+  references for expanded default exports (so `export default new A()` keeps `class A`)
+  and allocated `_default_1` when `_default` already exists. Exploratory
+  `probe-declarations-more2` improved from 4/15/2 to **6 passed / 13 failed / 2 skipped**;
+  full tests reached **481/481** and curated gate remained **179/27/3, 0 regressions**.
+- **Authoritative clean Native AOT verification**: a detached worktree at `8f88079`
   (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final3`) was published with
   `PublishAot=true` and run against the pinned oracle over all 159 sources / 209 curated
   configurations:
@@ -308,11 +313,11 @@ uncommitted until full review and differential verification.
   - **0 candidate-vs-pinned-oracle failures** (all 27 failures are retained
     oracle-vs-historical-baseline discrepancies where candidate matches oracle);
   - wave-6 regression gate **PASS**, **0 candidate regressions**, 0 new skips, 0 missing
-    tests; reports in `artifacts/conformance/final-2c0e8e3-aot/`.
-- **Clean AOT extra probes** (`final-2c0e8e3-*` artifacts): JSX **10 pass / 5 retained
+    tests; reports in `artifacts/conformance/final-8f88079-aot/`.
+- **Clean AOT extra probes** (`final-8f88079-*` artifacts): JSX **10 pass / 5 retained
   baseline-only / 1 skip**, classes/enums **28 pass / 4 retained baseline-only / 1 skip**,
   standard decorators **25/25**, declaration portability **5 pass / 0 fail / 4 skipped**,
-  declarations-more **10 pass / 2 fail**.
+  declarations-more **10 pass / 2 fail**, declarations-more2 **6 pass / 13 fail / 2 skip**.
 - **Fresh output-gated benchmark** at `c506b21` (`eng/benchmark.ps1 -Warmups 2 -Samples 5`, report
   `artifacts/benchmarks/latest/summary.json`): Go-vs-Go noise control p95 2.3% (`version`)
   and 7.9% (`medium`). Native AOT medians: `version` 18.49 vs 19.64 ms (ratio 0.942),
@@ -321,11 +326,10 @@ uncommitted until full review and differential verification.
   workloads passed byte-level output comparison. These are synthetic, output-gated
   measurements, not a full-compiler comparison.
 - **Final tests and repository state**: `dotnet test TypeScriptCS.slnx -c Release
-  --no-restore --blame-hang-timeout 30s` passed **480/480** with 0 failures and 0 skips.
+  --no-restore --blame-hang-timeout 30s` passed **481/481** with 0 failures and 0 skips.
   One isolated test-host `RegexRunner` CLR error was observed once during an earlier
   concurrent test run; immediate and subsequent full runs passed cleanly and it did not
   reproduce. All accepted code/test/doc changes are pushed; `origin/main` matches the
-  clean verified code head `2c0e8e3` (this log/status update commits documentation only).
-  A subsequent exploratory manifest (`probe-declarations-more2`, 19 sources / 21
-  configurations) was kept out of the curated gate and recorded **4 passed / 15 failed /
-  2 skipped** as next-wave seed data.
+  clean verified code head `8f88079` (this log/status update commits documentation only).
+  The exploratory manifest (`probe-declarations-more2`, 19 sources / 21 configurations)
+  remains outside the curated gate as next-wave seed data.
