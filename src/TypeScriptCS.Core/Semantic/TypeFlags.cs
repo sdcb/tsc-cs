@@ -205,6 +205,9 @@ public static class TypeFlagsClassifier
             case ConditionalType or InferenceConditionalType:
                 flags = TypeFlags.Conditional;
                 return true;
+            case TemplateLiteralType:
+                flags = TypeFlags.TemplateLiteral;
+                return true;
             case OpaqueType:
                 flags = TypeFlags.None;
                 return true;
@@ -292,6 +295,8 @@ public static class TypeFlagsClassifier
                     return TypeFlags.IndexedAccess;
                 case ConditionalType or InferenceConditionalType:
                     return TypeFlags.Conditional;
+                case TemplateLiteralType:
+                    return TypeFlags.TemplateLiteral;
                 case MappedType:
                     // Mapped types are object types with ObjectFlags.Mapped upstream.
                     return TypeFlags.Object;

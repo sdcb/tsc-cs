@@ -685,7 +685,9 @@ internal static class TypeOperations
     {
         var checkType = TypeRelations.Materialize(conditional.CheckType);
         var extendsType = TypeRelations.Materialize(conditional.ExtendsType);
-        if (checkType is DeferredType || extendsType is DeferredType || ContainsUnresolved(extendsType))
+        if ((checkType is DeferredType && checkType is not TemplateLiteralType) ||
+            (extendsType is DeferredType && extendsType is not TemplateLiteralType) ||
+            ContainsUnresolved(extendsType))
         {
             return null;
         }
@@ -939,6 +941,8 @@ internal static class TypeOperations
         if (TryDescribeMappedKeyRemap(mapped, constraint, out var outerIndex, out var apparentIndex, out var reducedIndex,
                 out var templateTargetDisplay))
         {
+            var genericTemplateKey = mapped.NameType is TemplateLiteralType templateKey &&
+                templateKey.Types.Any(static type => type is TypeParameterType or InferTypePlaceholder);
             var outer = mapped.NameType is PrimitiveType { DisplayName: "string" }
                 ? $"keyof {mapped.DisplayName}"
                 : outerIndex;
@@ -948,7 +952,7 @@ internal static class TypeOperations
                 apparentIndex,
                 reducedIndex,
                 templateTargetDisplay,
-                usesKeyOfFallback: outer != outerIndex);
+                usesKeyOfFallback: outer != outerIndex || genericTemplateKey);
         }
 
         return PrimitiveType.Any;
@@ -1605,6 +1609,8 @@ internal static class TypeOperations
                 return true;
             case InferTypePlaceholder:
                 return true;
+            case TemplateLiteralType:
+                break;
             case DeferredType:
             case PrimitiveType:
             case LiteralType:
@@ -1662,6 +1668,8 @@ internal static class TypeOperations
                 return boundTypeParameterIdentities is null || !boundTypeParameterIdentities.Contains(parameter.Identity);
             case InferTypePlaceholder:
                 return true;
+            case TemplateLiteralType:
+                break;
             case DeferredType:
             case PrimitiveType:
             case LiteralType:
@@ -1710,6 +1718,16 @@ internal static class TypeOperations
                     for (var i = 0; i < intersection.Types.Count; i++)
                     {
                         if (ContainsUnresolved(intersection.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case TemplateLiteralType templateLiteral:
+                    for (var i = 0; i < templateLiteral.Types.Count; i++)
+                    {
+                        if (ContainsUnresolved(templateLiteral.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
                         {
                             return true;
                         }

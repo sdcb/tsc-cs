@@ -1719,7 +1719,8 @@ public static class TypeRelations
         // universally compatible: that masks rejected overloads and creates unrelated
         // type-parameter identities downstream. Structurally equivalent deferred types
         // still relate coinductively.
-        if (source is DeferredType || target is DeferredType)
+        if ((source is DeferredType && source is not TemplateLiteralType) ||
+            (target is DeferredType && target is not TemplateLiteralType))
         {
             if (source is DeferredType && target is DeferredType &&
                 AreStructurallyEquivalent(source, target))
@@ -1735,6 +1736,21 @@ public static class TypeRelations
             if (target is LiteralType targetLiteral)
             {
                 if (literal.Value == targetLiteral.Value && literal.BaseType == targetLiteral.BaseType)
+                {
+                    return true;
+                }
+
+                failure = Mismatch(source, target);
+                return false;
+            }
+
+            if (target is TemplateLiteralType targetTemplateLiteral)
+            {
+                if (literal.BaseType == PrimitiveType.String &&
+                    TemplateLiteralTypes.IsTypeMatchedByTemplateLiteralType(
+                        literal,
+                        targetTemplateLiteral,
+                        (sourceType, targetType) => IsAssignableTo(sourceType, targetType, active, out _)))
                 {
                     return true;
                 }
@@ -1919,6 +1935,11 @@ public static class TypeRelations
             return false;
         }
 
+        if (source is TemplateLiteralType && target is PrimitiveType { DisplayName: "string" })
+        {
+            return true;
+        }
+
         if (target is PrimitiveType)
         {
             failure = Mismatch(source, target);
@@ -1973,6 +1994,21 @@ public static class TypeRelations
                     {
                         return true;
                     }
+                }
+
+                failure = Mismatch(source, target);
+                return false;
+            }
+
+            if (target is TemplateLiteralType targetTemplateLiteral)
+            {
+                if (source is TemplateLiteralType or LiteralType &&
+                    TemplateLiteralTypes.IsTypeMatchedByTemplateLiteralType(
+                        source,
+                        targetTemplateLiteral,
+                        (sourceType, targetType) => IsAssignableTo(sourceType, targetType, active, out _)))
+                {
+                    return true;
                 }
 
                 failure = Mismatch(source, target);
@@ -2500,15 +2536,24 @@ public static class TypeRelations
             return true;
         }
 
-        if (target is PrimitiveType { DisplayName: "string" })
+        if (target is PrimitiveType { DisplayName: "string" } || target is TemplateLiteralType)
         {
             if (source.UsesKeyOfFallback && source.TemplateTargetDisplay is not null)
             {
-                failure = MappedAccessFailure(source, target, source.TemplateTargetDisplay);
+                var outerDisplay = target is TemplateLiteralType
+                    ? $"{source.Mapped.DisplayName}[keyof {source.Mapped.DisplayName}]"
+                    : null;
+                failure = MappedAccessFailure(source, target, source.TemplateTargetDisplay, outerDisplay);
                 return false;
             }
 
-            return true;
+            if (target is PrimitiveType { DisplayName: "string" })
+            {
+                return true;
+            }
+
+            failure = Mismatch(source, target);
+            return false;
         }
 
         if (target is TypeParameterType targetParameter)
@@ -2829,9 +2874,10 @@ public static class TypeRelations
     private static RelationFailure MappedAccessFailure(
         MappedIndexedAccessType source,
         TsType target,
-        string targetDisplay)
+        string targetDisplay,
+        string? outerDisplay = null)
     {
-        var outer = $"Type '{source.DisplayName}' is not assignable to type '{targetDisplay}'.";
+        var outer = $"Type '{outerDisplay ?? source.DisplayName}' is not assignable to type '{targetDisplay}'.";
         var chain = new List<string>
         {
             $"  Type '{source.ApparentDisplayName}' is not assignable to type '{targetDisplay}'.",
@@ -2852,6 +2898,7 @@ public static class TypeRelations
             PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
             LiteralType => true,
             EnumType => true,
+            TemplateLiteralType => true,
             ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
             _ => false,
         };
@@ -4301,6 +4348,9 @@ public static class TypeRelations
                     SequenceEquivalent(l.DeclaredElementTypes, r.DeclaredElementTypes, active, depth + 1, ref steps),
                 (UnionType l, UnionType r) => SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
                 (IntersectionType l, IntersectionType r) => SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
+                (TemplateLiteralType l, TemplateLiteralType r) =>
+                    TemplateLiteralTypes.TextsEqual(l.Texts, r.Texts) &&
+                    SequenceEquivalent(l.Types, r.Types, active, depth + 1, ref steps),
                 (TypeAliasReference l, TypeAliasReference r) => ReferenceEquals(l.Alias, r.Alias) &&
                     SequenceEquivalent(l.Arguments, r.Arguments, active, depth + 1, ref steps),
                 (NamedObjectReference l, NamedObjectReference r) =>
@@ -4744,6 +4794,16 @@ public static class TypeRelations
                     foreach (var value in inferenceConditional.Environment.Values)
                     {
                         if (MayContainUnmappedTypeParameter(value, targetIdentities, mapping, active, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case TemplateLiteralType templateLiteral:
+                    foreach (var member in templateLiteral.Types)
+                    {
+                        if (MayContainUnmappedTypeParameter(member, targetIdentities, mapping, active, depth + 1))
                         {
                             return true;
                         }
@@ -5627,6 +5687,18 @@ public static class TypeRelations
                     }
 
                     return substitutedIntersection;
+                case TemplateLiteralType templateLiteral:
+                    var templateChanged = false;
+                    var substitutedTemplateTypes = new TsType[templateLiteral.Types.Count];
+                    for (var i = 0; i < substitutedTemplateTypes.Length; i++)
+                    {
+                        substitutedTemplateTypes[i] = Apply(templateLiteral.Types[i]);
+                        templateChanged |= !ReferenceEquals(substitutedTemplateTypes[i], templateLiteral.Types[i]);
+                    }
+
+                    return templateChanged
+                        ? TemplateLiteralTypes.Create(templateLiteral.Texts, substitutedTemplateTypes)
+                        : templateLiteral;
                 case DeferredType deferred:
                     if (_deferred.TryGetValue(deferred, out var substitutedDeferred))
                     {
@@ -6295,7 +6367,8 @@ public static class TypeRelations
             return true;
         }
 
-        if (left is DeferredType || right is DeferredType)
+        if ((left is DeferredType && left is not TemplateLiteralType) ||
+            (right is DeferredType && right is not TemplateLiteralType))
         {
             // Concrete instantiations materialize above. Remaining unevaluated computations
             // are opaque to this bootstrap identity relation; overload disambiguation for
@@ -6311,6 +6384,23 @@ public static class TypeRelations
                 return right is LiteralType rightLiteral &&
                     leftLiteral.Value == rightLiteral.Value &&
                     ReferenceEquals(leftLiteral.BaseType, rightLiteral.BaseType);
+            case TemplateLiteralType leftTemplateLiteral:
+                if (right is not TemplateLiteralType rightTemplateLiteral ||
+                    !TemplateLiteralTypes.TextsEqual(leftTemplateLiteral.Texts, rightTemplateLiteral.Texts) ||
+                    leftTemplateLiteral.Types.Count != rightTemplateLiteral.Types.Count)
+                {
+                    return false;
+                }
+
+                for (var i = 0; i < leftTemplateLiteral.Types.Count; i++)
+                {
+                    if (!AreIdenticalCore(leftTemplateLiteral.Types[i], rightTemplateLiteral.Types[i], context, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             case ArrayType leftArray:
                 return right is ArrayType rightArray &&
                     leftArray.IsReadonly == rightArray.IsReadonly &&

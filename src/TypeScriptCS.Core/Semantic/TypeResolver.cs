@@ -424,6 +424,7 @@ internal static class TypeSubstitutionHelpers
                 TupleType tuple => tuple.ElementTypes.Any(element => ContainsIdentity(element, mapping, active, depth + 1)),
                 UnionType union => union.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
+                TemplateLiteralType templateLiteral => templateLiteral.Types.Any(member => ContainsIdentity(member, mapping, active, depth + 1)),
                 FunctionType function => function.TypeParameters.Any(parameter => mapping.ContainsKey(parameter.Identity)) ||
                     ContainsIdentity(function.ReturnType, mapping, active, depth + 1) ||
                     function.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)) ||
@@ -1254,7 +1255,7 @@ public sealed class TypeResolver
             RestTypeSyntax rest => ResolveType(rest.Type, environment),
             OptionalTypeSyntax optional => new UnionType([ResolveType(optional.Type, environment), PrimitiveType.Undefined]),
             TypePredicateSyntax => PrimitiveType.Boolean,
-            TemplateLiteralTypeSyntax => PrimitiveType.String,
+            TemplateLiteralTypeSyntax template => ResolveTemplateLiteralType(template, environment),
             ImportTypeSyntax => ErrorType.Instance,
             _ => new OpaqueType(type.Text),
         };
@@ -2666,7 +2667,7 @@ public sealed class TypeResolver
 
     private static bool IsStringLike(TsType type) =>
         TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "string" } ||
-        TypeRelations.Materialize(type) is LiteralType { BaseType.DisplayName: "string" };
+        TypeRelations.Materialize(type) is LiteralType { BaseType.DisplayName: "string" } or TemplateLiteralType;
 
     private static IEnumerable<ReturnStatementSyntax> EnumerateReturnStatements(StatementSyntax statement)
     {
@@ -5434,14 +5435,35 @@ public sealed class TypeResolver
         _ => PrimitiveType.Any,
     };
 
+    private TsType ResolveTemplateLiteralType(
+        TemplateLiteralTypeSyntax template,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var spans = template.Spans;
+        var texts = new string[spans.Count + 1];
+        var types = new TsType[spans.Count];
+        texts[0] = TemplateLiteralFormatting.DecodeTemplateText(template.Head.RawText);
+        for (var i = 0; i < spans.Count; i++)
+        {
+            var span = spans[i];
+            types[i] = ResolveType(span.Type, environment);
+            texts[i + 1] = TemplateLiteralFormatting.DecodeTemplateText(span.Literal.RawText);
+        }
+
+        return TemplateLiteralTypes.Create(texts, types, () =>
+            _diagnostics.ReportError(_source, template.Span, 2590, DiagnosticMessages.Format(2590)));
+    }
+
     private static TsType ResolveLiteralType(ExpressionSyntax literal) => literal.Kind switch
     {
-        SyntaxKind.StringLiteralExpression => new LiteralType(
+        SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => new LiteralType(
             new ExpressionSyntaxValue(JsStringCodec.Quote(literal is LiteralExpressionSyntax stringLiteral ? stringLiteral.CookedValue : literal.Text)),
             PrimitiveType.String),
         SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text), PrimitiveType.Number),
+        SyntaxKind.BigIntLiteralExpression => TemplateLiteralFormatting.CreateBigIntLiteralType(literal.Text),
         SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
         SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean),
+        SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
         _ => PrimitiveType.Null,
     };
 
