@@ -79,6 +79,12 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   and ten declaration-emit mismatches across alias inlining, destructuring, computed-name,
   and private/conflicting class-member cases; `declAliasInlining` also carries one retained
   oracle-vs-official-baseline discrepancy.
+- Next-wave triage for the remaining declaration probes: `Checker.BindParameterPattern`
+  overwrites duplicate nested binding names in one scope and therefore misses paired
+  TS2300 diagnostics (`declDestructuring2`); computed property names lack unresolved-name
+  and property-key-type checks (TS2304/TS2464 in `declComputedEnum2/3`); and declaration
+  type inference still needs to serialize unique-symbol/literal-keyed class members and
+  related static/member types (`declComputedMember`, computed-name family).
 
 ## Method notes
 
