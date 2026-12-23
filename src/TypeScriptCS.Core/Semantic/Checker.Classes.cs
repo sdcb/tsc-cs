@@ -26,13 +26,43 @@ public sealed partial class Checker
             case ClassDeclarationSyntax classDeclaration:
                 CheckClassDeclaration(classDeclaration);
                 break;
-            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
+                var ambient = (module.Modifiers & SyntaxModifiers.Declare) != 0;
                 foreach (var nested in moduleBlock.Statements)
                 {
+                    if (ambient)
+                    {
+                        if (nested is ClassDeclarationSyntax)
+                        {
+                            continue;
+                        }
+
+                        if (nested is ModuleDeclarationSyntax)
+                        {
+                            CheckAmbientClassDeclarationStatement(nested);
+                            continue;
+                        }
+                    }
+
                     CheckClassDeclarationStatement(nested);
                 }
 
                 break;
+        }
+    }
+
+    private static void CheckAmbientClassDeclarationStatement(StatementSyntax statement)
+    {
+        // Ambient namespaces inherit the declare modifier for all nested declarations.
+        if (statement is ModuleDeclarationSyntax { ModuleBlock: { } block })
+        {
+            foreach (var nested in block.Statements)
+            {
+                if (nested is ModuleDeclarationSyntax)
+                {
+                    CheckAmbientClassDeclarationStatement(nested);
+                }
+            }
         }
     }
 
@@ -108,6 +138,37 @@ public sealed partial class Checker
                 method.ReturnType,
                 method.Body);
             CheckFunctionDeclaration(function, typeEnvironment);
+        }
+
+        var instanceType = declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
+            ? typeSymbol.Type
+            : null;
+        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                property.Initializer is null ||
+                FindFirstJsxTagSpan(property.Initializer) is null)
+            {
+                continue;
+            }
+
+            var previousFlow = _flow;
+            var previousThis = _currentThisType;
+            _typeEnvironments.Push(typeEnvironment);
+            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+            _flow = new FlowState();
+            _currentThisType = instanceType;
+            try
+            {
+                _ = CheckExpression(property.Initializer);
+            }
+            finally
+            {
+                _currentThisType = previousThis;
+                _flow = previousFlow;
+                _localScopes.Pop();
+                _typeEnvironments.Pop();
+            }
         }
     }
 

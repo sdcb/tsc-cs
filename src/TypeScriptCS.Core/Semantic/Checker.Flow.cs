@@ -172,6 +172,11 @@ public sealed partial class Checker
             return narrowed;
         }
 
+        if (symbol.IsEvolvingAny && (!_flow.Assigned.TryGetValue(symbol, out var assigned) || !assigned))
+        {
+            return StrictNullChecks ? PrimitiveType.Undefined : PrimitiveType.Any;
+        }
+
         return symbol.Type;
     }
 

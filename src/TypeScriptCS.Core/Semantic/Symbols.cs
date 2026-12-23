@@ -186,7 +186,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
                 var resolved = _resolver.ResolveTypeAlias(_declaration, environment);
-                if (_declaration.TypeParameters.Count == 0)
+                if (_declaration.TypeParameters.Count == 0 && _declaration.Type is not ConditionalTypeSyntax)
                 {
                     if (resolved is ObjectType { Name: null, AliasDisplayName: null } objectType)
                     {
@@ -267,14 +267,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
             var result = _resolver.ResolveTypeAlias(_declaration, environment);
             if (result is DeferredType)
             {
-                var materialized = TypeRelations.Materialize(result);
+                var materialized = TypeRelations.MaterializeFresh(result);
                 if (materialized is not DeferredType)
                 {
                     result = materialized;
                 }
             }
 
-            if (_declaration.TypeParameters.Count > 0)
+            if (_declaration.TypeParameters.Count > 0 && _declaration.Type is not ConditionalTypeSyntax)
             {
                 if (result is ObjectType { Name: null, AliasDisplayName: null } objectType)
                 {

@@ -790,7 +790,10 @@ public sealed class ModuleOptionWave1Tests
               "files": ["index.tsx"]
             }
             """,
-            ("index.tsx", "export const el = <div />;\n"));
+            ("index.tsx",
+                "declare namespace JSX { interface IntrinsicElements { [name: string]: any; } }\n" +
+                "declare const Preact: any;\n" +
+                "export const el = <div />;\n"));
 
         var configuredOptions = ProjectLoader.Load(configured.Directory).Options;
         Assert.Equal("Preact", configuredOptions.ReactNamespace);

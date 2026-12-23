@@ -6,6 +6,14 @@ namespace TypeScriptCS.Tests;
 
 public sealed class JsxPipelineTests
 {
+    private const string JsxTypes =
+        "declare namespace JSX { interface IntrinsicElements { [name: string]: any; } }\n";
+
+    private const string PreactRuntimeTypes =
+        "declare module \"preact/jsx-runtime\" { " +
+        "export const jsx: any; export const jsxs: any; export const jsxDEV: any; export const Fragment: any; " +
+        "export namespace JSX { interface IntrinsicElements { [name: string]: any; } } }\n";
+
     [Fact]
     public void DiscoversTsxWithDefaultIncludeAndExcludesGeneratedAndPackageFiles()
     {
@@ -49,6 +57,7 @@ public sealed class JsxPipelineTests
     public void FlowsPreserveModeOptionsAndWritesJsxWithSourceMap()
     {
         const string source =
+            JsxTypes +
             "declare const name: string;\n" +
             "export const el = <div id=\"main\">Hello {name}</div>;\n";
         using var project = TemporaryProject.Create(
@@ -65,10 +74,12 @@ public sealed class JsxPipelineTests
                 "outDir": "out",
                 "sourceMap": true,
                 "inlineSources": true
-              }
+              },
+              "files": ["src/components/App.tsx", "src/preact.d.ts"]
             }
             """,
-            ("src/components/App.tsx", source));
+            ("src/components/App.tsx", source),
+            ("src/preact.d.ts", PreactRuntimeTypes));
 
         var loaded = ProjectLoader.Load(project.Directory);
         Assert.Equal("preserve", loaded.Options.Jsx);
@@ -100,6 +111,7 @@ public sealed class JsxPipelineTests
     {
         // Fragment body mirrors tests/cases/compiler/jsxFactoryAndJsxFragmentFactory.tsx.
         const string source =
+            JsxTypes +
             "declare var h: any;\n" +
             "declare var Frag: any;\n" +
             "const el = <><span>1</span><><span>2.1</span><span>2.2</span></></>;\n";
@@ -115,7 +127,8 @@ public sealed class JsxPipelineTests
                 "rootDir": "src",
                 "outDir": "out",
                 "sourceMap": true
-              }
+              },
+              "files": ["src/App.tsx", "src/preact.d.ts"]
             }
             """,
             ("src/App.tsx", source));
@@ -147,6 +160,7 @@ public sealed class JsxPipelineTests
     public void FlowsAutomaticModeAndImportSourceIntoJavaScriptOutput()
     {
         const string source =
+            JsxTypes +
             "declare const items: any[];\n" +
             "export const el = <><span />{items.map(x => <li key={x.id}>{x.name}</li>)}</>;\n";
         using var project = TemporaryProject.Create(
@@ -160,10 +174,12 @@ public sealed class JsxPipelineTests
                 "rootDir": "src",
                 "outDir": "out",
                 "sourceMap": true
-              }
+              },
+              "files": ["src/App.tsx", "src/preact.d.ts"]
             }
             """,
-            ("src/App.tsx", source));
+            ("src/App.tsx", source),
+            ("src/preact.d.ts", PreactRuntimeTypes));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
@@ -199,7 +215,7 @@ public sealed class JsxPipelineTests
               }
             }
             """,
-            ("src/App.tsx", "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
@@ -230,7 +246,7 @@ public sealed class JsxPipelineTests
               "files": ["src/App.tsx"]
             }
             """,
-            ("src/App.tsx", "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
 
         var loaded = ProjectLoader.Load(project.Directory);
         Assert.Equal("preserve", loaded.Options.Jsx);
@@ -238,7 +254,7 @@ public sealed class JsxPipelineTests
 
         var result = Compiler.CompileProject(loaded);
 
-        Assert.False(result.HasErrors, FormatDiagnostics(result));
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 17004);
         Assert.Equal(
             ["out/App.js", "out/App.js.map"],
             result.EmittedFiles.Select(path => Relative(project, path)).Order(StringComparer.Ordinal).ToArray());
@@ -253,7 +269,7 @@ public sealed class JsxPipelineTests
         const string tsSource =
             "import { Widget } from './Widget';\n" +
             "export const value = Widget;\n";
-        const string tsxSource = "export const Widget = <div>Hello</div>;\n";
+        const string tsxSource = JsxTypes + "export const Widget = <div>Hello</div>;\n";
         using var project = TemporaryProject.Create(
             """
             {
@@ -296,8 +312,10 @@ public sealed class JsxPipelineTests
     {
         using var project = TemporaryProject.Create(
             "{}",
-            ("src/App.tsx", "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"),
+            ("src/preact.d.ts", PreactRuntimeTypes));
         var sourcePath = Path.Combine(project.Directory, "src", "App.tsx");
+        var runtimeTypesPath = Path.Combine(project.Directory, "src", "preact.d.ts");
         var compilerProject = new CompilerProject
         {
             ConfigPath = string.Empty,
@@ -312,7 +330,7 @@ public sealed class JsxPipelineTests
                 OutDir = Path.Combine(project.Directory, "out"),
                 SourceMap = true,
             },
-            SourceFiles = [sourcePath],
+            SourceFiles = [sourcePath, runtimeTypesPath],
         };
 
         var result = Compiler.CompileProject(compilerProject);
@@ -344,7 +362,7 @@ public sealed class JsxPipelineTests
               }
             }
             """,
-            ("src/App.tsx", "export const el = <div>Hello</div>;\n"));
+            ("src/App.tsx", JsxTypes + "export const el = <div>Hello</div>;\n"));
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 

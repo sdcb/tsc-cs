@@ -127,7 +127,7 @@ public sealed class UnionType : TsType
         var flattened = new List<TsType>();
         foreach (var type in types)
         {
-            if (type is UnionType union)
+            if (type is UnionType union && union.AliasDisplayName is null)
             {
                 flattened.AddRange(union.Types);
             }
@@ -149,12 +149,13 @@ public sealed class UnionType : TsType
             return;
         }
 
-        // TypeScript orders intrinsic and object constituents consistently in printed unions (for
-        // example `object | U`, even when written `U | object`). Stable ordering by constituent
-        // category keeps the declaration order inside each category.
+        // Mirrors formatUnionTypes / CompareTypes in the pinned checker: intrinsic and object
+        // constituents follow TypeFlags order (for example `object | U`), named objects sort by
+        // name ahead of anonymous object literals, and null/undefined print last.
         Types = flattened
             .DistinctBy(static type => type.DisplayName)
             .OrderBy(static type => GetUnionRank(type))
+            .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
             .ToImmutableArray();
     }
 
@@ -167,36 +168,92 @@ public sealed class UnionType : TsType
     private static double GetUnionRank(TsType type) => type switch
     {
         PrimitiveType { DisplayName: "any" or "unknown" } => -2,
+        PrimitiveType { DisplayName: "void" } => -1,
         PrimitiveType { DisplayName: "string" } => 0,
         LiteralType { BaseType.DisplayName: "string" } => 0.1,
         PrimitiveType { DisplayName: "number" } => 1,
         LiteralType { BaseType.DisplayName: "number" } => 1.1,
         PrimitiveType { DisplayName: "bigint" } => 2,
+        LiteralType { BaseType.DisplayName: "bigint" } => 2.1,
         PrimitiveType { DisplayName: "boolean" } => 3,
         LiteralType { BaseType.DisplayName: "boolean" } => 3.1,
         PrimitiveType { DisplayName: "symbol" } => 4,
-        PrimitiveType { DisplayName: "void" } => 5,
-        PrimitiveType { DisplayName: "null" } => 6,
-        PrimitiveType { DisplayName: "undefined" } => 7,
-        EnumType => 8,
-        PrimitiveType { DisplayName: "object" } => 9,
-        ObjectType => 10,
-        ArrayType => 11,
-        TupleType => 12,
-        FunctionType or ConstructorType => 13,
-        IntersectionType => 14,
-        TypeParameterType => 20,
-        _ => 15,
+        EnumType => 5,
+        PrimitiveType { DisplayName: "object" } => 6,
+        TypeParameterType => 7,
+        ObjectType obj when (obj.Name ?? obj.AliasDisplayName) is not null => 8,
+        ObjectType => 9,
+        ArrayType => 10,
+        TupleType => 11,
+        FunctionType or ConstructorType => 12,
+        IntersectionType => 13,
+        UnionType { AliasDisplayName: not null } aliasedUnion => GetAliasedUnionRank(aliasedUnion),
+        PrimitiveType { DisplayName: "null" } => 30,
+        PrimitiveType { DisplayName: "undefined" } => 31,
+        _ => 14,
+    };
+
+    private static double GetAliasedUnionRank(UnionType union)
+    {
+        var ranks = union.Types
+            .Where(static type => type is not PrimitiveType { DisplayName: "null" or "undefined" })
+            .Select(static type => GetUnionRank(type))
+            .ToArray();
+        return ranks.Length == 0 ? 7 : ranks.Min();
+    }
+
+    private static string GetUnionSortName(TsType type) => type switch
+    {
+        ObjectType { Name: not null } obj => obj.Name,
+        ObjectType { AliasDisplayName: not null } obj => obj.AliasDisplayName,
+        TypeParameterType parameter => parameter.Name,
+        EnumType enumType => enumType.Name,
+        _ => string.Empty,
     };
 }
 
-public sealed class IntersectionType(IReadOnlyList<TsType> types) : TsType
+public sealed class IntersectionType : TsType
 {
-    public IReadOnlyList<TsType> Types { get; } = types;
+    public IntersectionType(IReadOnlyList<TsType> types)
+    {
+        var flattened = new List<TsType>();
+        foreach (var type in types)
+        {
+            if (type is IntersectionType intersection && intersection.AliasDisplayName is null)
+            {
+                flattened.AddRange(intersection.Types);
+            }
+            else
+            {
+                flattened.Add(type);
+            }
+        }
 
-    public override string DisplayName => string.Join(" & ", Types.Select(static type => type.DisplayName));
+        // `{}` is the empty object supertype; intersecting it with other constituents does not
+        // change the result, matching removeRedundantSupertypes in the pinned checker.
+        if (flattened.Count > 1)
+        {
+            var nonEmpty = flattened.Where(static type => !IsEmptyObjectType(type)).ToArray();
+            if (nonEmpty.Length > 0)
+            {
+                flattened = nonEmpty.ToList();
+            }
+        }
+
+        Types = flattened.DistinctBy(static type => type.DisplayName).ToArray();
+    }
+
+    public IReadOnlyList<TsType> Types { get; }
+
+    public string? AliasDisplayName { get; internal set; }
+
+    public override string DisplayName => AliasDisplayName ?? string.Join(" & ", Types.Select(static type => type.DisplayName));
 
     public override bool IsObjectLike => Types.Any(static type => type.IsObjectLike);
+
+    private static bool IsEmptyObjectType(TsType type) =>
+        type is ObjectType { Name: null, AliasDisplayName: null, IndexValueType: null, ArrayElementType: null, IsArrayDerived: false } obj &&
+        obj.Properties.Count == 0 && obj.IndexSignatures.Count == 0 && obj.CallSignatures.Count == 0 && obj.ConstructSignatures.Count == 0;
 }
 
 public sealed record TsProperty(
@@ -368,7 +425,50 @@ public sealed class ObjectType : TsType
                     : $"{{ {string.Join("; ", signatures.Select(static signature => $"[key: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
             }
 
-            return $"{{ {string.Join("; ", properties.Select(static property => $"{property.Name}: {property.Type.DisplayName}"))}; }}";
+            return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
+        }
+    }
+
+    private static string FormatProperty(TsProperty property)
+    {
+        var typeName = property.Type.DisplayName;
+        if (!property.IsOptional)
+        {
+            return $"{property.Name}: {typeName}";
+        }
+
+        if (TypeRelations.StrictNullChecks && !ContainsUndefined(property.Type, new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+        {
+            typeName += " | undefined";
+        }
+
+        return $"{property.Name}?: {typeName}";
+    }
+
+    private static bool ContainsUndefined(TsType rawType, HashSet<TsType> active)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "undefined" or "any" or "unknown" })
+        {
+            return true;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                UnionType union => union.Types.Any(member => ContainsUndefined(member, active)),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
         }
     }
 }
@@ -524,6 +624,9 @@ public static class TypeRelations
     [ThreadStatic]
     private static bool t_exactOptionalPropertyTypes;
 
+    [ThreadStatic]
+    private static bool t_strictNullChecks;
+
     /// <summary>
     /// The checker sets this for the duration of a semantic check. Standalone relation tests use
     /// the TypeScript default (non-exact optional properties).
@@ -532,6 +635,16 @@ public static class TypeRelations
     {
         get => t_exactOptionalPropertyTypes;
         set => t_exactOptionalPropertyTypes = value;
+    }
+
+    /// <summary>
+    /// Set by the checker for the duration of a semantic check. Optional-property printing and
+    /// null/undefined error reductions follow the pinned checker's strictNullChecks setting.
+    /// </summary>
+    internal static bool StrictNullChecks
+    {
+        get => t_strictNullChecks;
+        set => t_strictNullChecks = value;
     }
 
     [ThreadStatic]
@@ -574,6 +687,26 @@ public static class TypeRelations
         if (source.IsAny || target.IsAny || source.IsNever || target is PrimitiveType { DisplayName: "unknown" })
         {
             return true;
+        }
+
+        // With strictNullChecks disabled, null and undefined relate to every type except never.
+        if (!StrictNullChecks && source is PrimitiveType { DisplayName: "null" or "undefined" } && !target.IsNever)
+        {
+            return true;
+        }
+
+        // See isTypeRelatedTo in the pinned relater: a definitely non-nullable source only needs
+        // to relate to the single non-nullable constituent of a nullable union, and errors use
+        // that constituent for display (for example string vs number | null | undefined).
+        if (target is UnionType { Types.Count: >= 2 } nullableTarget && IsDefinitelyNonNullable(source))
+        {
+            var nonNullish = nullableTarget.Types
+                .Where(static type => type is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            if (nonNullish.Length == 1 && nonNullish.Length < nullableTarget.Types.Count)
+            {
+                target = nonNullish[0];
+            }
         }
 
         if (source is InferTypePlaceholder || target is InferTypePlaceholder)
@@ -875,7 +1008,7 @@ public static class TypeRelations
                 {
                     if (!IsAssignableTo(source, type, active, out var itemFailure))
                     {
-                        failure = itemFailure ?? Mismatch(source, target);
+                        failure = WrapIntersectionFailure(source, target, itemFailure ?? Mismatch(source, target));
                         return false;
                     }
                 }
@@ -1150,6 +1283,29 @@ public static class TypeRelations
         }
     }
 
+    /// <summary>
+    /// Materializes a deferred type with a fresh recursion/step budget. Nested evaluators
+    /// (conditional branch resolution, indexed-access over intersections) can legitimately run
+    /// hundreds of intermediate materializations inside one outer request; without a fresh
+    /// budget the safety limit would return an unresolved deferred type instead of evaluating it.
+    /// </summary>
+    internal static TsType MaterializeFresh(TsType type)
+    {
+        var depth = t_materializeDepth;
+        var steps = t_materializeSteps;
+        t_materializeDepth = 0;
+        t_materializeSteps = 0;
+        try
+        {
+            return Materialize(type);
+        }
+        finally
+        {
+            t_materializeDepth = depth;
+            t_materializeSteps = steps;
+        }
+    }
+
     [ThreadStatic]
     private static int t_materializeDepth;
 
@@ -1158,6 +1314,40 @@ public static class TypeRelations
 
     private static RelationFailure Mismatch(TsType source, TsType target) =>
         RelationFailure.Simple($"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.", 2322);
+
+    private static bool IsDefinitelyNonNullable(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
+            LiteralType => true,
+            EnumType => true,
+            ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
+            _ => false,
+        };
+    }
+
+    private static RelationFailure WrapIntersectionFailure(TsType source, TsType target, RelationFailure itemFailure)
+    {
+        var outer = Mismatch(source, target);
+        var chain = new List<string>();
+        if (itemFailure.PreferredCode is 2739 or 2740 or 2741 || !itemFailure.Message.StartsWith("Type '", StringComparison.Ordinal))
+        {
+            chain.Add("  " + itemFailure.Message);
+            chain.AddRange(itemFailure.Chain.Select(static line => "  " + line));
+        }
+        else if (itemFailure.Chain.Count > 0)
+        {
+            chain.AddRange(itemFailure.Chain);
+        }
+        else
+        {
+            chain.Add("  " + itemFailure.Message);
+        }
+
+        return new RelationFailure(outer.Message, chain, 2322);
+    }
 
     private static RelationFailure ArrayFailure(TsType source, TsType target, RelationFailure? elementFailure)
     {
@@ -1213,7 +1403,7 @@ public static class TypeRelations
                     $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}, and {missing.Length - 4} more.",
                     2740)
                 : RelationFailure.Simple(
-                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}.",
+                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}",
                     2739);
             return false;
         }
@@ -1520,7 +1710,9 @@ public static class TypeRelations
             }
         }
 
-        if (!IsAssignableTo(substitutedSource.ReturnType, target.ReturnType, active, out var returnFailure))
+        var targetReturn = Materialize(target.ReturnType);
+        if (targetReturn is not PrimitiveType { DisplayName: "void" } &&
+            !IsAssignableTo(substitutedSource.ReturnType, target.ReturnType, active, out var returnFailure))
         {
             failure = (returnFailure ?? new RelationFailure(
                     $"Type '{substitutedSource.ReturnType.DisplayName}' is not assignable to type '{target.ReturnType.DisplayName}'.",
@@ -1566,7 +1758,9 @@ public static class TypeRelations
             }
         }
 
-        if (!IsAssignableTo(source.ReturnType, target.ReturnType, active, out var returnFailure))
+        var targetReturn = Materialize(target.ReturnType);
+        if (targetReturn is not PrimitiveType { DisplayName: "void" } &&
+            !IsAssignableTo(source.ReturnType, target.ReturnType, active, out var returnFailure))
         {
             failure = returnFailure ?? Mismatch(source.ReturnType, target.ReturnType);
             return false;
@@ -1706,9 +1900,13 @@ public static class TypeRelations
                         tuple.OptionalElements,
                         tuple.DeclaredElementTypes?.Select(Apply).ToArray());
                 case UnionType union:
-                    return new UnionType(union.Types.Select(Apply));
+                    var substitutedUnion = new UnionType(union.Types.Select(Apply));
+                    substitutedUnion.AliasDisplayName = union.AliasDisplayName;
+                    return substitutedUnion;
                 case IntersectionType intersection:
-                    return new IntersectionType(intersection.Types.Select(Apply).ToArray());
+                    var substitutedIntersection = new IntersectionType(intersection.Types.Select(Apply).ToArray());
+                    substitutedIntersection.AliasDisplayName = intersection.AliasDisplayName;
+                    return substitutedIntersection;
                 case DeferredType deferred:
                     return deferred.Substitute(mapping);
                 case ObjectType obj:

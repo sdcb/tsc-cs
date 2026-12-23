@@ -1,4 +1,6 @@
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
+using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -479,10 +481,15 @@ public sealed partial class Checker
 
     private static bool ContainsUnresolvedTypeParameter(TsType rawType)
     {
-        return ContainsUnresolvedTypeParameter(rawType, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+        return ContainsUnresolvedTypeParameter(rawType, identities: null);
     }
 
-    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<TsType> active)
+    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities)
+    {
+        return ContainsUnresolvedTypeParameter(rawType, identities, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+    }
+
+    private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities, HashSet<TsType> active)
     {
         var type = TypeRelations.Materialize(rawType);
         if (!active.Add(type))
@@ -494,17 +501,17 @@ public sealed partial class Checker
         {
             return type switch
             {
-                TypeParameterType => true,
-                ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType, active),
-                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolvedTypeParameter(element, active)),
-                UnionType union => union.Types.Any(member => ContainsUnresolvedTypeParameter(member, active)),
-                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolvedTypeParameter(member, active)),
-                FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType, active) ||
-                    function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, active)),
-                ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, active) ||
-                    constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, active)),
-                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, active)) ||
-                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, active)),
+                TypeParameterType parameter => identities is null || identities.Contains(parameter.Identity),
+                ArrayType array => ContainsUnresolvedTypeParameter(array.ElementType, identities, active),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolvedTypeParameter(element, identities, active)),
+                UnionType union => union.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolvedTypeParameter(member, identities, active)),
+                FunctionType function => ContainsUnresolvedTypeParameter(function.ReturnType, identities, active) ||
+                    function.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active)),
+                ConstructorType constructor => ContainsUnresolvedTypeParameter(constructor.InstanceType, identities, active) ||
+                    constructor.Parameters.Any(parameter => ContainsUnresolvedTypeParameter(parameter.Type, identities, active)),
+                ObjectType obj => obj.Properties.Any(property => ContainsUnresolvedTypeParameter(property.Type, identities, active)) ||
+                    obj.IndexSignatures.Any(signature => ContainsUnresolvedTypeParameter(signature.ValueType, identities, active)),
                 DeferredType => true,
                 _ => false,
             };
@@ -557,9 +564,19 @@ public sealed partial class Checker
             var validationType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
                 : targetType;
-            var valueResult = targetType is not null && context is not null
-                ? CheckExpressionWithContextResult(valueExpression, targetType)
-                : new ContextCheckResult(CheckExpression(valueExpression), false);
+            ContextCheckResult valueResult;
+            if (valueExpression is ClassExpressionSyntax classExpression)
+            {
+                valueResult = new ContextCheckResult(
+                    _resolver.ResolveClassExpressionConstructor(classExpression, CurrentTypeEnvironment, name),
+                    false);
+            }
+            else
+            {
+                valueResult = targetType is not null && context is not null
+                    ? CheckExpressionWithContextResult(valueExpression, targetType)
+                    : new ContextCheckResult(CheckExpression(valueExpression), false);
+            }
             var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType)
                 ? WidenType(valueResult.Type)
                 : valueResult.Type;
@@ -655,6 +672,47 @@ public sealed partial class Checker
                     SetProperty(new TsProperty(shorthand.Name.Value, effectiveShorthandType, false, false));
                     propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
                     break;
+                case MethodDeclarationSyntax method:
+                    var methodName = GetPropertyName(method.Name);
+                    var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
+                    var methodParameters = method.Parameters.Select(parameter => new ParameterType(
+                        parameter.Name.Value,
+                        parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, methodEnvironment),
+                        parameter.IsOptional || parameter.Initializer is not null,
+                        parameter.IsRest)).ToArray();
+                    TsType methodReturnType;
+                    if (method.ReturnType is not null)
+                    {
+                        methodReturnType = _resolver.ResolveType(method.ReturnType, methodEnvironment);
+                    }
+                    else
+                    {
+                        TsType? inferredReturnType = null;
+                        if (method.Body is not null)
+                        {
+                            foreach (var bodyStatement in method.Body.Statements)
+                            {
+                                if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
+                                {
+                                    var inferred = CheckExpression(returnExpression);
+                                    inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
+                                }
+                            }
+                        }
+
+                        methodReturnType = inferredReturnType ?? PrimitiveType.Any;
+                    }
+
+                    SetProperty(new TsProperty(
+                        methodName,
+                        new FunctionType(
+                            methodParameters,
+                            methodReturnType,
+                            typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters)),
+                        method.IsOptional,
+                        false));
+                    propertySpans[methodName] = method.Name.Span;
+                    break;
                 case GetAccessorDeclarationSyntax getter:
                     var getterName = GetPropertyName(getter.Name);
                     var getterType = getter.ReturnType is null
@@ -736,6 +794,22 @@ public sealed partial class Checker
     {
         if (TryLookupValueIncludingGlobals(name.Value, out var symbol))
         {
+            if (symbol.IsEvolvingAny && _functionNestingDepth > symbol.ImplicitAnyDeclarationDepth)
+            {
+                if (Strict)
+                {
+                    if (!symbol.ImplicitAnyDeclarationReported)
+                    {
+                        symbol.ImplicitAnyDeclarationReported = true;
+                        Report(symbol.Span, 7034, DiagnosticMessages.Format(7034, symbol.Name, "any"));
+                    }
+
+                    Report(name.Span, 7005, DiagnosticMessages.Format(7005, symbol.Name, "any"));
+                }
+
+                return PrimitiveType.Any;
+            }
+
             if (!symbol.IsTypeResolved)
             {
                 ResolveValueSymbolType(symbol, topLevel: false);
@@ -753,4 +827,1486 @@ public sealed partial class Checker
         ComputedPropertyNameSyntax computed when computed.Expression is LiteralExpressionSyntax literal => Unquote(literal.Text ?? string.Empty),
         _ => Unquote(name.Value),
     };
+
+    private enum JsxReferenceKind
+    {
+        Component,
+        Function,
+        Mixed,
+    }
+
+    private sealed record JsxSignatureInfo(
+        IReadOnlyList<ParameterType> Parameters,
+        IReadOnlyList<TypeParameterType> TypeParameters,
+        TsType ReturnType,
+        bool IsConstruct);
+
+    private sealed class JsxAttributesResult
+    {
+        public List<TsProperty> RawProperties { get; } = [];
+
+        public List<(JsxAttributeSyntax Attribute, string Name, TextSpan NameSpan, TsType RawType)> Direct { get; } = [];
+
+        public bool HasSpread { get; set; }
+
+        public bool HasSpreadAny { get; set; }
+
+        public ObjectType RawType { get; set; } = new(null);
+    }
+
+    private JsxPragmas GetJsxPragmas() => _jsxPragmas ??= JsxEmitHelpers.ParsePragmas(_sourceFile.Source);
+
+    private string GetDefaultJsxNamespaceName()
+    {
+        var pragmas = GetJsxPragmas();
+        if (!string.IsNullOrEmpty(pragmas.Jsx) && JsxEmitHelpers.TryParseEntityName(pragmas.Jsx, out var pragmaFactory))
+        {
+            return pragmaFactory.Split('.')[0];
+        }
+
+        var options = Options;
+        if (options is not null && !string.IsNullOrEmpty(options.JsxFactory) &&
+            JsxEmitHelpers.TryParseEntityName(options.JsxFactory, out var optionFactory))
+        {
+            return optionFactory.Split('.')[0];
+        }
+
+        var reactNamespace = options?.ReactNamespace;
+        return string.IsNullOrEmpty(reactNamespace) ? "React" : reactNamespace;
+    }
+
+    private string GetJsxNamespaceName(bool isOpeningFragment)
+    {
+        var options = Options;
+        if (isOpeningFragment)
+        {
+            var pragmas = GetJsxPragmas();
+            if (!string.IsNullOrEmpty(pragmas.JsxFrag) && JsxEmitHelpers.TryParseEntityName(pragmas.JsxFrag, out var pragmaFragment))
+            {
+                return pragmaFragment.Split('.')[0];
+            }
+
+            if (options is not null && !string.IsNullOrEmpty(options.JsxFragmentFactory) &&
+                JsxEmitHelpers.TryParseEntityName(options.JsxFragmentFactory, out var optionFragment))
+            {
+                return optionFragment.Split('.')[0];
+            }
+        }
+
+        return GetDefaultJsxNamespaceName();
+    }
+
+    private string GetJsxImplicitImportBase()
+    {
+        var pragmas = GetJsxPragmas();
+        if (string.Equals(pragmas.JsxRuntime, "classic", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        var options = Options;
+        var jsxMode = options?.Jsx ?? "preserve";
+        var automatic = string.Equals(jsxMode, "react-jsx", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(jsxMode, "react-jsxdev", StringComparison.OrdinalIgnoreCase) ||
+            !string.IsNullOrEmpty(options?.JsxImportSource) ||
+            !string.IsNullOrEmpty(pragmas.JsxImportSource) ||
+            string.Equals(pragmas.JsxRuntime, "automatic", StringComparison.OrdinalIgnoreCase);
+        if (!automatic)
+        {
+            return string.Empty;
+        }
+
+        var importBase = pragmas.JsxImportSource;
+        if (string.IsNullOrEmpty(importBase))
+        {
+            importBase = options?.JsxImportSource;
+        }
+
+        return string.IsNullOrEmpty(importBase) ? "react" : importBase;
+    }
+
+    private ModuleBinder? GetJsxImplicitImportBinder()
+    {
+        if (_jsxImplicitImportResolved)
+        {
+            return _jsxImplicitImportBinder;
+        }
+
+        _jsxImplicitImportResolved = true;
+        var importBase = GetJsxImplicitImportBase();
+        if (string.IsNullOrEmpty(importBase))
+        {
+            return null;
+        }
+
+        var dev = string.Equals(Options?.Jsx, "react-jsxdev", StringComparison.OrdinalIgnoreCase);
+        var runtimePath = importBase + "/" + (dev ? "jsx-dev-runtime" : "jsx-runtime");
+        var found = false;
+        if (_linkContext is not null)
+        {
+            if (_linkContext.GetAmbientModule(runtimePath) is { } ambientModule)
+            {
+                found = true;
+                _jsxImplicitImportBinder = ambientModule.Binder;
+            }
+            else
+            {
+                var resolved = new ModuleResolver(_linkContext.Options).Resolve(_sourceFile.Source.FilePath, runtimePath);
+                if (resolved is not null)
+                {
+                    found = true;
+                    _jsxImplicitImportBinder = _linkContext.GetModule(resolved.FilePath)?.Binder;
+                }
+            }
+        }
+        else
+        {
+            var resolved = new ModuleResolver(Options).Resolve(_sourceFile.Source.FilePath, runtimePath);
+            found = resolved is not null;
+        }
+
+        _jsxImplicitImportPresent = found;
+        if (!found && !_jsxImplicitImportReported)
+        {
+            _jsxImplicitImportReported = true;
+            var span = FindFirstJsxTagSpan() ?? _sourceFile.Span;
+            Report(span, 2875, DiagnosticMessages.Format(2875, runtimePath));
+        }
+
+        return _jsxImplicitImportBinder;
+    }
+
+    private bool TryResolveJsxNamespaceRoot(string name) =>
+        TryLookupValueIncludingGlobals(name, out _) || _resolver.FindNamespaceScope([name]) is not null;
+
+    private void MarkJsxAliasReferenced(ExpressionSyntax? tagName, bool isOpeningFragment, TextSpan reportSpan)
+    {
+        _ = GetJsxImplicitImportBinder();
+        if (_jsxImplicitImportPresent)
+        {
+            return;
+        }
+
+        var jsxMode = Options?.Jsx ?? "preserve";
+        var shouldFactoryRefErr = !string.Equals(jsxMode, "preserve", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(jsxMode, "react-native", StringComparison.OrdinalIgnoreCase);
+        var jsxFactoryRefErr = string.Equals(jsxMode, "react", StringComparison.OrdinalIgnoreCase) ? 2874 : (int?)null;
+        var namespaceName = GetJsxNamespaceName(isOpeningFragment);
+        if (!(isOpeningFragment && namespaceName == "null") && !TryResolveJsxNamespaceRoot(namespaceName) && jsxFactoryRefErr is int code)
+        {
+            var span = isOpeningFragment ? reportSpan : tagName!.Span;
+            Report(span, code, DiagnosticMessages.Format(code, namespaceName));
+        }
+
+        if (isOpeningFragment)
+        {
+            var factoryName = GetDefaultJsxNamespaceName();
+            if (!string.Equals(factoryName, namespaceName, StringComparison.Ordinal) &&
+                !TryResolveJsxNamespaceRoot(factoryName) && jsxFactoryRefErr is int factoryCode && shouldFactoryRefErr)
+            {
+                Report(reportSpan, factoryCode, DiagnosticMessages.Format(factoryCode, factoryName));
+            }
+        }
+    }
+
+    private NamespaceScope? GetJsxNamespaceScope(bool isOpeningFragment)
+    {
+        _ = GetJsxImplicitImportBinder();
+        var namespaceName = GetJsxNamespaceName(isOpeningFragment);
+        if (!string.IsNullOrEmpty(namespaceName))
+        {
+            var nested = _resolver.FindNamespaceScope([namespaceName, "JSX"]);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return _resolver.FindNamespaceScope(["JSX"]);
+    }
+
+    private static TypeSymbol? GetJsxNamespaceType(NamespaceScope? scope, string name) =>
+        scope is not null && scope.Types.TryGetValue(name, out var symbol) ? symbol : null;
+
+    private TsType GetJsxElementType()
+    {
+        var symbol = GetJsxNamespaceType(GetJsxNamespaceScope(isOpeningFragment: false), "Element");
+        return symbol?.Type ?? ErrorType.Instance;
+    }
+
+    private static bool IsJsxIntrinsicTagName(ExpressionSyntax tagName) =>
+        tagName is IdentifierExpressionSyntax identifier && JsxEmitHelpers.IsIntrinsicJsxName(identifier.Value) ||
+        tagName is IdentifierNameSyntax identifierName && JsxEmitHelpers.IsIntrinsicJsxName(identifierName.Value) ||
+        tagName is JsxNamespacedNameSyntax;
+
+    private static string GetJsxTagNameText(ExpressionSyntax tagName) => tagName switch
+    {
+        IdentifierExpressionSyntax identifier => identifier.Value,
+        IdentifierNameSyntax identifierName => identifierName.Value,
+        JsxNamespacedNameSyntax namespaced => namespaced.Value,
+        _ => tagName.Text,
+    };
+
+    private TsType ResolveJsxTagIdentifier(IdentifierNameSyntax identifier)
+    {
+        if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            return ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
+        }
+
+        Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
+        return ErrorType.Instance;
+    }
+
+    private void CheckGrammarJsxExpression(JsxExpressionSyntax expression)
+    {
+        if (expression.Expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken } comma)
+        {
+            Report(comma.Span, 18007, DiagnosticMessages.Format(18007));
+        }
+    }
+
+    private TsType CheckJsxExpression(JsxExpressionSyntax expression)
+    {
+        CheckGrammarJsxExpression(expression);
+        if (expression.Expression is null)
+        {
+            return ErrorType.Instance;
+        }
+
+        var type = CheckExpression(expression.Expression);
+        if (expression.IsSpread)
+        {
+            var materialized = TypeRelations.Materialize(type);
+            if (!materialized.IsAny && materialized is not ArrayType && materialized is not TupleType)
+            {
+                Report(expression.Span, 2609, DiagnosticMessages.Format(2609));
+            }
+        }
+
+        return type;
+    }
+
+    private List<TsType> CheckJsxChildren(IReadOnlyList<ExpressionSyntax> children)
+    {
+        var types = new List<TsType>();
+        foreach (var child in children)
+        {
+            switch (child)
+            {
+                case JsxTextSyntax text:
+                    if (!text.ContainsOnlyTriviaWhiteSpaces)
+                    {
+                        types.Add(PrimitiveType.String);
+                    }
+
+                    break;
+                case JsxExpressionSyntax expression:
+                    if (expression.Expression is not null)
+                    {
+                        types.Add(CheckJsxExpression(expression));
+                    }
+
+                    break;
+                default:
+                    types.Add(CheckExpression(child));
+                    break;
+            }
+        }
+
+        return types;
+    }
+
+    private TsType CheckJsxElement(JsxElementSyntax element)
+    {
+        CheckJsxOpeningElement(
+            element.OpeningElement.TagName,
+            element.OpeningElement.TypeArguments,
+            element.OpeningElement.Attributes,
+            element.OpeningElement.Span);
+        if (IsJsxIntrinsicTagName(element.ClosingElement.TagName))
+        {
+            _ = ResolveJsxIntrinsicAttributesType(element.ClosingElement.TagName, element.ClosingElement.Span, reportDiagnostics: true);
+        }
+        else
+        {
+            _ = CheckExpression(element.ClosingElement.TagName);
+        }
+
+        _ = CheckJsxChildren(element.Children);
+        return GetJsxElementType();
+    }
+
+    private TsType CheckJsxSelfClosingElement(JsxSelfClosingElementSyntax element)
+    {
+        CheckJsxOpeningElement(element.TagName, element.TypeArguments, element.Attributes, element.Span);
+        return GetJsxElementType();
+    }
+
+    private TsType CheckJsxFragment(JsxFragmentSyntax fragment)
+    {
+        if (Options is { HasExplicitJsx: false })
+        {
+            Report(fragment.OpeningFragment.Span, 17004, DiagnosticMessages.Format(17004));
+        }
+
+        MarkJsxAliasReferenced(null, isOpeningFragment: true, fragment.OpeningFragment.Span);
+        var jsxMode = Options?.Jsx ?? "preserve";
+        var factoryName = GetJsxNamespaceName(isOpeningFragment: true);
+        var shouldResolveFactory = string.Equals(jsxMode, "react", StringComparison.OrdinalIgnoreCase) ||
+            !string.IsNullOrEmpty(Options?.JsxFragmentFactory);
+        if (shouldResolveFactory && factoryName != "null" && !_jsxImplicitImportPresent && !TryResolveJsxNamespaceRoot(factoryName))
+        {
+            Report(fragment.OpeningFragment.Span, 2879, DiagnosticMessages.Format(2879, factoryName));
+        }
+
+        _ = CheckJsxChildren(fragment.Children);
+        return GetJsxElementType();
+    }
+
+    private TsType ResolveJsxIntrinsicAttributesType(ExpressionSyntax tagName, TextSpan elementSpan, bool reportDiagnostics)
+    {
+        var scope = GetJsxNamespaceScope(isOpeningFragment: false);
+        var intrinsicElementsSymbol = GetJsxNamespaceType(scope, "IntrinsicElements");
+        if (intrinsicElementsSymbol is null)
+        {
+            if (reportDiagnostics && Strict)
+            {
+                Report(elementSpan, 7026, DiagnosticMessages.Format(7026, "IntrinsicElements"));
+            }
+
+            return ErrorType.Instance;
+        }
+
+        var intrinsicType = TypeRelations.Materialize(intrinsicElementsSymbol.Type);
+        var tagText = GetJsxTagNameText(tagName);
+        if (TryFindJsxProperty(intrinsicType, tagText, out var property) &&
+            !(property.Name == tagText && IsSyntheticIndexProperty(intrinsicType, tagText)))
+        {
+            return GetJsxAssignablePropertyType(property);
+        }
+
+        if (TryGetJsxIndexValueType(intrinsicType, out var indexValueType))
+        {
+            return indexValueType;
+        }
+
+        if (reportDiagnostics)
+        {
+            Report(elementSpan, 2339, DiagnosticMessages.Format(2339, tagText, "JSX.IntrinsicElements"));
+        }
+
+        return ErrorType.Instance;
+    }
+
+    private static bool IsSyntheticIndexProperty(TsType intrinsicType, string tagText) =>
+        TypeRelations.Materialize(intrinsicType) is ObjectType obj &&
+        obj.Properties.All(property => property.Name != tagText);
+
+    private static bool TryGetJsxIndexValueType(TsType rawType, out TsType indexValueType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType objectType when objectType.GetIndexValueType(PrimitiveType.String) is { } value:
+                indexValueType = value;
+                return true;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetJsxIndexValueType(member, out indexValueType))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    if (TryGetJsxIndexValueType(member, out indexValueType))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+        }
+
+        indexValueType = PrimitiveType.Any;
+        return false;
+    }
+
+    private void CheckJsxOpeningElement(
+        ExpressionSyntax tagName,
+        IReadOnlyList<TypeSyntax> typeArguments,
+        JsxAttributesSyntax attributes,
+        TextSpan elementSpan)
+    {
+        if (Options is { HasExplicitJsx: false })
+        {
+            Report(elementSpan, 17004, DiagnosticMessages.Format(17004));
+        }
+
+        MarkJsxAliasReferenced(tagName, isOpeningFragment: false, elementSpan);
+        var rawAttributes = BuildJsxAttributes(attributes);
+        if (IsJsxIntrinsicTagName(tagName))
+        {
+            var intrinsicProps = ResolveJsxIntrinsicAttributesType(tagName, elementSpan, reportDiagnostics: true);
+            CheckJsxAttributes(tagName, rawAttributes, intrinsicProps);
+            return;
+        }
+
+        var rawTagType = CheckExpression(tagName);
+        var tagType = TypeRelations.Materialize(rawTagType);
+        if (tagType is ErrorType || tagType.IsAny || tagType is PrimitiveType { DisplayName: "unknown" })
+        {
+            return;
+        }
+
+        if (tagType is PrimitiveType { DisplayName: "string" })
+        {
+            // Dynamic string-typed tag names have an untyped JSX signature in the pinned checker.
+            return;
+        }
+
+        if (tagType is LiteralType { BaseType.DisplayName: "string" } stringLiteral)
+        {
+            var intrinsicElementsSymbol = GetJsxNamespaceType(GetJsxNamespaceScope(isOpeningFragment: false), "IntrinsicElements");
+            if (intrinsicElementsSymbol is null)
+            {
+                return;
+            }
+
+            var intrinsicElementsType = TypeRelations.Materialize(intrinsicElementsSymbol.Type);
+            var literalTagName = Unquote(stringLiteral.Value);
+            if (!TryFindJsxProperty(intrinsicElementsType, literalTagName, out var intrinsicProperty))
+            {
+                Report(elementSpan, 2339, DiagnosticMessages.Format(2339, literalTagName, "JSX.IntrinsicElements"));
+                return;
+            }
+
+            CheckJsxAttributes(tagName, rawAttributes, GetJsxAssignablePropertyType(intrinsicProperty));
+            return;
+        }
+
+        var signatures = GetJsxSignatures(tagType);
+        if (signatures.Count == 0)
+        {
+            Report(tagName.Span, 2604, DiagnosticMessages.Format(2604, tagName.Text));
+            return;
+        }
+
+        var jsxScope = GetJsxNamespaceScope(isOpeningFragment: false);
+        var explicitTypeArguments = typeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
+        var elementTypes = new List<TsType>();
+        TsType? propsForCheck = null;
+        foreach (var signature in signatures)
+        {
+            var propsParameter = signature.Parameters.Count > 0 ? signature.Parameters[0].Type : PrimitiveType.Unknown;
+            var returnType = signature.ReturnType;
+            if (signature.TypeParameters.Count > 0)
+            {
+                var mapping = BindJsxTypeArguments(signature, explicitTypeArguments, propsParameter, rawAttributes.RawType);
+                propsParameter = TypeRelations.Materialize(TypeRelations.Substitute(propsParameter, mapping));
+                returnType = TypeRelations.Materialize(TypeRelations.Substitute(returnType, mapping));
+            }
+
+            elementTypes.Add(returnType);
+            var baseProps = signature.IsConstruct
+                ? GetJsxClassAttributesType(returnType, propsParameter, jsxScope, attributes, elementSpan)
+                : propsParameter;
+            var managedProps = ApplyJsxLibraryManagedAttributes(tagName, rawTagType, baseProps, jsxScope);
+            managedProps = ApplyJsxIntrinsicAttributes(managedProps, returnType, signature.IsConstruct, jsxScope);
+            propsForCheck ??= managedProps;
+        }
+
+        var elementType = elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);
+        if (propsForCheck is not null)
+        {
+            CheckJsxAttributes(tagName, rawAttributes, propsForCheck);
+        }
+
+        CheckJsxReturnBound(tagName, rawTagType, elementType, jsxScope);
+    }
+
+    private JsxAttributesResult BuildJsxAttributes(JsxAttributesSyntax attributes)
+    {
+        var result = new JsxAttributesResult();
+        foreach (var element in attributes.Properties)
+        {
+            switch (element)
+            {
+                case JsxAttributeSyntax attribute:
+                    var name = attribute.Name.Value;
+                    var rawType = EvaluateRawJsxAttribute(attribute);
+                    result.Direct.Add((attribute, name, attribute.Name.Span, rawType));
+                    SetJsxAttributeProperty(result.RawProperties, new TsProperty(name, rawType, false, false));
+                    break;
+                case JsxSpreadAttributeSyntax spread:
+                    result.HasSpread = true;
+                    var rawSpreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                    if (rawSpreadType.IsAny)
+                    {
+                        result.HasSpreadAny = true;
+                        break;
+                    }
+
+                    if (rawSpreadType is ObjectType spreadObject)
+                    {
+                        var widenedSpread = WidenType(spreadObject) as ObjectType ?? spreadObject;
+                        foreach (var spreadProperty in widenedSpread.Properties)
+                        {
+                            SetJsxAttributeProperty(result.RawProperties, spreadProperty);
+                        }
+                    }
+
+                    break;
+            }
+        }
+
+        result.RawType = new ObjectType(null, () => result.RawProperties);
+        return result;
+    }
+
+    private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute)
+    {
+        if (attribute.Initializer is null)
+        {
+            return new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean);
+        }
+
+        if (attribute.Initializer is JsxExpressionSyntax expression)
+        {
+            CheckGrammarJsxExpression(expression);
+            return expression.Expression is null ? ErrorType.Instance : CheckExpression(expression.Expression);
+        }
+
+        return CheckExpression(attribute.Initializer);
+    }
+
+    private static void SetJsxAttributeProperty(List<TsProperty> properties, TsProperty property)
+    {
+        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        if (index >= 0)
+        {
+            properties[index] = property;
+        }
+        else
+        {
+            properties.Add(property);
+        }
+    }
+
+    private sealed class JsxFinalAttributes
+    {
+        public List<TsProperty> Properties { get; } = [];
+
+        public Dictionary<string, TextSpan> DirectSpans { get; } = new(StringComparer.Ordinal);
+
+        public ObjectType Type { get; set; } = new(null);
+
+        public bool HasSpreadAny { get; set; }
+
+        public TsType GetType(string name) => Properties.FirstOrDefault(property => property.Name == name)?.Type ?? PrimitiveType.Any;
+    }
+
+    private JsxFinalAttributes WidenJsxAttributes(JsxAttributesResult raw, TsType? effectiveProps)
+    {
+        var final = new JsxFinalAttributes { HasSpreadAny = raw.HasSpreadAny };
+        foreach (var entry in raw.Direct)
+        {
+            final.DirectSpans[entry.Name] = entry.NameSpan;
+        }
+
+        foreach (var property in raw.RawProperties)
+        {
+            TsProperty? targetProperty = null;
+            var hasTarget = effectiveProps is not null &&
+                !IsJsxUnconstrainedProps(effectiveProps) &&
+                TryFindJsxProperty(effectiveProps, property.Name, out targetProperty);
+            var preserveLiteral = hasTarget && ShouldPreserveJsxLiteral(targetProperty!.Type);
+            var valueType = preserveLiteral ? property.Type : WidenType(property.Type);
+            final.Properties.Add(property with { Type = valueType });
+        }
+
+        final.Type = new ObjectType(null, () => final.Properties);
+        return final;
+    }
+
+    private static bool ShouldPreserveJsxLiteral(TsType? rawTarget)
+    {
+        if (rawTarget is null)
+        {
+            return false;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (ShouldPreserveLiteral(target))
+        {
+            return true;
+        }
+
+        if (target is UnionType union)
+        {
+            var nonNullish = union.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            return nonNullish.Length > 0 && nonNullish.All(member => ShouldPreserveLiteral(TypeRelations.Materialize(member)));
+        }
+
+        return false;
+    }
+
+    private static bool IsJsxUnconstrainedProps(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type.IsAny || type is ErrorType || type is PrimitiveType { DisplayName: "unknown" };
+    }
+
+    private void CheckJsxAttributes(ExpressionSyntax tagName, JsxAttributesResult raw, TsType effectiveProps)
+    {
+        if (raw.HasSpreadAny || IsJsxUnconstrainedProps(effectiveProps))
+        {
+            return;
+        }
+
+        var finalAttributes = WidenJsxAttributes(raw, effectiveProps);
+        var hadPropertyError = false;
+        foreach (var entry in raw.Direct)
+        {
+            if (!TryFindJsxProperty(effectiveProps, entry.Name, out var targetProperty))
+            {
+                continue;
+            }
+
+            var targetType = GetJsxAssignablePropertyType(targetProperty);
+            var sourceType = finalAttributes.GetType(entry.Name);
+            if (!TypeRelations.IsAssignableTo(sourceType, targetType))
+            {
+                ReportRelationFailure(sourceType, targetType, entry.NameSpan, 2322);
+                hadPropertyError = true;
+            }
+        }
+
+        if (hadPropertyError)
+        {
+            return;
+        }
+
+        foreach (var property in finalAttributes.Properties)
+        {
+            if (property.Name.Contains('-', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!IsKnownJsxProperty(effectiveProps, property.Name))
+            {
+                var span = finalAttributes.DirectSpans.TryGetValue(property.Name, out var directSpan) ? directSpan : tagName.Span;
+                var message = $"Type '{finalAttributes.Type.DisplayName}' is not assignable to type '{effectiveProps.DisplayName}'.\n  Property '{property.Name}' does not exist on type '{effectiveProps.DisplayName}'.";
+                Report(span, 2322, message);
+                return;
+            }
+        }
+
+        if (!TypeRelations.TryCheckAssignable(finalAttributes.Type, effectiveProps, out var failure))
+        {
+            var code = failure.PreferredCode ?? 2322;
+            Report(tagName.Span, code, failure.Format());
+        }
+    }
+
+    private static bool TryFindJsxProperty(TsType rawTarget, string name, out TsProperty property)
+    {
+        var target = TypeRelations.Materialize(rawTarget);
+        switch (target)
+        {
+            case ObjectType objectType:
+                var direct = objectType.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                if (direct is not null)
+                {
+                    property = direct;
+                    return true;
+                }
+
+                if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValue)
+                {
+                    property = new TsProperty(name, indexValue, false, false);
+                    return true;
+                }
+
+                break;
+            case IntersectionType intersection:
+                TsProperty? optionalCandidate = null;
+                foreach (var member in intersection.Types)
+                {
+                    if (TryFindJsxProperty(member, name, out var memberProperty))
+                    {
+                        if (!memberProperty.IsOptional)
+                        {
+                            property = memberProperty;
+                            return true;
+                        }
+
+                        optionalCandidate ??= memberProperty;
+                    }
+                }
+
+                if (optionalCandidate is not null)
+                {
+                    property = optionalCandidate;
+                    return true;
+                }
+
+                break;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    if (TryFindJsxProperty(member, name, out property))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryFindJsxProperty(parameter.Constraint, name, out property);
+        }
+
+        property = null!;
+        return false;
+    }
+
+    private static bool IsKnownJsxProperty(TsType rawTarget, string name)
+    {
+        var target = TypeRelations.Materialize(rawTarget);
+        switch (target)
+        {
+            case ObjectType objectType:
+                return objectType.Properties.Any(property => property.Name == name) ||
+                    objectType.GetIndexValueType(PrimitiveType.String) is not null;
+            case IntersectionType intersection:
+                return intersection.Types.Any(member => IsKnownJsxProperty(member, name));
+            case UnionType union:
+                return union.Types.Any(member => IsKnownJsxProperty(member, name));
+            case TypeParameterType { Constraint: not null } parameter:
+                return IsKnownJsxProperty(parameter.Constraint, name);
+            default:
+                return true;
+        }
+    }
+
+    private TsType GetJsxAssignablePropertyType(TsProperty property)
+    {
+        if (property.IsOptional && StrictNullChecks && !ExactOptionalPropertyTypes)
+        {
+            if (property.Type is UnionType union && union.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" }))
+            {
+                return property.Type;
+            }
+
+            return new UnionType([property.Type, PrimitiveType.Undefined]);
+        }
+
+        return property.Type;
+    }
+
+    private List<JsxSignatureInfo> GetJsxSignatures(TsType rawTagType)
+    {
+        var tagType = TypeRelations.Materialize(rawTagType);
+        var result = new List<JsxSignatureInfo>();
+        switch (tagType)
+        {
+            case FunctionType function:
+                result.Add(new JsxSignatureInfo(function.Parameters, function.TypeParameters, function.ReturnType, IsConstruct: false));
+                break;
+            case ConstructorType constructor:
+                result.Add(new JsxSignatureInfo(constructor.Parameters, constructor.TypeParameters, constructor.InstanceType, IsConstruct: true));
+                break;
+            case ObjectType objectType:
+                if (objectType.ConstructSignatures.Count > 0)
+                {
+                    foreach (var construct in objectType.ConstructSignatures)
+                    {
+                        result.Add(new JsxSignatureInfo(construct.Parameters, construct.TypeParameters, construct.InstanceType, IsConstruct: true));
+                    }
+                }
+                else
+                {
+                    foreach (var call in objectType.CallSignatures)
+                    {
+                        result.Add(new JsxSignatureInfo(call.Parameters, call.TypeParameters, call.ReturnType, IsConstruct: false));
+                    }
+                }
+
+                break;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    result.AddRange(GetJsxSignatures(member));
+                }
+
+                break;
+        }
+
+        return result;
+    }
+
+    private JsxReferenceKind GetJsxReferenceKind(TsType rawTagType)
+    {
+        var tagType = TypeRelations.Materialize(rawTagType);
+        switch (tagType)
+        {
+            case FunctionType:
+                return JsxReferenceKind.Function;
+            case ConstructorType:
+                return JsxReferenceKind.Component;
+            case ObjectType objectType:
+                if (objectType.ConstructSignatures.Count > 0)
+                {
+                    return JsxReferenceKind.Component;
+                }
+
+                return objectType.CallSignatures.Count > 0 ? JsxReferenceKind.Function : JsxReferenceKind.Mixed;
+            case UnionType union:
+                var kinds = union.Types.Select(GetJsxReferenceKind).Distinct().ToArray();
+                return kinds.Length == 1 ? kinds[0] : JsxReferenceKind.Mixed;
+            default:
+                return JsxReferenceKind.Mixed;
+        }
+    }
+
+    private Dictionary<object, TsType> BindJsxTypeArguments(
+        JsxSignatureInfo signature,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        TsType propsParameter,
+        TsType rawAttributesType)
+    {
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < signature.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
+        {
+            mapping[signature.TypeParameters[i].Identity] = explicitTypeArguments[i];
+        }
+
+        InferTypeArguments(propsParameter, rawAttributesType, mapping);
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            if (!mapping.ContainsKey(typeParameter.Identity))
+            {
+                mapping[typeParameter.Identity] = typeParameter.Constraint is null
+                    ? PrimitiveType.Unknown
+                    : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+            }
+        }
+
+        return mapping;
+    }
+
+    private string? GetJsxElementPropertiesName(NamespaceScope? scope)
+    {
+        var symbol = GetJsxNamespaceType(scope, "ElementAttributesProperty");
+        if (symbol is null)
+        {
+            return null;
+        }
+
+        if (TypeRelations.Materialize(symbol.Type) is ObjectType objectType)
+        {
+            var properties = objectType.Properties;
+            if (properties.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            if (properties.Count == 1)
+            {
+                return properties[0].Name;
+            }
+
+            Report(symbol is InterfaceSymbol interfaceSymbol ? interfaceSymbol.Declaration.Name.Span : symbol.Span,
+                2608,
+                DiagnosticMessages.Format(2608, "ElementAttributesProperty"));
+        }
+
+        return null;
+    }
+
+    private TsType GetJsxClassAttributesType(
+        TsType instanceType,
+        TsType propsParameter,
+        NamespaceScope? jsxScope,
+        JsxAttributesSyntax attributes,
+        TextSpan elementSpan)
+    {
+        var propertiesName = GetJsxElementPropertiesName(jsxScope);
+        if (propertiesName is null)
+        {
+            return propsParameter;
+        }
+
+        if (propertiesName.Length == 0)
+        {
+            return instanceType;
+        }
+
+        if (TryFindJsxProperty(instanceType, propertiesName, out var property))
+        {
+            return GetJsxAssignablePropertyType(property);
+        }
+
+        if (attributes.Properties.Count > 0)
+        {
+            Report(elementSpan, 2607, DiagnosticMessages.Format(2607, propertiesName));
+        }
+
+        return PrimitiveType.Unknown;
+    }
+
+    private TsType ApplyJsxIntrinsicAttributes(TsType propsType, TsType hostType, bool isConstruct, NamespaceScope? scope)
+    {
+        if (IsJsxUnconstrainedProps(propsType))
+        {
+            return propsType;
+        }
+
+        var current = propsType;
+        if (isConstruct)
+        {
+            var classAttributesSymbol = GetJsxNamespaceType(scope, "IntrinsicClassAttributes");
+            if (classAttributesSymbol is not null)
+            {
+                var classAttributes = InstantiateJsxIntrinsicType(classAttributesSymbol, hostType);
+                current = new IntersectionType([classAttributes, current]);
+            }
+        }
+
+        var attributesSymbol = GetJsxNamespaceType(scope, "IntrinsicAttributes");
+        if (attributesSymbol is not null)
+        {
+            var attributes = InstantiateJsxIntrinsicType(attributesSymbol, null);
+            current = new IntersectionType([attributes, current]);
+        }
+
+        return current;
+    }
+
+    private static TsType InstantiateJsxIntrinsicType(TypeSymbol symbol, TsType? hostType)
+    {
+        if (symbol is InterfaceSymbol interfaceSymbol && interfaceSymbol.Declaration.TypeParameters.Count > 0)
+        {
+            return interfaceSymbol.Instantiate(hostType is null ? [] : [hostType]);
+        }
+
+        if (symbol is TypeAliasSymbol aliasSymbol && aliasSymbol.Declaration.TypeParameters.Count > 0 && hostType is not null)
+        {
+            return aliasSymbol.Instantiate([hostType]);
+        }
+
+        return symbol.Type;
+    }
+
+    private TsType ApplyJsxLibraryManagedAttributes(
+        ExpressionSyntax tagName,
+        TsType tagType,
+        TsType propsType,
+        NamespaceScope? jsxScope)
+    {
+        var managedSymbol = GetJsxNamespaceType(jsxScope, "LibraryManagedAttributes");
+        if (managedSymbol is null)
+        {
+            return propsType;
+        }
+
+        var staticType = GetJsxStaticTagType(tagName, tagType);
+        var key = $"{tagName.Text}|{staticType.DisplayName}|{propsType.DisplayName}";
+        if (_jsxManagedAttributesCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        TsType result;
+        if (managedSymbol is TypeAliasSymbol alias)
+        {
+            result = alias.Instantiate([staticType, propsType]);
+        }
+        else if (managedSymbol is InterfaceSymbol interfaceSymbol)
+        {
+            result = interfaceSymbol.Instantiate([staticType, propsType]);
+        }
+        else
+        {
+            result = managedSymbol.Type;
+        }
+
+        result = TypeRelations.MaterializeFresh(result);
+        _jsxManagedAttributesCache[key] = result;
+        return result;
+    }
+
+    private TsType GetJsxStaticTagType(ExpressionSyntax tagName, TsType rawTagType)
+    {
+        var tagType = TypeRelations.Materialize(rawTagType);
+        if (tagType is ConstructorType constructor &&
+            tagName is IdentifierNameSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var valueSymbol) &&
+            valueSymbol.DeclarationTypeSymbol is ClassSymbol classSymbol)
+        {
+            var environment = _resolver.CreateTypeArgumentMap(classSymbol.Declaration.TypeParameters);
+            var staticProperties = ResolveClassStaticProperties(classSymbol.Declaration, environment);
+            return new ObjectType($"typeof {classSymbol.Name}", () => staticProperties, environment, constructSignatures: [constructor]);
+        }
+
+        return tagType;
+    }
+
+    private IReadOnlyList<TsProperty> ResolveClassStaticProperties(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (_classStaticMemberCache.TryGetValue(declaration, out var cached))
+        {
+            return cached;
+        }
+
+        var properties = new List<TsProperty>();
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property:
+                    if ((property.Modifiers & SyntaxModifiers.Static) == 0)
+                    {
+                        break;
+                    }
+
+                    TsType propertyType;
+                    if (property.Type is not null)
+                    {
+                        propertyType = _resolver.ResolveType(property.Type, environment);
+                    }
+                    else if (property.Initializer is not null)
+                    {
+                        propertyType = InferClassStaticInitializerType(property.Initializer, environment);
+                    }
+                    else
+                    {
+                        propertyType = PrimitiveType.Any;
+                    }
+
+                    SetJsxAttributeProperty(properties, new TsProperty(
+                        Unquote(property.Name.Value),
+                        propertyType,
+                        property.IsOptional,
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0));
+                    break;
+            }
+        }
+
+        _classStaticMemberCache[declaration] = properties;
+        return properties;
+    }
+
+    private TsType InferClassStaticInitializerType(ExpressionSyntax initializer, IReadOnlyDictionary<string, TsType> environment)
+    {
+        var previousFlow = _flow;
+        var previousThis = _currentThisType;
+        _typeEnvironments.Push(environment);
+        _flow = new FlowState();
+        try
+        {
+            return WidenType(CheckExpression(initializer));
+        }
+        finally
+        {
+            _flow = previousFlow;
+            _currentThisType = previousThis;
+            _typeEnvironments.Pop();
+        }
+    }
+
+    private void CheckJsxReturnBound(ExpressionSyntax tagName, TsType rawTagType, TsType elementType, NamespaceScope? jsxScope)
+    {
+        var materializedElement = TypeRelations.Materialize(elementType);
+        if (materializedElement is ErrorType || materializedElement.IsAny || materializedElement is PrimitiveType { DisplayName: "unknown" })
+        {
+            return;
+        }
+
+        var kind = GetJsxReferenceKind(rawTagType);
+        var element = GetJsxNamespaceType(jsxScope, "Element")?.Type;
+        var elementClass = GetJsxNamespaceType(jsxScope, "ElementClass")?.Type;
+        TsType? target;
+        string headMessage;
+        switch (kind)
+        {
+            case JsxReferenceKind.Function:
+                if (element is null)
+                {
+                    return;
+                }
+
+                target = new UnionType([element, PrimitiveType.Null]);
+                headMessage = $"Its return type '{materializedElement.DisplayName}' is not a valid JSX element.";
+                break;
+            case JsxReferenceKind.Component:
+                if (elementClass is null)
+                {
+                    return;
+                }
+
+                target = elementClass;
+                headMessage = $"Its instance type '{materializedElement.DisplayName}' is not a valid JSX element.";
+                break;
+            default:
+                if (element is null || elementClass is null)
+                {
+                    return;
+                }
+
+                target = new UnionType([element, elementClass, PrimitiveType.Null]);
+                headMessage = $"Its element type '{materializedElement.DisplayName}' is not a valid JSX element.";
+                break;
+        }
+
+        if (TypeRelations.IsAssignableTo(materializedElement, target))
+        {
+            return;
+        }
+
+        var relativeLines = BuildJsxBoundFailureLines(materializedElement, target);
+        var message = $"'{tagName.Text}' cannot be used as a JSX component.\n  {headMessage}";
+        if (relativeLines.Count > 0)
+        {
+            message += "\n" + string.Join("\n", relativeLines.Select(static line => "  " + line));
+        }
+
+        Report(tagName.Span, 2786, message);
+    }
+
+    private List<string> BuildJsxBoundFailureLines(TsType elementType, TsType target)
+    {
+        var lines = new List<string>();
+        var source = TypeRelations.Materialize(elementType);
+        if (source is UnionType sourceUnion)
+        {
+            TsType? failingMember = null;
+            foreach (var member in sourceUnion.Types)
+            {
+                if (!TypeRelations.IsAssignableTo(member, target))
+                {
+                    failingMember = TypeRelations.Materialize(member);
+                    break;
+                }
+            }
+
+            failingMember ??= sourceUnion.Types.FirstOrDefault();
+            if (failingMember is null)
+            {
+                return lines;
+            }
+
+            lines.Add($"  Type '{failingMember.DisplayName}' is not assignable to type '{target.DisplayName}'.");
+            var effectiveTarget = target;
+            if (IsDefinitelyNonNullableJsxType(failingMember) && target is UnionType targetUnion)
+            {
+                var nonNullish = targetUnion.Types
+                    .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                    .ToArray();
+                if (nonNullish.Length > 0 && nonNullish.Length < targetUnion.Types.Count)
+                {
+                    effectiveTarget = nonNullish.Length == 1 ? nonNullish[0] : new UnionType(nonNullish);
+                    lines.Add($"    Type '{failingMember.DisplayName}' is not assignable to type '{effectiveTarget.DisplayName}'.");
+                }
+            }
+
+            if (effectiveTarget is UnionType effectiveUnion && effectiveUnion.Types.Count > 1)
+            {
+                var best = ChooseBestMatchingJsxTarget(failingMember, effectiveUnion);
+                if (best is not null && !TypeRelations.TryCheckAssignable(failingMember, best, out var bestFailure))
+                {
+                    lines.Add("      " + bestFailure.Message);
+                    lines.AddRange(bestFailure.Chain.Select(static line => "      " + line));
+                }
+
+                return lines;
+            }
+
+            if (!TypeRelations.TryCheckAssignable(failingMember, effectiveTarget, out var detailFailure))
+            {
+                lines.Add("      " + detailFailure.Message);
+                lines.AddRange(detailFailure.Chain.Select(static line => "      " + line));
+            }
+
+            return lines;
+        }
+
+        var detailTarget = target;
+        if (target is UnionType targetUnionBest)
+        {
+            var best = ChooseBestMatchingJsxTarget(source, targetUnionBest);
+            if (best is not null)
+            {
+                detailTarget = best;
+            }
+        }
+
+        if (TypeRelations.TryCheckAssignable(source, detailTarget, out var detail))
+        {
+            return lines;
+        }
+
+        if (detail.PreferredCode is 2739 or 2740 or 2741 || !detail.Message.StartsWith("Type '", StringComparison.Ordinal))
+        {
+            lines.Add("  " + detail.Message);
+            lines.AddRange(detail.Chain.Select(static line => "  " + line));
+        }
+        else if (detail.Chain.Count > 0)
+        {
+            lines.AddRange(detail.Chain);
+        }
+        else
+        {
+            lines.Add("  " + detail.Message);
+        }
+
+        return lines;
+    }
+
+    private static bool IsDefinitelyNonNullableJsxType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
+            LiteralType or EnumType or ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
+            _ => false,
+        };
+    }
+
+    private static TsType? ChooseBestMatchingJsxTarget(TsType rawSource, UnionType targetUnion)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        TsType? best = null;
+        var bestScore = -1;
+        foreach (var rawMember in targetUnion.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
+            var score = 0;
+            if (member is ObjectType memberObject)
+            {
+                score = 1;
+                if (source is ObjectType sourceObject)
+                {
+                    score += memberObject.Properties.Count(targetProperty =>
+                        sourceObject.Properties.Any(sourceProperty => sourceProperty.Name == targetProperty.Name)) * 2;
+                }
+
+                if (memberObject.Name is not null || memberObject.AliasDisplayName is not null)
+                {
+                    score += 1;
+                }
+            }
+
+            if (score >= bestScore)
+            {
+                bestScore = score;
+                best = member;
+            }
+        }
+
+        return best;
+    }
+
+    private TextSpan? FindFirstJsxTagSpan()
+    {
+        foreach (var statement in _sourceFile.Statements)
+        {
+            var span = FindFirstJsxTagSpan(statement);
+            if (span is not null)
+            {
+                return span;
+            }
+        }
+
+        return null;
+    }
+
+    private static TextSpan? FindFirstJsxTagSpan(SyntaxNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return null;
+            case JsxElementSyntax element:
+                // Mirrors canonicalErrorTag in the pinned checker: the full JSX element is
+                // used for implicit-runtime TS2875, while intrinsic TS7026 uses the shorter
+                // opening element span so TS7026 sorts before TS2875 at the same start.
+                return element.Span;
+            case JsxSelfClosingElementSyntax selfClosing:
+                return selfClosing.Span;
+            case JsxFragmentSyntax fragment:
+                return fragment.OpeningFragment.Span;
+            case BlockSyntax block:
+                foreach (var statement in block.Statements)
+                {
+                    if (FindFirstJsxTagSpan(statement) is { } span) return span;
+                }
+
+                return null;
+            case ExpressionStatementSyntax expressionStatement:
+                return FindFirstJsxTagSpan(expressionStatement.Expression);
+            case VariableStatementSyntax variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    if (FindFirstJsxTagSpan(declaration.Initializer) is { } span) return span;
+                }
+
+                return null;
+            case ReturnStatementSyntax returnStatement:
+                return FindFirstJsxTagSpan(returnStatement.Expression);
+            case IfStatementSyntax ifStatement:
+                return FindFirstJsxTagSpan(ifStatement.ThenStatement) ?? FindFirstJsxTagSpan(ifStatement.ElseStatement);
+            case ClassDeclarationSyntax classDeclaration:
+                foreach (var member in classDeclaration.Members)
+                {
+                    if (FindFirstJsxTagSpan(member) is { } span) return span;
+                }
+
+                return null;
+            case ClassExpressionSyntax classExpression:
+                foreach (var member in classExpression.Members)
+                {
+                    if (FindFirstJsxTagSpan(member) is { } span) return span;
+                }
+
+                return null;
+            case PropertyDeclarationSyntax propertyDeclaration:
+                return FindFirstJsxTagSpan(propertyDeclaration.Initializer);
+            case MethodDeclarationSyntax methodDeclaration:
+                return FindFirstJsxTagSpan(methodDeclaration.Body);
+            case ConstructorDeclarationSyntax constructorDeclaration:
+                return FindFirstJsxTagSpan(constructorDeclaration.Body);
+            case FunctionDeclarationSyntax functionDeclaration:
+                return FindFirstJsxTagSpan(functionDeclaration.Body);
+            case FunctionExpressionSyntax functionExpression:
+                return FindFirstJsxTagSpan(functionExpression.Declaration.Body);
+            case ModuleDeclarationSyntax moduleDeclaration:
+                return FindFirstJsxTagSpan(moduleDeclaration.ModuleBlock);
+            case ParenthesizedExpressionSyntax parenthesized:
+                return FindFirstJsxTagSpan(parenthesized.Expression);
+            case BinaryExpressionSyntax binary:
+                return FindFirstJsxTagSpan(binary.Left) ?? FindFirstJsxTagSpan(binary.Right);
+            case PrefixUnaryExpressionSyntax prefix:
+                return FindFirstJsxTagSpan(prefix.Operand);
+            case PostfixUnaryExpressionSyntax postfix:
+                return FindFirstJsxTagSpan(postfix.Operand);
+            case ConditionalExpressionSyntax conditional:
+                return FindFirstJsxTagSpan(conditional.WhenTrue) ?? FindFirstJsxTagSpan(conditional.WhenFalse);
+            case CallExpressionSyntax call:
+                if (FindFirstJsxTagSpan(call.Expression) is { } callSpan) return callSpan;
+                foreach (var argument in call.Arguments)
+                {
+                    if (FindFirstJsxTagSpan(argument) is { } argumentSpan) return argumentSpan;
+                }
+
+                return null;
+            case PropertyAccessExpressionSyntax access:
+                return FindFirstJsxTagSpan(access.Expression);
+            case ElementAccessExpressionSyntax elementAccess:
+                return FindFirstJsxTagSpan(elementAccess.Expression) ?? FindFirstJsxTagSpan(elementAccess.ArgumentExpression);
+            case AssignmentExpressionSyntax assignment:
+                return FindFirstJsxTagSpan(assignment.Right) ?? FindFirstJsxTagSpan(assignment.Left);
+            case ArrowFunctionSyntax arrow:
+                return arrow.Body is ExpressionSyntax bodyExpression ? FindFirstJsxTagSpan(bodyExpression) : FindFirstJsxTagSpan(arrow.Body);
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var item in array.Elements)
+                {
+                    if (FindFirstJsxTagSpan(item) is { } itemSpan) return itemSpan;
+                }
+
+                return null;
+            case ObjectLiteralExpressionSyntax obj:
+                foreach (var property in obj.Properties)
+                {
+                    var propertySpan = property switch
+                    {
+                        PropertyAssignmentSyntax propertyAssignment => FindFirstJsxTagSpan(propertyAssignment.Initializer),
+                        SpreadAssignmentSyntax spreadAssignment => FindFirstJsxTagSpan(spreadAssignment.Expression),
+                        MethodDeclarationSyntax method => FindFirstJsxTagSpan(method.Body),
+                        _ => null,
+                    };
+                    if (propertySpan is not null) return propertySpan;
+                }
+
+                return null;
+            case SpreadElementSyntax spreadElement:
+                return FindFirstJsxTagSpan(spreadElement.Expression);
+            case JsxExpressionSyntax jsxExpression:
+                return FindFirstJsxTagSpan(jsxExpression.Expression);
+            case JsxAttributeSyntax jsxAttribute:
+                return FindFirstJsxTagSpan(jsxAttribute.Initializer);
+            case NewExpressionSyntax newExpression:
+                return FindFirstJsxTagSpan(newExpression.Expression);
+            case AsExpressionSyntax asExpression:
+                return FindFirstJsxTagSpan(asExpression.Expression);
+            default:
+                return null;
+        }
+    }
+
+
+    // Mirrors isSideEffectFree in the pinned checker: used for the comma operator TS2695 diagnostic.
+    private static bool IsSideEffectFreeExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax:
+            case RegularExpressionLiteralSyntax:
+            case TemplateExpressionSyntax:
+            case FunctionExpressionSyntax:
+            case ClassExpressionSyntax:
+            case ArrowFunctionSyntax:
+            case ArrayLiteralExpressionSyntax:
+            case ObjectLiteralExpressionSyntax:
+            case NonNullExpressionSyntax:
+            case JsxSelfClosingElementSyntax:
+            case JsxElementSyntax:
+                return true;
+            case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.StringLiteralExpression or
+                SyntaxKind.NumericLiteralExpression or SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression or
+                SyntaxKind.NullLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral:
+                return true;
+            case ConditionalExpressionSyntax conditional:
+                return IsSideEffectFreeExpression(conditional.WhenTrue) && IsSideEffectFreeExpression(conditional.WhenFalse);
+            case BinaryExpressionSyntax binary:
+                if ((int)binary.OperatorToken >= (int)SyntaxFacts.FirstAssignment && (int)binary.OperatorToken <= (int)SyntaxFacts.LastAssignment)
+                {
+                    return false;
+                }
+
+                return IsSideEffectFreeExpression(binary.Left) && IsSideEffectFreeExpression(binary.Right);
+            case PrefixUnaryExpressionSyntax prefix when prefix.OperatorToken is SyntaxKind.ExclamationToken or
+                SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.TypeOfKeyword:
+                return true;
+            default:
+                return false;
+        }
+    }
 }
