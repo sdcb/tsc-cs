@@ -50,7 +50,8 @@ public sealed partial class DeclarationEmitter
 
                 break;
                 case ExportAssignmentSyntax assignment:
-                    if (!ShouldExpandDefaultExport(assignment.Expression, out _))
+                    if (!(assignment.Expression is PropertyAccessExpressionSyntax &&
+                          ShouldExpandDefaultExport(assignment.Expression, out _)))
                     {
                         references.UnionWith(CollectExpressionReferences(assignment.Expression));
                     }

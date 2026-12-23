@@ -240,7 +240,8 @@ public sealed partial class DeclarationEmitter
         foreach (var selected in _selectedStatements.ToArray())
         {
             if (selected is ExportAssignmentSyntax assignment &&
-                !ShouldExpandDefaultExport(assignment.Expression, out _))
+                !(assignment.Expression is PropertyAccessExpressionSyntax &&
+                  ShouldExpandDefaultExport(assignment.Expression, out _)))
             {
                 SelectNames(CollectExpressionReferences(assignment.Expression));
             }
@@ -2413,7 +2414,10 @@ public sealed partial class DeclarationEmitter
         if (!assignment.IsExportEquals &&
             ShouldExpandDefaultExport(assignment.Expression, out var inferredDefaultType))
         {
-            _writer.Write("declare const _default: ");
+            var defaultName = AllocateDefaultExportName();
+            _writer.Write("declare const ");
+            _writer.Write(defaultName);
+            _writer.Write(": ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext("default", assignment.Span);
             try
@@ -2426,7 +2430,9 @@ public sealed partial class DeclarationEmitter
             }
 
             _writer.WriteLine(";");
-            _writer.WriteLine("export default _default;");
+            _writer.Write("export default ");
+            _writer.Write(defaultName);
+            _writer.WriteLine(";");
             return;
         }
 
@@ -2436,6 +2442,49 @@ public sealed partial class DeclarationEmitter
         ExitNode(assignment.Expression);
         _writer.Write(';');
         _writer.WriteLine();
+    }
+
+    private string AllocateDefaultExportName()
+    {
+        if (_sourceFile is null)
+        {
+            return "_default";
+        }
+
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in _sourceFile.Statements)
+        {
+            foreach (var name in GetDeclarationNames(statement))
+            {
+                used.Add(name);
+            }
+
+            switch (statement)
+            {
+                case ImportDeclarationSyntax import:
+                    if (import.DefaultImport is not null) used.Add(import.DefaultImport.Value);
+                    if (import.NamespaceImport is not null) used.Add(import.NamespaceImport.Value);
+                    foreach (var specifier in import.NamedImports) used.Add(specifier.LocalName.Value);
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals:
+                    used.Add(importEquals.Name.Value);
+                    break;
+            }
+        }
+
+        if (!used.Contains("_default"))
+        {
+            return "_default";
+        }
+
+        for (var suffix = 1; ; suffix++)
+        {
+            var candidate = "_default_" + suffix.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!used.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
     }
 
     private void EmitExport(SyntaxModifiers modifiers)

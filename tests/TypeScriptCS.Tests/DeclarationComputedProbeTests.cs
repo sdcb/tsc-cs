@@ -1,10 +1,25 @@
 using TypeScriptCS.Compilation;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Tests;
 
 public sealed class DeclarationComputedProbeTests
 {
+    [Fact]
+    public void DefaultExportExpansionKeepsReferencedClassesAndAvoidsNameCollisions()
+    {
+        Assert.Equal(
+            "declare class A {\n}\ndeclare const _default: A;\nexport default _default;\n",
+            EmitDeclaration("class A {}\nexport default new A();\n"));
+        Assert.Equal(
+            "declare var _default: number;\nexport { _default as d };\ndeclare const _default_1: number;\nexport default _default_1;\n",
+            EmitDeclaration("var _default = 1;\nexport { _default as d };\nexport default 1 + 2;\n"));
+    }
+
     [Fact]
     public void ExpandsExternalMappedIntersectionForDefaultPropertyExport()
     {
@@ -95,5 +110,13 @@ public sealed class DeclarationComputedProbeTests
         }
 
         public void Dispose() => System.IO.Directory.Delete(Directory, recursive: true);
+    }
+
+    private static string EmitDeclaration(string source)
+    {
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+        return new DeclarationEmitter().Emit(file);
     }
 }
