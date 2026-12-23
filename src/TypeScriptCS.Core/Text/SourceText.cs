@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Text;
 
 namespace TypeScriptCS.Text;
 
 public sealed class SourceText
 {
+    private const int DirectUtf16ScanLength = 256;
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
     private readonly byte[] _bytes;
     private int[]? _lineStarts;
@@ -77,7 +79,10 @@ public sealed class SourceText
         var lineStarts = LineStarts;
         var line = FindLine(lineStarts, byteOffset);
         var lineStart = lineStarts[line];
-        var character = Utf8OffsetToUtf16Offset(byteOffset) - Utf8OffsetToUtf16Offset(lineStart);
+        var relativeOffset = byteOffset - lineStart;
+        var character = relativeOffset <= DirectUtf16ScanLength
+            ? CountUtf16CodeUnits(_bytes.AsSpan(lineStart, relativeOffset))
+            : Utf8OffsetToUtf16Offset(byteOffset) - Utf8OffsetToUtf16Offset(lineStart);
         return new LinePosition(line, character);
     }
 
@@ -149,6 +154,47 @@ public sealed class SourceText
         }
 
         return Math.Max(0, high);
+    }
+
+    private static int CountUtf16CodeUnits(ReadOnlySpan<byte> text)
+    {
+        var position = 0;
+        var utf16Length = 0;
+        while (position < text.Length)
+        {
+            var asciiLength = text[position..].IndexOfAnyInRange((byte)0x80, (byte)0xFF);
+            if (asciiLength < 0)
+            {
+                return utf16Length + text.Length - position;
+            }
+
+            position += asciiLength;
+            utf16Length += asciiLength;
+            var current = text[position];
+            if (current == 0xED &&
+                position + 2 < text.Length &&
+                text[position + 1] is >= 0xA0 and <= 0xBF &&
+                text[position + 2] is >= 0x80 and <= 0xBF)
+            {
+                position += 3;
+                utf16Length++;
+                continue;
+            }
+
+            var status = Rune.DecodeFromUtf8(text[position..], out var decoded, out var consumed);
+            if (status == OperationStatus.Done)
+            {
+                position += consumed;
+                utf16Length += decoded.Value >= 0x10000 ? 2 : 1;
+            }
+            else
+            {
+                position++;
+                utf16Length++;
+            }
+        }
+
+        return utf16Length;
     }
 }
 

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text;
+using System.Text.Unicode;
 
 namespace TypeScriptCS.StringUtil;
 
@@ -22,6 +23,14 @@ public static class JsStringLiteralDecoder
         if (rawLiteral.Length < 2 || rawLiteral[0] is not ((byte)'\'' or (byte)'"' or (byte)'`') || rawLiteral[^1] != rawLiteral[0])
         {
             return new DecodedJavaScriptString([], false);
+        }
+
+        var content = rawLiteral[1..^1];
+        if (content.IndexOfAny((byte)'\\', (byte)'\r', (byte)'\n') < 0 && Utf8.IsValid(content))
+        {
+            return new DecodedJavaScriptString(
+                JsStringCodec.CombineSurrogatePairsOwned(content.ToArray()),
+                true);
         }
 
         var output = new List<byte>(rawLiteral.Length);
@@ -142,7 +151,7 @@ public static class JsStringLiteralDecoder
             }
         }
 
-        return new DecodedJavaScriptString(JsStringCodec.CombineSurrogatePairs(output.ToArray()), valid);
+        return new DecodedJavaScriptString(JsStringCodec.CombineSurrogatePairsOwned(output.ToArray()), valid);
     }
 
     private static void AppendUnicodeEscape(ReadOnlySpan<byte> raw, ref int position, int end, List<byte> output, ref bool valid)
@@ -272,6 +281,12 @@ public static class JsStringLiteralDecoder
 
     private static void AppendRune(List<byte> output, int rune)
     {
+        if ((uint)rune < 0x80)
+        {
+            output.Add((byte)rune);
+            return;
+        }
+
         Span<byte> encoded = stackalloc byte[4];
         var length = JsStringCodec.EncodeRune(encoded, rune);
         for (var i = 0; i < length; i++)

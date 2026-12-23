@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text;
+using System.Text.Unicode;
 
 namespace TypeScriptCS.StringUtil;
 
@@ -18,6 +19,12 @@ public static class JsStringCodec
         {
             utf8Length = 3;
             return SurrogateLeadBits | (text[1] & 0x3F) << 6 | text[2] & 0x3F;
+        }
+
+        if (!text.IsEmpty && text[0] < 0x80)
+        {
+            utf8Length = 1;
+            return text[0];
         }
 
         var status = Rune.DecodeFromUtf8(text, out var rune, out var consumed);
@@ -61,12 +68,15 @@ public static class JsStringCodec
         return buffer[..length].ToArray();
     }
 
-    public static byte[] CombineSurrogatePairs(ReadOnlySpan<byte> text)
+    public static byte[] CombineSurrogatePairs(ReadOnlySpan<byte> text) =>
+        CombineSurrogatePairsOwned(text.ToArray());
+
+    internal static byte[] CombineSurrogatePairsOwned(byte[] text)
     {
-        var containsLead = text.IndexOf(SurrogateLead) >= 0;
+        var containsLead = text.AsSpan().IndexOf(SurrogateLead) >= 0;
         if (!containsLead)
         {
-            return text.ToArray();
+            return text;
         }
 
         var output = new List<byte>(text.Length);
@@ -105,6 +115,11 @@ public static class JsStringCodec
 
     public static string ToUtf16String(ReadOnlySpan<byte> text)
     {
+        if (Utf8.IsValid(text))
+        {
+            return Encoding.UTF8.GetString(text);
+        }
+
         var builder = new StringBuilder(text.Length);
         var position = 0;
         while (position < text.Length)
@@ -161,34 +176,109 @@ public static class JsStringCodec
     public static string Quote(string value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        var builder = new StringBuilder(value.Length + 2);
-        builder.Append('"');
+        var length = 2;
+        var requiresEscaping = false;
         foreach (var character in value)
         {
             switch (character)
             {
-                case '"': builder.Append("\\\""); break;
-                case '\\': builder.Append("\\\\"); break;
-                case '\b': builder.Append("\\b"); break;
-                case '\f': builder.Append("\\f"); break;
-                case '\n': builder.Append("\\n"); break;
-                case '\r': builder.Append("\\r"); break;
-                case '\t': builder.Append("\\t"); break;
+                case '"':
+                case '\\':
+                case '\b':
+                case '\f':
+                case '\n':
+                case '\r':
+                case '\t':
+                    length += 2;
+                    requiresEscaping = true;
+                    break;
                 default:
                     if (character < 0x20 || char.IsSurrogate(character))
                     {
-                        builder.Append("\\u").Append(((int)character).ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                        length += 6;
+                        requiresEscaping = true;
                     }
                     else
                     {
-                        builder.Append(character);
+                        length++;
                     }
 
                     break;
             }
         }
 
-        builder.Append('"');
-        return builder.ToString();
+        if (!requiresEscaping)
+        {
+            return string.Concat("\"", value, "\"");
+        }
+
+        if (length <= 256)
+        {
+            Span<char> destination = stackalloc char[length];
+            WriteQuoted(destination, value);
+            return new string(destination);
+        }
+
+        return string.Create(length, value, static (destination, source) => WriteQuoted(destination, source));
     }
+
+    private static void WriteQuoted(Span<char> destination, string value)
+    {
+        var position = 0;
+        destination[position++] = '"';
+        foreach (var character in value)
+        {
+            switch (character)
+            {
+                case '"':
+                    destination[position++] = '\\';
+                    destination[position++] = '"';
+                    break;
+                case '\\':
+                    destination[position++] = '\\';
+                    destination[position++] = '\\';
+                    break;
+                case '\b':
+                    destination[position++] = '\\';
+                    destination[position++] = 'b';
+                    break;
+                case '\f':
+                    destination[position++] = '\\';
+                    destination[position++] = 'f';
+                    break;
+                case '\n':
+                    destination[position++] = '\\';
+                    destination[position++] = 'n';
+                    break;
+                case '\r':
+                    destination[position++] = '\\';
+                    destination[position++] = 'r';
+                    break;
+                case '\t':
+                    destination[position++] = '\\';
+                    destination[position++] = 't';
+                    break;
+                default:
+                    if (character < 0x20 || char.IsSurrogate(character))
+                    {
+                        destination[position++] = '\\';
+                        destination[position++] = 'u';
+                        destination[position++] = HexDigits[(character >> 12) & 0xF];
+                        destination[position++] = HexDigits[(character >> 8) & 0xF];
+                        destination[position++] = HexDigits[(character >> 4) & 0xF];
+                        destination[position++] = HexDigits[character & 0xF];
+                    }
+                    else
+                    {
+                        destination[position++] = character;
+                    }
+
+                    break;
+            }
+        }
+
+        destination[position] = '"';
+    }
+
+    private const string HexDigits = "0123456789abcdef";
 }
