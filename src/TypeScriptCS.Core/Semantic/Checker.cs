@@ -957,6 +957,7 @@ public sealed partial class Checker
             typeParameters: functionTypeParameters,
             typePredicate: typePredicate);
         AttachNonNullReturnMetadata(functionType, declaration.ReturnType, functionTypeParameters);
+        AttachNestedNonNullReturnMetadata(returnType, declaration.ReturnType);
         return functionType;
     }
 
@@ -3614,8 +3615,8 @@ public sealed partial class Checker
                 for (var j = i; j < arguments.Count; j++)
                 {
                     var elementContext = TryGetRestTupleElementType(parameter.Type, mapping, j - i);
-                    if (elementContext is not null && inferenceIdentities is not null &&
-                        ContainsUnresolvedTypeParameter(elementContext, inferenceIdentities))
+                    if (elementContext is not null &&
+                        ContainsAnyTypeParameterIdentity(elementContext, typeParameters))
                     {
                         elementContext = null;
                     }
@@ -3646,8 +3647,12 @@ public sealed partial class Checker
                 parameterType = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameterType, mapping)));
             }
 
+            // Check for the callee's own unresolved type parameters specifically; the
+            // conservative deferred-member traversal would drop context for a substituted
+            // parameter whose object members still contain deferred types (for example
+            // NonEmptyArray<A>), preventing nested calls from receiving their return context.
             if (parameterType is not null && inferenceIdentities is not null &&
-                ContainsUnresolvedTypeParameter(parameterType, inferenceIdentities))
+                ContainsAnyTypeParameterIdentity(parameterType, typeParameters))
             {
                 var usesInferenceContextPlaceholder = false;
                 if (parameterType is TypeParameterType { Constraint: TupleType } &&
@@ -5031,6 +5036,7 @@ public sealed partial class Checker
                 InferTypeArguments(resultType, contextualType, boundMapping, typeParameters, preserveGenericFunctionParameters: true);
             }
 
+            EnforceInferredTypeParameterConstraints(boundMapping, typeParameters);
             CompleteGenericMapping(boundMapping, typeParameters);
         }
 
@@ -5045,6 +5051,42 @@ public sealed partial class Checker
                     : NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mappedParameters))),
             }).ToArray();
         return true;
+    }
+
+    // Provenance: upstream getInferredType (internal/checker/inference.go) validates an
+    // inferred type argument against the type parameter's declared constraint and falls
+    // back to the constraint (or default) when the candidate is definitely incompatible.
+    // Inference during overload matching may keep an open type-parameter candidate for
+    // contextual typing; normalize those candidates with the same constraint fallback so
+    // overload applicability checks the instantiated signature instead of accepting a
+    // constrained type parameter bound to an incompatible type variable.
+    private static void EnforceInferredTypeParameterConstraints(
+        Dictionary<object, TsType> mapping,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!mapping.TryGetValue(typeParameter.Identity, out var inferred) ||
+                typeParameter.ActualConstraint is not { } declaredConstraint)
+            {
+                continue;
+            }
+
+            var constraint = TypeRelations.Materialize(TypeRelations.Substitute(declaredConstraint, mapping));
+            if (ContainsAnyTypeParameterIdentityCore(
+                    constraint,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0) ||
+                !IsLiteralLikeConstraint(constraint) ||
+                TypeRelations.IsAssignableTo(inferred, constraint) ||
+                AreKnownIdentical(inferred, constraint))
+            {
+                continue;
+            }
+
+            mapping[typeParameter.Identity] = constraint;
+        }
     }
 
     private static TsType NormalizeRestTupleFunctionType(TsType type)
@@ -5602,16 +5644,21 @@ public sealed partial class Checker
     {
         private int _remainingTargets;
 
+        private readonly IReadOnlyList<TypeParameterType> _targetParameterList;
+
         private readonly Dictionary<object, TypeParameterType> _targetParameters = new(ReferenceEqualityComparer.Instance);
 
         public InferenceState(
             Dictionary<object, TsType> mapping,
             IReadOnlyList<TypeParameterType> typeParameters,
             int stepBudget,
-            bool preserveGenericFunctionParameters = false)
+            bool preserveGenericFunctionParameters = false,
+            bool deferWidening = false)
         {
             Mapping = mapping;
+            _targetParameterList = typeParameters;
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
+            DeferWidening = deferWidening;
             TargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             foreach (var parameter in typeParameters)
             {
@@ -5634,6 +5681,8 @@ public sealed partial class Checker
 
         public bool PreserveGenericFunctionParameters { get; }
 
+        public bool DeferWidening { get; }
+
         public HashSet<object> TargetIdentities { get; }
 
         public HashSet<TsType> ActiveChecks { get; } = new(ReferenceEqualityComparer.Instance);
@@ -5643,6 +5692,14 @@ public sealed partial class Checker
         public int RemainingSteps { get; set; }
 
         public bool IsComplete => _remainingTargets == 0;
+
+        public InferenceState CreateBranch(int remainingSteps) =>
+            new(
+                new Dictionary<object, TsType>(Mapping, ReferenceEqualityComparer.Instance),
+                _targetParameterList,
+                Math.Max(1, remainingSteps),
+                PreserveGenericFunctionParameters,
+                deferWidening: true);
 
         public void TryBind(object identity, TsType argumentType)
         {
@@ -5678,9 +5735,11 @@ public sealed partial class Checker
                 // an inferred candidate that is not assignable to the type parameter's
                 // declared constraint and falls back to the constraint (or default). Use
                 // ActualConstraint rather than Constraint because WithInferenceDefault
-                // temporarily places the declared default in Constraint. Comparisons that
-                // involve another type parameter are left open (the upstream comparer
-                // reports TernaryMaybe rather than false for those).
+                // temporarily places the declared default in Constraint. Constraints that
+                // mention type parameters are still left open because those comparisons
+                // can be TernaryMaybe upstream. Candidates involving another type parameter
+                // remain open for contextual inference, and overload matching applies the
+                // constraint fallback in EnforceInferredTypeParameterConstraints.
                 var constraint = TypeRelations.Materialize(
                     TypeRelations.Substitute(declaredConstraint, Mapping));
                 if (!TypeRelations.MayContainUnmappedTypeParameter(
@@ -5701,7 +5760,8 @@ public sealed partial class Checker
                 }
             }
 
-            if ((argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
+            if (!DeferWidening &&
+                (argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
             {
@@ -5829,16 +5889,7 @@ public sealed partial class Checker
 
             if (argumentType is UnionType argumentUnion && parameterType is not UnionType)
             {
-                foreach (var member in argumentUnion.Types)
-                {
-                    if (state.IsComplete || state.RemainingSteps <= 0)
-                    {
-                        break;
-                    }
-
-                    InferTypeArgumentsCore(parameterType, member, state, depth + 1);
-                }
-
+                InferFromUnionArgument(parameterType, argumentUnion, state, depth);
                 return;
             }
         }
@@ -6360,6 +6411,105 @@ public sealed partial class Checker
         }
     }
 
+    // Provenance: upstream inferFromTypes (internal/checker/inference.go) iterates every
+    // constituent of a union source and records each inferred candidate in InferenceInfo;
+    // getInferredType -> getCovariantInference then combines the candidates with
+    // getCommonSupertype (or a literal union when every candidate shares a base type).
+    // Our eager mapping binds on the first candidate, so each constituent is evaluated
+    // against a branch of the current mapping and the candidates for still-unmapped target
+    // parameters are combined below.
+    private static void InferFromUnionArgument(
+        TsType parameterType,
+        UnionType argumentUnion,
+        InferenceState state,
+        int depth)
+    {
+        var baseMapping = state.Mapping;
+        var candidates = new Dictionary<object, List<TsType>>(ReferenceEqualityComparer.Instance);
+        foreach (var member in argumentUnion.Types)
+        {
+            if (state.RemainingSteps <= 0)
+            {
+                break;
+            }
+
+            var branch = state.CreateBranch(state.RemainingSteps);
+            var branchBudget = branch.RemainingSteps;
+            InferTypeArgumentsCore(parameterType, member, branch, depth + 1);
+            state.RemainingSteps = Math.Max(0, state.RemainingSteps - Math.Max(1, branchBudget - branch.RemainingSteps));
+            foreach (var pair in branch.Mapping)
+            {
+                if (baseMapping.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                if (!candidates.TryGetValue(pair.Key, out var list))
+                {
+                    candidates[pair.Key] = list = [];
+                }
+
+                if (!list.Any(existing => ReferenceEquals(existing, pair.Value) || AreKnownIdentical(existing, pair.Value)))
+                {
+                    list.Add(pair.Value);
+                }
+            }
+        }
+
+        foreach (var pair in candidates)
+        {
+            if (state.RemainingSteps <= 0)
+            {
+                break;
+            }
+
+            var combined = CombineInferenceCandidates(pair.Value);
+            state.TryBind(pair.Key, combined);
+        }
+    }
+
+    private static TsType CombineInferenceCandidates(IReadOnlyList<TsType> candidates)
+    {
+        if (candidates.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates[0];
+        }
+
+        if (candidates.Any(static candidate => candidate is PrimitiveType { IsAny: true }))
+        {
+            return PrimitiveType.Any;
+        }
+
+        if (candidates.All(static candidate => candidate is LiteralType) &&
+            candidates.All(candidate =>
+                ((LiteralType)candidates[0]).BaseType.DisplayName == ((LiteralType)candidate).BaseType.DisplayName))
+        {
+            return new UnionType(candidates);
+        }
+
+        var combined = candidates[0];
+        for (var i = 1; i < candidates.Count; i++)
+        {
+            var next = candidates[i];
+            if (AreKnownIdentical(combined, next))
+            {
+                continue;
+            }
+
+            if (TypeRelations.IsAssignableTo(combined, next))
+            {
+                combined = next;
+            }
+        }
+
+        return combined;
+    }
+
     private static void InferFromIntersectionArgument(
         TsType parameterType,
         IntersectionType argumentType,
@@ -6683,15 +6833,33 @@ public sealed partial class Checker
         }
     }
 
+    private static void AttachNestedNonNullReturnMetadata(TsType resolvedType, TypeSyntax? returnType)
+    {
+        if (returnType is not FunctionTypeSyntax functionSyntax ||
+            TypeRelations.Materialize(resolvedType) is not FunctionType functionType)
+        {
+            return;
+        }
+
+        AttachNonNullReturnMetadata(functionType, functionSyntax.ReturnType, functionType.TypeParameters);
+        AttachNestedNonNullReturnMetadata(functionType.ReturnType, functionSyntax.ReturnType);
+    }
+
     private static void CopyFunctionMetadata(TsType source, TsType result)
     {
-        if (source is FunctionType sourceFunction &&
-            result is FunctionType resultFunction &&
-            FunctionReturnMetadataStore.Table.TryGetValue(sourceFunction, out var metadata))
+        if (source is not FunctionType sourceFunction ||
+            result is not FunctionType resultFunction)
+        {
+            return;
+        }
+
+        if (FunctionReturnMetadataStore.Table.TryGetValue(sourceFunction, out var metadata))
         {
             FunctionReturnMetadataStore.Table.Remove(resultFunction);
             FunctionReturnMetadataStore.Table.Add(resultFunction, new NonNullReturnFunctionMetadata(metadata.ParameterIdentities));
         }
+
+        CopyFunctionMetadata(sourceFunction.ReturnType, resultFunction.ReturnType);
     }
 
     private static FunctionType InstantiateFunctionErasingTypeParameters(
@@ -9096,6 +9264,7 @@ public sealed partial class Checker
             typeParameters: arrowTypeParameters,
             typePredicate: typePredicate);
         AttachNonNullReturnMetadata(arrowType, arrow.ReturnType, arrowTypeParameters);
+        AttachNestedNonNullReturnMetadata(returnType, arrow.ReturnType);
         return arrowType;
     }
 
