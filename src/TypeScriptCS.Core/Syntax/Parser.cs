@@ -960,8 +960,7 @@ public sealed class Parser
             Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
             var keyType = ParseType();
             Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
-            Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
-            var valueType = ParseType();
+            var valueType = ParseIndexSignatureValueType();
             ConsumeMemberTerminator();
             return WithDecorators(new ClassIndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators);
         }
@@ -1800,6 +1799,16 @@ public sealed class Parser
         {
             variableDeclaration = ParseVariableDeclaration(allowExclamation: false);
             Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+            if (variableDeclaration.Type is { } catchType &&
+                catchType is not KeywordTypeSyntax { Keyword: SyntaxKind.AnyKeyword or SyntaxKind.UnknownKeyword })
+            {
+                _diagnostics.ReportError(_source, catchType.Span, 1196, DiagnosticMessages.Format(1196));
+            }
+
+            if (variableDeclaration.Initializer is { } catchInitializer)
+            {
+                _diagnostics.ReportError(_source, catchInitializer.Span, 1197, DiagnosticMessages.Format(1197));
+            }
         }
 
         return new CatchClauseSyntax(_source, SpanFrom(start), variableDeclaration, ParseRequiredBlock());
@@ -2713,8 +2722,7 @@ public sealed class Parser
                 Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
                 var keyType = ParseType();
                 Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
-                Expect(SyntaxKind.ColonToken, 1005, "':' expected.");
-                var valueType = ParseType();
+                var valueType = ParseIndexSignatureValueType();
                 ConsumeTypeMemberTerminator(closeToken);
                 members.Add(WithDecorators(new IndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators));
                 EnsureTypeMemberProgress(start);
@@ -2828,6 +2836,19 @@ public sealed class Parser
         {
             NextToken();
         }
+    }
+
+    private TypeSyntax ParseIndexSignatureValueType()
+    {
+        if (Take(SyntaxKind.ColonToken))
+        {
+            return ParseType();
+        }
+
+        // Missing value annotations are diagnosed semantically (TS1021) only when
+        // the index key type itself is valid; TS suppresses that error when TS1268/1337
+        // already reports an invalid key type.
+        return new KeywordTypeSyntax(_source, new TextSpan(_current.Start, 0), SyntaxKind.AnyKeyword);
     }
 
     private NameSyntax ParsePropertyName()

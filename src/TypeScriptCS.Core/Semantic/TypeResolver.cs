@@ -1397,8 +1397,10 @@ public sealed class TypeResolver
 
                         break;
                     case ClassIndexSignatureSyntax indexSignature:
+                        var classIndexKeyType = ResolveType(indexSignature.KeyType, environment);
+                        ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, classIndexKeyType);
                         indexSignatures.Add(new IndexSignatureType(
-                            ResolveType(indexSignature.KeyType, environment),
+                            classIndexKeyType,
                             ResolveType(indexSignature.ValueType, environment)));
                         break;
                     case ConstructorDeclarationSyntax constructor:
@@ -3049,8 +3051,10 @@ public sealed class TypeResolver
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0));
                     break;
                 case IndexSignatureSyntax indexSignature:
+                    var indexKeyType = ResolveType(indexSignature.KeyType, environment);
+                    ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, indexKeyType);
                     indexSignatures.Add(new IndexSignatureType(
-                        ResolveType(indexSignature.KeyType, environment),
+                        indexKeyType,
                         ResolveType(indexSignature.ValueType, environment)));
                     break;
                 case CallSignatureSyntax callSignature:
@@ -3464,6 +3468,106 @@ public sealed class TypeResolver
         }
 
         return symbol;
+    }
+
+    private void ValidateIndexSignature(
+        SyntaxNode syntax,
+        IdentifierNameSyntax parameterName,
+        TypeSyntax valueTypeSyntax,
+        TsType keyType)
+    {
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        if (ContainsIndexLiteralKeyType(keyType, active, 0))
+        {
+            _diagnostics.ReportError(_source, parameterName.Span, 1337, DiagnosticMessages.Format(1337));
+            return;
+        }
+
+        if (!IsValidIndexKeyType(keyType, active, 0))
+        {
+            _diagnostics.ReportError(_source, parameterName.Span, 1268, DiagnosticMessages.Format(1268));
+            return;
+        }
+
+        if (valueTypeSyntax is KeywordTypeSyntax { Span.Length: 0 })
+        {
+            var bracket = FindIndexSignatureBracketStart(syntax.Span.Start, parameterName.Span.Start);
+            _diagnostics.ReportError(_source, new TextSpan(bracket, bracket < parameterName.Span.Start ? 1 : 0), 1021, DiagnosticMessages.Format(1021));
+        }
+    }
+
+    private static bool ContainsIndexLiteralKeyType(TsType rawType, HashSet<TsType> active, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                LiteralType => true,
+                UnionType union => union.Types.Any(member => ContainsIndexLiteralKeyType(member, active, depth + 1)),
+                TypeParameterType { Constraint: not null } parameter => ContainsIndexLiteralKeyType(parameter.Constraint, active, depth + 1),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static bool IsValidIndexKeyType(TsType rawType, HashSet<TsType> active, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                PrimitiveType { DisplayName: "string" or "number" or "symbol" } => true,
+                UnionType union => union.Types.Count > 0 && union.Types.All(member => IsValidIndexKeyType(member, active, depth + 1)),
+                TypeParameterType { Constraint: not null } parameter => IsValidIndexKeyType(parameter.Constraint, active, depth + 1),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private int FindIndexSignatureBracketStart(int start, int limit)
+    {
+        var bytes = _source.Bytes;
+        var lower = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(limit, lower, bytes.Length);
+        for (var position = lower; position < upper; position++)
+        {
+            if (bytes[position] == (byte)'[')
+            {
+                return position;
+            }
+        }
+
+        return lower;
     }
 
     private IReadOnlyDictionary<string, TsType> CreateEnvironment(

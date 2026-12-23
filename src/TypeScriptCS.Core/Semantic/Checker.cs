@@ -499,7 +499,8 @@ public sealed partial class Checker
     {
         foreach (var statement in _sourceFile.Statements)
         {
-            if (statement is InterfaceDeclarationSyntax { Extends.Count: > 0 } declaration &&
+            if (statement is InterfaceDeclarationSyntax declaration &&
+                (declaration.Extends.Count > 0 || declaration.Members.Any(static member => member is IndexSignatureSyntax)) &&
                 _types.TryGetValue(declaration.Name.Value, out var symbol) &&
                 symbol is InterfaceSymbol { Type: ObjectType interfaceType })
             {
