@@ -1,3 +1,4 @@
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -1033,7 +1034,7 @@ public sealed partial class JavaScriptEmitter
             WriteHeritageClauses(heritageClauses);
             _suppressClassAliasSubstitution = false;
             var isDerived = heritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword);
-            WriteClassBodyWithPlan(members, isDerived, plan);
+            WriteClassBodyWithPlan(members, isDerived, plan, node);
             ExitNode(node);
             if (!isExpression)
             {
@@ -1086,7 +1087,7 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void WriteClassBodyWithPlan(IReadOnlyList<ClassElementSyntax> members, bool isDerived, ClassFieldPlan? plan)
+    private void WriteClassBodyWithPlan(IReadOnlyList<ClassElementSyntax> members, bool isDerived, ClassFieldPlan? plan, SyntaxNode classNode)
     {
         _writer.WriteLine(" {");
         _writer.Indent();
@@ -1095,7 +1096,7 @@ public sealed partial class JavaScriptEmitter
         var constructor = members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault(static member => member.Body is not null);
         if (constructor is null && instanceInitializers.Count > 0)
         {
-            WriteSyntheticConstructorWithPlan(instanceInitializers, isDerived, plan);
+            WriteSyntheticConstructorWithPlan(instanceInitializers, isDerived, plan, classNode);
         }
 
         if (plan?.EmitStandardPublicFields == true && constructor is not null)
@@ -1152,16 +1153,17 @@ public sealed partial class JavaScriptEmitter
                 case ClassIndexSignatureSyntax:
                     break;
                 case ConstructorDeclarationSyntax constructorDeclaration when constructorDeclaration.Body is not null:
+                    EnterNode(constructorDeclaration);
                     WriteConstructorWithPlan(constructorDeclaration, instanceInitializers, isDerived, plan);
                     break;
                 case MethodDeclarationSyntax method when method.Body is not null:
                     WriteMethodDeclaration(method);
                     break;
                 case GetAccessorDeclarationSyntax getter when getter.Body is not null:
-                    WriteAccessor(getter.Modifiers, "get", getter.Name, getter.Parameters, getter.Body);
+                    WriteAccessor(getter, getter.Modifiers, "get", getter.Name, getter.Parameters, getter.Body);
                     break;
                 case SetAccessorDeclarationSyntax setter when setter.Body is not null:
-                    WriteAccessor(setter.Modifiers, "set", setter.Name, setter.Parameters, setter.Body);
+                    WriteAccessor(setter, setter.Modifiers, "set", setter.Name, setter.Parameters, setter.Body);
                     break;
                 case ClassStaticBlockDeclarationSyntax staticBlock:
                     if (plan?.TransformPrivate != true)
@@ -1302,8 +1304,10 @@ public sealed partial class JavaScriptEmitter
     private void WriteSyntheticConstructorWithPlan(
         IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> initializers,
         bool isDerived,
-        ClassFieldPlan? plan)
+        ClassFieldPlan? plan,
+        SyntaxNode classNode)
     {
+        EnterNode(classNode);
         _writer.Write("constructor(");
         _writer.WriteLine(") {");
         _writer.Indent();
@@ -1318,7 +1322,22 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        var closeBracePosition = SourceMapRanges.FindLastByte(
+            classNode.Source,
+            classNode.Span.Start,
+            classNode.Span.End,
+            (byte)'}');
+        if (closeBracePosition >= 0)
+        {
+            MapSourcePosition(closeBracePosition);
+            _writer.Write('}');
+            MapSourcePosition(closeBracePosition + 1);
+            _writer.WriteLine();
+        }
+        else
+        {
+            _writer.WriteLine("}");
+        }
     }
 
     private void WriteConstructorWithPlan(
@@ -1347,11 +1366,15 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
+            MapSourcePosition(SourceMapRanges.GetStart(parameter.Name));
             _writer.Write("this.");
-            WriteIdentifier(parameter.Name);
+            _writer.WriteUtf8(parameter.Name.Source.Slice(parameter.Name.Span));
+            MapSourcePosition(SourceMapRanges.GetEnd(parameter.Name));
             _writer.Write(" = ");
             WriteIdentifier(parameter.Name);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            MapSourcePosition(SourceMapRanges.GetEnd(parameter));
+            _writer.WriteLine();
         }
 
         foreach (var (field, isPrivate) in instanceInitializers)
@@ -1369,18 +1392,37 @@ public sealed partial class JavaScriptEmitter
 
         PopCjsShadowScope();
         _writer.Unindent();
-        _writer.WriteLine("}");
+        var closeBracePosition = SourceMapRanges.FindLastByte(
+            body.Source,
+            body.Span.Start,
+            body.Span.End,
+            (byte)'}');
+        if (closeBracePosition >= 0)
+        {
+            MapSourcePosition(closeBracePosition);
+            _writer.Write('}');
+            MapSourcePosition(closeBracePosition + 1);
+            ExitNode(constructor);
+            _writer.WriteLine();
+        }
+        else
+        {
+            _writer.WriteLine("}");
+        }
     }
 
     private void EmitInstanceFieldInitializer(PropertyDeclarationSyntax field, bool isPrivate, ClassFieldPlan? plan)
     {
+        MapSourcePosition(SourceMapRanges.GetStart(field.Name));
         if (isPrivate && plan is not null && plan.PrivateFields.TryGetValue(field.Name.Value, out var privateInfo))
         {
             _writer.Write(privateInfo.VariableName);
             _writer.Write(".set(this, ");
             if (field.Initializer is not null) WriteExpression(field.Initializer);
             else _writer.Write("void 0");
-            _writer.WriteLine(");");
+            _writer.Write(");");
+            MapSourcePosition(SourceMapRanges.GetEnd(field));
+            _writer.WriteLine();
             return;
         }
 
@@ -1400,13 +1442,16 @@ public sealed partial class JavaScriptEmitter
         else
         {
             _writer.Write('.');
-            WriteIdentifier(field.Name);
+            _writer.WriteUtf8(field.Name.Source.Slice(field.Name.Span));
+            MapSourcePosition(SourceMapRanges.GetEnd(field.Name));
         }
 
         _writer.Write(" = ");
         if (field.Initializer is not null) WriteExpression(field.Initializer);
         else _writer.Write("void 0");
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        MapSourcePosition(SourceMapRanges.GetEnd(field));
+        _writer.WriteLine();
     }
 
     private void EmitDefineProperty(string receiver, NameSyntax name, ExpressionSyntax? initializer, bool isStatic)

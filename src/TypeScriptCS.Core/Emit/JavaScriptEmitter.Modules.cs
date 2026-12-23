@@ -46,6 +46,8 @@ public sealed partial class JavaScriptEmitter
 
         public ExpressionSyntax? ExportEqualsExpression { get; set; }
 
+        public ExportAssignmentSyntax? ExportEqualsAssignment { get; set; }
+
         public List<CjsExportName> ExportedNames { get; } = [];
 
         public HashSet<string> ExportedNameSet { get; } = new(StringComparer.Ordinal);
@@ -304,6 +306,7 @@ public sealed partial class JavaScriptEmitter
                     {
                         plan.HasExportEquals = true;
                         plan.ExportEqualsExpression = assignment.Expression;
+                        plan.ExportEqualsAssignment = assignment;
                         plan.SkipStatements.Add(assignment);
                     }
 
@@ -920,11 +923,14 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitCjsExportEqualsIfNeeded()
     {
-        if (_cjsPlan is { IsActive: true, HasExportEquals: true, ExportEqualsExpression: not null })
+        if (_cjsPlan is { IsActive: true, HasExportEquals: true, ExportEqualsExpression: not null, ExportEqualsAssignment: { } assignment })
         {
+            EnterNode(assignment);
             _writer.Write("module.exports = ");
             WriteExpression(_cjsPlan.ExportEqualsExpression);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(assignment);
+            _writer.WriteLine();
         }
     }
 }

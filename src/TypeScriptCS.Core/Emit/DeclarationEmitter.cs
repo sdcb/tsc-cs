@@ -1,5 +1,6 @@
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Emit;
 
@@ -11,6 +12,18 @@ public sealed partial class DeclarationEmitter
     private SourceFileSyntax _sourceFile = null!;
     private SourceMapBuilder? _sourceMap;
     private int _sourceIndex;
+    private readonly List<MappingFrame> _mappingFrames = [];
+
+    private sealed class MappingFrame(SyntaxNode node, int line, int column, int indentLevel)
+    {
+        public SyntaxNode Node { get; } = node;
+        public int Line { get; } = line;
+        public int Column { get; } = column;
+        public int IndentLevel { get; } = indentLevel;
+        public int EndLine { get; set; }
+        public int EndColumn { get; set; }
+        public List<MappingFrame> Children { get; } = [];
+    }
 
     private readonly Dictionary<string, List<IndexedDeclaration>> _declarationsByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ImportBinding> _importBindingsByName = new(StringComparer.Ordinal);
@@ -71,7 +84,7 @@ public sealed partial class DeclarationEmitter
 
         // The pinned typescript-go oracle appends the declaration sourceMappingURL without a
         // trailing line break (internal/compiler/emitter.go printSourceFile).
-        declaration += $"//# sourceMappingURL={generatedBaseName}.map";
+        declaration += $"//# sourceMappingURL={SourceMapBuilder.EncodeUri(generatedBaseName + ".map")}";
         return new DeclarationEmitResult(declaration, sourceMap, generatedBaseName + ".map");
     }
 
@@ -501,7 +514,14 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void EmitDeclarationPrefix(SyntaxModifiers modifiers, bool inNamespace, bool keepExport, bool addDeclare)
+    private void EmitDeclarationPrefix(
+        SyntaxModifiers modifiers,
+        bool inNamespace,
+        bool keepExport,
+        bool addDeclare,
+        int mappedExportEnd = -1,
+        int mappedDeclareEnd = -1,
+        int mappedDefaultEnd = -1)
     {
         if (inNamespace)
         {
@@ -513,22 +533,219 @@ public sealed partial class DeclarationEmitter
             return;
         }
 
-        EmitExport(modifiers);
+        if ((modifiers & SyntaxModifiers.Export) != 0)
+        {
+            if (mappedExportEnd >= 0)
+            {
+                MapSourcePosition(mappedExportEnd - 6);
+            }
+
+            _writer.Write("export");
+            if (mappedExportEnd >= 0)
+            {
+                MapSourcePosition(mappedExportEnd);
+            }
+
+            _writer.Write(' ');
+            if ((modifiers & SyntaxModifiers.Default) != 0)
+            {
+                if (mappedDefaultEnd >= 0)
+                {
+                    MapSourcePosition(mappedDefaultEnd - 7);
+                }
+
+                _writer.Write("default");
+                if (mappedDefaultEnd >= 0)
+                {
+                    MapSourcePosition(mappedDefaultEnd);
+                }
+
+                _writer.Write(' ');
+            }
+        }
         if (addDeclare && (modifiers & SyntaxModifiers.Default) == 0)
         {
-            _writer.Write("declare ");
+            if (mappedDeclareEnd >= 0)
+            {
+                MapSourcePosition(mappedDeclareEnd - 7);
+            }
+
+            _writer.Write("declare");
+            if (mappedDeclareEnd >= 0)
+            {
+                MapSourcePosition(mappedDeclareEnd);
+            }
+
+            _writer.Write(' ');
         }
+    }
+
+    private static int FindDeclareEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Declare) == 0)
+        {
+            return -1;
+        }
+
+        var declarePosition = SourceMapRanges.FindToken(source, start, Math.Max(start, limit), "declare");
+        return declarePosition >= 0 ? declarePosition + 7 : -1;
+    }
+
+    private static int FindDefaultEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Default) == 0)
+        {
+            return -1;
+        }
+
+        var defaultPosition = SourceMapRanges.FindToken(source, start, Math.Max(start, limit), "default");
+        return defaultPosition >= 0 ? defaultPosition + 7 : -1;
+    }
+
+    private static int FindExportEnd(InterfaceDeclarationSyntax declaration) =>
+        FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
+
+    private static int FindExportEnd(TypeAliasDeclarationSyntax declaration) =>
+        FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
+
+    private static int FindExportEnd(SourceText source, int start, int nameStart, SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Export) == 0)
+        {
+            return -1;
+        }
+
+        var exportPosition = SourceMapRanges.FindToken(source, start, nameStart, "export");
+        return exportPosition >= 0 ? exportPosition + 6 : -1;
+    }
+
+    private TypePrintContext? PrintTypeParameters(IReadOnlyList<TypeParameterSyntax> typeParameters, TypePrintContext? parentContext = null)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return parentContext;
+        }
+
+        var used = parentContext?.ScopeNames is not null
+            ? new HashSet<string>(parentContext.ScopeNames, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        var renames = parentContext?.Renames is not null
+            ? new Dictionary<string, string>(parentContext.Renames, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        if (parentContext is not null)
+        {
+            foreach (var renamed in parentContext.Renames.Values)
+            {
+                used.Add(renamed);
+            }
+
+            foreach (var renamed in parentContext.InferRenames.Values)
+            {
+                used.Add(renamed);
+            }
+        }
+
+        var printedNames = new string[typeParameters.Count];
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            var original = typeParameters[i].Name.Value;
+            var candidate = original;
+            if (used.Contains(candidate))
+            {
+                var suffix = 1;
+                do
+                {
+                    candidate = original + "_" + suffix++;
+                }
+                while (used.Contains(candidate));
+            }
+
+            used.Add(candidate);
+            renames[original] = candidate;
+            printedNames[i] = candidate;
+        }
+
+        var childContext = new TypePrintContext
+        {
+            ScopeNames = used,
+            Renames = renames,
+            InferRenames = parentContext?.InferRenames ?? new Dictionary<string, string>(StringComparer.Ordinal),
+            ValueTypeAnnotations = parentContext?.ValueTypeAnnotations ?? new Dictionary<string, TypeSyntax>(StringComparer.Ordinal),
+            ResolveValueQueries = parentContext?.ResolveValueQueries ?? false,
+        };
+
+        _writer.Write('<');
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            var parameter = typeParameters[i];
+            var map = _sourceMap is not null && parameter.Span.Length > 0;
+            if (map)
+            {
+                EnterNode(parameter);
+            }
+
+            MapSourcePosition(parameter.Name.Span.Start);
+            _writer.Write(printedNames[i]);
+            MapSourcePosition(SourceMapRanges.GetEnd(parameter.Name));
+            if (parameter.Constraint is not null)
+            {
+                _writer.Write(" extends ");
+                _typePrinter.Print(parameter.Constraint, childContext);
+            }
+
+            if (parameter.Default is not null)
+            {
+                _writer.Write(" = ");
+                _typePrinter.Print(parameter.Default, childContext);
+            }
+
+            if (map)
+            {
+                ExitNode(parameter);
+            }
+        }
+
+        _writer.Write('>');
+        return childContext;
     }
 
     private void EmitInterface(InterfaceDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
         EnterNode(declaration);
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: false);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: false,
+            mappedExportEnd: FindExportEnd(declaration),
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers));
         _writer.Write("interface ");
         WriteIdentifier(declaration.Name);
-        var context = _typePrinter.PrintTypeParameters(declaration.TypeParameters, parentContext);
+        var context = PrintTypeParameters(declaration.TypeParameters, parentContext);
         if (declaration.Extends.Count > 0)
         {
+            var heritageSearchStart = declaration.TypeParameters.Count > 0
+                ? SourceMapRanges.GetEnd(declaration.TypeParameters[^1])
+                : declaration.Name.Span.End;
+            var extendsPosition = SourceMapRanges.FindToken(
+                declaration.Source,
+                heritageSearchStart,
+                declaration.Span.End,
+                "extends");
+            if (extendsPosition >= 0)
+            {
+                MapSourcePosition(extendsPosition);
+            }
+
             _writer.Write(" extends ");
             for (var i = 0; i < declaration.Extends.Count; i++)
             {
@@ -558,10 +775,20 @@ public sealed partial class DeclarationEmitter
     private void EmitTypeAlias(TypeAliasDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
         EnterNode(declaration);
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: false);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: false,
+            mappedExportEnd: FindExportEnd(declaration),
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers));
         _writer.Write("type ");
         WriteIdentifier(declaration.Name);
-        var context = _typePrinter.PrintTypeParameters(declaration.TypeParameters, parentContext);
+        var context = PrintTypeParameters(declaration.TypeParameters, parentContext);
         _writer.Write(" = ");
         _typePrinter.Print(declaration.Type, context);
         _writer.Write(';');
@@ -572,7 +799,28 @@ public sealed partial class DeclarationEmitter
     private void EmitVariable(VariableStatementSyntax statement, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
         EnterNode(statement);
-        EmitDeclarationPrefix(statement.Modifiers, inNamespace, keepExport, addDeclare: true);
+        EmitDeclarationPrefix(
+            statement.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: true,
+            mappedExportEnd: (statement.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0
+                ? FindExportEnd(
+                    statement.Source,
+                    statement.Span.Start,
+                    statement.DeclarationList.Span.Start,
+                    statement.Modifiers)
+                : -1,
+            mappedDefaultEnd: FindDefaultEnd(
+                statement.Source,
+                statement.Span.Start,
+                statement.DeclarationList.Span.Start,
+                statement.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
+                statement.Source,
+                statement.Span.Start,
+                statement.DeclarationList.Span.Start,
+                statement.Modifiers));
         EnterNode(statement.DeclarationList);
         var declarationKind = statement.DeclarationList.IsUsing ? "const" : statement.DeclarationList.DeclarationKind.GetText();
         _writer.Write(declarationKind);
@@ -621,7 +869,28 @@ public sealed partial class DeclarationEmitter
     private void EmitFunction(FunctionDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
         EnterNode(declaration);
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: true,
+            mappedExportEnd: (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0
+                ? FindExportEnd(
+                    declaration.Source,
+                    declaration.Span.Start,
+                    declaration.Name.Span.Length > 0 ? declaration.Name.Span.Start : declaration.Span.End,
+                    declaration.Modifiers)
+                : -1,
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Length > 0 ? declaration.Name.Span.Start : declaration.Span.End,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Length > 0 ? declaration.Name.Span.Start : declaration.Span.End,
+                declaration.Modifiers));
         if ((declaration.Modifiers & SyntaxModifiers.Async) != 0)
         {
             _writer.Write("async ");
@@ -634,7 +903,7 @@ public sealed partial class DeclarationEmitter
             WriteIdentifier(declaration.Name);
         }
 
-        var functionContext = _typePrinter.PrintTypeParameters(declaration.TypeParameters, parentContext);
+        var functionContext = PrintTypeParameters(declaration.TypeParameters, parentContext);
         var functionScope = CreateFunctionScope(declaration, parent: null);
         _writer.Write('(');
         for (var i = 0; i < declaration.Parameters.Count; i++)
@@ -666,6 +935,7 @@ public sealed partial class DeclarationEmitter
         bool stripParameterProperties,
         InferenceScope? scope)
     {
+        EnterNode(parameter);
         if (includeParameterProperties && !stripParameterProperties)
         {
             if ((parameter.Modifiers & SyntaxModifiers.Public) != 0) _writer.Write("public ");
@@ -682,7 +952,12 @@ public sealed partial class DeclarationEmitter
         WriteBindingName(parameter.Name);
         if (parameter.IsOptional || (parameter.Initializer is not null && !parameter.IsRest))
         {
+            var questionPosition = FindOptionalTokenPosition(parameter.Name);
             _writer.Write('?');
+            if (questionPosition >= 0)
+            {
+                MapSourcePosition(questionPosition + 1);
+            }
         }
 
         DeclaredType type;
@@ -709,15 +984,51 @@ public sealed partial class DeclarationEmitter
 
         _writer.Write(": ");
         _declaredTypePrinter.Print(type, context);
+        ExitNode(parameter);
+    }
+
+    private static int FindOptionalTokenPosition(NameSyntax name)
+    {
+        var position = SourceMapRanges.SkipTrivia(name.Source, SourceMapRanges.GetEnd(name));
+        return position < name.Source.Bytes.Length && name.Source.Bytes[position] == (byte)'?'
+            ? position
+            : -1;
     }
 
     private void EmitClass(ClassDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
         EnterNode(declaration);
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: true,
+            mappedExportEnd: (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0
+                ? FindExportEnd(
+                    declaration.Source,
+                    declaration.Span.Start,
+                    declaration.Name is not null
+                        ? declaration.Name.Span.Start
+                        : declaration.Members.Count > 0 ? declaration.Members[0].Span.Start : declaration.Span.End,
+                    declaration.Modifiers)
+                : -1,
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name is not null
+                    ? declaration.Name.Span.Start
+                    : declaration.Members.Count > 0 ? declaration.Members[0].Span.Start : declaration.Span.End,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name is not null
+                    ? declaration.Name.Span.Start
+                    : declaration.Members.Count > 0 ? declaration.Members[0].Span.Start : declaration.Span.End,
+                declaration.Modifiers));
         if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
         {
-            _writer.Write("abstract ");
+            WriteMappedModifier(declaration, "abstract");
         }
 
         _writer.Write("class");
@@ -727,7 +1038,7 @@ public sealed partial class DeclarationEmitter
             WriteIdentifier(declaration.Name);
         }
 
-        var classContext = _typePrinter.PrintTypeParameters(declaration.TypeParameters, parentContext);
+        var classContext = PrintTypeParameters(declaration.TypeParameters, parentContext);
         PrintHeritage(declaration.HeritageClauses, classContext);
         _writer.WriteLine(" {");
         _writer.Indent();
@@ -791,10 +1102,12 @@ public sealed partial class DeclarationEmitter
         {
             if (clause.Token == SyntaxKind.ExtendsKeyword)
             {
+                MapSourcePosition(SourceMapRanges.GetStart(clause));
                 _writer.Write(" extends ");
             }
             else if (clause.Token == SyntaxKind.ImplementsKeyword)
             {
+                MapSourcePosition(SourceMapRanges.GetStart(clause));
                 _writer.Write(" implements ");
             }
             else
@@ -810,9 +1123,13 @@ public sealed partial class DeclarationEmitter
                 }
 
                 var expression = clause.Types[i];
+                EnterNode(expression.Expression);
                 _writer.WriteUtf8(expression.Expression.Source.Slice(expression.Expression.Span));
+                ExitNode(expression.Expression);
                 _typePrinter.PrintTypeArguments(expression.TypeArguments, context);
             }
+
+            ExitNode(clause);
         }
     }
 
@@ -822,11 +1139,16 @@ public sealed partial class DeclarationEmitter
         {
             case PropertyDeclarationSyntax property:
                 EnterNode(property);
-                EmitMemberModifiers(property.Modifiers);
+                EmitMemberModifiers(property, property.Modifiers);
                 PrintName(property.Name);
                 if (property.IsOptional)
                 {
+                    var questionPosition = FindOptionalTokenPosition(property.Name);
                     _writer.Write('?');
+                    if (questionPosition >= 0)
+                    {
+                        MapSourcePosition(questionPosition + 1);
+                    }
                 }
 
                 var propertyType = property.Type is not null
@@ -842,7 +1164,7 @@ public sealed partial class DeclarationEmitter
                 break;
             case ConstructorDeclarationSyntax constructor:
                 EnterNode(constructor);
-                EmitMethodModifiers(constructor.Modifiers);
+                EmitMethodModifiers(constructor, constructor.Modifiers);
                 _writer.Write("constructor(");
                 for (var i = 0; i < constructor.Parameters.Count; i++)
                 {
@@ -860,14 +1182,19 @@ public sealed partial class DeclarationEmitter
                 break;
             case MethodDeclarationSyntax method:
                 EnterNode(method);
-                EmitMethodModifiers(method.Modifiers);
+                EmitMethodModifiers(method, method.Modifiers);
                 PrintName(method.Name);
                 if (method.IsOptional)
                 {
+                    var questionPosition = FindOptionalTokenPosition(method.Name);
                     _writer.Write('?');
+                    if (questionPosition >= 0)
+                    {
+                        MapSourcePosition(questionPosition + 1);
+                    }
                 }
 
-                var methodContext = _typePrinter.PrintTypeParameters(method.TypeParameters, classContext);
+                var methodContext = PrintTypeParameters(method.TypeParameters, classContext);
                 _writer.Write('(');
                 for (var i = 0; i < method.Parameters.Count; i++)
                 {
@@ -893,7 +1220,7 @@ public sealed partial class DeclarationEmitter
                 break;
             case GetAccessorDeclarationSyntax getter:
                 EnterNode(getter);
-                EmitMethodModifiers(getter.Modifiers);
+                EmitMethodModifiers(getter, getter.Modifiers);
                 _writer.Write("get ");
                 PrintName(getter.Name);
                 _writer.Write('(');
@@ -912,7 +1239,7 @@ public sealed partial class DeclarationEmitter
                 break;
             case SetAccessorDeclarationSyntax setter:
                 EnterNode(setter);
-                EmitMethodModifiers(setter.Modifiers);
+                EmitMethodModifiers(setter, setter.Modifiers);
                 _writer.Write("set ");
                 PrintName(setter.Name);
                 _writer.Write('(');
@@ -923,7 +1250,7 @@ public sealed partial class DeclarationEmitter
                 break;
             case ClassIndexSignatureSyntax index:
                 EnterNode(index);
-                EmitMemberModifiers(index.Modifiers);
+                EmitMemberModifiers(index, index.Modifiers);
                 _writer.Write('[');
                 WriteIdentifier(index.ParameterName);
                 _writer.Write(": ");
@@ -986,29 +1313,78 @@ public sealed partial class DeclarationEmitter
         return returns.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returns);
     }
 
-    private void EmitMemberModifiers(SyntaxModifiers modifiers)
+    private void EmitMemberModifiers(SyntaxNode member, SyntaxModifiers modifiers)
     {
-        if ((modifiers & SyntaxModifiers.Public) != 0) _writer.Write("public ");
-        if ((modifiers & SyntaxModifiers.Private) != 0) _writer.Write("private ");
-        if ((modifiers & SyntaxModifiers.Protected) != 0) _writer.Write("protected ");
-        if ((modifiers & SyntaxModifiers.Static) != 0) _writer.Write("static ");
-        if ((modifiers & SyntaxModifiers.Abstract) != 0) _writer.Write("abstract ");
-        if ((modifiers & SyntaxModifiers.Readonly) != 0) _writer.Write("readonly ");
+        if ((modifiers & SyntaxModifiers.Public) != 0) WriteMappedModifier(member, "public");
+        if ((modifiers & SyntaxModifiers.Private) != 0) WriteMappedModifier(member, "private");
+        if ((modifiers & SyntaxModifiers.Protected) != 0) WriteMappedModifier(member, "protected");
+        if ((modifiers & SyntaxModifiers.Static) != 0) WriteMappedModifier(member, "static");
+        if ((modifiers & SyntaxModifiers.Abstract) != 0) WriteMappedModifier(member, "abstract");
+        if ((modifiers & SyntaxModifiers.Readonly) != 0) WriteMappedModifier(member, "readonly");
     }
 
-    private void EmitMethodModifiers(SyntaxModifiers modifiers)
+    private void EmitMethodModifiers(SyntaxNode member, SyntaxModifiers modifiers)
     {
-        if ((modifiers & SyntaxModifiers.Public) != 0) _writer.Write("public ");
-        if ((modifiers & SyntaxModifiers.Private) != 0) _writer.Write("private ");
-        if ((modifiers & SyntaxModifiers.Protected) != 0) _writer.Write("protected ");
-        if ((modifiers & SyntaxModifiers.Static) != 0) _writer.Write("static ");
-        if ((modifiers & SyntaxModifiers.Abstract) != 0) _writer.Write("abstract ");
+        if ((modifiers & SyntaxModifiers.Public) != 0) WriteMappedModifier(member, "public");
+        if ((modifiers & SyntaxModifiers.Private) != 0) WriteMappedModifier(member, "private");
+        if ((modifiers & SyntaxModifiers.Protected) != 0) WriteMappedModifier(member, "protected");
+        if ((modifiers & SyntaxModifiers.Static) != 0) WriteMappedModifier(member, "static");
+        if ((modifiers & SyntaxModifiers.Abstract) != 0) WriteMappedModifier(member, "abstract");
+    }
+
+    private void WriteMappedModifier(SyntaxNode member, string keyword)
+    {
+        var limit = member switch
+        {
+            PropertyDeclarationSyntax property => property.Name.Span.Start,
+            MethodDeclarationSyntax method => method.Name.Span.Start,
+            GetAccessorDeclarationSyntax getter => getter.Name.Span.Start,
+            SetAccessorDeclarationSyntax setter => setter.Name.Span.Start,
+            ClassIndexSignatureSyntax index => index.ParameterName.Span.Start,
+            ClassDeclarationSyntax declaration when declaration.Name is not null => declaration.Name.Span.Start,
+            ClassExpressionSyntax expression when expression.Name is not null => expression.Name.Span.Start,
+            _ => member.Span.End,
+        };
+        var keywordPosition = SourceMapRanges.FindToken(member.Source, member.Span.Start, limit, keyword);
+        if (keywordPosition >= 0)
+        {
+            MapSourcePosition(keywordPosition);
+        }
+
+        _writer.Write(keyword);
+        if (keywordPosition >= 0)
+        {
+            MapSourcePosition(keywordPosition + keyword.Length);
+        }
+
+        _writer.Write(' ');
     }
 
     private void EmitEnum(EnumDeclarationSyntax declaration, bool inNamespace = false, bool keepExport = false)
     {
         EnterNode(declaration);
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: true,
+            mappedExportEnd: (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0
+                ? FindExportEnd(
+                    declaration.Source,
+                    declaration.Span.Start,
+                    declaration.Name.Span.Start,
+                    declaration.Modifiers)
+                : -1,
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers));
         _writer.Write("enum ");
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(" {");
@@ -1041,40 +1417,93 @@ public sealed partial class DeclarationEmitter
         bool inheritedAmbient,
         TypePrintContext? parentContext)
     {
-        EmitDeclarationPrefix(declaration.Modifiers, inNamespace, keepExport, addDeclare: true);
-        _writer.Write(declaration.Keyword == SyntaxKind.NamespaceKeyword ? "namespace " : declaration.Keyword == SyntaxKind.GlobalKeyword ? "global" : "module ");
-        if (declaration.Keyword != SyntaxKind.GlobalKeyword)
+        EnterNode(declaration);
+        EmitDeclarationPrefix(
+            declaration.Modifiers,
+            inNamespace,
+            keepExport,
+            addDeclare: true,
+            mappedExportEnd: (declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0
+                ? FindExportEnd(
+                    declaration.Source,
+                    declaration.Span.Start,
+                    declaration.Name.Span.Start,
+                    declaration.Modifiers)
+                : -1,
+            mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers));
+        if (declaration.Keyword == SyntaxKind.GlobalKeyword)
         {
-            _writer.WriteUtf8(declaration.Name.Source.Slice(declaration.Name.Span));
+            var globalPosition = SourceMapRanges.FindToken(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Span.End,
+                "global");
+            if (globalPosition >= 0)
+            {
+                MapSourcePosition(globalPosition);
+                _writer.Write("global");
+                MapSourcePosition(globalPosition + 6);
+            }
+            else
+            {
+                _writer.Write("global");
+            }
+        }
+        else
+        {
+            _writer.Write(declaration.Keyword == SyntaxKind.NamespaceKeyword ? "namespace " : "module ");
+            WriteIdentifier(declaration.Name);
         }
 
         if (declaration.Body is ModuleBlockSyntax block)
         {
             var ambient = inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0;
-            EmitModuleBlock(block, ambient);
+            EmitModuleBlock(block, ambient, SourceMapRanges.GetEnd(declaration), declaration);
         }
         else if (declaration.Body is ModuleDeclarationSyntax nested)
         {
             _writer.Write('.');
-            _writer.WriteUtf8(nested.Name.Source.Slice(nested.Name.Span));
+            WriteIdentifier(nested.Name);
             if (nested.Body is ModuleBlockSyntax nestedBlock)
             {
-                EmitModuleBlock(nestedBlock, inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0);
+                EmitModuleBlock(
+                    nestedBlock,
+                    inheritedAmbient || (declaration.Modifiers & SyntaxModifiers.Declare) != 0,
+                    SourceMapRanges.GetEnd(nested),
+                    nested,
+                    declaration);
             }
             else
             {
-                _writer.WriteLine(";");
+                _writer.Write(';');
+                ExitNode(nested);
+                ExitNode(declaration);
+                _writer.WriteLine();
             }
         }
         else
         {
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(declaration);
+            _writer.WriteLine();
         }
     }
 
-    private void EmitModuleBlock(ModuleBlockSyntax block, bool ambient)
+    private void EmitModuleBlock(ModuleBlockSyntax block, bool ambient, int enclosingEnd = -1, params SyntaxNode[] closingNodes)
     {
-        _writer.WriteLine(" {");
+        _writer.Write(' ');
+        MapSourcePosition(SourceMapRanges.GetStart(block));
+        _writer.Write('{');
+        _writer.WriteLine();
         _writer.Indent();
         if (ambient)
         {
@@ -1106,7 +1535,14 @@ public sealed partial class DeclarationEmitter
         }
 
         _writer.Unindent();
-        _writer.WriteLine("}");
+        _writer.Write('}');
+        MapSourcePosition(enclosingEnd >= 0 ? enclosingEnd : SourceMapRanges.GetEnd(block));
+        foreach (var closingNode in closingNodes)
+        {
+            ExitNode(closingNode);
+        }
+
+        _writer.WriteLine();
     }
 
     private HashSet<StatementSyntax> SelectNamespaceMembers(IReadOnlyList<StatementSyntax> statements, out bool needsMarker)
@@ -1185,10 +1621,16 @@ public sealed partial class DeclarationEmitter
     {
         if (IsSideEffectImport(import))
         {
+            EnterNode(import);
+            var sideEffectModulePosition = _sourceMap is null
+                ? -1
+                : SourceMapRanges.FindText(import.Source, import.Span.Start, import.Span.End, import.ModuleSpecifier);
             _writer.Write("import ");
-            _writer.Write(import.ModuleSpecifier);
+            WriteMappedModuleSpecifier(sideEffectModulePosition, import.ModuleSpecifier);
             EmitImportAttributes(import.ImportAttributes);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(import);
+            _writer.WriteLine();
             return;
         }
 
@@ -1200,7 +1642,49 @@ public sealed partial class DeclarationEmitter
             return;
         }
 
+        EnterNode(import);
+        var modulePosition = _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindText(import.Source, import.Span.Start, import.Span.End, import.ModuleSpecifier);
+        var searchEnd = modulePosition >= 0 ? modulePosition : import.Span.End;
+        var importKeywordPosition = _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindToken(import.Source, import.Span.Start, searchEnd, "import");
+        var clauseStart = importKeywordPosition >= 0
+            ? SourceMapRanges.SkipTrivia(import.Source, importKeywordPosition + 6, searchEnd)
+            : -1;
+        var clauseEnd = -1;
+        if (_sourceMap is not null)
+        {
+            if (import.NamedImports.Count > 0)
+            {
+                var openBrace = clauseStart >= 0
+                    ? SourceMapRanges.FindByteForward(import.Source, clauseStart, searchEnd, (byte)'{')
+                    : -1;
+                var closeBrace = openBrace >= 0
+                    ? SourceMapRanges.FindByteForward(import.Source, openBrace + 1, searchEnd, (byte)'}')
+                    : -1;
+                if (closeBrace >= 0)
+                {
+                    clauseEnd = closeBrace + 1;
+                }
+            }
+            else if (import.NamespaceImport is not null)
+            {
+                clauseEnd = SourceMapRanges.GetEnd(import.NamespaceImport);
+            }
+            else if (import.DefaultImport is not null)
+            {
+                clauseEnd = SourceMapRanges.GetEnd(import.DefaultImport);
+            }
+        }
+
         _writer.Write("import ");
+        if (clauseStart >= 0)
+        {
+            MapSourcePosition(clauseStart);
+        }
+
         if (import.IsTypeOnly)
         {
             _writer.Write("type ");
@@ -1220,6 +1704,19 @@ public sealed partial class DeclarationEmitter
                 _writer.Write(", ");
             }
 
+            if (_sourceMap is not null && import.NamespaceImport is not null)
+            {
+                var starPosition = SourceMapRanges.FindByteForward(
+                    import.Source,
+                    Math.Max(0, clauseStart),
+                    import.NamespaceImport.Span.Start,
+                    (byte)'*');
+                if (starPosition >= 0)
+                {
+                    MapSourcePosition(starPosition);
+                }
+            }
+
             _writer.Write("* as ");
             WriteIdentifier(import.NamespaceImport!);
             wroteClause = true;
@@ -1232,6 +1729,19 @@ public sealed partial class DeclarationEmitter
                 _writer.Write(", ");
             }
 
+            if (_sourceMap is not null)
+            {
+                var openBrace = SourceMapRanges.FindByteForward(
+                    import.Source,
+                    Math.Max(0, clauseStart),
+                    searchEnd,
+                    (byte)'{');
+                if (openBrace >= 0)
+                {
+                    MapSourcePosition(openBrace);
+                }
+            }
+
             _writer.Write("{ ");
             for (var i = 0; i < keptSpecifiers.Length; i++)
             {
@@ -1241,6 +1751,7 @@ public sealed partial class DeclarationEmitter
                 }
 
                 var item = keptSpecifiers[i];
+                EnterNode(item);
                 if (item.IsTypeOnly)
                 {
                     _writer.Write("type ");
@@ -1252,15 +1763,37 @@ public sealed partial class DeclarationEmitter
                     _writer.Write(" as ");
                     WriteIdentifier(item.LocalName);
                 }
+
+                ExitNode(item);
             }
 
             _writer.Write(" }");
         }
 
+        if (clauseEnd >= 0)
+        {
+            MapSourcePosition(clauseEnd);
+        }
+
         _writer.Write(" from ");
-        _writer.Write(import.ModuleSpecifier);
+        WriteMappedModuleSpecifier(modulePosition, import.ModuleSpecifier);
         EmitImportAttributes(import.ImportAttributes);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(import);
+        _writer.WriteLine();
+    }
+
+    private void WriteMappedModuleSpecifier(int position, string moduleSpecifier)
+    {
+        if (position < 0)
+        {
+            _writer.Write(moduleSpecifier);
+            return;
+        }
+
+        MapSourcePosition(position);
+        _writer.Write(moduleSpecifier);
+        MapSourcePosition(position + SourceMapRanges.GetUtf8ByteLength(moduleSpecifier));
     }
 
     private void EmitImportAttributes(ImportAttributesSyntax? attributes)
@@ -1289,6 +1822,11 @@ public sealed partial class DeclarationEmitter
 
     private void EmitExport(ExportDeclarationSyntax export)
     {
+        EnterNode(export);
+        var modulePosition = export.ModuleSpecifier is null || _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindText(export.Source, export.Span.Start, export.Span.End, export.ModuleSpecifier);
+        var searchEnd = modulePosition >= 0 ? modulePosition : export.Span.End;
         _writer.Write("export ");
         if (export.IsTypeOnly)
         {
@@ -1297,34 +1835,67 @@ public sealed partial class DeclarationEmitter
 
         if (export.NamespaceExport is not null)
         {
+            if (_sourceMap is not null)
+            {
+                var starPosition = SourceMapRanges.FindByteForward(export.Source, export.Span.Start, searchEnd, (byte)'*');
+                if (starPosition >= 0)
+                {
+                    MapSourcePosition(starPosition);
+                }
+            }
+
             _writer.Write("* as ");
             WriteIdentifier(export.NamespaceExport);
             if (export.ModuleSpecifier is not null)
             {
                 _writer.Write(" from ");
-                _writer.Write(export.ModuleSpecifier);
+                WriteMappedModuleSpecifier(modulePosition, export.ModuleSpecifier);
             }
 
             EmitImportAttributes(export.ImportAttributes);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(export);
+            _writer.WriteLine();
             return;
         }
 
         if (export.ModuleSpecifier is not null && export.NamedExports.Count == 0)
         {
             _writer.Write("* from ");
-            _writer.Write(export.ModuleSpecifier);
+            WriteMappedModuleSpecifier(modulePosition, export.ModuleSpecifier);
             EmitImportAttributes(export.ImportAttributes);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(export);
+            _writer.WriteLine();
             return;
         }
 
+        var openBracePosition = _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindByteForward(export.Source, export.Span.Start, searchEnd, (byte)'{');
+        var closeBracePosition = openBracePosition >= 0 && _sourceMap is not null
+            ? SourceMapRanges.FindByteForward(export.Source, openBracePosition + 1, searchEnd, (byte)'}')
+            : -1;
         if (export.NamedExports.Count == 0)
         {
+            if (openBracePosition >= 0)
+            {
+                MapSourcePosition(openBracePosition);
+            }
+
             _writer.Write("{}");
+            if (closeBracePosition >= 0)
+            {
+                MapSourcePosition(closeBracePosition + 1);
+            }
         }
         else
         {
+            if (openBracePosition >= 0)
+            {
+                MapSourcePosition(openBracePosition);
+            }
+
             _writer.Write("{ ");
             for (var i = 0; i < export.NamedExports.Count; i++)
             {
@@ -1334,6 +1905,7 @@ public sealed partial class DeclarationEmitter
                 }
 
                 var specifier = export.NamedExports[i];
+                EnterNode(specifier);
                 if (specifier.IsTypeOnly)
                 {
                     _writer.Write("type ");
@@ -1345,23 +1917,32 @@ public sealed partial class DeclarationEmitter
                     _writer.Write(" as ");
                     WriteIdentifier(specifier.ExportedName);
                 }
+
+                ExitNode(specifier);
             }
 
             _writer.Write(" }");
+            if (closeBracePosition >= 0)
+            {
+                MapSourcePosition(closeBracePosition + 1);
+            }
         }
 
         if (export.ModuleSpecifier is not null)
         {
             _writer.Write(" from ");
-            _writer.Write(export.ModuleSpecifier);
+            WriteMappedModuleSpecifier(modulePosition, export.ModuleSpecifier);
         }
 
         EmitImportAttributes(export.ImportAttributes);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(export);
+        _writer.WriteLine();
     }
 
     private void EmitImportEquals(ImportEqualsDeclarationSyntax declaration)
     {
+        EnterNode(declaration);
         EmitExport(declaration.Modifiers);
         _writer.Write("import ");
         if (declaration.IsTypeOnly)
@@ -1371,15 +1952,37 @@ public sealed partial class DeclarationEmitter
 
         WriteIdentifier(declaration.Name);
         _writer.Write(" = ");
-        _writer.WriteUtf8(declaration.ModuleReference.Source.Slice(declaration.ModuleReference.Span));
-        _writer.WriteLine(";");
+        if (declaration.ModuleReference is ExternalModuleReferenceSyntax external &&
+            external.Expression is LiteralExpressionSyntax literal)
+        {
+            EnterNode(external);
+            _writer.Write("require(");
+            EnterNode(literal);
+            _writer.WriteUtf8(literal.Source.Slice(literal.Span));
+            ExitNode(literal);
+            _writer.Write(')');
+            ExitNode(external);
+        }
+        else
+        {
+            EnterNode(declaration.ModuleReference);
+            _writer.WriteUtf8(declaration.ModuleReference.Source.Slice(declaration.ModuleReference.Span));
+            ExitNode(declaration.ModuleReference);
+        }
+
+        _writer.Write(';');
+        ExitNode(declaration);
+        _writer.WriteLine();
     }
 
     private void EmitExportAssignment(ExportAssignmentSyntax assignment)
     {
         _writer.Write(assignment.IsExportEquals ? "export = " : "export default ");
+        EnterNode(assignment.Expression);
         _writer.WriteUtf8(assignment.Expression.Source.Slice(assignment.Expression.Span));
-        _writer.WriteLine(";");
+        ExitNode(assignment.Expression);
+        _writer.Write(';');
+        _writer.WriteLine();
     }
 
     private void EmitExport(SyntaxModifiers modifiers)
@@ -1449,6 +2052,18 @@ public sealed partial class DeclarationEmitter
 
     private void PrintName(NameSyntax name)
     {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            EnterNode(computed);
+            _writer.Write('[');
+            EnterNode(computed.Expression);
+            _writer.WriteUtf8(computed.Expression.Source.Slice(computed.Expression.Span));
+            ExitNode(computed.Expression);
+            _writer.Write(']');
+            ExitNode(computed);
+            return;
+        }
+
         var map = _sourceMap is not null && name.Span.Length > 0;
         if (map)
         {
@@ -1477,9 +2092,350 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void EnterNode(SyntaxNode node) => MapSourcePosition(node.Span.Start);
+    private void EnterNode(SyntaxNode node)
+    {
+        MapSourcePosition(SourceMapRanges.GetStart(node));
+        if (_sourceMap is null)
+        {
+            return;
+        }
 
-    private void ExitNode(SyntaxNode node) => MapSourcePosition(node.Span.End);
+        var frame = new MappingFrame(node, _writer.CurrentLine, _writer.NextWriteColumn, _writer.IndentLevel);
+        if (_mappingFrames.Count > 0)
+        {
+            _mappingFrames[^1].Children.Add(frame);
+        }
+
+        _mappingFrames.Add(frame);
+    }
+
+    private void ExitNode(SyntaxNode node)
+    {
+        if (_sourceMap is not null)
+        {
+            var frameIndex = FindMappingFrame(node);
+            if (frameIndex >= 0)
+            {
+                var frame = _mappingFrames[frameIndex];
+                frame.EndLine = _writer.CurrentLine;
+                frame.EndColumn = _writer.NextWriteColumn;
+                if (frameIndex > 0 && frameIndex == _mappingFrames.Count - 1)
+                {
+                    InjectNameTokenMappings(frame, _mappingFrames[frameIndex - 1]);
+                }
+
+                InjectNodeMappings(frame);
+                MapSourcePosition(SourceMapRanges.GetEnd(node));
+                _mappingFrames.RemoveRange(frameIndex, _mappingFrames.Count - frameIndex);
+                return;
+            }
+        }
+
+        MapSourcePosition(SourceMapRanges.GetEnd(node));
+    }
+
+    private int FindMappingFrame(SyntaxNode node)
+    {
+        for (var i = _mappingFrames.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_mappingFrames[i].Node, node))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static MappingFrame? FindChildFrame(MappingFrame parent, SyntaxNode? node)
+    {
+        if (node is null)
+        {
+            return null;
+        }
+
+        foreach (var child in parent.Children)
+        {
+            if (ReferenceEquals(child.Node, node))
+            {
+                return child;
+            }
+        }
+
+        return null;
+    }
+
+    private void AddDeferredSourceMapping(int generatedLine, int generatedColumn, int sourcePosition)
+    {
+        if (_sourceMap is null || _sourceFile is null || sourcePosition < 0)
+        {
+            return;
+        }
+
+        var linePosition = _sourceFile.Source.GetLinePosition(sourcePosition);
+        _sourceMap.AddDeferredMapping(
+            generatedLine,
+            generatedColumn,
+            _sourceIndex,
+            linePosition.Line,
+            linePosition.Character);
+    }
+
+    private void InjectQuestionTokenMappings(NameSyntax name, int generatedLine, int generatedQuestionColumn)
+    {
+        var questionPosition = FindOptionalTokenPosition(name);
+        if (questionPosition < 0)
+        {
+            return;
+        }
+
+        AddDeferredSourceMapping(generatedLine, generatedQuestionColumn, questionPosition);
+        AddDeferredSourceMapping(generatedLine, generatedQuestionColumn + 1, questionPosition + 1);
+    }
+
+    private void InjectNameTokenMappings(MappingFrame frame, MappingFrame parent)
+    {
+        if (frame.Node is not NameSyntax name)
+        {
+            return;
+        }
+
+        if (parent.Node is PropertySignatureSyntax property &&
+            ReferenceEquals(property.Name, name) &&
+            property.IsOptional)
+        {
+            InjectQuestionTokenMappings(name, frame.EndLine, frame.EndColumn);
+            return;
+        }
+
+        if (parent.Node is MethodSignatureSyntax method &&
+            ReferenceEquals(method.Name, name) &&
+            method.IsOptional)
+        {
+            InjectQuestionTokenMappings(name, frame.EndLine, frame.EndColumn);
+            return;
+        }
+
+        IReadOnlyList<ParameterSyntax>? parameters = parent.Node switch
+        {
+            MethodSignatureSyntax methodSignature => methodSignature.Parameters,
+            CallSignatureSyntax callSignature => callSignature.Parameters,
+            ConstructSignatureSyntax constructSignature => constructSignature.Parameters,
+            FunctionTypeSyntax functionType => functionType.Parameters,
+            _ => null,
+        };
+        if (parameters is null)
+        {
+            return;
+        }
+
+        foreach (var parameter in parameters)
+        {
+            if (!ReferenceEquals(parameter.Name, name))
+            {
+                continue;
+            }
+
+            if (parameter.IsRest)
+            {
+                AddDeferredSourceMapping(frame.Line, frame.Column - 3, SourceMapRanges.GetStart(parameter));
+            }
+
+            if (parameter.IsOptional)
+            {
+                InjectQuestionTokenMappings(name, frame.EndLine, frame.EndColumn);
+            }
+
+            return;
+        }
+    }
+
+    private void InjectNodeMappings(MappingFrame frame)
+    {
+        switch (frame.Node)
+        {
+            case PropertySignatureSyntax property:
+                InjectReadonlyModifierMapping(frame, property.Source, property.Span.Start, property.Name.Span.Start, property.Modifiers);
+                break;
+            case IndexSignatureSyntax index:
+                InjectReadonlyModifierMapping(frame, index.Source, index.Span.Start, index.ParameterName.Span.Start, index.Modifiers);
+                break;
+            case MethodSignatureSyntax method:
+                InjectReadonlyModifierMapping(frame, method.Source, method.Span.Start, method.Name.Span.Start, method.Modifiers);
+                var methodNameFrame = FindChildFrame(frame, method.Name);
+                if (methodNameFrame is not null)
+                {
+                    InjectTypeParameterMappings(
+                        frame,
+                        method.TypeParameters,
+                        methodNameFrame.EndLine,
+                        methodNameFrame.EndColumn + (method.IsOptional ? 1 : 0));
+                }
+
+                break;
+            case CallSignatureSyntax call:
+                InjectTypeParameterMappings(frame, call.TypeParameters, frame.Line, frame.Column);
+                break;
+            case ConstructSignatureSyntax construct:
+                InjectTypeParameterMappings(frame, construct.TypeParameters, frame.Line, frame.Column + 4);
+                break;
+            case FunctionTypeSyntax function:
+                InjectTypeParameterMappings(
+                    frame,
+                    function.TypeParameters,
+                    frame.Line,
+                    frame.Column + (function.IsConstructor ? 4 : 0));
+                break;
+            case MappedTypeSyntax mapped:
+                InjectMappedTypeMappings(frame, mapped);
+                break;
+        }
+    }
+
+    private void InjectReadonlyModifierMapping(
+        MappingFrame frame,
+        SourceText source,
+        int memberStart,
+        int nameStart,
+        SyntaxModifiers modifiers)
+    {
+        if ((modifiers & SyntaxModifiers.Readonly) == 0)
+        {
+            return;
+        }
+
+        var readonlyPosition = SourceMapRanges.FindToken(source, memberStart, nameStart, "readonly");
+        if (readonlyPosition >= 0)
+        {
+            AddDeferredSourceMapping(frame.Line, frame.Column + 8, readonlyPosition + 8);
+        }
+    }
+
+    private void InjectTypeParameterMappings(
+        MappingFrame parent,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        int linesStart,
+        int lessThanColumn)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return;
+        }
+
+        var line = linesStart;
+        var column = lessThanColumn + 1;
+        foreach (var parameter in typeParameters)
+        {
+            var constraintFrame = FindChildFrame(parent, parameter.Constraint);
+            var defaultFrame = FindChildFrame(parent, parameter.Default);
+            var nameStartLine = line;
+            var nameStartColumn = column;
+            var nameEndLine = nameStartLine;
+            var nameEndColumn = nameStartColumn + Math.Max(1, parameter.Name.Value.Length);
+            if (constraintFrame is not null && constraintFrame.Line == nameStartLine)
+            {
+                var expectedNameEnd = constraintFrame.Column - 9;
+                if (expectedNameEnd >= nameStartColumn)
+                {
+                    nameEndColumn = expectedNameEnd;
+                }
+            }
+            else if (defaultFrame is not null && defaultFrame.Line == nameStartLine)
+            {
+                var expectedNameEnd = defaultFrame.Column - 3;
+                if (expectedNameEnd >= nameStartColumn)
+                {
+                    nameEndColumn = expectedNameEnd;
+                }
+            }
+
+            AddDeferredSourceMapping(nameStartLine, nameStartColumn, SourceMapRanges.GetStart(parameter.Name));
+            AddDeferredSourceMapping(nameEndLine, nameEndColumn, SourceMapRanges.GetEnd(parameter.Name));
+
+            int endLine;
+            int endColumn;
+            if (defaultFrame is not null)
+            {
+                endLine = defaultFrame.EndLine;
+                endColumn = defaultFrame.EndColumn;
+            }
+            else if (constraintFrame is not null)
+            {
+                endLine = constraintFrame.EndLine;
+                endColumn = constraintFrame.EndColumn;
+            }
+            else
+            {
+                endLine = nameEndLine;
+                endColumn = nameEndColumn;
+            }
+
+            AddDeferredSourceMapping(endLine, endColumn, SourceMapRanges.GetEnd(parameter));
+            line = endLine;
+            column = endColumn + 2;
+        }
+    }
+
+    private void InjectMappedTypeMappings(MappingFrame frame, MappedTypeSyntax mapped)
+    {
+        var constraintFrame = FindChildFrame(frame, mapped.Constraint);
+        var baseIndent = (frame.IndentLevel + 1) * 4;
+        var statementLine = frame.Line + 1;
+        var hasReadonly = (mapped.Modifiers & SyntaxModifiers.Readonly) != 0;
+        var nameStartColumn = baseIndent + (hasReadonly ? 10 : 1);
+        var nameEndColumn = constraintFrame is not null && constraintFrame.Line == statementLine
+            ? constraintFrame.Column - 4
+            : nameStartColumn + Math.Max(1, mapped.TypeParameterName.Value.Length);
+        AddDeferredSourceMapping(statementLine, nameStartColumn, SourceMapRanges.GetStart(mapped.TypeParameterName));
+        AddDeferredSourceMapping(statementLine, nameEndColumn, SourceMapRanges.GetEnd(mapped.TypeParameterName));
+
+        if (hasReadonly)
+        {
+            var readonlyPosition = SourceMapRanges.FindToken(
+                mapped.Source,
+                mapped.Span.Start,
+                mapped.TypeParameterName.Span.Start,
+                "readonly");
+            if (readonlyPosition >= 0)
+            {
+                AddDeferredSourceMapping(statementLine, baseIndent, readonlyPosition);
+                AddDeferredSourceMapping(statementLine, baseIndent + 8, readonlyPosition + 8);
+            }
+        }
+
+        if (mapped.QuestionToken is null)
+        {
+            return;
+        }
+
+        var sourceSearchStart = SourceMapRanges.GetEnd(mapped.NameType ?? (SyntaxNode)mapped.Constraint);
+        var sourceSearchEnd = mapped.Type is not null
+            ? SourceMapRanges.GetStart(mapped.Type)
+            : mapped.Span.End;
+        var questionPosition = SourceMapRanges.FindToken(mapped.Source, sourceSearchStart, sourceSearchEnd, "?");
+        if (questionPosition < 0)
+        {
+            return;
+        }
+
+        int questionLine;
+        int questionColumn;
+        var typeFrame = FindChildFrame(frame, mapped.Type);
+        if (typeFrame is not null)
+        {
+            questionLine = typeFrame.Line;
+            questionColumn = typeFrame.Column - 3;
+        }
+        else
+        {
+            var baseFrame = FindChildFrame(frame, mapped.NameType) ?? constraintFrame;
+            questionLine = baseFrame?.EndLine ?? statementLine;
+            questionColumn = (baseFrame?.EndColumn ?? nameEndColumn) + 1;
+        }
+
+        AddDeferredSourceMapping(questionLine, questionColumn, questionPosition);
+        AddDeferredSourceMapping(questionLine, questionColumn + 1, questionPosition + 1);
+    }
 
     private void MapSourcePosition(int position)
     {
