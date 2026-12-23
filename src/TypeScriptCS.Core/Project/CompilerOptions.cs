@@ -142,6 +142,11 @@ public sealed class CompilerOptions
 
     public string? BaseUrl { get; set; }
 
+    // The directory of the config file that supplied `paths`. Relative path mappings
+    // use baseUrl when present, otherwise this directory (matching typescript-go's
+    // pathsBasePath handling across extended configs).
+    public string? PathsBasePath { get; set; }
+
     public string? ConfigDirectory { get; set; }
 
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Paths { get; set; } =

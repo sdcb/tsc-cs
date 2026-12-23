@@ -282,7 +282,7 @@ public sealed class ModuleResolver
 
         private ResolveResult TryResolveConfiguredPath(string name, string containingDirectory)
         {
-            var baseDirectory = Options.BaseUrl ?? Options.ConfigDirectory ?? containingDirectory;
+            var baseDirectory = Options.BaseUrl ?? Options.PathsBasePath ?? Options.ConfigDirectory ?? containingDirectory;
             if (string.IsNullOrEmpty(baseDirectory))
             {
                 return ResolveResult.Continue;
