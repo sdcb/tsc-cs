@@ -29,6 +29,9 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
 
 public sealed class InterfaceSymbol : TypeSymbol
 {
+    [ThreadStatic]
+    private static HashSet<InterfaceSymbol>? t_activeDefaultInstantiations;
+
     private readonly TypeResolver _resolver;
     private readonly InterfaceDeclarationSyntax _declaration;
     private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedDeclarations = [];
@@ -76,6 +79,36 @@ public sealed class InterfaceSymbol : TypeSymbol
     {
         if (arguments.Count == 0)
         {
+            if (_declaration.TypeParameters.Count > 0 &&
+                _declaration.TypeParameters.All(static parameter =>
+                    parameter.Default is KeywordTypeSyntax or LiteralTypeSyntax))
+            {
+                if (_instances.TryGetValue(string.Empty, out var cachedDefault))
+                {
+                    return cachedDefault;
+                }
+
+                var activeDefaults = t_activeDefaultInstantiations ??=
+                    new HashSet<InterfaceSymbol>(ReferenceEqualityComparer.Instance);
+                if (!activeDefaults.Add(this))
+                {
+                    return Type;
+                }
+
+                try
+                {
+                    var defaultEnvironment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+                    var defaultDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => defaultEnvironment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+                    var defaultInstance = CreateObjectType(defaultDisplayName, defaultEnvironment);
+                    _instances[string.Empty] = defaultInstance;
+                    return defaultInstance;
+                }
+                finally
+                {
+                    activeDefaults.Remove(this);
+                }
+            }
+
             return Type;
         }
 

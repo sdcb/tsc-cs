@@ -4081,7 +4081,16 @@ public sealed partial class Checker
             }
             else
             {
-                rightType = CheckExpression(assignment.Right);
+                if (target.Type is not null)
+                {
+                    var contextual = CheckExpressionWithContextResult(assignment.Right, target.Type);
+                    rightType = contextual.Type;
+                    hadContextualError = contextual.HadError;
+                }
+                else
+                {
+                    rightType = CheckExpression(assignment.Right);
+                }
             }
         }
         finally

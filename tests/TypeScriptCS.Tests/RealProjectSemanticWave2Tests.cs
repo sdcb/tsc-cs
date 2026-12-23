@@ -227,6 +227,26 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void ContextualizesAssignmentCallbacksAndSimpleGenericDefaults()
+    {
+        const string source = """
+            interface Box<T = string> { value: T }
+            declare const box: Box
+            const text: string = box.value
+
+            interface Api {
+              run: <T>(value: T) => T
+              map: (value: string, index: number) => string
+            }
+            const api = {} as Api
+            api.run = (value) => value
+            api.map = (value, index) => value + index
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>
