@@ -111,15 +111,17 @@ public sealed class Scanner
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
     private readonly byte[] _bytes;
+    private readonly bool _isJsx;
     private Action<int, TextSpan, string>? _reportError;
     private int _position;
     private bool _tokenContainsInvalidEscape;
     private bool _tokenUnterminated;
 
-    public Scanner(SourceText source, DiagnosticBag diagnostics, int start = 0)
+    public Scanner(SourceText source, DiagnosticBag diagnostics, int start = 0, bool isJsx = false)
     {
         _source = source;
         _diagnostics = diagnostics;
+        _isJsx = isJsx;
         if (!MemoryMarshal.TryGetArray(source.Memory, out var segment) ||
             segment.Array is null || segment.Offset != 0 || segment.Count != segment.Array.Length)
         {
@@ -760,6 +762,12 @@ public sealed class Scanner
                 {
                     _position += 2;
                     return SyntaxKind.LessThanEqualsToken;
+                }
+
+                if (_isJsx && Peek(1) == '/' && Peek(2) != '*')
+                {
+                    _position += 2;
+                    return SyntaxKind.LessThanSlashToken;
                 }
 
                 _position++;

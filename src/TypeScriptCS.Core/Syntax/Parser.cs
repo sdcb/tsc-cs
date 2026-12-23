@@ -29,7 +29,7 @@ public sealed class Parser
         _source = source;
         _diagnostics = new DiagnosticSink(diagnostics);
         _isJsx = isJsx;
-        _scanner = new Scanner(source, diagnostics);
+        _scanner = new Scanner(source, diagnostics, isJsx: isJsx);
         _scanner.SetErrorReporter((code, span, message) => _diagnostics.ReportError(source, span, code, message));
         _scanner.NextToken();
         _current = _scanner.Token;
@@ -3902,7 +3902,7 @@ public sealed class Parser
             result = opening;
         }
 
-        if (!mustBeUnary && inExpressionContext && !_current.PrecedingLineBreak && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
+        if (!mustBeUnary && inExpressionContext && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
         {
             var invalidElement = ParseJsxElementOrSelfClosingElementOrFragment(
                 inExpressionContext: true,

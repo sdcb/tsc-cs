@@ -432,7 +432,7 @@ public sealed partial class JavaScriptEmitter
             if (declaration.Initializer is not null)
             {
                 _writer.Write(" = ");
-                WriteExpression(declaration.Initializer);
+                WriteAssignmentExpression(declaration.Initializer);
             }
 
             ExitNode(declaration);
@@ -1187,7 +1187,7 @@ public sealed partial class JavaScriptEmitter
             if (declarations[i].Initializer is not null)
             {
                 _writer.Write(" = ");
-                WriteExpression(declarations[i].Initializer!);
+                WriteAssignmentExpression(declarations[i].Initializer!);
             }
 
             ExitNode(declarations[i]);
@@ -1210,6 +1210,39 @@ public sealed partial class JavaScriptEmitter
         }
 
         ExitNode(parameter);
+    }
+
+    private void WriteAssignmentExpression(ExpressionSyntax expression)
+    {
+        if (expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken })
+        {
+            _writer.Write('(');
+            WriteExpression(expression);
+            _writer.Write(')');
+            return;
+        }
+
+        WriteExpression(expression);
+    }
+
+    private static bool HasLineBreakBetween(SyntaxNode left, SyntaxNode right)
+    {
+        var start = left.Span.End;
+        var length = right.Span.Start - start;
+        if (length <= 0)
+        {
+            return false;
+        }
+
+        foreach (var value in left.Source.Slice(start, length))
+        {
+            if (value is (byte)'\n' or (byte)'\r')
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void WriteExpression(ExpressionSyntax expression)
@@ -1287,6 +1320,19 @@ public sealed partial class JavaScriptEmitter
                 WriteOptionalChainOperand(binary.Left);
                 if (binary.OperatorToken == SyntaxKind.CommaToken)
                 {
+                    if (HasLineBreakBetween(binary.Left, binary.Right))
+                    {
+                        _writer.WriteLine();
+                        _writer.Indent();
+                        _writer.Write(',');
+                        _writer.WriteLine();
+                        _writer.Indent();
+                        WriteOptionalChainOperand(binary.Right);
+                        _writer.Unindent();
+                        _writer.Unindent();
+                        break;
+                    }
+
                     _writer.Write(", ");
                 }
                 else
