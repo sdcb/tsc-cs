@@ -341,12 +341,6 @@ public sealed class TypeAliasSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly TypeAliasDeclarationSyntax _declaration;
-    private TsType? _type;
-    private bool _resolving;
-    private int _instantiationDepth;
-    private Dictionary<string, TsType>? _instantiationCache;
-
-    private Dictionary<string, RecursiveAliasInstantiation>? _activeRecursiveInstantiations;
 
     [ThreadStatic]
     private static HashSet<string>? t_activeInstantiations;
@@ -363,30 +357,41 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
 
+    /// <summary>Checker-owned memoized type and instantiation state for this alias.</summary>
+    public TypeAliasLinks Links { get; } = new();
+
     internal static IReadOnlyList<TypeAliasSymbol> ResolutionStack =>
         t_resolutionStack is null ? [] : t_resolutionStack;
 
-    internal bool IsResolving => _resolving;
+    internal bool IsResolving => Links.IsResolving;
 
-    internal bool IsCircular { get; set; }
+    internal bool IsCircular
+    {
+        get => Links.IsCircular;
+        set => Links.IsCircular = value;
+    }
 
-    internal bool CircularityReported { get; set; }
+    internal bool CircularityReported
+    {
+        get => Links.CircularityReported;
+        set => Links.CircularityReported = value;
+    }
 
     public override TsType Type
     {
         get
         {
-            if (_type is not null)
+            if (Links.DeclaredType is not null)
             {
-                return _type;
+                return Links.DeclaredType;
             }
 
-            if (_resolving)
+            if (Links.IsResolving)
             {
                 return new TypeAliasReference(this, []);
             }
 
-            _resolving = true;
+            Links.IsResolving = true;
             var stack = t_resolutionStack ??= [];
             stack.Add(this);
             try
@@ -417,13 +422,13 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     }
                 }
 
-                _type = resolved;
-                return _type;
+                Links.DeclaredType = resolved;
+                return resolved;
             }
             finally
             {
                 stack.RemoveAt(stack.Count - 1);
-                _resolving = false;
+                Links.IsResolving = false;
             }
         }
     }
@@ -445,7 +450,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
-        if (_resolving)
+        if (Links.IsResolving)
         {
             return new TypeAliasReference(this, arguments);
         }
@@ -453,17 +458,17 @@ public sealed class TypeAliasSymbol : TypeSymbol
         var active = t_activeInstantiations ??= new HashSet<string>(StringComparer.Ordinal);
         var argumentsKey = BuildInstantiationKey(arguments);
         var key = $"{RuntimeHelpers.GetHashCode(this)}:{argumentsKey}";
-        if (_instantiationDepth == 0 &&
-            _instantiationCache is not null &&
-            _instantiationCache.TryGetValue(argumentsKey, out var cached))
+        if (Links.InstantiationDepth == 0 &&
+            Links.Instantiations is not null &&
+            Links.Instantiations.TryGetValue(argumentsKey, out var cached))
         {
             return cached;
         }
 
         if (active.Contains(key))
         {
-            if (_activeRecursiveInstantiations is not null &&
-                _activeRecursiveInstantiations.TryGetValue(key, out var recursive))
+            if (Links.ActiveRecursiveInstantiations is not null &&
+                Links.ActiveRecursiveInstantiations.TryGetValue(key, out var recursive))
             {
                 return recursive;
             }
@@ -476,19 +481,19 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return ErrorType.Instance;
         }
 
-        if (_instantiationDepth > 0)
+        if (Links.InstantiationDepth > 0)
         {
             return new TypeAliasReference(this, arguments);
         }
 
         active.Add(key);
-        _instantiationDepth++;
+        Links.InstantiationDepth++;
         RecursiveAliasInstantiation? recursiveSlot = null;
         if (IsStructuralRecursiveAlias(_declaration.Type))
         {
             var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
             recursiveSlot = new RecursiveAliasInstantiation(displayName);
-            (_activeRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[key] = recursiveSlot;
+            (Links.ActiveRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[key] = recursiveSlot;
         }
 
         var stack = t_resolutionStack ??= [];
@@ -577,19 +582,19 @@ public sealed class TypeAliasSymbol : TypeSymbol
             }
 
             recursiveSlot?.Resolve(result);
-            _instantiationCache ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
-            _instantiationCache[argumentsKey] = result;
+            Links.Instantiations ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
+            Links.Instantiations[argumentsKey] = result;
             return result;
         }
         finally
         {
             if (recursiveSlot is not null)
             {
-                _activeRecursiveInstantiations?.Remove(key);
+                Links.ActiveRecursiveInstantiations?.Remove(key);
             }
 
             stack.RemoveAt(stack.Count - 1);
-            _instantiationDepth--;
+            Links.InstantiationDepth--;
             active.Remove(key);
         }
     }

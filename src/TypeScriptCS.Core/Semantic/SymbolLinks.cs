@@ -83,3 +83,49 @@ public sealed class DeferredSymbolLinks
     /// <summary>Constituent types of the deferred write type, when distinct.</summary>
     public List<TsType> WriteConstituents { get; } = [];
 }
+
+/// <summary>
+/// Checker-owned memoized state for a type alias symbol, separated from the alias declaration
+/// identity and resolver reference held by the binder/type model.
+/// </summary>
+/// <remarks>
+/// Provenance: field intent follows <c>TypeAliasLinks</c> in pinned typescript-go
+/// 89d5d5b2849a0db0957065889ca58536fa6d2e4a, <c>internal/checker/types.go</c>. C# keys
+/// instantiations by the canonical argument key string rather than upstream's cache hash.
+/// </remarks>
+public sealed class TypeAliasLinks
+{
+    /// <summary>Resolved non-generic declared type for the alias.</summary>
+    public TsType? DeclaredType { get; set; }
+
+    /// <summary>Resolved type parameters when available; populated by richer alias models.</summary>
+    public IReadOnlyList<TsType>? TypeParameters { get; set; }
+
+    /// <summary>Instantiation cache keyed by canonical type-argument encoding.</summary>
+    public Dictionary<string, TsType>? Instantiations { get; set; }
+
+    /// <summary>Whether a property is declared through a constructor declaration.</summary>
+    public bool IsConstructorDeclaredProperty { get; set; }
+
+    internal bool IsResolving { get; set; }
+
+    internal int InstantiationDepth { get; set; }
+
+    internal Dictionary<string, RecursiveAliasInstantiation>? ActiveRecursiveInstantiations { get; set; }
+
+    internal bool IsCircular { get; set; }
+
+    internal bool CircularityReported { get; set; }
+
+    /// <summary>Clears memoized alias caches while retaining the symbol and its declaration.</summary>
+    public void ClearTypeCache()
+    {
+        DeclaredType = null;
+        Instantiations = null;
+        ActiveRecursiveInstantiations = null;
+        IsResolving = false;
+        InstantiationDepth = 0;
+        IsCircular = false;
+        CircularityReported = false;
+    }
+}
