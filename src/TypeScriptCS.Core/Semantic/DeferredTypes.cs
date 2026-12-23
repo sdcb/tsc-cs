@@ -1340,6 +1340,68 @@ internal static class TypeOperations
         return new TsProperty(name, value, isOptional, isReadonly);
     }
 
+    /// <summary>
+    /// Resolves one named property from a mapped type without requiring the entire mapped
+    /// object to materialize. The pinned checker instantiates mapped members lazily from
+    /// symbol links; this bounded entry point mirrors that behavior for property lookup.
+    /// </summary>
+    internal static bool TryResolveMappedProperty(
+        MappedType mapped,
+        string propertyName,
+        out TsProperty property)
+    {
+        TsProperty? sourceProperty = null;
+        var accepted = false;
+        if (mapped.Constraint is KeyOfType keyOf)
+        {
+            var source = TypeRelations.Materialize(keyOf.Target);
+            if (source is not ObjectType sourceObject)
+            {
+                property = null!;
+                return false;
+            }
+
+            sourceProperty = sourceObject.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            accepted = sourceProperty is not null ||
+                mapped.NameType is null && sourceObject.GetIndexValueType(PrimitiveType.String) is not null;
+        }
+        else
+        {
+            var constraint = TypeRelations.Materialize(mapped.Constraint);
+            var keyTypes = constraint is UnionType union ? union.Types : [constraint];
+            accepted = keyTypes.Any(key =>
+                key is PrimitiveType { IsAny: true } ||
+                key is PrimitiveType { DisplayName: "string" } && mapped.NameType is null ||
+                TryGetLiteralKey(key, out var keyName) && keyName == propertyName);
+        }
+
+        if (!accepted)
+        {
+            property = null!;
+            return false;
+        }
+
+        var isOptional = mapped.IsOptional && !mapped.RemoveOptional ||
+            !mapped.RemoveOptional && sourceProperty?.IsOptional == true;
+        var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || sourceProperty?.IsReadonly == true;
+        var resolved = ResolveMappedProperty(
+            mapped,
+            StringLiteral(propertyName),
+            isOptional,
+            isReadonly);
+        if (resolved is null || resolved.Name != propertyName)
+        {
+            property = null!;
+            return false;
+        }
+
+        // Optional mapped properties already include undefined in their resolved type on
+        // this bootstrap path; preserve the optional modifier as well for callers such as
+        // destructuring that inspect both.
+        property = resolved;
+        return true;
+    }
+
     private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType)
     {
         var value = mapped.ValueType is null

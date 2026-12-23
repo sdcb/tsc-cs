@@ -8516,6 +8516,49 @@ public sealed partial class Checker
             return ResolveObjectBindingElementTypeCore(parameter.Constraint, propertyName, missingAsUndefined);
         }
 
+        if (type is MappedType mappedType &&
+            TryGetExplicitObjectBindingProperty(mappedType, propertyName, out var mappedPropertyType))
+        {
+            return mappedPropertyType;
+        }
+
+        // Provenance: internal/checker/checker.go createUnionOrIntersectionProperty.
+        // An intersection exposes a synthetic property when any constituent supplies an
+        // explicit property; index signatures are considered only when no constituent does.
+        // In particular, `mapped & { [k: string]: unknown }` must not let the index signature
+        // erase the mapped property while destructuring.
+        if (type is IntersectionType intersection)
+        {
+            var explicitParts = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (TryGetExplicitObjectBindingProperty(member, propertyName, out var part))
+                {
+                    explicitParts.Add(part);
+                }
+            }
+
+            if (explicitParts.Count > 0)
+            {
+                return explicitParts.Count == 1 ? explicitParts[0] : new IntersectionType(explicitParts);
+            }
+
+            var indexParts = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (TypeRelations.Materialize(member) is ObjectType memberObject &&
+                    memberObject.GetIndexValueType(PrimitiveType.String) is { } memberIndex)
+                {
+                    indexParts.Add(memberIndex);
+                }
+            }
+
+            if (indexParts.Count > 0)
+            {
+                return indexParts.Count == 1 ? indexParts[0] : new IntersectionType(indexParts);
+            }
+        }
+
         if (type is ObjectType objectType)
         {
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
@@ -8538,6 +8581,55 @@ public sealed partial class Checker
         }
 
         return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
+    }
+
+    private bool TryGetExplicitObjectBindingProperty(TsType rawType, string propertyName, out TsType propertyType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType objectType:
+                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                if (property is not null)
+                {
+                    propertyType = property.IsOptional && StrictNullChecks
+                        ? new UnionType([property.Type, PrimitiveType.Undefined])
+                        : property.Type;
+                    return true;
+                }
+
+                break;
+            case MappedType mappedType when TypeOperations.TryResolveMappedProperty(
+                mappedType,
+                propertyName,
+                out var mappedProperty):
+                propertyType = mappedProperty.IsOptional && StrictNullChecks
+                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
+                    : mappedProperty.Type;
+                return true;
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryGetExplicitObjectBindingProperty(parameter.Constraint, propertyName, out propertyType);
+            case IntersectionType intersection:
+                var parts = new List<TsType>();
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetExplicitObjectBindingProperty(member, propertyName, out var part))
+                    {
+                        parts.Add(part);
+                    }
+                }
+
+                if (parts.Count > 0)
+                {
+                    propertyType = parts.Count == 1 ? parts[0] : new IntersectionType(parts);
+                    return true;
+                }
+
+                break;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return false;
     }
 
     private TsType ResolveArrayBindingElementType(TsType rawType, int index) =>

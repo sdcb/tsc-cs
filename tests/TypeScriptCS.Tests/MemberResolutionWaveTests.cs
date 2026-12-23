@@ -264,6 +264,41 @@ public sealed class MemberResolutionWaveTests
         Assert.Equal("Type 'boolean' is not assignable to type 'Inner'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void DestructuresExplicitPropertyFromMappedIntersectionBeforeIndexSignature()
+    {
+        const string source = """
+            type InexactPartial<T> = { [P in keyof T]?: T[P] | undefined };
+            type LoosePartial<T extends object> = InexactPartial<T> & { [k: string]: unknown };
+            type Bag = LoosePartial<{ minimum: number; maximum: number; mime: string[] }>;
+            declare const bag: Bag;
+            const { mime } = bag;
+            const mapped = mime?.map((value) => value.toUpperCase());
+            const accepted: string[] | undefined = mime;
+            const wrong: number = mime;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source, strict: true));
+        Assert.Equal((8, 23, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+    }
+
+    [Fact]
+    public void ResolvesMappedPropertyWithoutMaterializingLibraryGenericMembers()
+    {
+        const string source = """
+            type InexactPartial<T> = { [P in keyof T]?: T[P] | undefined };
+            type LoosePartial<T extends object> = InexactPartial<T> & { [k: string]: unknown };
+            declare const value: LoosePartial<{ patterns: Set<RegExp>; contentEncoding: string }>;
+            const { patterns, contentEncoding } = value;
+            const regexes: Set<RegExp> | undefined = patterns;
+            const encoding: string | undefined = contentEncoding;
+            const wrong: number = patterns;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source, strict: true));
+        Assert.Equal((7, 23, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         bool strict = false)
