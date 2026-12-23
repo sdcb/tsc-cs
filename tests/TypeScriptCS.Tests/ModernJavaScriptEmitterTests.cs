@@ -116,7 +116,7 @@ public sealed class ModernJavaScriptEmitterTests
             "(function (N) {\n" +
             "    N.x = 1;\n" +
             "    function f() {\n" +
-            "        return x;\n" +
+            "        return N.x;\n" +
             "    }\n" +
             "    N.f = f;\n" +
             "    const y = 2;\n" +

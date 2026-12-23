@@ -1078,12 +1078,14 @@ public sealed partial class JavaScriptEmitter
     {
         EnterNamespaceFunctionBody();
         _blockScopedStatementDepth++;
+        PushNamespaceShadowScope(GetFunctionScopedNames(block.Statements));
         try
         {
             EmitFunctionBodyCore(block, allowCompact);
         }
         finally
         {
+            PopNamespaceShadowScope();
             _blockScopedStatementDepth--;
             ExitNamespaceFunctionBody();
         }

@@ -1202,7 +1202,37 @@ public sealed partial class JavaScriptEmitter
         {
             switch (statement)
             {
-                case VariableStatementSyntax { DeclarationList.DeclarationKind: SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword } variable:
+                case VariableStatementSyntax { DeclarationList.DeclarationKind: SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword } variable
+                    when (variable.Modifiers & SyntaxModifiers.Export) == 0:
+                    foreach (var declaration in variable.DeclarationList.Declarations)
+                    {
+                        foreach (var bindingName in EnumerateBindingNames(declaration.Name))
+                        {
+                            yield return bindingName;
+                        }
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax function:
+                    yield return function.Name.Value;
+                    break;
+                case ClassDeclarationSyntax { Name: { } className }:
+                    yield return className.Value;
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    yield return enumDeclaration.Name.Value;
+                    break;
+            }
+        }
+    }
+
+    private static IEnumerable<string> GetFunctionScopedNames(IReadOnlyList<StatementSyntax> statements)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax variable:
                     foreach (var declaration in variable.DeclarationList.Declarations)
                     {
                         foreach (var bindingName in EnumerateBindingNames(declaration.Name))
@@ -1235,7 +1265,13 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryGetNamespaceQualifiedReference(string name, out string prefix)
     {
-        if (_namespaceScopes.Count == 0 || IsNamespaceQualificationSuppressed)
+        if (_namespaceScopes.Count == 0)
+        {
+            prefix = string.Empty;
+            return false;
+        }
+
+        if (IsCjsShadowed(name))
         {
             prefix = string.Empty;
             return false;

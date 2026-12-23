@@ -285,6 +285,25 @@ public sealed class NamespaceEmitterWave6Tests
         Assert.Equal(expected + "\n", Emit(source));
     }
 
+    [Fact]
+    public void QualifiesReferencesToExportedNamespaceVariables()
+    {
+        const string source = """
+            namespace N {
+              export const a = 1;
+              export const b = a + 1;
+              export const c = (() => b)();
+            }
+            """;
+
+        var output = Emit(source);
+
+        Assert.Contains("N.a = 1;", output);
+        Assert.Contains("N.b = N.a + 1;", output);
+        Assert.Contains("N.c = (() => N.b)();", output);
+        Assert.DoesNotContain("const a = 1", output);
+    }
+
     private static string Emit(string source, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();
