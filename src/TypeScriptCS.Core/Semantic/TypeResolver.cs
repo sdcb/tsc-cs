@@ -884,7 +884,7 @@ public sealed class TypeResolver
             MappedTypeSyntax mapped => ResolveMappedType(mapped, environment),
             ConditionalTypeSyntax conditional => ResolveConditionalType(conditional, environment),
             IndexedAccessTypeSyntax indexed => ResolveIndexedAccessType(indexed, environment),
-            KeyOfTypeSyntax keyOf => new KeyOfType(ResolveType(keyOf.Type, environment)),
+            KeyOfTypeSyntax keyOf => ResolveKeyOfType(ResolveType(keyOf.Type, environment)),
             InferTypeSyntax infer => environment.TryGetValue(infer.Name.Value, out var inferred) ? inferred : new InferTypePlaceholder(infer.Name.Value),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: ArrayTypeSyntax array } =>
                 new ArrayType(ResolveType(array.ElementType, environment), isReadonly: true),
@@ -892,7 +892,7 @@ public sealed class TypeResolver
                 ResolveTupleType(tuple, environment, isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand } => ResolveReadonlyType(ResolveType(operand, environment)),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword } => PrimitiveType.Symbol,
-            TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword, Type: var operand } => new KeyOfType(ResolveType(operand, environment)),
+            TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword, Type: var operand } => ResolveKeyOfType(ResolveType(operand, environment)),
             TypeQuerySyntax query => ResolveTypeQuery(query, environment),
             ThisTypeSyntax => environment.TryGetValue("this", out var thisType) ? thisType : ThisType,
             RestTypeSyntax rest => ResolveType(rest.Type, environment),
@@ -1485,7 +1485,7 @@ public sealed class TypeResolver
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
-                        var parameters = method.Parameters.Select(parameter => ResolveParameter(parameter, methodEnvironment, allowImplicitAny: true)).ToArray();
+                        var parameters = ResolveRuntimeParameters(method.Parameters, methodEnvironment);
                         TypePredicateInfo? methodPredicate = null;
                         TsType returnType;
                         if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
@@ -2213,7 +2213,7 @@ public sealed class TypeResolver
     {
         environment ??= EmptyEnvironment;
         var functionEnvironment = CreateMethodEnvironment(environment, function.TypeParameters);
-        var parameters = function.Parameters.Select(parameter => ResolveParameter(parameter, functionEnvironment, allowImplicitAny: true)).ToArray();
+        var parameters = ResolveRuntimeParameters(function.Parameters, functionEnvironment);
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
         if (function.ReturnType is TypePredicateSyntax predicate)
@@ -3156,6 +3156,26 @@ public sealed class TypeResolver
     private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
         environment.Values.Any(static type => type is TypeParameterType or InferTypePlaceholder or DeferredType);
 
+    private static TsType ResolveKeyOfType(TsType target)
+    {
+        // keyof only depends on property/index names, not on whether every property value has
+        // finished resolving. Materializing these keys eagerly keeps conditional types such as
+        // fp-ts Kind2<URI, E, A> evaluable after URI becomes a concrete literal, even when one
+        // merged interface property still carries an unresolved recursive value type.
+        if (TypeRelations.Materialize(target) is ObjectType obj &&
+            obj.TypeArguments is { Count: > 0 } arguments &&
+            arguments.Values.All(static argument => argument is not TypeParameterType and not InferTypePlaceholder and not DeferredType))
+        {
+            var keys = obj.Properties
+                .Select(static property => (TsType)TypeOperations.StringLiteral(property.Name))
+                .Concat(obj.IndexSignatures.Select(static signature => signature.KeyType))
+                .ToArray();
+            return keys.Length == 0 ? PrimitiveType.Never : new UnionType(keys);
+        }
+
+        return new KeyOfType(target);
+    }
+
     private static void CollectInferTypes(TypeSyntax type, List<InferTypeSyntax> inferTypes)
     {
         switch (type)
@@ -3396,7 +3416,7 @@ public sealed class TypeResolver
                     }
 
                     var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
-                    var parameters = method.Parameters.Select(parameter => ResolveParameter(parameter, methodEnvironment, allowImplicitAny: true)).ToArray();
+                    var parameters = ResolveRuntimeParameters(method.Parameters, methodEnvironment);
                     TypePredicateInfo? methodPredicate = null;
                     TsType methodReturnType;
                     if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
@@ -3430,7 +3450,7 @@ public sealed class TypeResolver
                     break;
                 case CallSignatureSyntax callSignature:
                     var callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
-                    var callParameters = callSignature.Parameters.Select(parameter => ResolveParameter(parameter, callEnvironment, allowImplicitAny: true)).ToArray();
+                    var callParameters = ResolveRuntimeParameters(callSignature.Parameters, callEnvironment);
                     TypePredicateInfo? callPredicate = null;
                     TsType callReturnType;
                     if (callSignature.ReturnType is TypePredicateSyntax callTypePredicate)
@@ -3453,7 +3473,7 @@ public sealed class TypeResolver
                     break;
                 case ConstructSignatureSyntax constructSignature:
                     var constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
-                    var constructParameters = constructSignature.Parameters.Select(parameter => ResolveParameter(parameter, constructEnvironment, allowImplicitAny: true)).ToArray();
+                    var constructParameters = ResolveRuntimeParameters(constructSignature.Parameters, constructEnvironment);
                     var constructReturnType = constructSignature.ReturnType is null ? PrimitiveType.Any : ResolveType(constructSignature.ReturnType, constructEnvironment);
                     constructSignatures.Add(new ConstructorType(
                         constructParameters,
@@ -3484,7 +3504,7 @@ public sealed class TypeResolver
                 {
                     Type = new ObjectType(
                         property.Name,
-                        callSignatures: [.. existingOverloads, .. incomingOverloads])
+                        callSignatures: OrderMergedOverloads([.. existingOverloads, .. incomingOverloads]))
                 };
             }
             else
@@ -3506,6 +3526,15 @@ public sealed class TypeResolver
             return true;
         }
 
+        // Keep uniform generic overload families (for example Array.from's one- and
+        // two-parameter forms) as well as the existing same-arity non-generic families.
+        // Mixed generic/non-generic families still use the established last-signature
+        // fallback because their contextual callback typing is resolved elsewhere.
+        if (all.All(static signature => signature.TypeParameters.Count > 0))
+        {
+            return true;
+        }
+
         if (all.Any(static signature =>
                 signature.TypeParameters.Count > 0 ||
                 signature.Parameters.Any(static parameter => parameter.IsRest)))
@@ -3514,6 +3543,30 @@ public sealed class TypeResolver
         }
 
         return all.All(signature => signature.Parameters.Count == all[0].Parameters.Count);
+    }
+
+    private static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
+    {
+        // The checker's contextual callback inference recognizes Iterable<T> directly, while
+        // ArrayLike<T> is matched through its index signature. When declaration merging supplies
+        // both forms (Array.from), place the union form first so an array/tuple argument still
+        // infers its element type during contextual argument checking. Preserve declaration
+        // order for every other overload family.
+        static bool HasIterableUnionParameter(FunctionType signature) =>
+            signature.Parameters.Any(static parameter =>
+                TypeRelations.Materialize(parameter.Type) is UnionType union &&
+                union.Types.Any(static member =>
+                    TypeRelations.Materialize(member) is ObjectType { Name: { } name } &&
+                    name.StartsWith("Iterable<", StringComparison.Ordinal)));
+
+        if (!signatures.Any(HasIterableUnionParameter))
+        {
+            return signatures;
+        }
+
+        return signatures
+            .OrderByDescending(HasIterableUnionParameter)
+            .ToArray();
     }
 
     private static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch
@@ -3538,6 +3591,21 @@ public sealed class TypeResolver
             : ResolveType(parameter.Type, environment);
         return new ParameterType(parameter.Name.Value, type, parameter.IsOptional || parameter.Initializer is not null, parameter.IsRest);
     }
+
+    private ParameterType[] ResolveRuntimeParameters(
+        IReadOnlyList<ParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        // A TypeScript `this` parameter only types the receiver and is erased from the
+        // runtime argument list. Keeping it in FunctionType.Parameters shifts every
+        // subsequent argument (for example Function.apply(thisArg, argArray)).
+        return GetRuntimeParameters(parameters)
+            .Select(parameter => ResolveParameter(parameter, environment, allowImplicitAny: true))
+            .ToArray();
+    }
+
+    internal static IReadOnlyList<ParameterSyntax> GetRuntimeParameters(IReadOnlyList<ParameterSyntax> parameters) =>
+        parameters.Where(static parameter => parameter.Name.Value != "this").ToArray();
 
     private TsType ResolveTypeQuery(TypeQuerySyntax query, IReadOnlyDictionary<string, TsType> environment)
     {

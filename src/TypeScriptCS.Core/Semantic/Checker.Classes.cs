@@ -340,7 +340,7 @@ public sealed partial class Checker
                 method.IsGenerator,
                 methodName,
                 method.TypeParameters,
-                method.Parameters,
+                TypeResolver.GetRuntimeParameters(method.Parameters),
                 method.ReturnType,
                 method.Body);
             CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType);

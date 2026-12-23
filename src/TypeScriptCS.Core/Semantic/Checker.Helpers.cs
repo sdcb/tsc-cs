@@ -409,14 +409,19 @@ public sealed partial class Checker
             var contextualFunction = FindContextualFunctionType(materializedContext);
             if (expression is ArrowFunctionSyntax arrow && contextualFunction is not null)
             {
-                var arrowType = CheckArrow(arrow, contextualFunction);
+                var arrowType = CheckArrow(arrow, WithoutLeadingThisParameter(contextualFunction));
                 arrowType = AdoptContextualTypeParameters(arrowType, contextualFunction, arrow.TypeParameters.Count);
                 return new ContextCheckResult(arrowType, false);
             }
 
             if (expression is FunctionExpressionSyntax functionExpression && contextualFunction is not null)
             {
-                var functionType = CheckFunctionExpression(functionExpression, contextualFunction);
+                var hasOwnThisParameter = functionExpression.Declaration.Parameters.Count > 0 &&
+                    functionExpression.Declaration.Parameters[0].Name is IdentifierNameSyntax { Value: "this" };
+                var effectiveContext = hasOwnThisParameter
+                    ? contextualFunction
+                    : WithoutLeadingThisParameter(contextualFunction);
+                var functionType = CheckFunctionExpression(functionExpression, effectiveContext);
                 functionType = AdoptContextualTypeParameters(functionType, contextualFunction, functionExpression.Declaration.TypeParameters.Count);
                 return new ContextCheckResult(functionType, false);
             }
@@ -558,6 +563,21 @@ public sealed partial class Checker
             typeParameterNames: contextual.TypeParameters.Select(static parameter => parameter.Name).ToArray(),
             typeParameters: contextual.TypeParameters,
             typePredicate: result.TypePredicate);
+    }
+
+    private static FunctionType WithoutLeadingThisParameter(FunctionType contextual)
+    {
+        if (contextual.Parameters.Count == 0 || contextual.Parameters[0].Name != "this")
+        {
+            return contextual;
+        }
+
+        return new FunctionType(
+            contextual.Parameters.Skip(1).ToArray(),
+            contextual.ReturnType,
+            contextual.Name,
+            typeParameters: contextual.TypeParameters,
+            typePredicate: contextual.TypePredicate);
     }
 
     private bool CanContextualizeArrayLiteralForDerivedObject(ArrayLiteralExpressionSyntax literal, ObjectType context)
@@ -1205,7 +1225,8 @@ public sealed partial class Checker
                         ? FindContextualFunctionType(contextualMethodProperty.Type)
                         : null;
                     var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
-                    var methodParameters = method.Parameters.Select((parameter, index) =>
+                    var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
+                    var methodParameters = runtimeMethodParameters.Select((parameter, index) =>
                     {
                         var parameterType = parameter.Type is not null
                             ? _resolver.ResolveType(parameter.Type, methodEnvironment)
@@ -1238,10 +1259,10 @@ public sealed partial class Checker
                             _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
                             var methodScope = _localScopes.Peek();
                             var methodFlow = new FlowState();
-                            for (var parameterIndex = 0; parameterIndex < method.Parameters.Count; parameterIndex++)
+                            for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
                             {
                                 BindParameterPattern(
-                                    method.Parameters[parameterIndex].Name,
+                                    runtimeMethodParameters[parameterIndex].Name,
                                     methodParameters[parameterIndex].Type,
                                     methodScope,
                                     methodFlow);

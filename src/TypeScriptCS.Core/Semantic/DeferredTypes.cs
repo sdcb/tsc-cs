@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
 
 namespace TypeScriptCS.Semantic;
@@ -267,9 +268,31 @@ internal sealed class MappedType(
 
     public string DisplayText { get; } = displayText;
 
-    public string? AliasDisplayName { get; set; }
+    private string? _aliasDisplayName;
 
-    public override string DisplayName => AliasDisplayName ?? DisplayText;
+    public string? AliasDisplayName
+    {
+        get => _aliasDisplayName;
+        set
+        {
+            _aliasDisplayName = value;
+            if (_materialized is ObjectType materializedObject)
+            {
+                materializedObject.AliasDisplayName = value;
+            }
+        }
+    }
+
+    public override string DisplayName => AliasDisplayName ?? FormatDisplayName();
+
+    private string FormatDisplayName()
+    {
+        var readonlyPrefix = IsReadonly ? (RemoveReadonly ? "-readonly " : "readonly ") : string.Empty;
+        var optionalSuffix = IsOptional ? (RemoveOptional ? "-?" : "?") : string.Empty;
+        var remap = NameType is null ? string.Empty : $" as {NameType.DisplayName}";
+        var value = ValueType?.DisplayName ?? PrimitiveType.Any.DisplayName;
+        return $"{{ {readonlyPrefix}[{Parameter.Name} in {Constraint.DisplayName}{remap}]{optionalSuffix}: {value}; }}";
+    }
 
     private TsType? _materialized;
 
@@ -320,6 +343,59 @@ internal sealed class MappedType(
             AliasDisplayName = AliasDisplayName,
         };
         return next;
+    }
+}
+
+/// <summary>
+/// Symbolic result of indexing a mapped type whose concrete key set is still deferred. The
+/// original key and the checker's apparent-key projection are retained separately so relations
+/// can report the same two-level diagnostics as the pinned checker.
+/// </summary>
+internal sealed class MappedIndexedAccessType(
+    MappedType mapped,
+    string indexDisplay,
+    string apparentIndexDisplay,
+    string? reducedIndexDisplay,
+    string? templateTargetDisplay,
+    bool usesKeyOfFallback) : DeferredType
+{
+    public MappedType Mapped { get; } = mapped;
+
+    public string IndexDisplay { get; } = indexDisplay;
+
+    public string ApparentIndexDisplay { get; } = apparentIndexDisplay;
+
+    public string? ReducedIndexDisplay { get; } = reducedIndexDisplay;
+
+    public string? TemplateTargetDisplay { get; } = templateTargetDisplay;
+
+    public bool UsesKeyOfFallback { get; } = usesKeyOfFallback;
+
+    public override string DisplayName => $"{Mapped.DisplayName}[{IndexDisplay}]";
+
+    public string ApparentDisplayName => $"{Mapped.DisplayName}[{ApparentIndexDisplay}]";
+
+    public string? ReducedDisplayName => ReducedIndexDisplay is null
+        ? null
+        : $"{Mapped.DisplayName}[{ReducedIndexDisplay}]";
+
+    internal override TsType Materialize() => this;
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var substituted = substituter.Apply(Mapped);
+        if (ReferenceEquals(substituted, Mapped) || substituted is not MappedType mappedType)
+        {
+            return this;
+        }
+
+        return new MappedIndexedAccessType(
+            mappedType,
+            IndexDisplay,
+            ApparentIndexDisplay,
+            ReducedIndexDisplay,
+            TemplateTargetDisplay,
+            UsesKeyOfFallback);
     }
 }
 
@@ -709,6 +785,11 @@ internal static class TypeOperations
         }
 
         var resolvedConstraint = TypeRelations.Materialize(mapped.Constraint);
+        if (resolvedConstraint is TypeParameterType mappedConstraintParameter)
+        {
+            return ResolveUnresolvedMapped(mapped, mappedConstraintParameter);
+        }
+
         if (resolvedConstraint is DeferredType || ContainsUnresolved(resolvedConstraint))
         {
             return null;
@@ -766,6 +847,149 @@ internal static class TypeOperations
 
         return new ObjectType(null, () => properties);
     }
+
+    private static TsType ResolveUnresolvedMapped(MappedType mapped, TypeParameterType constraint)
+    {
+        var fallback = ResolveUnresolvedMappedFallback(mapped, constraint);
+        return new ObjectType(
+            null,
+            indexValueType: fallback,
+            aliasDisplayName: mapped.AliasDisplayName)
+        {
+            IndexValueResolver = keyType => ResolveUnresolvedMappedKey(mapped, constraint, keyType),
+            IsUnresolvedMappedProxy = true,
+            UnresolvedMappedKeyConstraint = constraint.Constraint,
+        };
+    }
+
+    private static TsType ResolveUnresolvedMappedFallback(MappedType mapped, TypeParameterType constraint)
+    {
+        if (mapped.NameType is null)
+        {
+            return SubstituteMappedParameter(mapped, constraint);
+        }
+
+        if (mapped.NameType is ConditionalType)
+        {
+            // Conditional key filters cannot be evaluated until the key parameter is concrete.
+            return PrimitiveType.Any;
+        }
+
+        if (TryDescribeMappedKeyRemap(mapped, constraint, out var outerIndex, out var apparentIndex, out var reducedIndex,
+                out var templateTargetDisplay))
+        {
+            var outer = mapped.NameType is PrimitiveType { DisplayName: "string" }
+                ? $"keyof {mapped.DisplayName}"
+                : outerIndex;
+            return new MappedIndexedAccessType(
+                mapped,
+                outer,
+                apparentIndex,
+                reducedIndex,
+                templateTargetDisplay,
+                usesKeyOfFallback: outer != outerIndex);
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private static TsType ResolveUnresolvedMappedKey(MappedType mapped, TypeParameterType constraint, TsType keyType)
+    {
+        if (mapped.NameType is null)
+        {
+            return SubstituteMappedParameter(mapped, keyType);
+        }
+
+        if (mapped.NameType is ConditionalType)
+        {
+            return PrimitiveType.Any;
+        }
+
+        if (TryDescribeMappedKeyRemap(mapped, constraint, out var outerIndex, out var apparentIndex, out var reducedIndex,
+                out var templateTargetDisplay))
+        {
+            return new MappedIndexedAccessType(
+                mapped,
+                outerIndex,
+                apparentIndex,
+                reducedIndex,
+                templateTargetDisplay,
+                usesKeyOfFallback: false);
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private static bool TryDescribeMappedKeyRemap(
+        MappedType mapped,
+        TypeParameterType constraint,
+        out string outerIndex,
+        out string apparentIndex,
+        out string? reducedIndex,
+        out string? templateTargetDisplay)
+    {
+        outerIndex = string.Empty;
+        apparentIndex = string.Empty;
+        reducedIndex = null;
+        templateTargetDisplay = null;
+        var rawName = ExtractRawMappedName(mapped);
+        if (rawName is null)
+        {
+            return false;
+        }
+
+        var parameterName = mapped.Parameter.Name;
+        if (rawName.StartsWith('`') && rawName.EndsWith('`'))
+        {
+            outerIndex = SubstituteTemplateParameter(rawName, parameterName, constraint.DisplayName);
+            apparentIndex = SubstituteTemplateParameter(rawName, parameterName, "string");
+            templateTargetDisplay = apparentIndex;
+            return true;
+        }
+
+        var intrinsicName = rawName switch
+        {
+            _ when rawName.StartsWith("Uppercase<", StringComparison.Ordinal) && rawName.EndsWith('>') => "Uppercase",
+            _ when rawName.StartsWith("Lowercase<", StringComparison.Ordinal) && rawName.EndsWith('>') => "Lowercase",
+            _ when rawName.StartsWith("Capitalize<", StringComparison.Ordinal) && rawName.EndsWith('>') => "Capitalize",
+            _ when rawName.StartsWith("Uncapitalize<", StringComparison.Ordinal) && rawName.EndsWith('>') => "Uncapitalize",
+            _ => null,
+        };
+        if (intrinsicName is null)
+        {
+            return false;
+        }
+
+        var replacement = constraint.DisplayName;
+        var intrinsicArgument = rawName[(intrinsicName.Length + 1)..^1];
+        outerIndex = $"{intrinsicName}<{SubstituteTemplateParameter(intrinsicArgument, parameterName, replacement)}>";
+        apparentIndex = $"{intrinsicName}<{SubstituteTemplateParameter(intrinsicArgument, parameterName, "string")}>";
+        reducedIndex = constraint.Constraint is PrimitiveType { DisplayName: "string" } ? "string" : null;
+        return true;
+    }
+
+    private static string? ExtractRawMappedName(MappedType mapped)
+    {
+        var text = mapped.DisplayText;
+        var start = text.IndexOf(" in ", StringComparison.Ordinal);
+        if (start < 0)
+        {
+            return null;
+        }
+
+        var match = Regex.Match(
+            text[start..],
+            @"\bas\s+(?<name>[^\]]+?)\s*\]",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
+        return match.Success ? match.Groups["name"].Value.Trim() : null;
+    }
+
+    private static string SubstituteTemplateParameter(string expression, string parameterName, string replacement) =>
+        Regex.Replace(
+            expression,
+            $@"\b{Regex.Escape(parameterName)}\b",
+            _ => replacement,
+            RegexOptions.CultureInvariant);
 
     private static TsType? GetProjectedMappedSource(MappedType mapped)
     {

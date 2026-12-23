@@ -377,6 +377,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     {
                         intersectionType.AliasDisplayName = Name;
                     }
+                    else if (resolved is FunctionType { AliasDisplayName: null } functionType)
+                    {
+                        functionType.AliasDisplayName = Name;
+                    }
                 }
 
                 _type = resolved;
@@ -485,6 +489,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 }
             }
 
+            if (result is MappedType { AliasDisplayName: null } instantiatedMapped &&
+                _declaration.TypeParameters.Count > 0 &&
+                _declaration.Type is not ConditionalTypeSyntax &&
+                KeepsAliasDisplayName(_declaration.Type))
+            {
+                instantiatedMapped.AliasDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+            }
+
             if (result is DeferredType)
             {
                 var materialized = TypeRelations.MaterializeFresh(result);
@@ -523,6 +535,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 else if (result is IntersectionType { AliasDisplayName: null } intersectionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     intersectionType.AliasDisplayName = GetAliasDisplayName();
+                }
+                else if (result is FunctionType { AliasDisplayName: null } functionType && KeepsAliasDisplayName(_declaration.Type))
+                {
+                    functionType.AliasDisplayName = GetAliasDisplayName();
                 }
             }
 

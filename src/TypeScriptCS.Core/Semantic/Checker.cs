@@ -870,12 +870,20 @@ public sealed partial class Checker
     {
         var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, outerEnvironment);
         environment = resolvedEnvironment;
+        var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
+        var runtimeParameterIndex = 0;
         var parameters = declaration.Parameters
-            .Select((parameter, index) =>
+            .Select(parameter =>
             {
-                var contextualParameter = contextualType is not null && index < contextualType.Parameters.Count
-                    ? contextualType.Parameters[index]
+                var isThisParameter = parameter.Name.Value == "this";
+                var contextualParameter = !isThisParameter && contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
+                    ? contextualType.Parameters[runtimeParameterIndex]
                     : null;
+                if (!isThisParameter)
+                {
+                    runtimeParameterIndex++;
+                }
+
                 var parameterType = parameter.Type is not null
                     ? _resolver.ResolveType(parameter.Type, resolvedEnvironment)
                     : contextualParameter?.Type ?? PrimitiveType.Any;
@@ -896,11 +904,18 @@ public sealed partial class Checker
                 predicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(predicate.Type, resolvedEnvironment));
             returnType = PrimitiveType.Boolean;
         }
+        else if (declaration.ReturnType is not null)
+        {
+            returnType = _resolver.ResolveType(declaration.ReturnType, resolvedEnvironment);
+        }
+        else if (isAsync && contextualType is not null && !contextualType.ReturnType.IsAny)
+        {
+            returnType = contextualType.ReturnType;
+        }
         else
         {
-            returnType = declaration.ReturnType is null
-                ? _resolver.InferFunctionReturnType(declaration, resolvedEnvironment)
-                : _resolver.ResolveType(declaration.ReturnType, resolvedEnvironment);
+            var inferredReturnType = _resolver.InferFunctionReturnType(declaration, resolvedEnvironment);
+            returnType = isAsync ? WrapPromiseType(inferredReturnType) : inferredReturnType;
         }
 
         var functionTypeParameters = TypeResolver.GetTypeParameters(resolvedEnvironment, declaration.TypeParameters);
@@ -1108,13 +1123,22 @@ public sealed partial class Checker
         }
 
         var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
+        var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
+        var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
         if (Strict)
         {
+            var contextualParameterIndex = 0;
             for (var i = 0; i < declaration.Parameters.Count; i++)
             {
                 var parameterSyntax = declaration.Parameters[i];
-                var hasContextualParameter = contextualType is not null && i < contextualType.Parameters.Count;
-                if (parameterSyntax.Type is null && parameterSyntax.Initializer is null && !hasContextualParameter && parameterSyntax.Name is IdentifierNameSyntax parameterName)
+                var isThisParameter = parameterSyntax.Name is IdentifierNameSyntax { Value: "this" };
+                var hasContextualParameter = !isThisParameter && contextualType is not null && contextualParameterIndex < contextualType.Parameters.Count;
+                if (!isThisParameter)
+                {
+                    contextualParameterIndex++;
+                }
+
+                if (!isThisParameter && parameterSyntax.Type is null && parameterSyntax.Initializer is null && !hasContextualParameter && parameterSyntax.Name is IdentifierNameSyntax parameterName)
                 {
                     Report(parameterSyntax.Name.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
                 }
@@ -1132,6 +1156,15 @@ public sealed partial class Checker
         }
 
         var hoisted = HoistFunctionScope(declaration.Body, functionScope, environment);
+        // Every non-arrow function has a runtime `arguments` binding. Arrow functions keep
+        // looking it up through the enclosing function scope because they do not own one.
+        functionScope.TryAdd(
+            "arguments",
+            new ValueSymbol("arguments", declaration.Name.Span)
+            {
+                IsTypeResolved = false,
+                DeferredTypeResolver = ResolveImplicitArgumentsType,
+            });
         _hoistedDeclarationScopes.Push(hoisted);
         _typeEnvironments.Push(environment);
         var previousFlow = _flow;
@@ -1145,7 +1178,7 @@ public sealed partial class Checker
         var previousInGenerator = _inGeneratorFunction;
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _flow = functionFlow;
-        _currentReturnType = isConstructor ? PrimitiveType.Any : parameters.ReturnType;
+        _currentReturnType = isConstructor ? PrimitiveType.Any : bodyReturnType;
         _currentReturnTypeIsContextual = false;
         _inGeneratorFunction = declaration.IsGenerator;
         _currentGeneratorHasReturnType = declaration.IsGenerator && declaration.ReturnType is not null;
@@ -1161,7 +1194,7 @@ public sealed partial class Checker
             var bodyResult = CheckStatement(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
             if (!isConstructor &&
-                !ReturnTypeAllowsMissingValue(declaration.ReturnType, parameters.ReturnType) &&
+                !ReturnTypeAllowsMissingValue(declaration.ReturnType, bodyReturnType) &&
                 bodyResult.Normals.Count > 0)
             {
                 if (!_hasReturnValue)
@@ -1215,6 +1248,36 @@ public sealed partial class Checker
         // Assertion signatures have an effective void return and may fall through without
         // a return statement, even though their predicate is not represented as void.
         return syntax is TypePredicateSyntax { IsAsserts: true } || ReturnTypeAllowsMissingValue(rawType);
+    }
+
+    private TsType WrapPromiseType(TsType rawBodyType)
+    {
+        var awaited = UnwrapAwaitType(rawBodyType);
+        if (_libraries is not null &&
+            _libraries.TryGetType("Promise", out var promiseType) &&
+            promiseType is InterfaceSymbol promiseInterface)
+        {
+            return promiseInterface.Instantiate([awaited]);
+        }
+
+        return new ObjectType(
+            $"Promise<{awaited.DisplayName}>",
+            typeArguments: new Dictionary<string, TsType>(StringComparer.Ordinal)
+            {
+                ["T"] = awaited,
+            });
+    }
+
+    private TsType ResolveImplicitArgumentsType()
+    {
+        if (_libraries is not null && _libraries.TryGetType("IArguments", out var argumentsType))
+        {
+            return argumentsType is InterfaceSymbol interfaceSymbol
+                ? interfaceSymbol.Instantiate([])
+                : argumentsType.Type;
+        }
+
+        return PrimitiveType.Any;
     }
 
     private bool IsNullishFlowInitializer(ExpressionSyntax? initializer)
@@ -2283,7 +2346,8 @@ public sealed partial class Checker
                 return PrimitiveType.Any;
         }
 
-        Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
+        var missingNameCode = identifier.Value is "console" or "document" ? 2584 : 2304;
+        Report(identifier.Span, missingNameCode, DiagnosticMessages.Format(missingNameCode, identifier.Value));
         return ErrorType.Instance;
     }
 
@@ -6777,6 +6841,7 @@ public sealed partial class Checker
 
     private FunctionType CheckArrow(ArrowFunctionSyntax arrow, FunctionType? contextualType = null)
     {
+        var isAsync = (arrow.Modifiers & SyntaxModifiers.Async) != 0;
         // Arrow type parameters are lexically nested inside any enclosing generic function,
         // method, or outer arrow. Keep the active type-parameter environment so a nested
         // arrow's return annotation can name the outer type parameters.
@@ -6903,7 +6968,11 @@ public sealed partial class Checker
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _typeEnvironments.Push(environment);
         _flow = arrowFlow;
-        _currentReturnType = explicitReturnType ?? contextualType?.ReturnType ?? PrimitiveType.Any;
+        var declaredReturnType = explicitReturnType ?? contextualType?.ReturnType;
+        var bodyReturnType = isAsync && declaredReturnType is not null
+            ? UnwrapAwaitType(declaredReturnType)
+            : declaredReturnType ?? PrimitiveType.Any;
+        _currentReturnType = bodyReturnType;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         _inGeneratorFunction = false;
         _currentGeneratorHasReturnType = false;
@@ -6918,23 +6987,27 @@ public sealed partial class Checker
         {
             if (arrow.Body is ExpressionSyntax bodyExpression)
             {
-                var contextualReturnType = explicitReturnType ?? contextualType?.ReturnType;
-                var expressionType = contextualReturnType is null
+                var expressionContext = declaredReturnType is null ? null : bodyReturnType;
+                var expressionType = expressionContext is null
                     ? CheckExpression(bodyExpression)
-                    : CheckExpressionWithContextPropagated(bodyExpression, contextualReturnType).Type;
+                    : CheckExpressionWithContextPropagated(bodyExpression, expressionContext).Type;
                 propagationFlow = _flow.Clone();
                 if (explicitReturnType is not null)
                 {
-                    if (!TypeRelations.IsAssignableTo(expressionType, explicitReturnType))
+                    if (!TypeRelations.IsAssignableTo(expressionType, bodyReturnType))
                     {
-                        ReportRelationFailure(expressionType, explicitReturnType, bodyExpression.Span, 2322);
+                        ReportRelationFailure(expressionType, bodyReturnType, bodyExpression.Span, 2322);
                     }
 
                     returnType = explicitReturnType;
                 }
+                else if (isAsync && contextualType?.ReturnType is not null)
+                {
+                    returnType = contextualType.ReturnType;
+                }
                 else
                 {
-                    returnType = expressionType;
+                    returnType = isAsync ? WrapPromiseType(expressionType) : expressionType;
                 }
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
@@ -6953,8 +7026,8 @@ public sealed partial class Checker
                     _hoistedDeclarationScopes.Pop();
                 }
 
-                if (explicitReturnType is not null &&
-                    !ReturnTypeAllowsMissingValue(arrow.ReturnType, explicitReturnType) &&
+                if ((explicitReturnType is not null || isAsync && contextualType?.ReturnType is not null) &&
+                    !ReturnTypeAllowsMissingValue(arrow.ReturnType, bodyReturnType) &&
                     bodyResult is { Normals.Count: > 0 })
                 {
                     if (!_hasReturnValue)
@@ -6967,11 +7040,11 @@ public sealed partial class Checker
                     }
                 }
 
-                returnType = explicitReturnType ?? contextualType?.ReturnType ?? PrimitiveType.Any;
+                returnType = explicitReturnType ?? contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
             }
             else
             {
-                returnType = explicitReturnType ?? PrimitiveType.Any;
+                returnType = explicitReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
             }
         }
         finally

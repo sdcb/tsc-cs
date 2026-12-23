@@ -2693,7 +2693,9 @@ public sealed class Parser
         if (At(SyntaxKind.Identifier) || _current.Kind.IsKeyword())
         {
             var name = ParseEntityName("type name");
-            var typeArguments = ParseTypeArguments();
+            var typeArguments = !_current.PrecedingLineBreak && At(SyntaxKind.LessThanToken)
+                ? ParseTypeArguments()
+                : [];
             return new TypeReferenceSyntax(_source, SpanFrom(start), name, typeArguments);
         }
 
