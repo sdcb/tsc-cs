@@ -941,6 +941,9 @@ public sealed partial class Checker
             {
                 switch (statement)
                 {
+                    case FunctionDeclarationSyntax functionDeclaration:
+                        CheckFunctionDeclaration(functionDeclaration);
+                        break;
                     case VariableStatementSyntax variableStatement:
                         CheckLocalVariableStatement(variableStatement);
                         break;

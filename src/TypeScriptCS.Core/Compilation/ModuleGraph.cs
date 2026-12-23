@@ -34,6 +34,7 @@ internal sealed class ModuleGraph
         var orderedModules = new List<SourceModule>();
         var queued = new HashSet<string>(comparer);
         var queue = new Queue<string>();
+        DiagnosticBag? referencePathDiagnostics = null;
 
         foreach (var sourceFile in project.SourceFiles)
         {
@@ -79,10 +80,28 @@ internal sealed class ModuleGraph
                     continue;
                 }
 
+                var pathGroup = match.Groups["path"];
+                var pathText = pathGroup.Value;
                 var referencedPath = Path.GetFullPath(Path.Combine(
                     directory,
-                    match.Groups["path"].Value.Replace('/', Path.DirectorySeparatorChar)));
-                if (File.Exists(referencedPath) && queued.Add(referencedPath))
+                    pathText.Replace('/', Path.DirectorySeparatorChar)));
+                if (!File.Exists(referencedPath))
+                {
+                    referencePathDiagnostics ??= new DiagnosticBag();
+                    // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
+                    var utf16Start = pathGroup.Index;
+                    var utf16End = utf16Start + pathGroup.Length;
+                    var start = source.Utf16OffsetToUtf8Offset(utf16Start);
+                    var end = source.Utf16OffsetToUtf8Offset(utf16End);
+                    referencePathDiagnostics.ReportError(
+                        source,
+                        new TextSpan(start, end - start),
+                        6053,
+                        DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
+                    continue;
+                }
+
+                if (queued.Add(referencedPath))
                 {
                     queue.Enqueue(referencedPath);
                 }
@@ -120,7 +139,45 @@ internal sealed class ModuleGraph
             }
         }
 
+        if (referencePathDiagnostics is not null)
+        {
+            // Missing reference-path directives are include diagnostics, not syntax errors.
+            // Compilation skips semantic checking for modules with any error in their
+            // parse-stage diagnostic bag, so keep these diagnostics on a dedicated generated
+            // declaration module while checking the referencing source file normally.
+            var syntheticPath = CreateReferenceDiagnosticsPath(project, modules);
+            var syntheticSource = SourceText.FromString(string.Empty, syntheticPath);
+            var syntheticSyntax = new SourceFileSyntax(syntheticSource, [], isExternalModule: true, hasAnyExport: true);
+            var syntheticModule = new SourceModule(
+                syntheticPath,
+                syntheticSource,
+                syntheticSyntax,
+                referencePathDiagnostics,
+                isGeneratedLibrary: true)
+            {
+                ImpliedNodeFormat = ModuleFormat.EsModule,
+                IsAmbientContext = true,
+            };
+            modules[syntheticPath] = syntheticModule;
+            orderedModules.Add(syntheticModule);
+        }
+
         return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
+    }
+
+    private static string CreateReferenceDiagnosticsPath(CompilerProject project, Dictionary<string, SourceModule> modules)
+    {
+        var basePath = project.ConfigPath.Length > 0
+            ? project.ConfigPath + "::reference-directives"
+            : Path.Combine(project.Directory, "::reference-directives");
+        var candidate = basePath;
+        var suffix = 1;
+        while (modules.ContainsKey(candidate))
+        {
+            candidate = basePath + ":" + suffix++;
+        }
+
+        return candidate;
     }
 
     internal static TextSpan FindSpecifierSpan(StatementSyntax statement, string rawSpecifier)
