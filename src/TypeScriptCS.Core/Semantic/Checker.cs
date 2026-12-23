@@ -2378,6 +2378,20 @@ public sealed partial class Checker
     {
         var callee = TypeRelations.Materialize(rawCallee);
         var signature = FindContextualSignature(callee, isNew);
+        if (signature is null && !isNew && callee is ObjectType { CallSignatures.Count: > 1 } overloadedCallee)
+        {
+            foreach (var candidate in overloadedCallee.CallSignatures)
+            {
+                var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+                var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
+                if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
+                {
+                    signature = (candidate.Parameters, candidate.TypeParameters, candidate.ReturnType);
+                    break;
+                }
+            }
+        }
+
         if (signature is null)
         {
             return arguments.Select(CheckExpression).ToArray();
@@ -3091,6 +3105,17 @@ public sealed partial class Checker
                 return;
             case FunctionType parameterFunction when argumentType is FunctionType argumentFunction:
                 InferTypeArguments(parameterFunction.ReturnType, argumentFunction.ReturnType, mapping, visited, depth + 1);
+                if (parameterFunction.TypePredicate is { } parameterPredicate &&
+                    argumentFunction.TypePredicate is { } argumentPredicate)
+                {
+                    InferTypeArguments(
+                        parameterPredicate.AssertedType,
+                        argumentPredicate.AssertedType,
+                        mapping,
+                        visited,
+                        depth + 1);
+                }
+
                 for (var i = 0; i < parameterFunction.Parameters.Count && i < argumentFunction.Parameters.Count; i++)
                 {
                     InferTypeArguments(parameterFunction.Parameters[i].Type, argumentFunction.Parameters[i].Type, mapping, visited, depth + 1);
@@ -4055,6 +4080,72 @@ public sealed partial class Checker
         // method, or outer arrow. Keep the active type-parameter environment so a nested
         // arrow's return annotation can name the outer type parameters.
         var environment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters, CurrentTypeEnvironment);
+        if (contextualType is not null &&
+            contextualType.TypeParameters.Count > 0 &&
+            arrow.TypeParameters.Count > 0)
+        {
+            var contextualMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            var arrowParametersByName = new Dictionary<string, TsType>(StringComparer.Ordinal);
+            for (var i = 0; i < arrow.TypeParameters.Count; i++)
+            {
+                var parameterName = arrow.TypeParameters[i].Name.Value;
+                if (environment.TryGetValue(parameterName, out var arrowParameter) &&
+                    arrowParameter is TypeParameterType)
+                {
+                    arrowParametersByName.TryAdd(parameterName, arrowParameter);
+                }
+            }
+
+            var usedArrowParameters = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < contextualType.TypeParameters.Count; i++)
+            {
+                var contextualParameter = contextualType.TypeParameters[i];
+                if (arrowParametersByName.TryGetValue(contextualParameter.Name, out var mapped) &&
+                    usedArrowParameters.Add(mapped))
+                {
+                    contextualMapping[contextualParameter.Identity] = mapped;
+                }
+            }
+
+            for (var i = 0; i < contextualType.TypeParameters.Count; i++)
+            {
+                var contextualParameter = contextualType.TypeParameters[i];
+                if (contextualMapping.ContainsKey(contextualParameter.Identity))
+                {
+                    continue;
+                }
+
+                var arrowParameterName = i < arrow.TypeParameters.Count ? arrow.TypeParameters[i].Name.Value : null;
+                if (arrowParameterName is not null &&
+                    environment.TryGetValue(arrowParameterName, out var mapped) &&
+                    mapped is TypeParameterType &&
+                    usedArrowParameters.Add(mapped))
+                {
+                    contextualMapping[contextualParameter.Identity] = mapped;
+                }
+            }
+
+            var mappedParameters = contextualType.Parameters
+                .Select(parameter => parameter with { Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, contextualMapping)) })
+                .ToArray();
+            var mappedReturnType = TypeRelations.Materialize(TypeRelations.Substitute(contextualType.ReturnType, contextualMapping));
+            var mappedPredicate = contextualType.TypePredicate is null
+                ? null
+                : new TypePredicateInfo(
+                    contextualType.TypePredicate.ParameterName,
+                    TypeRelations.Materialize(TypeRelations.Substitute(contextualType.TypePredicate.AssertedType, contextualMapping)));
+            contextualType = new FunctionType(
+                mappedParameters,
+                mappedReturnType,
+                contextualType.Name,
+                typeParameters: contextualType.TypeParameters
+                    .Select(parameter => contextualMapping.TryGetValue(parameter.Identity, out var mapped) && mapped is TypeParameterType mappedParameter
+                        ? mappedParameter
+                        : parameter)
+                    .ToArray(),
+                typePredicate: mappedPredicate);
+        }
+
         if (Strict)
         {
             for (var i = 0; i < arrow.Parameters.Count; i++)

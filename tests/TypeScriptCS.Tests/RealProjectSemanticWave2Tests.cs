@@ -155,6 +155,43 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void ContextualizesGenericReturnsAndOverloadedArrayMethods()
+    {
+        const string source = """
+            interface HKT<F, A> { readonly _F: F; readonly _A: A }
+            interface Applicative<F> {
+              of: <A>(a: A) => HKT<F, A>
+              ap: <A, B>(fab: HKT<F, (a: A) => B>, fa: HKT<F, A>) => HKT<F, B>
+              map: <A, B>(fa: HKT<F, A>, f: (a: A) => B) => HKT<F, B>
+            }
+            interface Monoid<A> { concat: (x: A, y: A) => A; empty: A }
+            function getMonoid<F>(F: Applicative<F>): <A>(M: Monoid<A>) => Monoid<HKT<F, A>> {
+              return <A>(M: Monoid<A>) => ({
+                concat: (first: HKT<F, A>, second: HKT<F, A>) => F.ap(F.map(first, (x: A) => (y: A) => M.concat(x, y)), second),
+                empty: F.of(M.empty),
+              })
+            }
+
+            interface NonEmptyArray<A> extends Array<A> { 0: A }
+            declare const values: NonEmptyArray<string>
+            const array: string[] = values
+
+            declare const items: string[]
+            declare const isX: (value: string) => value is 'x'
+            const refined: 'x'[] = items.filter(isX)
+            const inline: 'x'[] = items.filter((value): value is 'x' => value === 'x')
+
+            interface Flt {
+              filter<A, B extends A>(fa: A[], p: (a: A) => a is B): B[]
+              filter<A>(fa: A[], p: (a: A) => boolean): A[]
+            }
+            const impl: Flt['filter'] = <A>(fa: A[], p: (a: A) => boolean) => fa
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>

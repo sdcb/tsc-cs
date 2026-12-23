@@ -1216,13 +1216,19 @@ public static class TypeRelations
                 target is ObjectType targetCallableObject &&
                 targetCallableObject.CallSignatures.Count > 0)
             {
-                if (!IsFunctionAssignableTo(sourceCallableFunction, targetCallableObject.CallSignatures[0], active, out var callableFailure))
+                RelationFailure? callableFailure = null;
+                foreach (var callSignature in targetCallableObject.CallSignatures)
                 {
-                    failure = callableFailure ?? Mismatch(source, target);
-                    return false;
+                    if (IsFunctionAssignableTo(sourceCallableFunction, callSignature, active, out var signatureFailure))
+                    {
+                        return true;
+                    }
+
+                    callableFailure ??= signatureFailure;
                 }
 
-                return true;
+                failure = callableFailure ?? Mismatch(source, target);
+                return false;
             }
 
             if (source is FunctionType or ConstructorType && target is PrimitiveType { DisplayName: "object" })
@@ -1776,6 +1782,18 @@ public static class TypeRelations
                     []))
                 .Nest(top);
             return false;
+        }
+
+        if (target.TypePredicate is { } targetPredicate)
+        {
+            if (source.TypePredicate is not { } sourcePredicate ||
+                !IsAssignableTo(sourcePredicate.AssertedType, targetPredicate.AssertedType, active, out var predicateFailure))
+            {
+                failure = new RelationFailure(
+                    top,
+                    [$"  Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'."]);
+                return false;
+            }
         }
 
         return true;

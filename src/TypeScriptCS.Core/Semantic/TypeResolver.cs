@@ -1767,6 +1767,31 @@ public sealed class TypeResolver
         return ResolveClassArrayElementTypeCore(declaration, environment);
     }
 
+    internal TsType? ResolveInterfaceArrayElementType(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
+    {
+        foreach (var extended in declaration.Extends)
+        {
+            if (extended is not TypeReferenceSyntax reference ||
+                reference.TypeName.Value is not ("Array" or "ReadonlyArray"))
+            {
+                continue;
+            }
+
+            var resolved = ResolveType(extended, environment);
+            if (resolved is ArrayType arrayType)
+            {
+                return arrayType.ElementType;
+            }
+
+            if (resolved is ObjectType objectType && objectType.ArrayElementType is { } elementType)
+            {
+                return elementType;
+            }
+        }
+
+        return null;
+    }
+
     private TsType? ResolveClassArrayElementTypeCore(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
         foreach (var clause in declaration.HeritageClauses)
@@ -2818,8 +2843,49 @@ public sealed class TypeResolver
             }
         }
 
-        return new ResolvedObjectMembers(properties, indexSignatures, callSignatures, constructSignatures);
+        var mergedProperties = new List<TsProperty>(properties.Count);
+        foreach (var property in properties)
+        {
+            var existingIndex = mergedProperties.FindIndex(existing => existing.Name == property.Name);
+            if (existingIndex < 0)
+            {
+                mergedProperties.Add(property);
+                continue;
+            }
+
+            var existingOverloads = GetMethodOverloads(mergedProperties[existingIndex].Type);
+            var incomingOverloads = GetMethodOverloads(property.Type);
+            if (existingOverloads is not null && incomingOverloads is not null &&
+                (existingOverloads.Any(HasTypePredicateSignature) ||
+                 incomingOverloads.Any(HasTypePredicateSignature)))
+            {
+                mergedProperties[existingIndex] = property with
+                {
+                    Type = new ObjectType(
+                        property.Name,
+                        callSignatures: [.. existingOverloads, .. incomingOverloads])
+                };
+            }
+            else
+            {
+                mergedProperties[existingIndex] = property;
+            }
+        }
+
+        return new ResolvedObjectMembers(mergedProperties, indexSignatures, callSignatures, constructSignatures);
     }
+
+    private static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch
+    {
+        FunctionType function => [function],
+        ObjectType { Name: not null, CallSignatures.Count: > 0, Properties.Count: 0, ConstructSignatures.Count: 0 } overloads => overloads.CallSignatures,
+        _ => null,
+    };
+
+    private static bool HasTypePredicateSignature(FunctionType signature) =>
+        signature.TypePredicate is not null ||
+        signature.Parameters.Any(static parameter =>
+            parameter.Type is FunctionType { TypePredicate: not null });
 
     private IReadOnlyList<TsProperty> ResolveProperties(IReadOnlyList<TypeElementSyntax> members, IReadOnlyDictionary<string, TsType> environment) =>
         ResolveMembers(members, environment).Properties;

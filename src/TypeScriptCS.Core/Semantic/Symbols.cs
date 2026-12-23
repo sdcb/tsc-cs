@@ -110,10 +110,13 @@ public sealed class InterfaceSymbol : TypeSymbol
 
             return resolved = members;
         }
+        var arrayElementType = _resolver.ResolveInterfaceArrayElementType(_declaration, environment);
         return new ObjectType(
             displayName,
             () => GetMembers().Properties,
             environment,
+            arrayElementType: arrayElementType,
+            isArrayDerived: arrayElementType is not null,
             indexSignatureResolver: () => GetMembers().IndexSignatures,
             callSignatureResolver: () => GetMembers().CallSignatures,
             constructSignatureResolver: () => GetMembers().ConstructSignatures);
