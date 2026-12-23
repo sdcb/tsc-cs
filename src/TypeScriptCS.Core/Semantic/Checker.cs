@@ -2242,9 +2242,21 @@ public sealed partial class Checker
             if (initializerType is not null)
             {
                 _flow.Assigned[symbol] = true;
-                SetFlowType(_flow, symbol, nullishInitializedEvolvingAny
+                var flowInitializerType = nullishInitializedEvolvingAny
                     ? initializerType
-                    : WidenForAssignment(initializerType, symbol.Type));
+                    : WidenForAssignment(initializerType, symbol.Type);
+                if (declaredType is not null && initializerType is not null &&
+                    checkedInitializerType is not null &&
+                    !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+                {
+                    // Provenance: flow analysis must not narrow an explicitly typed
+                    // declaration to an incompatible initializer type. The bad
+                    // initializer is diagnosed above, but reads of the variable keep
+                    // its declared type (matching pinned checker flow semantics).
+                    flowInitializerType = declaredType;
+                }
+
+                SetFlowType(_flow, symbol, flowInitializerType);
             }
             else
             {
@@ -6847,7 +6859,16 @@ public sealed partial class Checker
                 return true;
             case PrimitiveType { DisplayName: "string" }:
                 return TryGetStringPropertyType(propertyName, out propertyType);
-            case PrimitiveType { DisplayName: "number" or "boolean" or "bigint" or "symbol" or "object" }:
+            case PrimitiveType { DisplayName: "number" }:
+                return TryGetPrimitiveWrapperPropertyType("Number", PrimitiveType.Number, propertyName, out propertyType);
+            case PrimitiveType { DisplayName: "boolean" }:
+                return TryGetPrimitiveWrapperPropertyType("Boolean", PrimitiveType.Boolean, propertyName, out propertyType);
+            case PrimitiveType { DisplayName: "bigint" }:
+                return TryGetPrimitiveWrapperPropertyType("BigInt", PrimitiveType.BigInt, propertyName, out propertyType);
+            case PrimitiveType { DisplayName: "symbol" }:
+                return TryGetPrimitiveWrapperPropertyType("Symbol", PrimitiveType.Symbol, propertyName, out propertyType);
+            case PrimitiveType { DisplayName: "object" }:
+                return TryGetPrimitiveWrapperPropertyType("Object", PrimitiveType.Object, propertyName, out propertyType);
             case FunctionType:
             case ConstructorType:
             case EnumType:
@@ -7221,6 +7242,66 @@ public sealed partial class Checker
         }
 
         if (hasWrapperInterface || _types.ContainsKey("Object") || _libraries is not null && _libraries.TryGetType("Object", out _))
+        {
+            propertyType = PrimitiveType.Any;
+            return false;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return true;
+    }
+
+    private bool TryGetPrimitiveWrapperPropertyType(
+        string wrapperName,
+        TsType primitive,
+        string propertyName,
+        out TsType propertyType)
+    {
+        // Provenance: upstream checker resolves primitive properties through the
+        // apparent type (`getApparentType` -> global Number/Boolean/BigInt/Symbol/
+        // Object interface) before looking up properties. Returning `any` for every
+        // primitive member both hid TS2339 errors and erased method return types
+        // such as Number.prototype.toString(): string.
+        var hasWrapperInterface = false;
+        if (_types.TryGetValue(wrapperName, out var localWrapper) &&
+            localWrapper is InterfaceSymbol localWrapperInterface)
+        {
+            hasWrapperInterface = true;
+            if (TryGetInstantiatedInterfaceProperty(localWrapperInterface, primitive, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (_libraries is not null && _libraries.TryGetType(wrapperName, out var libraryWrapper))
+        {
+            hasWrapperInterface = true;
+            if (libraryWrapper is InterfaceSymbol libraryWrapperInterface &&
+                TryGetInstantiatedInterfaceProperty(libraryWrapperInterface, primitive, propertyName, out propertyType))
+            {
+                return true;
+            }
+        }
+
+        if (wrapperName != "Object" &&
+            _types.TryGetValue("Object", out var localObject) &&
+            localObject is InterfaceSymbol localObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(localObjectInterface, primitive, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (wrapperName != "Object" &&
+            _libraries is not null &&
+            _libraries.TryGetType("Object", out var libraryObject) &&
+            libraryObject is InterfaceSymbol libraryObjectInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryObjectInterface, primitive, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (hasWrapperInterface || _types.ContainsKey("Object") ||
+            _libraries is not null && _libraries.TryGetType("Object", out _))
         {
             propertyType = PrimitiveType.Any;
             return false;
