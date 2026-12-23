@@ -25,6 +25,63 @@ internal sealed record ValueResolution(
     ModuleBinder? Owner = null,
     ValueSymbol? Symbol = null);
 
+internal static class NamespaceDeclarationSyntaxHelpers
+{
+    public readonly record struct Level(ModuleDeclarationSyntax Declaration, IdentifierNameSyntax Name);
+
+    public static IReadOnlyList<Level> GetChain(ModuleDeclarationSyntax declaration)
+    {
+        var levels = new List<Level>();
+        ModuleDeclarationSyntax? current = declaration;
+        while (current is not null && current.Name is IdentifierNameSyntax name)
+        {
+            levels.Add(new Level(current, name));
+            current = current.Body as ModuleDeclarationSyntax;
+        }
+
+        return levels;
+    }
+
+    /// <summary>
+    /// Returns the module block for a namespace declaration, normalizing the parser's
+    /// dotted chain (<c>A</c> -> <c>B</c> -> leaf block) into nested declarations with
+    /// direct module blocks. Each synthetic layer preserves the original declaration's
+    /// modifiers, name node, and span so diagnostics and visibility decisions remain
+    /// anchored to the source.
+    /// </summary>
+    public static ModuleBlockSyntax? GetModuleBlock(ModuleDeclarationSyntax declaration)
+    {
+        return declaration.Body switch
+        {
+            ModuleBlockSyntax block => block,
+            ModuleDeclarationSyntax nested
+                when declaration.Name is IdentifierNameSyntax && nested.Name is IdentifierNameSyntax =>
+                new ModuleBlockSyntax(declaration.Source, declaration.Span, [NormalizeDottedBody(nested)]),
+            _ => null,
+        };
+    }
+
+    private static ModuleDeclarationSyntax NormalizeDottedBody(ModuleDeclarationSyntax declaration)
+    {
+        if (declaration.Body is not ModuleDeclarationSyntax nested ||
+            declaration.Name is not IdentifierNameSyntax ||
+            nested.Name is not IdentifierNameSyntax)
+        {
+            return declaration;
+        }
+
+        var normalizedNested = NormalizeDottedBody(nested);
+        var body = new ModuleBlockSyntax(nested.Source, nested.Span, [normalizedNested]);
+        return new ModuleDeclarationSyntax(
+            declaration.Source,
+            declaration.Span,
+            declaration.Modifiers,
+            declaration.Keyword,
+            declaration.Name,
+            body);
+    }
+}
+
 internal sealed class ModuleLinkContext
 {
     private readonly Dictionary<string, SourceModule> _modules;
@@ -540,6 +597,8 @@ internal sealed class ModuleBinder
     private readonly Dictionary<SyntaxNode, TypeSymbol> _conflictingDeclarationTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, List<TextSpan>> _instantiatedNamespaceDeclarations = new(StringComparer.Ordinal);
     private readonly HashSet<int> _reportedNamespaceOrderingDiagnostics = [];
+    private readonly HashSet<string> _namespaceValuesOverriddenByValue = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _exportedNamespacePaths = new(StringComparer.Ordinal);
     private static long s_augmentationScopeSequence;
     private bool _exportEqualsUnknown;
 
@@ -562,6 +621,7 @@ internal sealed class ModuleBinder
             return;
         }
 
+        CollectExportedNamespacePaths();
         CreateNestedNamespaceBinders();
 
         var defaultFunctionsByName = new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
@@ -638,7 +698,8 @@ internal sealed class ModuleBinder
                         valueSymbol: null,
                         implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock } moduleDeclaration:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     RegisterNamespaceDeclarations(
                         [namespaceName.Value],
                         namespaceBlock,
@@ -733,7 +794,8 @@ internal sealed class ModuleBinder
                     }
 
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } moduleBlock } moduleDeclaration:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } moduleBlock:
                     if (!_namespaceSymbolsByName.TryGetValue(namespaceName.Value, out var namespaceValue))
                     {
                         var nestedBinder = _nestedNamespaceBindersByName[namespaceName.Value];
@@ -773,11 +835,31 @@ internal sealed class ModuleBinder
     private void CreateNestedNamespaceBinders()
     {
         var blocksByName = new Dictionary<string, NamespaceBlockBuilder>(StringComparer.Ordinal);
+        var exportedNamespaceNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in _module.Syntax.Statements)
+        {
+            if (statement is ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration &&
+                (IsExported(moduleDeclaration.Modifiers) || _module.IsImplicitlyExported(moduleDeclaration)))
+            {
+                exportedNamespaceNames.Add(namespaceName.Value);
+            }
+        }
+
         foreach (var statement in _module.Syntax.Statements)
         {
             if (statement is not ModuleDeclarationSyntax moduleDeclaration ||
                 moduleDeclaration.Name is not IdentifierNameSyntax namespaceName ||
-                moduleDeclaration.ModuleBlock is not { } block)
+                NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is not { } block)
+            {
+                continue;
+            }
+
+            // Upstream keeps exported namespace members in a separate export symbol from
+            // local declarations of the same name. When both forms merge, qualified lookup
+            // through the exported namespace sees only the exported declarations.
+            var statementIsExported = IsExported(moduleDeclaration.Modifiers) ||
+                                      _module.IsImplicitlyExported(moduleDeclaration);
+            if (!statementIsExported && exportedNamespaceNames.Contains(namespaceName.Value))
             {
                 continue;
             }
@@ -831,23 +913,92 @@ internal sealed class ModuleBinder
         }
     }
 
-    internal List<TsProperty> GetNamespaceRuntimeProperties() =>
-        BuildNamespaceProperties(_module.Syntax.Statements);
-
-    private List<TsProperty> BuildNamespaceProperties(IReadOnlyList<StatementSyntax> statements)
+    private void CollectExportedNamespacePaths()
     {
-        var properties = new List<TsProperty>();
+        _exportedNamespacePaths.Clear();
+        CollectExportedNamespacePaths(
+            _module.Syntax.Statements,
+            [],
+            _module.IsAmbientContext,
+            _module.ImplicitlyExportsDeclarations,
+            _module.ImplicitExportStatements);
+    }
+
+    private void CollectExportedNamespacePaths(
+        IReadOnlyList<StatementSyntax> statements,
+        IReadOnlyList<string> parentPath,
+        bool ambientContext,
+        bool implicitExports,
+        IReadOnlySet<StatementSyntax>? implicitExportStatements)
+    {
         foreach (var statement in statements)
         {
-            if ((statement switch
+            if (statement is not ModuleDeclarationSyntax moduleDeclaration)
+            {
+                continue;
+            }
+
+            var chain = NamespaceDeclarationSyntaxHelpers.GetChain(moduleDeclaration);
+            if (chain.Count == 0 || chain[^1].Declaration.Body is not ModuleBlockSyntax leafBlock)
+            {
+                continue;
+            }
+
+            var path = new List<string>(parentPath.Count + chain.Count);
+            path.AddRange(parentPath);
+            var chainAmbient = ambientContext;
+            var statementImplicitlyExported = implicitExportStatements?.Contains(moduleDeclaration) ?? implicitExports;
+            for (var i = 0; i < chain.Count; i++)
+            {
+                var level = chain[i];
+                var exportedFromParent = IsExported(level.Declaration.Modifiers) ||
+                                         (i == 0 && statementImplicitlyExported);
+                path.Add(level.Name.Value);
+                if (path.Count > 1 && exportedFromParent)
                 {
-                    VariableStatementSyntax variable => variable.Modifiers,
-                    FunctionDeclarationSyntax function => function.Modifiers,
-                    ClassDeclarationSyntax @class => @class.Modifiers,
-                    EnumDeclarationSyntax @enum => @enum.Modifiers,
-                    ModuleDeclarationSyntax module => module.Modifiers,
-                    _ => SyntaxModifiers.None,
-                } & SyntaxModifiers.Export) == 0)
+                    _exportedNamespacePaths.Add(GetNamespacePathKey(path));
+                }
+
+                chainAmbient |= (level.Declaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            }
+
+            var leafImplicitExports = chainAmbient &&
+                                      !SourceModule.HasTopLevelExportDeclarations(leafBlock.Statements);
+            CollectExportedNamespacePaths(
+                leafBlock.Statements,
+                path,
+                chainAmbient,
+                leafImplicitExports,
+                implicitExportStatements: null);
+        }
+    }
+
+    internal List<TsProperty> GetNamespaceRuntimeProperties() =>
+        BuildNamespaceProperties(
+            _module.Syntax.Statements,
+            _module.IsAmbientContext && _module.ImplicitExportStatements is null);
+
+    private List<TsProperty> BuildNamespaceProperties(
+        IReadOnlyList<StatementSyntax> statements,
+        bool isAmbientNamespace = false)
+    {
+        var properties = new List<TsProperty>();
+        var implicitlyExports = isAmbientNamespace &&
+            !SourceModule.HasTopLevelExportDeclarations(statements);
+        foreach (var statement in statements)
+        {
+            var modifiers = statement switch
+            {
+                VariableStatementSyntax variable => variable.Modifiers,
+                FunctionDeclarationSyntax function => function.Modifiers,
+                ClassDeclarationSyntax @class => @class.Modifiers,
+                EnumDeclarationSyntax @enum => @enum.Modifiers,
+                ModuleDeclarationSyntax module => module.Modifiers,
+                _ => SyntaxModifiers.None,
+            };
+            if ((modifiers & SyntaxModifiers.Export) == 0 &&
+                !implicitlyExports &&
+                !_module.IsImplicitlyExported(statement))
             {
                 continue;
             }
@@ -879,8 +1030,12 @@ internal sealed class ModuleBinder
                 case EnumDeclarationSyntax enumDeclaration:
                     properties.Add(new TsProperty(enumDeclaration.Name.Value, PrimitiveType.Any, false, false));
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
-                    var nestedProperties = BuildNamespaceProperties(nestedBlock.Statements);
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
+                    var nestedAmbient = isAmbientNamespace ||
+                                        _module.IsImplicitlyExported(nestedDeclaration) ||
+                                        (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+                    var nestedProperties = BuildNamespaceProperties(nestedBlock.Statements, nestedAmbient);
                     properties.Add(new TsProperty(
                         nestedName.Value,
                         new ObjectType(nestedName.Value, () => nestedProperties),
@@ -1666,8 +1821,8 @@ internal sealed class ModuleBinder
             if (statement is ModuleDeclarationSyntax
                 {
                     Name: IdentifierNameSyntax namespaceName,
-                    ModuleBlock: { } block,
-                } &&
+                } namespaceDeclaration &&
+                NamespaceDeclarationSyntaxHelpers.GetModuleBlock(namespaceDeclaration) is { } block &&
                 namespaceName.Value == name)
             {
                 foundNamespace = true;
@@ -1692,9 +1847,15 @@ internal sealed class ModuleBinder
                 case ClassDeclarationSyntax:
                 case EnumDeclarationSyntax:
                     return true;
-                case ModuleDeclarationSyntax { ModuleBlock: { } nested } moduleDeclaration
-                    when moduleDeclaration.Keyword != SyntaxKind.GlobalKeyword && HasInstantiatedNamespaceMembers(nested):
-                    return true;
+                case ModuleDeclarationSyntax moduleDeclaration
+                    when moduleDeclaration.Keyword != SyntaxKind.GlobalKeyword &&
+                         NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } nested:
+                    if (HasInstantiatedNamespaceMembers(nested))
+                    {
+                        return true;
+                    }
+
+                    break;
             }
         }
 
@@ -1935,11 +2096,13 @@ internal sealed class ModuleBinder
             if (statement is ModuleDeclarationSyntax
                 {
                     Name: IdentifierNameSyntax namespaceName,
-                    ModuleBlock: { } block,
-                } &&
+                } moduleDeclaration &&
+                NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } block &&
                 namespaceName.Value == name)
             {
-                properties.AddRange(BuildNamespaceProperties(block.Statements));
+                var isAmbientNamespace = _module.IsAmbientContext ||
+                                         (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+                properties.AddRange(BuildNamespaceProperties(block.Statements, isAmbientNamespace));
             }
         }
 
@@ -2639,11 +2802,8 @@ internal sealed class ModuleBinder
                         new InterfaceSymbol(declaration, augmentationResolver),
                         null);
                     break;
-                case ModuleDeclarationSyntax
-                {
-                    Name: IdentifierNameSyntax namespaceName,
-                    ModuleBlock: { } namespaceBlock,
-                }:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     MergeAugmentedNamespace(namespaceName.Value, namespaceBlock, augmentationOrigin);
                     break;
             }
@@ -2836,7 +2996,8 @@ internal sealed class ModuleBinder
     private void RegisterNamespaceDeclarations(
         IReadOnlyList<string> namespacePath,
         ModuleBlockSyntax block,
-        bool isAmbientNamespace)
+        bool isAmbientNamespace,
+        bool localVisibilityOnly = false)
     {
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/binder/binder.go bindModuleDeclaration, setExportContextFlag,
@@ -2854,14 +3015,14 @@ internal sealed class ModuleBinder
                         namespacePath,
                         new InterfaceSymbol(interfaceDeclaration, _resolver),
                         null,
-                        implicitlyExports || IsExported(interfaceDeclaration.Modifiers));
+                        !localVisibilityOnly && (implicitlyExports || IsExported(interfaceDeclaration.Modifiers)));
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         new TypeAliasSymbol(typeAlias, _resolver),
                         null,
-                        implicitlyExports || IsExported(typeAlias.Modifiers));
+                        !localVisibilityOnly && (implicitlyExports || IsExported(typeAlias.Modifiers)));
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
@@ -2881,7 +3042,7 @@ internal sealed class ModuleBinder
                         namespacePath,
                         classSymbol,
                         classValue,
-                        implicitlyExports || IsExported(classDeclaration.Modifiers));
+                        !localVisibilityOnly && (implicitlyExports || IsExported(classDeclaration.Modifiers)));
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumSymbol = new EnumSymbol(enumDeclaration);
@@ -2894,7 +3055,7 @@ internal sealed class ModuleBinder
                             EnumDeclaration = enumDeclaration,
                             DeclarationTypeSymbol = enumSymbol,
                         },
-                        implicitlyExports || IsExported(enumDeclaration.Modifiers));
+                        !localVisibilityOnly && (implicitlyExports || IsExported(enumDeclaration.Modifiers)));
                     break;
                 case VariableStatementSyntax variableStatement:
                     var isConst = variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword;
@@ -2902,6 +3063,12 @@ internal sealed class ModuleBinder
                     {
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
+                            if (NamespaceValueExists(namespacePath, variableName.Value))
+                            {
+                                _namespaceValuesOverriddenByValue.Add(
+                                    GetNamespaceValueKey(namespacePath, variableName.Value));
+                            }
+
                             _resolver.RegisterNamespaceMember(
                                 namespacePath,
                                 null,
@@ -2914,7 +3081,7 @@ internal sealed class ModuleBinder
                                     Type = PrimitiveType.Any,
                                     IsTypeResolved = true,
                                 },
-                                implicitlyExports || IsExported(variableStatement.Modifiers));
+                                !localVisibilityOnly && (implicitlyExports || IsExported(variableStatement.Modifiers)));
                         }
                     }
 
@@ -2938,13 +3105,18 @@ internal sealed class ModuleBinder
                         namespacePath,
                         null,
                         functionValue,
-                        implicitlyExports || IsExported(functionDeclaration.Modifiers));
+                        !localVisibilityOnly && (implicitlyExports || IsExported(functionDeclaration.Modifiers)));
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock } nestedDeclaration:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                     var nestedPath = new List<string>(namespacePath.Count + 1);
                     nestedPath.AddRange(namespacePath);
                     nestedPath.Add(nestedName.Value);
-                    var nestedExported = implicitlyExports || IsExported(nestedDeclaration.Modifiers);
+                    var nestedExported = !localVisibilityOnly &&
+                                         (implicitlyExports || IsExported(nestedDeclaration.Modifiers));
+                    var nestedLocalVisibilityOnly = localVisibilityOnly ||
+                                                    !nestedExported &&
+                                                    _exportedNamespacePaths.Contains(GetNamespacePathKey(nestedPath));
                     var nestedAmbient = isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
                     var nestedInstantiated = SymbolFlagsAdapter.IsInstantiatedNamespace(nestedBlock.Statements);
                     _resolver.RegisterNestedNamespace(nestedPath, nestedExported);
@@ -2961,22 +3133,31 @@ internal sealed class ModuleBinder
                         // use SymbolFlagsNamespaceModule (not a value) and do not conflict with
                         // value declarations. Route the block through RegisterNamespaceMember so
                         // namespace/class/function/enum/var merging shares one binder table.
-                        _resolver.RegisterNamespaceMember(
-                            namespacePath,
-                            null,
-                            new ValueSymbol(nestedName.Value, nestedName.Span)
-                            {
-                                Modifiers = nestedDeclaration.Modifiers,
-                                Type = new ObjectType(nestedName.Value),
-                                IsTypeResolved = true,
-                            },
-                            nestedExported);
+                        // Once a later value declaration has already conflicted with this
+                        // namespace name, upstream keeps the namespace declarations merged
+                        // into the original local symbol and does not report the same
+                        // namespace-versus-variable conflict again.
+                        var namespaceKey = GetNamespaceValueKey(namespacePath, nestedName.Value);
+                        if (!_namespaceValuesOverriddenByValue.Contains(namespaceKey))
+                        {
+                            _resolver.RegisterNamespaceMember(
+                                namespacePath,
+                                null,
+                                new ValueSymbol(nestedName.Value, nestedName.Span)
+                                {
+                                    Modifiers = nestedDeclaration.Modifiers,
+                                    Type = new ObjectType(nestedName.Value),
+                                    IsTypeResolved = true,
+                                },
+                                nestedExported);
+                        }
                     }
 
                     RegisterNamespaceDeclarations(
                         nestedPath,
                         nestedBlock,
-                        nestedAmbient);
+                        nestedAmbient,
+                        nestedLocalVisibilityOnly);
                     break;
             }
         }
@@ -2984,6 +3165,21 @@ internal sealed class ModuleBinder
 
     private static string GetNamespaceValueKey(IReadOnlyList<string> namespacePath, string name) =>
         string.Join('\0', namespacePath) + "\0" + name;
+
+    private static string GetNamespacePathKey(IReadOnlyList<string> namespacePath) =>
+        string.Join('\0', namespacePath);
+
+    private bool NamespaceValueExists(IReadOnlyList<string> namespacePath, string name)
+    {
+        var scope = _resolver.FindNamespaceScope(namespacePath);
+        if (scope is null)
+        {
+            return false;
+        }
+
+        return scope.NamespaceValueDeclarations.ContainsKey(name) ||
+               scope.Values.TryGetValue(name, out var existing) && ValueSymbol.IsNamespaceValueSymbol(existing);
+    }
 
     private void TrackNamespaceOrderingForClassOrFunction(
         string key,

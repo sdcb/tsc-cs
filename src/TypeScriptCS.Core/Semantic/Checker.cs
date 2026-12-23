@@ -224,7 +224,8 @@ public sealed partial class Checker
                 case EnumDeclarationSyntax enumDeclaration:
                     RegisterType(new EnumSymbol(enumDeclaration), enumDeclaration.Name.Span);
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock }:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     RegisterNamespaceDeclarations([namespaceName.Value], namespaceBlock);
                     break;
             }
@@ -328,7 +329,8 @@ public sealed partial class Checker
                         IsTypeResolved = true,
                     });
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                     RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
                     break;
             }
@@ -380,7 +382,8 @@ public sealed partial class Checker
                         DeclarationTypeSymbol = _types.GetValueOrDefault(enumDeclaration.Name.Value),
                     });
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } moduleBlock } moduleDeclaration:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } moduleBlock:
                     RegisterValue(CreateNamespaceValueSymbol(
                         namespaceName,
                         moduleBlock,
@@ -419,6 +422,7 @@ public sealed partial class Checker
                     FunctionDeclarationSyntax function => function.Modifiers,
                     ClassDeclarationSyntax @class => @class.Modifiers,
                     EnumDeclarationSyntax @enum => @enum.Modifiers,
+                    ModuleDeclarationSyntax module => module.Modifiers,
                     _ => SyntaxModifiers.None,
                 } & SyntaxModifiers.Export) == 0)
             {
@@ -459,6 +463,16 @@ public sealed partial class Checker
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     properties.Add(new TsProperty(enumDeclaration.Name.Value, PrimitiveType.Any, false, false));
+                    break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
+                    var nestedAmbient = isAmbient || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+                    var nestedProperties = CreateNamespaceProperties(nestedBlock, nestedAmbient);
+                    properties.Add(new TsProperty(
+                        nestedName.Value,
+                        new ObjectType(nestedName.Value, () => nestedProperties),
+                        false,
+                        false));
                     break;
             }
         }
@@ -1010,7 +1024,8 @@ public sealed partial class Checker
                 case VariableStatementSyntax variableStatement:
                     CheckTopLevelVariableStatement(variableStatement);
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock }:
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     CheckNamespaceBlock(namespaceBlock, [namespaceName.Value]);
                     break;
                 default:
@@ -1087,7 +1102,8 @@ public sealed partial class Checker
                     case ExpressionStatementSyntax:
                         _ = CheckStatement(statement);
                         break;
-                    case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
+                    case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                        when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                         CheckNamespaceBlock(nestedBlock, [.. namespacePath, nestedName.Value]);
                         break;
                 }
@@ -1199,26 +1215,46 @@ public sealed partial class Checker
 
             foreach (var nestedName in namespaceScope.Namespaces.Keys)
             {
-                var nestedProperties = new List<TsProperty>();
                 if (namespaceScope.Namespaces.TryGetValue(nestedName, out var nestedScope))
                 {
-                    foreach (var member in nestedScope.Types.Keys.Concat(nestedScope.Values.Keys))
-                    {
-                        nestedProperties.Add(new TsProperty(member, PrimitiveType.Any, false, false));
-                    }
+                    scope.TryAdd(
+                        nestedName,
+                        new ValueSymbol(nestedName, default)
+                        {
+                            Type = CreateNamespaceScopeObjectType(nestedName, nestedScope),
+                            IsTypeResolved = true,
+                        });
                 }
-
-                scope.TryAdd(
-                    nestedName,
-                    new ValueSymbol(nestedName, default)
-                    {
-                        Type = new ObjectType(nestedName, () => nestedProperties),
-                        IsTypeResolved = true,
-                    });
             }
         }
 
         return scope;
+    }
+
+    private static ObjectType CreateNamespaceScopeObjectType(string name, NamespaceScope scope)
+    {
+        return new ObjectType(name, () =>
+        {
+            var properties = new List<TsProperty>();
+            foreach (var member in scope.ExportedTypes.Keys.Concat(scope.ExportedValues.Keys))
+            {
+                properties.Add(new TsProperty(member, PrimitiveType.Any, false, false));
+            }
+
+            foreach (var nestedName in scope.ExportedNamespaces)
+            {
+                if (scope.Namespaces.TryGetValue(nestedName, out var nestedScope))
+                {
+                    properties.Add(new TsProperty(
+                        nestedName,
+                        CreateNamespaceScopeObjectType(nestedName, nestedScope),
+                        false,
+                        false));
+                }
+            }
+
+            return properties;
+        });
     }
 
     private void CheckFunctionDeclaration(
