@@ -23,3 +23,15 @@ contextual-any path used by generic Promise chaining.
 
 These rejections are kept here so later waves do not repeat them without a
 targeted relation fix and a complete real-project gate.
+
+## Rejected: bundled-library duplicate type conflict diagnostics
+
+Adding script-level duplicate diagnostics for a local type alias that conflicts
+with a bundled library symbol fixed `type Parameters<...>` against the pinned
+oracle, but immediately broke two existing tests that intentionally declare
+local `Node` and `Omit` aliases (`GenericInferenceWave3Tests` and
+`RecursiveGenericAliasSubstitutionWaveTests`).  The change was reverted because
+the overnight contract requires the full existing unit suite to stay green and
+does not permit rewriting existing expected results.  A future change should
+first align the library-selection/global-symbol model and update tests in a
+separate reviewed change.
