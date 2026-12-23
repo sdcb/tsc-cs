@@ -1814,6 +1814,36 @@ public sealed class TypeResolver
                 return InferSimpleCallReturnType(call, environment);
             case ObjectLiteralExpressionSyntax objectLiteral:
                 return InferSimpleObjectLiteralType(objectLiteral, environment);
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                if (arrayLiteral.Elements.Count == 0)
+                {
+                    return new ArrayType(PrimitiveType.Never);
+                }
+
+                var elementTypes = new TsType[arrayLiteral.Elements.Count];
+                for (var i = 0; i < elementTypes.Length; i++)
+                {
+                    var element = arrayLiteral.Elements[i];
+                    if (element is SpreadElementSyntax spread)
+                    {
+                        var spreadType = TypeRelations.Materialize(InferSimpleReturnExpressionType(spread.Expression, environment));
+                        elementTypes[i] = spreadType switch
+                        {
+                            ArrayType spreadArray => spreadArray.ElementType,
+                            TupleType spreadTuple when spreadTuple.ElementTypes.Count > 0 => spreadTuple.ElementTypes[^1] is ArrayType rest
+                                ? rest.ElementType
+                                : new UnionType(spreadTuple.ElementTypes),
+                            _ => PrimitiveType.Any,
+                        };
+                    }
+                    else
+                    {
+                        elementTypes[i] = InferSimpleReturnExpressionType(element, environment);
+                    }
+                }
+
+                var elementType = elementTypes.Length == 1 ? elementTypes[0] : new UnionType(elementTypes);
+                return new ArrayType(elementType);
             default:
                 return PrimitiveType.Any;
         }

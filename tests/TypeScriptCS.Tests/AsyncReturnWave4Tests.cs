@@ -64,6 +64,25 @@ public sealed class AsyncReturnWave4Tests
         Assert.Equal([1064, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
+    [Fact]
+    public void InfersArrayReturnTypesForAsyncAndSyncFunctions()
+    {
+        const string source = """
+            async function inferredArray() {
+              return [1];
+            }
+            function syncArray() {
+              return ["x"];
+            }
+            const wrongAsync: Promise<string[]> = inferredArray();
+            const goodAsync: Promise<number[]> = inferredArray();
+            const wrongSync: number[] = syncArray();
+            """;
+
+        var diagnostics = CompileCheck(source);
+        Assert.Equal([2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
