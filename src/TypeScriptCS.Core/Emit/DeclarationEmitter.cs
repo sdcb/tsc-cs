@@ -1017,6 +1017,10 @@ public sealed partial class DeclarationEmitter
             _writer.Write(' ');
             WriteIdentifier(declaration.Name);
         }
+        else
+        {
+            _writer.Write(' ');
+        }
 
         var functionContext = PrintTypeParameters(declaration.TypeParameters, parentContext);
         var functionScope = CreateFunctionScope(declaration, parent: null);

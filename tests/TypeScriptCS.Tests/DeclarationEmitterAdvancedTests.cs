@@ -56,6 +56,14 @@ public sealed class DeclarationEmitterAdvancedTests
         Assert.Contains("run?(flag: boolean): void;", objectOutput);
     }
 
+    [Fact]
+    public void KeepsSpaceBetweenAnonymousFunctionKeywordAndParameters()
+    {
+        Assert.Equal(
+            "export default function (): number;\n",
+            Emit("export default function () { return 1; }\n"));
+    }
+
     private static string Emit(string text)
     {
         var diagnostics = new DiagnosticBag();
