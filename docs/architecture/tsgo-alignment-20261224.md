@@ -207,3 +207,48 @@ The remaining ten fp-ts extras are in `Apply.ts` (2), `EitherT.ts` (1),
 worked as a separate inference/overload/HKT cluster in `Checker.cs`; the matrix
 gaps above (unified mapper wiring, flow CFG, declaration emit pipeline, and
 language services) remain real gaps.
+
+### Continued alignment log and current verified state (01:35)
+
+- `fbfffc2` — Contextual arrow expressions with explicit generic parameters
+  select the matching generic overload of an overloaded callable contextual
+  type. This removed the two fp-ts `pipeable.ts` extras; fp-ts check moved to
+  5 oracle / 13 candidate diagnostics (8 extra, missing 0).
+- `c01620a` — Added the exact pinned `ast.CheckFlags` bit model and composite
+  masks (`Synthetic`, `NonUniformAndLiteral`, `Partial`), exposed derived
+  `Flags` and `CheckFlags` on C# symbols, and attached `DeferredType` when a
+  `ValueSymbol` receives a deferred type resolver. Added four focused tests.
+- `0f71015` — Added the exact pinned `TypeFlags` companion `ObjectFlags` model,
+  including reused-bit scope annotations and composites. This is staged
+  representation work; the classifier/cache wiring is still incomplete. Added
+  two focused tests.
+- `ebc4483` — TypeMapper is now wired through real instantiation paths
+  (mapped name/value templates, distributive conditionals, infer branch
+  mappings/backreference defaults, recursive alias arguments, mapped-property
+  and conditional-candidate substitution, heritage constructors). Added an
+  allocation-light one-source identity lookup and seven mapper tests. No
+  diagnostic-count change on fp-ts, but the hot paths now use the upstream
+  mapper contract rather than ad-hoc dictionaries.
+- `4809036` — Separated checker-owned `ValueSymbol` state (`Type`,
+  `IsTypeResolved`, `DeferredTypeResolver`, evolving-any state, write/mapper/
+  name/containing-type links) into an upstream-shaped `ValueSymbolLinks`
+  object with an explicit `ClearTypeCache` boundary; added mapped and deferred
+  symbol-link models and three tests. All existing public accessors forward
+  through the links object, so checker behavior is unchanged.
+
+Current verified state at `4809036`: 877 xUnit tests pass; `ts-pattern`,
+`type-fest`, and `zod` checks match the oracle (0 extras/missing); `fp-ts`
+check has 5 oracle / 13 candidate diagnostics (8 extra, missing 0); emit
+artifacts remain byte-identical 20/20 (`ts-pattern`), 88/88 (`zod`), and
+123/123 (`fp-ts`); frozen held-out is 50 passed / 2 oracle-baseline failed /
+12 skipped (96.2% of executed configurations, 0 candidate failures); curated
+gate is 179 passed / 27 retained oracle-baseline failed / 3 skipped with 0
+candidate regressions, 0 new skips, 0 missing expected cases, and 0 runner
+integrity failures. Native AOT and final full-chain performance measurements
+have not yet been rerun on this state.
+
+The remaining eight fp-ts extras are in `Apply.ts` (2: union of curried
+constructor callbacks), `EitherT.ts` (1: nested callback `E1`/`E` inference),
+`NonEmptyArray.ts` (4: overloaded `dual` assignment / local generic callback),
+and `Tree.ts` (1: overload selection between `unfoldForestM`'s `Monad1<M>` and
+`Monad<M>` signatures).
