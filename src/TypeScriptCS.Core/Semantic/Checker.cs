@@ -7759,6 +7759,38 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        if (callee is UnionType && TryCollectConstructSignatures(callee, out var unionConstructors))
+        {
+            TsType[] unionCheckedArgumentTypes;
+            if (hasContextualCallbackArgument || hasContextualLiteralArgument)
+            {
+                TsType contextCallee = unionConstructors.Count == 1
+                    ? unionConstructors[0]
+                    : new ObjectType(null, constructSignatures: unionConstructors);
+                (unionCheckedArgumentTypes, _) = CheckArgumentsWithContext(
+                    contextCallee,
+                    expression.Arguments,
+                    explicitTypeArguments,
+                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
+                    isNew: true);
+            }
+            else
+            {
+                unionCheckedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
+            }
+
+            return InvokeConstructOverloads(
+                unionConstructors,
+                expression.Span,
+                expression.Expression.Span,
+                expression.Arguments,
+                unionCheckedArgumentTypes,
+                explicitTypeArguments,
+                null,
+                2345,
+                contextualType);
+        }
+
         TsType[] checkedArgumentTypes;
         if ((hasContextualCallbackArgument || hasContextualLiteralArgument) &&
             callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
@@ -7816,6 +7848,47 @@ public sealed partial class Checker
         }
 
         return callee is ObjectType namedObject ? new ObjectType(namedObject.Name) : new ObjectType(null);
+    }
+
+    private static bool TryCollectConstructSignatures(
+        TsType rawType,
+        out IReadOnlyList<ConstructorType> signatures)
+    {
+        var collected = new List<ConstructorType>();
+        if (Collect(rawType))
+        {
+            signatures = collected;
+            return collected.Count > 0;
+        }
+
+        signatures = [];
+        return false;
+
+        bool Collect(TsType raw)
+        {
+            var type = TypeRelations.Materialize(raw);
+            switch (type)
+            {
+                case ConstructorType constructor:
+                    collected.Add(constructor);
+                    return true;
+                case ObjectType { ConstructSignatures.Count: > 0 } objectType:
+                    collected.AddRange(objectType.ConstructSignatures);
+                    return true;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        if (!Collect(member))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return union.Types.Count > 0;
+                default:
+                    return false;
+            }
+        }
     }
 
     private bool TryResolveClassSymbol(ExpressionSyntax expression, out ClassSymbol classSymbol)
