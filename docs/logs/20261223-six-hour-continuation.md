@@ -89,3 +89,62 @@ clean between integration waves.
 
 All commits are pushed; verification is repeated from clean worktrees and AOT
 artifacts for any reported conformance/performance claim.
+
+## Hour-three checkpoint — through 10:55
+
+- Resumed from clean `e734936` (the `JsxSemanticWaveTests` EOF cleanup) with
+  **381/381** tests passing. A fresh isolated Native AOT build was measured on
+  the complete 159-source / 209-configuration manifest at **171 passed / 35 failed /
+  3 skipped (206 executed, 83.0%)** (`artifacts/conformance/e734936-aot/`).
+  Twenty-seven failures were audited as retained oracle-vs-historical-baseline
+  discrepancies where the candidate matched the pinned oracle; 8 real candidate
+  diagnostics/emit cases and 3 standard-decorator source-map cases remained.
+- Commit `978bcd0` closed all four `emit/node-modules-exports-blocks`
+  configurations: declaration inference now resolves dynamic-import namespace
+  members, reports exact TS2883 for non-portable `node_modules` type references,
+  skips blocked `.d.ts` emission while retaining `.js`, and maps the resulting
+  skipped-output exit status to `1`. Added a project-level regression test;
+  **382/382** passing at that point.
+- Commit `7420910` fixed the diagnostic catalog generator to escape literal
+  braces while preserving `.Message` text and `{n}` placeholders. This removed
+  crashes on valid messages such as TS1381/1382 and JSON-brace advice; added
+  brace-format tests; **383/383** passing.
+- Commit `171dfba` made the TSX scanner produce `</` tokens in ordinary scanning,
+  enabled adjacent-JSX TS2657 recovery across line breaks, and aligned comma
+  expression formatting/parenthesization with the oracle. Extra JSX probes moved
+  `tsxErrorRecovery1/2/3` and `jsxParsingError3` to full candidate-oracle parity;
+  two focused recovery/formatting tests were added.
+- Commit `6ecc4f7` integrated the completed Text/StringUtil optimization wave and
+  its report `docs/experiments/0011-text-stringutil-hotpaths.md`: short-line
+  UTF-16 position scans, validated UTF-8 fast paths, owned WTF-8 pair handling,
+  and single-allocation JS string quoting. The clean output gate passed on all
+  four harness workloads. In-process probes reduced Unicode literal decode from
+  229.3 to 115.0 ns/op, `Quote` from 276.2 to 106.7 ns/op, and literal-column
+  `GetLinePosition` from 120.7 to 63.1 ns/op. AOT `huge-file` was 320.20 ms vs Go
+  426.84 ms (ratio 0.750) with an unchanged fingerprint; `declarations` was
+  90.15 ms vs 66.18 ms (ratio 1.362). Noise controls were poor, so wall deltas are
+  directional and the codec/position probes plus output gates are the stronger
+  evidence.
+- Commits `65ddb5c` and `f106e65` added the shared enum constant evaluator:
+  numeric/string folding (radix, unary, arithmetic, bitwise/shift, templates,
+  prior-member references), string enum non-reverse mapping, computed member
+  qualification and reverse mapping, default numeric increments, `const enum`
+  suppression, materialized/omitted declaration initializers, no trailing enum
+  commas, and corrected IIFE parentheses. The probe removed the prior
+  `NullReferenceException`, and `enumBasics`, `enumClassification`, and
+  `enumConstantMemberWithStringEmitDeclaration` now pass byte-for-byte;
+  `enumConstantMembers` emission also matches the oracle (its TS2477/2478
+  diagnostics remain a semantic follow-up).
+- Extra non-curated probes were established under ignored `artifacts/conformance/`:
+  JSX (16 configs), class-static-block/enum (33 configs), and declaration
+  portability (9 configs). They are intentionally separate from the pinned manifest
+  and baseline so they can seed later waves without weakening the curated gate.
+- Active disjoint agents at this checkpoint:
+  - **Leibniz:** Checker scopes for TS2454 augmentation assignment checks,
+    constructor-body TS2339, `class-fields-es2015` contextual typing, and queued
+    extra JSX contextual typing/TS2604 cases.
+  - **Newton:** standard ES decorators lowering and source maps for
+    `emit/sourcemap-declaration-map-targets`.
+
+All accepted commits are pushed to `origin/main`; unrelated agent work is kept
+out of these commits until reviewed and verified together.
