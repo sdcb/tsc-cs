@@ -11,7 +11,8 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\real-projects\latest'),
     [string]$Upstream = (Join-Path $PSScriptRoot '..\..\..\..\scratch\tsc-cs-upstream\typescript-go'),
     [switch]$Force,
-    [switch]$FailOnDifference
+    [switch]$FailOnDifference,
+    [int]$TimeoutSeconds = 90
 )
 
 $ErrorActionPreference = 'Stop'
@@ -485,7 +486,7 @@ function Compare-DiagnosticSets($OracleDiagnostics, $CandidateDiagnostics) {
     }
 }
 
-function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName) {
+function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$VariantName, [int]$TimeoutSeconds) {
     $emitDirectory = Join-Path $WorkDirectory 'out'
     if ($VariantName -eq 'emit') {
         Remove-ArtifactDirectory $emitDirectory
@@ -510,6 +511,7 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
     $peakWorkingSet = 0L
+    $timedOut = $false
     while (-not $process.HasExited) {
         try {
             $process.Refresh()
@@ -518,6 +520,12 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
             }
         }
         catch {
+        }
+
+        if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            $timedOut = $true
+            try { $process.Kill($true) } catch { }
+            break
         }
 
         Start-Sleep -Milliseconds 20
@@ -540,6 +548,7 @@ function Invoke-Compiler([string]$Executable, [string]$WorkDirectory, [string]$V
 
     return [ordered]@{
         exitCode = $process.ExitCode
+        timedOut = $timedOut
         elapsedMs = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
         cpuMs = [Math]::Round($process.TotalProcessorTime.TotalMilliseconds, 3)
         peakWorkingSetBytes = $peakWorkingSet
@@ -621,14 +630,14 @@ function Run-FrozenProjects {
         New-Item -ItemType Directory -Force -Path $projectOutput | Out-Null
 
         Write-Output "[RUN ] $($project.id) $Variant oracle..."
-        $oracleRun = Invoke-Compiler $Oracle $work $Variant
+        $oracleRun = Invoke-Compiler $Oracle $work $Variant $TimeoutSeconds
         Copy-EmittedTree $work (Join-Path $projectOutput 'oracle-out')
         if ($Variant -eq 'emit') {
             Remove-ArtifactDirectory (Join-Path $work 'out')
         }
 
         Write-Output "[RUN ] $($project.id) $Variant candidate..."
-        $candidateRun = Invoke-Compiler $Candidate $work $Variant
+        $candidateRun = Invoke-Compiler $Candidate $work $Variant $TimeoutSeconds
         Copy-EmittedTree $work (Join-Path $projectOutput 'candidate-out')
 
         [IO.File]::WriteAllText((Join-Path $projectOutput 'oracle.stdout.txt'), $oracleRun.stdout, $utf8NoBom)
@@ -645,7 +654,8 @@ function Run-FrozenProjects {
             [ordered]@{ match = $true; oracleFileCount = 0; candidateFileCount = 0; missing = @(); extra = @(); changed = @() }
         }
 
-        $pass = ($oracleRun.exitCode -eq $candidateRun.exitCode) -and
+        $pass = (-not $oracleRun.timedOut) -and (-not $candidateRun.timedOut) -and
+                ($oracleRun.exitCode -eq $candidateRun.exitCode) -and
                 $diagnosticComparison.match -and $artifactComparison.match
         $result = [ordered]@{
             id = $project.id
@@ -660,6 +670,7 @@ function Run-FrozenProjects {
             }
             oracle = [ordered]@{
                 exitCode = $oracleRun.exitCode
+                timedOut = $oracleRun.timedOut
                 elapsedMs = $oracleRun.elapsedMs
                 cpuMs = $oracleRun.cpuMs
                 peakWorkingSetBytes = $oracleRun.peakWorkingSetBytes
@@ -671,6 +682,7 @@ function Run-FrozenProjects {
             }
             candidate = [ordered]@{
                 exitCode = $candidateRun.exitCode
+                timedOut = $candidateRun.timedOut
                 elapsedMs = $candidateRun.elapsedMs
                 cpuMs = $candidateRun.cpuMs
                 peakWorkingSetBytes = $candidateRun.peakWorkingSetBytes
@@ -682,6 +694,8 @@ function Run-FrozenProjects {
             }
             comparison = [ordered]@{
                 exitCodeMatch = ($oracleRun.exitCode -eq $candidateRun.exitCode)
+                oracleTimedOut = $oracleRun.timedOut
+                candidateTimedOut = $candidateRun.timedOut
                 diagnostics = $diagnosticComparison
                 artifacts = $artifactComparison
             }
@@ -694,8 +708,9 @@ function Run-FrozenProjects {
         $results.Add($result)
 
         $marker = if ($pass) { 'PASS' } else { 'FAIL' }
-        Write-Output ("[{0}] {1} {2}: oracleExit={3} candidateExit={4} diagnostics={5}/{6} missing={7} extra={8} artifacts={9}/{10}" -f
+        Write-Output ("[{0}] {1} {2}: oracleExit={3} candidateExit={4} timeout={5}/{6} diagnostics={7}/{8} missing={9} extra={10} artifacts={11}/{12}" -f
             $marker, $project.id, $Variant, $oracleRun.exitCode, $candidateRun.exitCode,
+            $oracleRun.timedOut, $candidateRun.timedOut,
             @($oracleDiagnostics.blocks).Count, @($candidateDiagnostics.blocks).Count,
             $diagnosticComparison.missingCount, $diagnosticComparison.extraCount,
             $artifactComparison.oracleFileCount, $artifactComparison.candidateFileCount)
