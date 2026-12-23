@@ -32,6 +32,7 @@ builder.AppendLine("    private static readonly FrozenDictionary<int, Diagnostic
 builder.AppendLine("    {");
 foreach (var entry in entries)
 {
+    var formatString = EscapeFormatBraces(entry.Message);
     builder.Append("        [")
         .Append(entry.Code)
         .Append("] = new(")
@@ -39,8 +40,14 @@ foreach (var entry in entries)
         .Append(", DiagnosticSeverity.")
         .Append(CategoryToSeverity(entry.Category))
         .Append(", ")
-        .Append(ToLiteral(entry.Message))
-        .AppendLine("),");
+        .Append(ToLiteral(entry.Message));
+    if (!string.Equals(formatString, entry.Message, StringComparison.Ordinal))
+    {
+        builder.Append(", ")
+            .Append(ToLiteral(formatString));
+    }
+
+    builder.AppendLine("),");
 }
 
 builder.AppendLine("    }.ToFrozenDictionary();");
@@ -56,9 +63,9 @@ builder.AppendLine();
 builder.AppendLine("    public static string Format(int code, params object?[] arguments) => Get(code).Format(arguments);");
 builder.AppendLine("}");
 builder.AppendLine();
-builder.AppendLine("public readonly record struct DiagnosticMessageTemplate(int Code, DiagnosticSeverity Severity, string Message)");
+builder.AppendLine("public readonly record struct DiagnosticMessageTemplate(int Code, DiagnosticSeverity Severity, string Message, string? FormatString = null)");
 builder.AppendLine("{");
-builder.AppendLine("    public string Format(params object?[] arguments) => string.Format(CultureInfo.InvariantCulture, Message, arguments);");
+builder.AppendLine("    public string Format(params object?[] arguments) => string.Format(CultureInfo.InvariantCulture, FormatString ?? Message, arguments);");
 builder.AppendLine("}");
 
 Directory.CreateDirectory(Path.GetDirectoryName(output)!);
@@ -76,6 +83,42 @@ static string CategoryToSeverity(string category) => category switch
 };
 
 static string ToLiteral(string text) => JsonSerializer.Serialize(text);
+
+static string EscapeFormatBraces(string text)
+{
+    var builder = new StringBuilder(text.Length + 8);
+    for (var index = 0; index < text.Length; index++)
+    {
+        var current = text[index];
+        if (current == '{')
+        {
+            var end = index + 1;
+            while (end < text.Length && char.IsAsciiDigit(text[end]))
+            {
+                end++;
+            }
+
+            if (end > index + 1 && end < text.Length && text[end] == '}')
+            {
+                builder.Append(text, index, end - index + 1);
+                index = end;
+                continue;
+            }
+
+            builder.Append("{{");
+        }
+        else if (current == '}')
+        {
+            builder.Append("}}");
+        }
+        else
+        {
+            builder.Append(current);
+        }
+    }
+
+    return builder.ToString();
+}
 
 internal sealed class MessageEntry
 {

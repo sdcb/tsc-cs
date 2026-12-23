@@ -15,4 +15,19 @@ public sealed class DiagnosticMessagesTests
             "Type 'string' is not assignable to type 'number'.",
             DiagnosticMessages.Format(2322, "string", "number"));
     }
+
+    [Fact]
+    public void LiteralBracesAreEscapedOnlyForFormatting()
+    {
+        Assert.Equal(
+            "Unexpected token. Did you mean `{'}'}` or `&rbrace;`?",
+            DiagnosticMessages.Format(1381));
+        Assert.Equal(
+            "Unexpected token. Did you mean `{'>'}` or `&gt;`?",
+            DiagnosticMessages.Format(1382));
+        Assert.Equal(
+            "To convert this file to an ECMAScript module, create a local package.json file with `{ \"type\": \"module\" }`.",
+            DiagnosticMessages.Format(1483));
+        Assert.Contains("`{'}'}`", DiagnosticMessages.Get(1381).Message);
+    }
 }
