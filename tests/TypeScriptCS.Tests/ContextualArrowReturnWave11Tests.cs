@@ -44,6 +44,10 @@ public sealed class ContextualArrowReturnWave11Tests
               })
               .then((syncPairs) => syncPairs.length);
             const checked: Promise<number> = result;
+            const blockResult = Promise.resolve(1).then((value) => {
+              return value + 1;
+            });
+            const checkedBlock: Promise<number> = blockResult;
             """;
 
         Assert.Empty(CompileCheck(source, strict: true));
