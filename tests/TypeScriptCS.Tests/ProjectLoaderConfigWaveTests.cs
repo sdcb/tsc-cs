@@ -152,6 +152,36 @@ public sealed class ProjectLoaderConfigWaveTests
         Assert.Contains("Circularity detected", exception.Message);
     }
 
+    [Fact]
+    public void ConfigDirTemplateWorksInFilesAndOutDirOutsideProjectIsExcluded()
+    {
+        using var project = TemporaryProject.Create(
+            [
+                ("base.json", """
+                    { "include": ["shared"] }
+                    """),
+                ("packages/app/tsconfig.json", """
+                    {
+                      "extends": "../../base.json",
+                      "compilerOptions": { "outDir": "../../shared/out" },
+                      "files": ["${configDir}/extra.ts"]
+                    }
+                    """),
+                ("shared/a.ts", "export const a = 1;\n"),
+                ("shared/out/generated.ts", "export const generated = 2;\n"),
+                ("packages/app/extra.ts", "export const extra = 3;\n"),
+            ]);
+
+        var loaded = ProjectLoader.Load(Path.Combine(project.Directory, "packages", "app"));
+
+        Assert.Equal(
+            [
+                Path.Combine(project.Directory, "packages", "app", "extra.ts"),
+                Path.Combine(project.Directory, "shared", "a.ts"),
+            ],
+            loaded.SourceFiles);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

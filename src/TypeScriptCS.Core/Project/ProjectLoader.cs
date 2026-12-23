@@ -28,6 +28,7 @@ public static partial class ProjectLoader
         var literalFiles = effective.Files is null
             ? []
             : effective.Files
+                .Select(file => ReplaceConfigDirTemplate(file, projectDirectory))
                 .Select(file => Path.GetFullPath(Path.Combine(projectDirectory, file.Replace('/', Path.DirectorySeparatorChar))))
                 .Where(File.Exists)
                 .ToList();
@@ -130,9 +131,9 @@ public static partial class ProjectLoader
         {
             patterns = exclude;
         }
-        else if (options.OutDir is not null && IsWithinDirectory(projectDirectory, options.OutDir))
+        else if (options.OutDir is not null)
         {
-            patterns = [Path.GetRelativePath(projectDirectory, options.OutDir).Replace('\\', '/')];
+            patterns = [options.OutDir];
         }
         else
         {
@@ -144,14 +145,6 @@ public static partial class ProjectLoader
             .Select(pattern => pattern.Replace('\\', '/'))
             .Select(pattern => ToAbsolutePattern(projectDirectory, pattern))
             .ToArray();
-    }
-
-    private static bool IsWithinDirectory(string directory, string candidate)
-    {
-        var relative = Path.GetRelativePath(directory, candidate);
-        return relative != ".." &&
-               !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
-               !Path.IsPathRooted(relative);
     }
 
     private static string NormalizeIncludePattern(string pattern, string projectDirectory)
