@@ -10,7 +10,8 @@ internal sealed record NamedDeclaredType(
     string Name,
     ClassDeclarationSyntax? ClassDeclaration = null,
     SourceFileSyntax? SourceFile = null,
-    bool IsClassReference = false) : DeclaredType;
+    bool IsClassReference = false,
+    TypeAliasDeclarationSyntax? TypeAlias = null) : DeclaredType;
 
 internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
 

@@ -452,17 +452,20 @@ public sealed partial class DeclarationEmitter
             return new SyntaxDeclaredType(arrow.ReturnType);
         }
 
+        var owner = SourceFileForNode(arrow) ?? parent?.SourceFile ?? _sourceFile;
         var scope = new InferenceScope
         {
             Parent = parent,
-            SourceFile = parent?.SourceFile ?? SourceFileForNode(arrow) ?? _sourceFile,
+            SourceFile = owner,
         };
         foreach (var parameter in arrow.Parameters)
         {
             if (parameter.Name is IdentifierNameSyntax identifier)
             {
                 scope.Locals[identifier.Value] = parameter.Type is not null
-                    ? new SyntaxDeclaredType(parameter.Type)
+                    ? owner is not null && TryConvertTypeReference(parameter.Type, owner) is { } converted
+                        ? converted
+                        : new SyntaxDeclaredType(parameter.Type)
                     : new KeywordDeclaredType("any");
             }
         }
@@ -868,7 +871,75 @@ public sealed partial class DeclarationEmitter
             }
         }
 
+        if (unquoted.EndsWith(".js", StringComparison.Ordinal))
+        {
+            var extensionlessRelative = unquoted[..^3];
+            var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, extensionlessRelative);
+            if (resolved is not null &&
+                string.Equals(NormalizeProjectPath(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return "\"" + extensionlessRelative + "\"";
+            }
+        }
+
         return relative;
+    }
+
+    private DeclaredType? TryConvertTypeReference(TypeSyntax syntax, SourceFileSyntax owner)
+    {
+        if (syntax is not TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 })
+        {
+            return null;
+        }
+
+        var resolved = ResolveNameDeclaration(owner, identifier.Value);
+        for (var depth = 0; resolved is not null && depth < 8; depth++)
+        {
+            if (resolved.Declaration.Statement is not TypeAliasDeclarationSyntax { Type: ImportTypeSyntax importType } alias)
+            {
+                break;
+            }
+
+            var targetFile = ResolveImportTypeTarget(resolved.File, importType);
+            if (targetFile is null)
+            {
+                break;
+            }
+
+            var targetName = importType.Qualifier is IdentifierNameSyntax qualifier
+                ? qualifier.Value
+                : alias.Name.Value;
+            var next = ResolveExportedDeclaration(targetFile, targetName, []);
+            if (next is null)
+            {
+                break;
+            }
+
+            resolved = next;
+        }
+
+        if (resolved is null)
+        {
+            return null;
+        }
+
+        var name = resolved.Declaration.Name;
+        return resolved.Declaration.Statement switch
+        {
+            ClassDeclarationSyntax classDeclaration => new NamedDeclaredType(name, classDeclaration, resolved.File, IsClassReference: false),
+            TypeAliasDeclarationSyntax typeAlias => new NamedDeclaredType(name, SourceFile: resolved.File, TypeAlias: typeAlias),
+            _ => new NamedDeclaredType(name, SourceFile: resolved.File),
+        };
+    }
+
+    private SourceFileSyntax? ResolveImportTypeTarget(SourceFileSyntax owner, ImportTypeSyntax importType)
+    {
+        var specifier = importType.Argument switch
+        {
+            LiteralTypeSyntax { Literal: LiteralExpressionSyntax literal } => literal.CookedValue,
+            _ => null,
+        };
+        return specifier is null ? null : ResolveImportedFile(owner, specifier);
     }
 
     private string MapEmittedModuleExtension(string path)
@@ -1385,6 +1456,23 @@ public sealed partial class DeclarationEmitter
             case ObjectDeclaredType objectType:
                 return objectType.Properties
                     .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal))?.Type;
+            case NamedDeclaredType named when named.TypeAlias?.Type is ObjectTypeSyntax aliasObject:
+                foreach (var member in aliasObject.Members)
+                {
+                    if (member is PropertySignatureSyntax property && NameMatches(property.Name, name))
+                    {
+                        if (property.Type is null)
+                        {
+                            return new KeywordDeclaredType("any");
+                        }
+
+                        return named.SourceFile is not null
+                            ? ConvertExternalDeclarationType(property.Type, named.SourceFile)
+                            : new SyntaxDeclaredType(property.Type, MapSource: false);
+                    }
+                }
+
+                return null;
             case UnionDeclaredType union:
             {
                 var members = new List<DeclaredType>();

@@ -73,6 +73,49 @@ public sealed class DeclarationPortabilityWaveTests
         Assert.True(result.EmitSkipped);
     }
 
+    [Fact]
+    public void DeclarationEmitExpandsImportTypeAliasesForPortabilityChecks()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2015",
+                "module": "nodenext",
+                "strict": true,
+                "declaration": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": [
+                "src/index.ts",
+                "node_modules/some-dep/package.json",
+                "node_modules/some-dep/dist/index.d.ts",
+                "node_modules/some-dep/dist/inner.d.ts"
+              ]
+            }
+            """,
+            ("src/index.ts", """
+                import { SomeType } from "some-dep";
+                export const foo = (thing: SomeType) => { return thing; };
+                export const bar = (thing: SomeType) => { return thing.arg; };
+                """),
+            ("node_modules/some-dep/package.json", "{\"name\":\"some-dep\",\"exports\":{\".\":\"./dist/index.js\"}}\n"),
+            ("node_modules/some-dep/dist/index.d.ts", "export type SomeType = import('./inner').SomeType;\n"),
+            ("node_modules/some-dep/dist/inner.d.ts", "export declare type Other = { other: string };\nexport declare type SomeType = { arg: Other };\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded);
+
+        Assert.Equal(
+            [
+                "The inferred type of 'bar' cannot be named without a reference to 'Other' from '../node_modules/some-dep/dist/inner'. This is likely not portable. A type annotation is necessary.",
+                "The inferred type of 'foo' cannot be named without a reference to 'SomeType' from '../node_modules/some-dep/dist/inner'. This is likely not portable. A type annotation is necessary.",
+            ],
+            result.Diagnostics.Where(static diagnostic => diagnostic.Code == 2883).Select(static diagnostic => diagnostic.Message).Order().ToArray());
+        Assert.False(File.Exists(Path.Combine(project.Directory, "src", "index.d.ts")));
+        Assert.True(result.EmitSkipped);
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;
