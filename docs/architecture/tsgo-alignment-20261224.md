@@ -252,3 +252,36 @@ constructor callbacks), `EitherT.ts` (1: nested callback `E1`/`E` inference),
 `NonEmptyArray.ts` (4: overloaded `dual` assignment / local generic callback),
 and `Tree.ts` (1: overload selection between `unfoldForestM`'s `Monad1<M>` and
 `Monad<M>` signatures).
+
+### Continued alignment log and current verified state (01:45)
+
+- `9b9a71e` — Inference/overload alignment eliminated all eight remaining
+  fp-ts extras: union-source inference now evaluates each constituent in a
+  branch mapping and combines candidates by common-supertype/literal-union/
+  `any` rules; overload matching validates inferred type arguments against
+  literal-like declared constraints so inapplicable `Monad1<M>` overloads are
+  rejected; contextual return checks use callee-own identity sets instead of
+  the conservative deferred-member walk; nested `NonNullable` return metadata
+  is attached/copied recursively. All four frozen real projects now pass
+  check: ts-pattern 0/0, type-fest 3/3, zod 2/2, fp-ts 5/5 (0 missing,
+  0 extra). Added seven focused tests.
+- `df52f63` — Added the upstream-shaped `UnionOrIntersectionPropertyResolver`
+  porting `createUnionOrIntersectionProperty` and `CheckFlags` invariants
+  (synthetic method/property, readonly/optional aggregation, ReadPartial/
+  WritePartial, index fallback, literal/never/non-uniform flags, deferred
+  normalization >2 constituents). `TsProperty` now carries `CheckFlags` and
+  `IndexSignatureType` carries readonly metadata. Added 16 resolver tests.
+- `6bcf868` — Wired the synthetic property resolver into Checker union and
+  intersection property lookup with existing behavior as fallback. Intersection
+  property reads now combine constituent property types (for example
+  `{x:{a:number}} & {x:{b:string}}` accesses `{a:number} & {b:string}`), and
+  union reads preserve optional/readonly/index metadata. Added three checker
+  integration tests.
+
+Current verified state at `6bcf868`: 906 xUnit tests pass; all four frozen
+real-project checks pass with zero missing/extra diagnostics; emit artifacts
+are byte-identical 20/20 (`ts-pattern`), 88/88 (`zod`), 123/123 (`fp-ts`);
+frozen held-out is 50 passed / 2 oracle-baseline-only failed / 12 skipped
+(0 candidate failures); curated gate is 179 passed / 27 retained
+oracle-baseline failed / 3 skipped with 0 candidate regressions, 0 new skips,
+0 missing expected cases, and 0 runner integrity failures.
