@@ -183,19 +183,95 @@ public abstract class TypeMapper
     /// </summary>
     internal static TsType InstantiateWithMapper(TsType type, TypeMapper mapper)
     {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentNullException.ThrowIfNull(mapper);
+
         // Upstream instantiateTypeWorker maps a bare type parameter directly through
-        // m.Map(t). Keeping this path also avoids source enumeration for opaque mappers.
+        // m.Map(t). Checking the identity mapping as a fallback preserves C# checker semantics
+        // for type-parameter clones that retain their Identity but are not the mapper's canonical
+        // source instance; structural substitution below already uses the same identity bridge.
         if (type is TypeParameterType or InferTypePlaceholder)
         {
-            return mapper.Map(type);
+            var mapped = mapper.Map(type);
+            if (!ReferenceEquals(mapped, type) || !CanCreateIdentityMapping(mapper) || ContainsExactSource(mapper, type))
+            {
+                return mapped;
+            }
+
+            var identity = type is TypeParameterType parameter ? parameter.Identity : ((InferTypePlaceholder)type).Identity;
+            var identityMapping = CreateIdentityMapping(mapper);
+            return identityMapping is not null && identityMapping.ContainsKey(identity)
+                ? new TypeRelations.TypeSubstituter(identityMapping).Apply(type)
+                : mapped;
+        }
+
+        var mapping = CreateIdentityMapping(mapper);
+        return mapping is null
+            ? type
+            : new TypeRelations.TypeSubstituter(mapping).Apply(type);
+    }
+
+    /// <summary>
+    /// Builds the identity lookup consumed by the existing structural substituter while keeping
+    /// leaf replacement and lazy target evaluation in <paramref name="mapper"/>. This preserves
+    /// the checker's identity-based parameter lookup without replacing its stable relation and
+    /// checker architecture.
+    /// </summary>
+    internal static IReadOnlyDictionary<object, TsType>? CreateIdentityMapping(TypeMapper mapper)
+    {
+        ArgumentNullException.ThrowIfNull(mapper);
+        if (mapper is UnknownTypeMapper)
+        {
+            return null;
+        }
+
+        if (mapper is SimpleTypeMapper simple)
+        {
+            return GetIdentity(simple.Source) is null
+                ? null
+                : new SingleSourceMapping(simple.Source, mapper);
         }
 
         var sources = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var visited = new HashSet<TypeMapper>(ReferenceEqualityComparer.Instance);
         CollectSourceTypes(mapper, sources, visited);
         return sources.Count == 0
-            ? type
-            : TypeRelations.Substitute(type, new MapperBackedMapping(sources, mapper));
+            ? null
+            : new MapperBackedMapping(sources, mapper);
+    }
+
+    private static bool CanCreateIdentityMapping(TypeMapper mapper) => mapper switch
+    {
+        UnknownTypeMapper or SimpleTypeMapper or ArrayTypeMapper or ArrayToSingleTypeMapper or
+            DeferredTypeMapper or InferenceTypeMapper => true,
+        MergedTypeMapper merged => CanCreateIdentityMapping(merged.First) && CanCreateIdentityMapping(merged.Second),
+        CompositeTypeMapper composite => CanCreateIdentityMapping(composite.First) && CanCreateIdentityMapping(composite.Second),
+        _ => false,
+    };
+
+    private static bool ContainsExactSource(TypeMapper mapper, TsType type) => mapper switch
+    {
+        SimpleTypeMapper simple => ReferenceEquals(simple.Source, type),
+        ArrayTypeMapper array => ContainsReference(array.Sources, type),
+        ArrayToSingleTypeMapper arrayToSingle => ContainsReference(arrayToSingle.Sources, type),
+        DeferredTypeMapper deferred => ContainsReference(deferred.Sources, type),
+        InferenceTypeMapper inference => inference.TypeParameters.Any(parameter => ReferenceEquals(parameter, type)),
+        MergedTypeMapper merged => ContainsExactSource(merged.First, type) || ContainsExactSource(merged.Second, type),
+        CompositeTypeMapper composite => ContainsExactSource(composite.First, type) || ContainsExactSource(composite.Second, type),
+        _ => false,
+    };
+
+    private static bool ContainsReference(IReadOnlyList<TsType> sources, TsType type)
+    {
+        for (var i = 0; i < sources.Count; i++)
+        {
+            if (ReferenceEquals(sources[i], type))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void CollectSourceTypes(
@@ -262,17 +338,19 @@ public abstract class TypeMapper
     {
         // TypeRelations.Substitute looks up parameters by Identity. Non-parameter sources cannot
         // occur at the leaves that upstream instantiateType passes to TypeMapper.Map.
-        var identity = source switch
-        {
-            TypeParameterType parameter => parameter.Identity,
-            InferTypePlaceholder infer => infer.Identity,
-            _ => null,
-        };
+        var identity = GetIdentity(source);
         if (identity is not null)
         {
             sources.TryAdd(identity, source);
         }
     }
+
+    private static object? GetIdentity(TsType source) => source switch
+    {
+        TypeParameterType parameter => parameter.Identity,
+        InferTypePlaceholder infer => infer.Identity,
+        _ => null,
+    };
 
     internal static void ValidateSourceTargetCounts(IReadOnlyList<TsType> sources, IReadOnlyList<TsType> targets)
     {
@@ -332,6 +410,59 @@ public abstract class TypeMapper
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
         private TsType Resolve(object key) => mapper.Map(sources[key]);
+    }
+
+    /// <summary>
+    /// Allocation-light identity lookup for the dominant one-parameter mapper shape used by
+    /// mapped-type templates and distributive conditional branches.
+    /// </summary>
+    private sealed class SingleSourceMapping(TsType source, TypeMapper mapper) : IReadOnlyDictionary<object, TsType>
+    {
+        private readonly object _identity = GetIdentity(source) ?? throw new ArgumentException(
+            "Single-source mappings require an instantiable type parameter or infer placeholder.",
+            nameof(source));
+
+        public TsType this[object key] =>
+            TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
+
+        public IEnumerable<object> Keys
+        {
+            get
+            {
+                yield return _identity;
+            }
+        }
+
+        public IEnumerable<TsType> Values
+        {
+            get
+            {
+                yield return mapper.Map(source);
+            }
+        }
+
+        public int Count => 1;
+
+        public bool ContainsKey(object key) => ReferenceEquals(key, _identity);
+
+        public bool TryGetValue(object key, out TsType value)
+        {
+            if (ReferenceEquals(key, _identity))
+            {
+                value = mapper.Map(source);
+                return true;
+            }
+
+            value = null!;
+            return false;
+        }
+
+        public IEnumerator<KeyValuePair<object, TsType>> GetEnumerator()
+        {
+            yield return new KeyValuePair<object, TsType>(_identity, mapper.Map(source));
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }
 

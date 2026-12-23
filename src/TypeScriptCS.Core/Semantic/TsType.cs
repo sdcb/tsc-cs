@@ -2398,12 +2398,13 @@ public static class TypeRelations
         try
         {
             var valueType = mappedType.ValueType ?? PrimitiveType.Any;
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go instantiateMappedTypeTemplate appends the mapped
+            // parameter to the active mapper before instantiating the template.
+            var templateMapper = TypeMapper.Simple(mappedType.Parameter, index);
             var substituted = Substitute(
                 valueType,
-                new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-                {
-                    [mappedType.Parameter.Identity] = index,
-                });
+                templateMapper);
             var result = Materialize(substituted);
             if (result is DeferredType)
             {
@@ -2494,19 +2495,19 @@ public static class TypeRelations
         TsType candidate,
         int depth)
     {
-        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-        {
-            [checkParameter.Identity] = candidate,
-        };
-        var extendsType = Materialize(Substitute(conditional.ExtendsType, mapping));
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getConditionalType prepends the checked type parameter
+        // to the conditional mapper before instantiating each branch.
+        var mapper = TypeMapper.Simple(checkParameter, candidate);
+        var extendsType = Materialize(Substitute(conditional.ExtendsType, mapper));
         if (extendsType is DeferredType)
         {
             return true;
         }
 
         var branch = IsAssignableTo(candidate, extendsType)
-            ? Substitute(conditional.TrueType, mapping)
-            : Substitute(conditional.FalseType, mapping);
+            ? Substitute(conditional.TrueType, mapper)
+            : Substitute(conditional.FalseType, mapper);
         return BranchAcceptsUnknown(branch, depth);
     }
 
@@ -4893,6 +4894,22 @@ public static class TypeRelations
         private readonly HashSet<TsType> _identityActive = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<TypeInstantiationIdentity> _activeInstantiationIdentities = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<ObjectType> _activeObjects = new(ReferenceEqualityComparer.Instance);
+
+        internal TsType[] ApplyAll(IReadOnlyList<TsType> types)
+        {
+            if (types.Count == 0)
+            {
+                return [];
+            }
+
+            var substituted = new TsType[types.Count];
+            for (var i = 0; i < substituted.Length; i++)
+            {
+                substituted[i] = Apply(types[i]);
+            }
+
+            return substituted;
+        }
 
         public TsType Apply(TsType type)
         {

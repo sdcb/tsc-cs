@@ -23,11 +23,13 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
 
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
-        var substituted = new TsType[Arguments.Count];
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go instantiateTypeAlias maps alias typeArguments through
+        // the active mapper before reusing the alias symbol.
+        var substituted = substituter.ApplyAll(Arguments);
         var changed = false;
         for (var i = 0; i < substituted.Length; i++)
         {
-            substituted[i] = substituter.Apply(Arguments[i]);
             changed |= !ReferenceEquals(substituted[i], Arguments[i]);
         }
 
@@ -126,7 +128,8 @@ internal sealed class ConditionalType(
     Func<TsType>? falseTypeResolver = null,
     string? displayText = null,
     string? trueDisplayText = null,
-    string? falseDisplayText = null) : DeferredType
+    string? falseDisplayText = null,
+    TypeParameterType? checkParameter = null) : DeferredType
 {
     private TsType? _trueType = trueType;
     private TsType? _falseType = falseType;
@@ -150,6 +153,12 @@ internal sealed class ConditionalType(
     internal bool HasLazyFalseType => _falseType is null && _falseTypeResolver is not null;
 
     public object? CheckParameterIdentity { get; } = checkParameterIdentity;
+
+    /// <summary>
+    /// Original checked type parameter retained as a reference-identity mapper source for
+    /// distributive instantiation after the check type has been substituted.
+    /// </summary>
+    public TypeParameterType? CheckParameter { get; } = checkParameter;
 
     internal TypeAliasSymbol? DistributiveAlias { get; set; }
 
@@ -231,7 +240,8 @@ internal sealed class ConditionalType(
             falseTypeResolver,
             displayText: DisplayText,
             trueDisplayText: TrueDisplayText,
-            falseDisplayText: FalseDisplayText);
+            falseDisplayText: FalseDisplayText,
+            checkParameter: CheckParameter);
         substitutedConditional.DistributiveAlias = DistributiveAlias;
         substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
         substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
@@ -687,18 +697,37 @@ internal static class TypeOperations
                 return PrimitiveType.Never;
             }
 
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go getConditionalTypeInstantiation prepends
+            // checkType -> member to newMapper for each distributed union constituent.
+            var checkParameter = conditional.CheckParameter;
             var results = new List<TsType>();
             foreach (var member in distributed.Types)
             {
-                var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-                {
-                    [conditional.CheckParameterIdentity] = member,
-                };
+                var branchMapper = checkParameter is not null &&
+                    ReferenceEquals(checkParameter.Identity, conditional.CheckParameterIdentity)
+                    ? TypeMapper.Simple(checkParameter, member)
+                    : null;
+                var identityMapping = branchMapper is null
+                    ? new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                    {
+                        [conditional.CheckParameterIdentity] = member,
+                    }
+                    : null;
+                var substitutedExtends = branchMapper is not null
+                    ? TypeRelations.Substitute(extendsType, branchMapper)
+                    : TypeRelations.Substitute(extendsType, identityMapping!);
+                var substitutedTrue = branchMapper is not null
+                    ? TypeRelations.Substitute(conditional.TrueType, branchMapper)
+                    : TypeRelations.Substitute(conditional.TrueType, identityMapping!);
+                var substitutedFalse = branchMapper is not null
+                    ? TypeRelations.Substitute(conditional.FalseType, branchMapper)
+                    : TypeRelations.Substitute(conditional.FalseType, identityMapping!);
                 var result = EvaluateConditionalBranch(
                     member,
-                    TypeRelations.Substitute(extendsType, mapping),
-                    TypeRelations.Substitute(conditional.TrueType, mapping),
-                    TypeRelations.Substitute(conditional.FalseType, mapping));
+                    substitutedExtends,
+                    substitutedTrue,
+                    substitutedFalse);
                 if (result is null)
                 {
                     return null;
@@ -742,13 +771,18 @@ internal static class TypeOperations
         }
 
         var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-        var inferred = InferFromPattern(checkType, extendsType, bindings);
+        var inferSources = new Dictionary<object, InferTypePlaceholder>(ReferenceEqualityComparer.Instance);
+        var inferred = InferFromPattern(checkType, extendsType, bindings, inferSources);
         if (inferred)
         {
-            var substitutedExtends = TypeRelations.Substitute(extendsType, bindings);
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go getConditionalType composes the inference mapper
+            // with the conditional mapper before instantiating inferred branches.
+            var inferenceMapper = CreateInferenceMapper(inferSources, bindings);
+            var substitutedExtends = TypeRelations.Substitute(extendsType, inferenceMapper);
             if (TypeRelations.IsAssignableTo(checkType, substitutedExtends))
             {
-                return TypeRelations.Materialize(TypeRelations.Substitute(trueType, bindings));
+                return TypeRelations.Materialize(TypeRelations.Substitute(trueType, inferenceMapper));
             }
         }
 
@@ -1315,12 +1349,13 @@ internal static class TypeOperations
             return null;
         }
 
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go instantiateMappedTypeTemplate appends
+        // mappedParameter -> key to the enclosing mapper for name and value templates.
+        var templateMapper = TypeMapper.Simple(mapped.Parameter, keyType);
         if (mapped.NameType is not null)
         {
-            var remapped = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-            {
-                [mapped.Parameter.Identity] = keyType,
-            }));
+            var remapped = TypeRelations.Materialize(TypeRelations.Substitute(mapped.NameType, templateMapper));
             if (remapped is PrimitiveType { IsNever: true })
             {
                 return null;
@@ -1336,7 +1371,7 @@ internal static class TypeOperations
         }
 
         var value = sourcePropertyType ??
-            (mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType));
+            (mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType, templateMapper));
         return new TsProperty(name, value, isOptional, isReadonly);
     }
 
@@ -1402,14 +1437,12 @@ internal static class TypeOperations
         return true;
     }
 
-    private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType)
+    private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType, TypeMapper? templateMapper = null)
     {
+        var mapper = templateMapper ?? TypeMapper.Simple(mapped.Parameter, keyType);
         var value = mapped.ValueType is null
             ? TypeRelations.Materialize(mapped.Constraint is KeyOfType keyOf ? keyOf.Target : PrimitiveType.Any)
-            : TypeRelations.Substitute(mapped.ValueType, new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-            {
-                [mapped.Parameter.Identity] = keyType,
-            });
+            : TypeRelations.Substitute(mapped.ValueType, mapper);
         var materialized = TypeRelations.Materialize(value);
         if (mapped.IsOptional && !mapped.RemoveOptional && materialized is not UnionType union || mapped.IsOptional && !mapped.RemoveOptional && materialized is UnionType u2 && !u2.Types.Any(static t => t is PrimitiveType { DisplayName: "undefined" }))
         {
@@ -1419,7 +1452,36 @@ internal static class TypeOperations
         return materialized;
     }
 
-    private static bool InferFromPattern(TsType checkType, TsType pattern, Dictionary<object, TsType> bindings)
+    private static TypeMapper CreateInferenceMapper(
+        Dictionary<object, InferTypePlaceholder> sources,
+        IReadOnlyDictionary<object, TsType> bindings)
+    {
+        if (sources.Count == 0)
+        {
+            return TypeMapper.Unknown;
+        }
+
+        var sourceTypes = new List<TsType>(sources.Count);
+        var targets = new List<TsType>(sources.Count);
+        foreach (var source in sources.Values)
+        {
+            if (bindings.TryGetValue(source.Identity, out var target))
+            {
+                sourceTypes.Add(source);
+                targets.Add(target);
+            }
+        }
+
+        return sourceTypes.Count == 0
+            ? TypeMapper.Unknown
+            : TypeMapper.Create(sourceTypes, targets);
+    }
+
+    private static bool InferFromPattern(
+        TsType checkType,
+        TsType pattern,
+        Dictionary<object, TsType> bindings,
+        Dictionary<object, InferTypePlaceholder>? sources = null)
     {
         pattern = TypeRelations.Materialize(pattern);
         if (pattern is InferTypePlaceholder infer)
@@ -1430,6 +1492,7 @@ internal static class TypeOperations
             }
 
             bindings[infer.Identity] = checkType;
+            sources?.TryAdd(infer.Identity, infer);
             return true;
         }
 
@@ -1437,13 +1500,13 @@ internal static class TypeOperations
         {
             if (checkType is ArrayType checkArray)
             {
-                return InferFromPattern(checkArray.ElementType, patternArray.ElementType, bindings);
+                return InferFromPattern(checkArray.ElementType, patternArray.ElementType, bindings, sources);
             }
 
             if (checkType is TupleType checkTuple)
             {
                 var elementType = checkTuple.ElementTypes.Count == 0 ? (TsType)PrimitiveType.Never : new UnionType(checkTuple.ElementTypes);
-                return InferFromPattern(elementType, patternArray.ElementType, bindings);
+                return InferFromPattern(elementType, patternArray.ElementType, bindings, sources);
             }
 
             return false;
@@ -1458,7 +1521,7 @@ internal static class TypeOperations
 
             for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
             {
-                if (!InferFromPattern(checkTuple.ElementTypes[i], patternTuple.ElementTypes[i], bindings))
+                if (!InferFromPattern(checkTuple.ElementTypes[i], patternTuple.ElementTypes[i], bindings, sources))
                 {
                     return false;
                 }
@@ -1471,7 +1534,7 @@ internal static class TypeOperations
         {
             foreach (var member in patternIntersection.Types)
             {
-                if (!InferFromPattern(checkType, member, bindings))
+                if (!InferFromPattern(checkType, member, bindings, sources))
                 {
                     return false;
                 }
@@ -1484,19 +1547,19 @@ internal static class TypeOperations
         {
             if (patternFunction.TypePredicate is { } patternPredicate &&
                 checkFunction.TypePredicate is { } checkPredicate &&
-                !InferFromPattern(checkPredicate.AssertedType, patternPredicate.AssertedType, bindings))
+                !InferFromPattern(checkPredicate.AssertedType, patternPredicate.AssertedType, bindings, sources))
             {
                 return false;
             }
 
-            if (!InferFromPattern(checkFunction.ReturnType, patternFunction.ReturnType, bindings))
+            if (!InferFromPattern(checkFunction.ReturnType, patternFunction.ReturnType, bindings, sources))
             {
                 return false;
             }
 
             for (var i = 0; i < Math.Min(patternFunction.Parameters.Count, checkFunction.Parameters.Count); i++)
             {
-                if (!InferFromPattern(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings))
+                if (!InferFromPattern(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings, sources))
                 {
                     return false;
                 }
@@ -1510,7 +1573,7 @@ internal static class TypeOperations
             foreach (var patternProperty in patternObject.Properties)
             {
                 var checkProperty = checkObject.Properties.FirstOrDefault(property => property.Name == patternProperty.Name);
-                if (checkProperty is not null && !InferFromPattern(checkProperty.Type, patternProperty.Type, bindings))
+                if (checkProperty is not null && !InferFromPattern(checkProperty.Type, patternProperty.Type, bindings, sources))
                 {
                     return false;
                 }

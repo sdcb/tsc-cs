@@ -489,6 +489,7 @@ internal sealed class InferenceConditionalType(
     TypeSyntax falseTypeSyntax,
     IReadOnlyDictionary<string, TsType> environment,
     IReadOnlyDictionary<string, object> inferIdentities,
+    IReadOnlyList<InferTypePlaceholder> inferPlaceholders,
     TypeResolver resolver) : DeferredType
 {
     private TsType? _materialized;
@@ -504,6 +505,8 @@ internal sealed class InferenceConditionalType(
     public IReadOnlyDictionary<string, TsType> Environment { get; } = environment;
 
     public IReadOnlyDictionary<string, object> InferIdentities { get; } = inferIdentities;
+
+    public IReadOnlyList<InferTypePlaceholder> InferPlaceholders { get; } = inferPlaceholders;
 
     public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueTypeSyntax.Text} : {FalseTypeSyntax.Text}";
 
@@ -528,15 +531,43 @@ internal sealed class InferenceConditionalType(
 
         var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         BindInferTypes(check, pattern, bindings, new HashSet<(object, object)>(), InferIdentities.Values.ToArray(), 0);
-        foreach (var identity in InferIdentities.Values)
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getConditionalType instantiates the extends pattern
+        // and selected branch through the inference mapper combined with the enclosing
+        // conditional mapper. Unmatched infer placeholders use the upstream backreference
+        // default to unknown, merged ahead of concrete bindings so an already inferred
+        // target is not mapped a second time.
+        var boundSources = new List<TsType>(InferPlaceholders.Count);
+        var boundTargets = new List<TsType>(InferPlaceholders.Count);
+        var unboundSources = new List<TsType>();
+        foreach (var placeholder in InferPlaceholders)
         {
-            if (!bindings.ContainsKey(identity))
+            if (bindings.TryGetValue(placeholder.Identity, out var target))
             {
-                bindings[identity] = PrimitiveType.Unknown;
+                boundSources.Add(placeholder);
+                boundTargets.Add(target);
+            }
+            else
+            {
+                unboundSources.Add(placeholder);
             }
         }
 
-        var substitutedExtends = TypeRelations.Substitute(pattern, bindings);
+        foreach (var identity in InferIdentities.Values)
+        {
+            bindings.TryAdd(identity, PrimitiveType.Unknown);
+        }
+
+        var boundMapper = boundSources.Count == 0
+            ? null
+            : TypeMapper.Create(boundSources, boundTargets);
+        var backreferenceMapper = unboundSources.Count == 0
+            ? null
+            : TypeMapper.Backreference(unboundSources);
+        var inferenceMapper = boundMapper is null
+            ? backreferenceMapper ?? TypeMapper.Unknown
+            : TypeMapper.Merge(backreferenceMapper, boundMapper);
+        var substitutedExtends = TypeRelations.Substitute(pattern, inferenceMapper);
         var matches = TypeRelations.IsAssignableTo(check, substitutedExtends);
         var branchSyntax = matches ? TrueTypeSyntax : FalseTypeSyntax;
         var branchEnvironment = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
@@ -576,6 +607,7 @@ internal sealed class InferenceConditionalType(
             FalseTypeSyntax,
             substitutedEnvironment,
             InferIdentities,
+            InferPlaceholders,
             resolver);
     }
 
@@ -2827,26 +2859,19 @@ public sealed class TypeResolver
         type = type is null ? null : TypeRelations.Materialize(type);
         if (type is ConstructorType constructor)
         {
-            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-            for (var i = 0; i < constructor.TypeParameters.Count && i < arguments.Count; i++)
-            {
-                mapping[constructor.TypeParameters[i].Identity] = arguments[i];
-            }
-
-            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapping));
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go instantiateTypeWithAlias / mapper.go newTypeMapper
+            // maps declared type parameters by identity to type arguments.
+            var mapper = CreateTypeParameterMapper(constructor.TypeParameters, arguments);
+            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapper));
             return true;
         }
 
         if (type is ObjectType { ConstructSignatures.Count: > 0 } constructable)
         {
             var signature = constructable.ConstructSignatures[0];
-            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-            for (var i = 0; i < signature.TypeParameters.Count && i < arguments.Count; i++)
-            {
-                mapping[signature.TypeParameters[i].Identity] = arguments[i];
-            }
-
-            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(signature.InstanceType, mapping));
+            var mapper = CreateTypeParameterMapper(signature.TypeParameters, arguments);
+            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(signature.InstanceType, mapper));
             return true;
         }
 
@@ -2858,6 +2883,27 @@ public sealed class TypeResolver
 
         instanceType = PrimitiveType.Any;
         return false;
+    }
+
+    private static TypeMapper CreateTypeParameterMapper(
+        IReadOnlyList<TypeParameterType> parameters,
+        IReadOnlyList<TsType> arguments)
+    {
+        var count = Math.Min(parameters.Count, arguments.Count);
+        if (count == 0)
+        {
+            return TypeMapper.Unknown;
+        }
+
+        var sources = new TsType[count];
+        var targets = new TsType[count];
+        for (var i = 0; i < count; i++)
+        {
+            sources[i] = parameters[i];
+            targets[i] = arguments[i];
+        }
+
+        return TypeMapper.Create(sources, targets);
     }
 
     private static void AddOrReplaceProperty(List<TsProperty> properties, string name, TsType type, bool isOptional, bool isReadonly)
@@ -3436,12 +3482,14 @@ public sealed class TypeResolver
         }
 
         var inferIdentities = new Dictionary<string, object>(StringComparer.Ordinal);
+        var inferPlaceholders = new List<InferTypePlaceholder>(inferTypes.Count);
         foreach (var infer in inferTypes)
         {
             var constraint = infer.Constraint is null ? null : ResolveType(infer.Constraint, builder);
             var placeholder = new InferTypePlaceholder(infer.Name.Value, constraint);
             builder[infer.Name.Value] = placeholder;
             inferIdentities[infer.Name.Value] = placeholder.Identity;
+            inferPlaceholders.Add(placeholder);
         }
 
         var conditionalEnvironment = builder.ToImmutable();
@@ -3458,15 +3506,18 @@ public sealed class TypeResolver
                 conditional.FalseType,
                 environment,
                 inferIdentities,
+                inferPlaceholders,
                 this);
         }
 
         object? checkParameterIdentity = null;
+        TypeParameterType? checkParameter = null;
         if (conditional.CheckType is TypeReferenceSyntax checkReference &&
             checkReference.TypeArguments.Count == 0 &&
             environment.TryGetValue(checkReference.TypeName.Value, out var checkEnvironmentType) &&
             checkEnvironmentType is TypeParameterType checkTypeParameter)
         {
+            checkParameter = checkTypeParameter;
             checkParameterIdentity = checkTypeParameter.Identity;
         }
 
@@ -3481,12 +3532,19 @@ public sealed class TypeResolver
                 () => ResolveType(conditional.TrueType, conditionalEnvironment),
                 () => ResolveType(conditional.FalseType, environment),
                 trueDisplayText: conditional.TrueType.Text,
-                falseDisplayText: conditional.FalseType.Text);
+                falseDisplayText: conditional.FalseType.Text,
+                checkParameter: checkParameter);
         }
 
         var trueType = ResolveType(conditional.TrueType, conditionalEnvironment);
         var falseType = ResolveType(conditional.FalseType, environment);
-        return new ConditionalType(checkType, extendsType, trueType, falseType, checkParameterIdentity);
+        return new ConditionalType(
+            checkType,
+            extendsType,
+            trueType,
+            falseType,
+            checkParameterIdentity,
+            checkParameter: checkParameter);
     }
 
     private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
