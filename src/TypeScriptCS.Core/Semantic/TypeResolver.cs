@@ -43,6 +43,63 @@ internal readonly record struct NamespaceValueMergeResult(
     int ConflictCode);
 
 /// <summary>
+/// Shared type-space conflict diagnostics used by module binding and namespace member binding.
+/// </summary>
+internal static class NamespaceTypeConflictReporter
+{
+    // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx reports
+    // incompatible declarations on every declaration already attached to the table symbol
+    // and on the incoming declaration, using the block-scoped-variable or enum message rules.
+    internal static void ReportConflict(
+        DiagnosticBag diagnostics,
+        SourceText source,
+        TypeSymbol existing,
+        TypeSymbol incoming,
+        TextSpan incomingSpan,
+        int code)
+    {
+        var message = code switch
+        {
+            2567 => DiagnosticMessages.Format(2567),
+            2395 => DiagnosticMessages.Format(2395, incoming.Name),
+            2451 => DiagnosticMessages.Format(2451, incoming.Name),
+            _ => DiagnosticMessages.Format(2300, incoming.Name),
+        };
+        foreach (var span in GetDeclarationSpans(existing).Distinct().OrderBy(static span => span.Start))
+        {
+            diagnostics.ReportError(source, span, code, message);
+        }
+
+        diagnostics.ReportError(source, incomingSpan, code, message);
+    }
+
+    internal static int GetConflictCode(SymbolFlags existingFlags, SymbolFlags incomingFlags)
+    {
+        if (existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum))
+        {
+            return 2567;
+        }
+
+        return existingFlags.IsBlockScopedVariable() ? 2451 : 2300;
+    }
+
+    internal static int GetLocalExportConflictCode(SymbolFlags existingFlags) =>
+        existingFlags.HasAny(SymbolFlags.Enum)
+            ? 2567
+            : existingFlags.IsBlockScopedVariable()
+                ? 2451
+                : 2300;
+
+    private static IEnumerable<TextSpan> GetDeclarationSpans(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.AllDeclarations.Select(static declaration => declaration.Declaration.Name.Span),
+        ClassSymbol classSymbol => [classSymbol.Span, .. classSymbol.MergedInterfaceDeclarations.Select(static declaration => declaration.Name.Span)],
+        EnumSymbol enumSymbol => enumSymbol.AllDeclarations.Select(static declaration => declaration.Name.Span),
+        _ => [symbol.Span],
+    };
+}
+
+/// <summary>
 /// Shared value-space merge used by top-level module binding and namespace member binding.
 /// The C# model splits declarations into separate type and value symbols, while the pinned
 /// binder keeps both meanings on one symbol table entry. These branches preserve the
@@ -1435,75 +1492,144 @@ public sealed class TypeResolver
         }
 
         var exported = isExported ?? true;
+        var skipValueRegistration = false;
+        var registerValueForExportOnly = false;
 
         if (typeSymbol is not null)
         {
-            var registeredType = typeSymbol;
-            if (scope.Types.TryGetValue(typeSymbol.Name, out var existingType) &&
-                SymbolFlagsAdapter.CanMerge(existingType, typeSymbol))
+            var typeName = typeSymbol.Name;
+            scope.Types.TryGetValue(typeName, out var existingLocalType);
+            scope.ExportedTypes.TryGetValue(typeName, out var existingExportedType);
+            var existingLocalWasExported = existingLocalType is not null &&
+                                           ReferenceEquals(existingLocalType, existingExportedType);
+            var mixedVisibility = existingLocalType is not null && existingLocalWasExported != exported;
+            var registeredType = existingLocalType ?? typeSymbol;
+
+            if (existingLocalType is null)
             {
-                if (existingType is EnumSymbol existingEnum && typeSymbol is EnumSymbol incomingEnum)
+                scope.Types[typeName] = typeSymbol;
+                if (exported)
                 {
-                    existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
-                    registeredType = existingEnum;
-                }
-                else if (existingType is ClassSymbol existingClass && typeSymbol is InterfaceSymbol incomingInterface)
-                {
-                    existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
-                    registeredType = existingClass;
-                }
-                else if (existingType is InterfaceSymbol existingInterface && typeSymbol is ClassSymbol incomingClass)
-                {
-                    foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
-                    {
-                        incomingClass.AddMergedInterface(declaration, resolver);
-                    }
-                }
-                else if (existingType is InterfaceSymbol existingInterfaceSame && typeSymbol is InterfaceSymbol incomingInterfaceSame)
-                {
-                    existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
-                    registeredType = existingInterfaceSame;
+                    scope.ExportedTypes[typeName] = typeSymbol;
                 }
             }
-
-            scope.Types[registeredType.Name] = registeredType;
-            if (exported)
+            else if (mixedVisibility)
             {
-                scope.ExportedTypes[registeredType.Name] = registeredType;
+                // Provenance: pinned typescript-go internal/binder/binder.go declareModuleMember
+                // and internal/checker/checker.go checkExportsOnMergedDeclarations. Exported
+                // declarations occupy export and local tables separately; mixing export modifiers
+                // is diagnosed by the checker (TS2395), while a non-mergeable local conflict that
+                // precedes a later export still reports the binder exclusion diagnostic (TS2300/
+                // TS2567). The first local declaration remains the lexical binding, and a fresh
+                // export symbol may still expose the incoming exported declaration.
+                var existingFlags = SymbolFlagsAdapter.GetFlags(existingLocalType);
+                var incomingFlags = SymbolFlagsAdapter.GetFlags(typeSymbol);
+                if (!exported)
+                {
+                    NamespaceTypeConflictReporter.ReportConflict(
+                        _diagnostics,
+                        _source,
+                        existingLocalType,
+                        typeSymbol,
+                        typeSymbol.Span,
+                        2395);
+                    skipValueRegistration = true;
+                }
+                else
+                {
+                    var canMergeLocal = SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags);
+                    // Exported declarations enter the local table with ExportValue (for classes
+                    // and enums) or no declaration flags (for types), so an incoming exported
+                    // enum is not identified as an enum by the local declaration's exclusion check.
+                    var conflictCode = NamespaceTypeConflictReporter.GetLocalExportConflictCode(existingFlags);
+                    NamespaceTypeConflictReporter.ReportConflict(
+                        _diagnostics,
+                        _source,
+                        existingLocalType,
+                        typeSymbol,
+                        typeSymbol.Span,
+                        canMergeLocal ? 2395 : conflictCode);
+                    var conflictsWithExistingExport = false;
+                    if (existingExportedType is null)
+                    {
+                        scope.ExportedTypes[typeName] = typeSymbol;
+                    }
+                    else
+                    {
+                        var exportedFlags = SymbolFlagsAdapter.GetFlags(existingExportedType);
+                        if (SymbolFlagsAdapter.CanMerge(exportedFlags, incomingFlags))
+                        {
+                            scope.ExportedTypes[typeName] = MergeNamespaceTypes(existingExportedType, typeSymbol);
+                        }
+                        else
+                        {
+                            NamespaceTypeConflictReporter.ReportConflict(
+                                _diagnostics,
+                                _source,
+                                existingExportedType,
+                                typeSymbol,
+                                typeSymbol.Span,
+                                NamespaceTypeConflictReporter.GetConflictCode(exportedFlags, incomingFlags));
+                            conflictsWithExistingExport = true;
+                        }
+                    }
+
+                    if (conflictsWithExistingExport)
+                    {
+                        skipValueRegistration = true;
+                    }
+                    else if (!canMergeLocal)
+                    {
+                        registerValueForExportOnly = true;
+                    }
+                }
+            }
+            else if (SymbolFlagsAdapter.CanMerge(existingLocalType, typeSymbol))
+            {
+                registeredType = MergeNamespaceTypes(existingLocalType, typeSymbol);
+                scope.Types[typeName] = registeredType;
+                if (exported)
+                {
+                    scope.ExportedTypes[typeName] = registeredType;
+                }
+            }
+            else
+            {
+                // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx
+                // retains the original table symbol on conflict and attaches the incoming
+                // declaration to a fresh symbol that is not inserted into the table.
+                var existingFlags = SymbolFlagsAdapter.GetFlags(existingLocalType);
+                var incomingFlags = SymbolFlagsAdapter.GetFlags(typeSymbol);
+                NamespaceTypeConflictReporter.ReportConflict(
+                    _diagnostics,
+                    _source,
+                    existingLocalType,
+                    typeSymbol,
+                    typeSymbol.Span,
+                    NamespaceTypeConflictReporter.GetConflictCode(existingFlags, incomingFlags));
+                registeredType = existingLocalType;
+                skipValueRegistration = true;
             }
 
-            switch (registeredType)
+            RegisterTypeDeclarationNamespaces(scope, registeredType);
+            if (!ReferenceEquals(registeredType, typeSymbol))
             {
-                case InterfaceSymbol interfaceSymbol:
-                    foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
-                    {
-                        _declarationNamespaces[declaration] = scope;
-                    }
-
-                    break;
-                case TypeAliasSymbol typeAlias:
-                    _declarationNamespaces[typeAlias.Declaration] = scope;
-                    break;
-                case ClassSymbol classSymbol:
-                    _declarationNamespaces[classSymbol.Declaration] = scope;
-                    foreach (var mergedInterface in classSymbol.MergedInterfaceDeclarations)
-                    {
-                        _declarationNamespaces[mergedInterface] = scope;
-                    }
-
-                    break;
-                case EnumSymbol enumSymbol:
-                    foreach (var enumDeclaration in enumSymbol.AllDeclarations)
-                    {
-                        _declarationNamespaces[enumDeclaration] = scope;
-                    }
-
-                    break;
+                RegisterTypeDeclarationNamespaces(scope, typeSymbol);
             }
         }
 
-        if (valueSymbol is not null)
+        if (valueSymbol is not null && !skipValueRegistration)
         {
+            if (registerValueForExportOnly)
+            {
+                if (exported && !scope.ExportedValues.ContainsKey(valueSymbol.Name))
+                {
+                    scope.ExportedValues[valueSymbol.Name] = valueSymbol;
+                }
+
+                return;
+            }
+
             var span = valueSymbol.Span;
             var incomingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(valueSymbol);
             var hadExportedValue = scope.ExportedValues.TryGetValue(valueSymbol.Name, out var existingExport);
@@ -1568,6 +1694,71 @@ public sealed class TypeResolver
             {
                 scope.ExportedValues[registeredValue.Name] = registeredValue;
             }
+        }
+    }
+
+    private static TypeSymbol MergeNamespaceTypes(TypeSymbol existingType, TypeSymbol incomingType)
+    {
+        if (existingType is EnumSymbol existingEnum && incomingType is EnumSymbol incomingEnum)
+        {
+            existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
+            return existingEnum;
+        }
+
+        if (existingType is ClassSymbol existingClass && incomingType is InterfaceSymbol incomingInterface)
+        {
+            existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
+            return existingClass;
+        }
+
+        if (existingType is InterfaceSymbol existingInterface && incomingType is ClassSymbol incomingClass)
+        {
+            foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+            {
+                incomingClass.AddMergedInterface(declaration, resolver);
+            }
+
+            return incomingClass;
+        }
+
+        if (existingType is InterfaceSymbol existingInterfaceSame && incomingType is InterfaceSymbol incomingInterfaceSame)
+        {
+            existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
+            return existingInterfaceSame;
+        }
+
+        return existingType;
+    }
+
+    private void RegisterTypeDeclarationNamespaces(NamespaceScope scope, TypeSymbol symbol)
+    {
+        switch (symbol)
+        {
+            case InterfaceSymbol interfaceSymbol:
+                foreach (var (declaration, _) in interfaceSymbol.AllDeclarations)
+                {
+                    _declarationNamespaces[declaration] = scope;
+                }
+
+                break;
+            case TypeAliasSymbol typeAlias:
+                _declarationNamespaces[typeAlias.Declaration] = scope;
+                break;
+            case ClassSymbol classSymbol:
+                _declarationNamespaces[classSymbol.Declaration] = scope;
+                foreach (var mergedInterface in classSymbol.MergedInterfaceDeclarations)
+                {
+                    _declarationNamespaces[mergedInterface] = scope;
+                }
+
+                break;
+            case EnumSymbol enumSymbol:
+                foreach (var enumDeclaration in enumSymbol.AllDeclarations)
+                {
+                    _declarationNamespaces[enumDeclaration] = scope;
+                }
+
+                break;
         }
     }
 

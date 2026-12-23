@@ -534,7 +534,10 @@ internal sealed class ModuleBinder
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
     private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
     private readonly HashSet<SyntaxNode> _suppressedValueDeclarations = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<SyntaxNode> _typeConflictValueDeclarations = new(ReferenceEqualityComparer.Instance);
+    // A conflicting declaration can still populate an empty export table when its local table
+    // already has a non-exported type; its class/enum value is exposed through that export.
+    private readonly HashSet<SyntaxNode> _exportableTypeConflictSymbols = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<SyntaxNode, TypeSymbol> _conflictingDeclarationTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, List<TextSpan>> _instantiatedNamespaceDeclarations = new(StringComparer.Ordinal);
     private readonly HashSet<int> _reportedNamespaceOrderingDiagnostics = [];
     private static long s_augmentationScopeSequence;
@@ -697,7 +700,9 @@ internal sealed class ModuleBinder
                     {
                         Modifiers = classDeclaration.Modifiers,
                         ClassDeclaration = classDeclaration,
-                        DeclarationTypeSymbol = _module.Types.GetValueOrDefault(className),
+                        DeclarationTypeSymbol = _conflictingDeclarationTypes.TryGetValue(classDeclaration, out var conflictClassType)
+                            ? conflictClassType
+                            : _module.Types.GetValueOrDefault(className),
                     };
                     if (RegisterValue(classValue))
                     {
@@ -714,7 +719,9 @@ internal sealed class ModuleBinder
                     {
                         Modifiers = enumDeclaration.Modifiers,
                         EnumDeclaration = enumDeclaration,
-                        DeclarationTypeSymbol = _module.Types.GetValueOrDefault(enumDeclaration.Name.Value),
+                        DeclarationTypeSymbol = _conflictingDeclarationTypes.TryGetValue(enumDeclaration, out var conflictEnumType)
+                            ? conflictEnumType
+                            : _module.Types.GetValueOrDefault(enumDeclaration.Name.Value),
                     };
                     if (RegisterValue(enumValue))
                     {
@@ -2441,12 +2448,41 @@ internal sealed class ModuleBinder
 
     private void RegisterType(TypeSymbol symbol, TextSpan span)
     {
+        var isExported = IsExportedTypeSymbol(symbol);
+        _directExports.TryGetValue(symbol.Name, out var existingExport);
+        var existingExportedType = existingExport?.TypeSymbol;
         if (_module.Types.TryGetValue(symbol.Name, out var existing))
         {
             var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
             var incomingFlags = SymbolFlagsAdapter.GetFlags(symbol);
+            var existingLocalWasExported = existingExportedType is not null &&
+                                           ReferenceEquals(existingExportedType, existing);
+            var mixedVisibility = existingLocalWasExported != isExported;
             if (SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
             {
+                if (mixedVisibility)
+                {
+                    // Provenance: pinned typescript-go internal/binder/binder.go declareModuleMember
+                    // and internal/checker/checker.go checkExportsOnMergedDeclarations. Exported
+                    // and local declarations occupy separate tables; mixing them is diagnosed as
+                    // TS2395. The local binding remains the first declaration and an exported
+                    // incoming declaration is added by AddDeclarationExport at the call site.
+                    ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, 2395);
+                    if (isExported)
+                    {
+                        foreach (var declaration in GetTypeDeclarations(symbol))
+                        {
+                            _conflictingDeclarationTypes[declaration] = symbol;
+                        }
+                    }
+                    else
+                    {
+                        SuppressTypeValues(symbol);
+                    }
+
+                    return;
+                }
+
                 if (existing is EnumSymbol existingEnum && symbol is EnumSymbol incomingEnum)
                 {
                     existingEnum.AddMergedDeclaration(incomingEnum.Declaration);
@@ -2477,22 +2513,56 @@ internal sealed class ModuleBinder
                 }
             }
 
-            ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags);
-            foreach (var declaration in GetTypeDeclarations(existing))
-            {
-                _suppressedValueDeclarations.Add(declaration);
-            }
+            var conflictCode = mixedVisibility
+                ? existingLocalWasExported
+                    ? 2395
+                    : NamespaceTypeConflictReporter.GetLocalExportConflictCode(existingFlags)
+                : (int?)null;
+            ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags, conflictCode);
 
+            // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx retains
+            // the original table symbol and leaves the conflicting declaration unregistered in
+            // the local table. Preserve an existing value; a fresh exported value is allowed only
+            // when it fills an otherwise empty export table.
+            var allowExportedValue = isExported && existingExportedType is null;
             foreach (var declaration in GetTypeDeclarations(symbol))
             {
-                _typeConflictValueDeclarations.Add(declaration);
+                if (allowExportedValue)
+                {
+                    _exportableTypeConflictSymbols.Add(declaration);
+                    _conflictingDeclarationTypes[declaration] = symbol;
+                }
+                else
+                {
+                    _suppressedValueDeclarations.Add(declaration);
+                }
             }
 
-            ReplaceRegisteredType(existing, symbol);
             return;
         }
 
         _module.Types[symbol.Name] = symbol;
+    }
+
+    private bool IsExportedTypeSymbol(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol =>
+            IsExported(interfaceSymbol.Declaration.Modifiers) || _module.IsImplicitlyExported(interfaceSymbol.Declaration),
+        TypeAliasSymbol typeAliasSymbol =>
+            IsExported(typeAliasSymbol.Declaration.Modifiers) || _module.IsImplicitlyExported(typeAliasSymbol.Declaration),
+        ClassSymbol classSymbol =>
+            IsExported(classSymbol.Declaration.Modifiers) || _module.IsImplicitlyExported(classSymbol.Declaration),
+        EnumSymbol enumSymbol =>
+            IsExported(enumSymbol.Declaration.Modifiers) || _module.IsImplicitlyExported(enumSymbol.Declaration),
+        _ => false,
+    };
+
+    private void SuppressTypeValues(TypeSymbol symbol)
+    {
+        foreach (var declaration in GetTypeDeclarations(symbol))
+        {
+            _suppressedValueDeclarations.Add(declaration);
+        }
     }
 
     private void ReplaceRegisteredType(TypeSymbol existing, TypeSymbol replacement)
@@ -2514,34 +2584,18 @@ internal sealed class ModuleBinder
         TypeSymbol incoming,
         TextSpan incomingSpan,
         SymbolFlags existingFlags,
-        SymbolFlags incomingFlags)
+        SymbolFlags incomingFlags,
+        int? codeOverride = null)
     {
-        var code = existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum)
-            ? 2567
-            : existingFlags.IsBlockScopedVariable()
-                ? 2451
-                : 2300;
-        var message = code switch
-        {
-            2567 => DiagnosticMessages.Format(2567),
-            2451 => DiagnosticMessages.Format(2451, incoming.Name),
-            _ => DiagnosticMessages.Format(2300, incoming.Name),
-        };
-        foreach (var span in GetTypeDeclarationSpans(existing).OrderBy(static span => span.Start))
-        {
-            Report(span, code, message);
-        }
-
-        Report(incomingSpan, code, message);
+        var code = codeOverride ?? NamespaceTypeConflictReporter.GetConflictCode(existingFlags, incomingFlags);
+        NamespaceTypeConflictReporter.ReportConflict(
+            _module.Diagnostics,
+            _module.Source,
+            existing,
+            incoming,
+            incomingSpan,
+            code);
     }
-
-    private static IEnumerable<TextSpan> GetTypeDeclarationSpans(TypeSymbol symbol) => symbol switch
-    {
-        InterfaceSymbol interfaceSymbol => interfaceSymbol.AllDeclarations.Select(static declaration => declaration.Declaration.Name.Span),
-        ClassSymbol classSymbol => [classSymbol.Span, .. classSymbol.MergedInterfaceDeclarations.Select(static declaration => declaration.Name.Span)],
-        EnumSymbol enumSymbol => enumSymbol.AllDeclarations.Select(static declaration => declaration.Name.Span),
-        _ => [symbol.Span],
-    };
 
     private static IEnumerable<SyntaxNode> GetTypeDeclarations(TypeSymbol symbol) => symbol switch
     {
@@ -3000,14 +3054,10 @@ internal sealed class ModuleBinder
             return false;
         }
 
-        if (declarationNode is not null && _typeConflictValueDeclarations.Remove(declarationNode))
+        if (declarationNode is not null && _exportableTypeConflictSymbols.Remove(declarationNode))
         {
-            if (_module.Values.TryGetValue(symbol.Name, out var previousValue))
-            {
-                UpdateDirectExportValue(previousValue, symbol);
-            }
-
-            _module.Values[symbol.Name] = symbol;
+            // The local table keeps its original declaration; returning true lets the caller
+            // attach this value to the fresh export symbol.
             return true;
         }
 
