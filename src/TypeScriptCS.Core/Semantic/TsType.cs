@@ -2884,9 +2884,11 @@ public static class TypeRelations
         var count = Math.Min(source.Parameters.Count, target.Parameters.Count);
         for (var i = 0; i < count; i++)
         {
-            if (!IsAssignableTo(target.Parameters[i].Type, source.Parameters[i].Type, active, out var parameterFailure))
+            var targetParameterType = GetParameterRelationType(target.Parameters[i]);
+            var sourceParameterType = GetParameterRelationType(source.Parameters[i]);
+            if (!IsAssignableTo(targetParameterType, sourceParameterType, active, out var parameterFailure))
             {
-                failure = (parameterFailure ?? Mismatch(target.Parameters[i].Type, source.Parameters[i].Type))
+                failure = (parameterFailure ?? Mismatch(targetParameterType, sourceParameterType))
                     .Nest($"Types of parameters '{source.Parameters[i].Name}' and '{target.Parameters[i].Name}' are incompatible.")
                     .Nest($"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.");
                 return false;
@@ -3010,7 +3012,12 @@ public static class TypeRelations
         {
             var sourceParameter = substitutedSource.Parameters[i];
             var targetParameter = target.Parameters[i];
-            if (sourceParameter.Type is FunctionType sourceCallback && targetParameter.Type is FunctionType targetCallback)
+            var sourceParameterType = GetParameterRelationType(sourceParameter);
+            var targetParameterType = GetParameterRelationType(targetParameter);
+            if (!sourceParameter.IsRest &&
+                !targetParameter.IsRest &&
+                sourceParameterType is FunctionType sourceCallback &&
+                targetParameterType is FunctionType targetCallback)
             {
                 if (!IsCallbackAssignableTo(sourceCallback, targetCallback, active, out var callbackFailure))
                 {
@@ -3024,11 +3031,11 @@ public static class TypeRelations
                 continue;
             }
 
-            if (!IsAssignableTo(targetParameter.Type, sourceParameter.Type, active, out var parameterFailure) &&
-                !(bivariantParameters && IsAssignableTo(sourceParameter.Type, targetParameter.Type, active, out _)))
+            if (!IsAssignableTo(targetParameterType, sourceParameterType, active, out var parameterFailure) &&
+                !(bivariantParameters && IsAssignableTo(sourceParameterType, targetParameterType, active, out _)))
             {
                 var detail = parameterFailure ?? new RelationFailure(
-                    $"Type '{targetParameter.Type.DisplayName}' is not assignable to type '{sourceParameter.Type.DisplayName}'.",
+                    $"Type '{targetParameterType.DisplayName}' is not assignable to type '{sourceParameterType.DisplayName}'.",
                     []);
                 failure = detail
                     .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.")
@@ -3062,6 +3069,18 @@ public static class TypeRelations
         return true;
     }
 
+    private static TsType GetParameterRelationType(ParameterType parameter)
+    {
+        if (!parameter.IsRest)
+        {
+            return parameter.Type;
+        }
+
+        return Materialize(parameter.Type) is ArrayType array
+            ? array.ElementType
+            : parameter.Type;
+    }
+
     private static bool IsCallbackAssignableTo(
         FunctionType source,
         FunctionType target,
@@ -3074,7 +3093,12 @@ public static class TypeRelations
         {
             var sourceParameter = source.Parameters[i];
             var targetParameter = target.Parameters[i];
-            if (sourceParameter.Type is FunctionType nestedSource && targetParameter.Type is FunctionType nestedTarget)
+            var sourceParameterType = GetParameterRelationType(sourceParameter);
+            var targetParameterType = GetParameterRelationType(targetParameter);
+            if (!sourceParameter.IsRest &&
+                !targetParameter.IsRest &&
+                sourceParameterType is FunctionType nestedSource &&
+                targetParameterType is FunctionType nestedTarget)
             {
                 if (!IsCallbackAssignableTo(nestedSource, nestedTarget, active, out var nestedFailure))
                 {
@@ -3088,9 +3112,9 @@ public static class TypeRelations
 
             // The pinned checker relates callback parameters covariantly (bivariantly in the
             // non-strict callback mode) so Promise<T>-style callback positions stay covariant.
-            if (!IsAssignableTo(sourceParameter.Type, targetParameter.Type, active, out var parameterFailure))
+            if (!IsAssignableTo(sourceParameterType, targetParameterType, active, out var parameterFailure))
             {
-                var detail = parameterFailure ?? Mismatch(sourceParameter.Type, targetParameter.Type);
+                var detail = parameterFailure ?? Mismatch(sourceParameterType, targetParameterType);
                 failure = detail.Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.");
                 return false;
             }

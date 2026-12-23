@@ -2311,7 +2311,8 @@ public sealed partial class Checker
             returnExpression = parenthesized.Expression;
         }
 
-        var expressionType = _currentReturnType.IsAny || _currentReturnTypeWasInferred
+        var expressionType = _currentReturnType.IsAny ||
+            _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual
             ? CheckExpression(statement.Expression)
             : CheckExpressionWithContextPropagated(statement.Expression, _currentReturnType).Type;
         if (_currentReturnTypeWasInferred && _returnTypeCollectors.Count > 0)
@@ -3485,6 +3486,7 @@ public sealed partial class Checker
 
         var (parameters, typeParameters, returnType) = signature.Value;
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        var contextualReturnMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         if (typeParameters.Count > 0)
         {
             for (var i = 0; i < typeParameters.Count && i < explicitTypeArguments.Count; i++)
@@ -3505,12 +3507,25 @@ public sealed partial class Checker
                     nonNullMetadata.ParameterIdentities.Contains(typeParameters[0].Identity);
                 if (!deferContextualReturnInference)
                 {
+                    var provisionalMapping = new Dictionary<object, TsType>(
+                        mapping,
+                        ReferenceEqualityComparer.Instance);
                     InferTypeArguments(
                         returnType,
                         SelectMatchingGenericReturnContext(returnType, contextualReturnType),
-                        mapping,
+                        provisionalMapping,
                         typeParameters,
                         preserveGenericFunctionParameters: true);
+                    foreach (var pair in provisionalMapping)
+                    {
+                        if (mapping.ContainsKey(pair.Key))
+                        {
+                            continue;
+                        }
+
+                        mapping[pair.Key] = pair.Value;
+                        contextualReturnMapping[pair.Key] = pair.Value;
+                    }
                 }
             }
         }
@@ -3542,7 +3557,12 @@ public sealed partial class Checker
 
                 if (parameter is not null && typeParameters.Count > 0)
                 {
-                    InferTypeArguments(parameter.Type, new TupleType(argumentTypes[i..]), mapping, typeParameters);
+                    InferArgumentTypeArguments(
+                        parameter.Type,
+                        new TupleType(argumentTypes[i..]),
+                        mapping,
+                        contextualReturnMapping,
+                        typeParameters);
                 }
 
                 break;
@@ -3569,7 +3589,7 @@ public sealed partial class Checker
                     argumentTypes[i] = new TupleType(tupleLiteral.Elements.Select(CheckExpression).ToArray());
                     if (parameter is not null && typeParameters.Count > 0)
                     {
-                        InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
+                        InferArgumentTypeArguments(parameter.Type, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
                     }
 
                     continue;
@@ -3696,7 +3716,7 @@ public sealed partial class Checker
                                 var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                                     ? restArray.ElementType
                                     : parameter.Type;
-                                InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
+                                InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
                             }
 
                             continue;
@@ -3715,16 +3735,106 @@ public sealed partial class Checker
                 ? CheckExpressionWithContextPropagated(arguments[i], parameterType).Type
                 : CheckExpression(arguments[i]);
 
+            if (UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
+                TypeRelations.Materialize(argumentTypes[i]) is ArrayType { IsReadonly: true })
+            {
+                // An empty array literal has the mutable never[] type; a provisional
+                // readonly return context must not become an inference candidate for B.
+                argumentTypes[i] = new ArrayType(PrimitiveType.Never);
+            }
+
             if (parameter is not null && typeParameters.Count > 0)
             {
                 var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                     ? restArray.ElementType
                     : parameter.Type;
-                InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
+                if (UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
+                    inferenceTarget is TypeParameterType emptyArrayTarget &&
+                    contextualReturnMapping.ContainsKey(emptyArrayTarget.Identity))
+                {
+                    // Keep the return-context binding provisional so a later callback
+                    // can contribute the accumulator type inferred from its signature.
+                    continue;
+                }
+
+                InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
             }
         }
 
         return (argumentTypes, mapping);
+    }
+
+    private static void InferArgumentTypeArguments(
+        TsType parameterType,
+        TsType argumentType,
+        Dictionary<object, TsType> mapping,
+        Dictionary<object, TsType> contextualReturnMapping,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (contextualReturnMapping.Count == 0)
+        {
+            InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
+            return;
+        }
+
+        var refineProvisionalContext = false;
+        if (TypeRelations.Materialize(parameterType) is FunctionType parameterFunction &&
+            TryGetInferentialFunctionType(argumentType, out var argumentFunction) &&
+            argumentFunction.TypeParameters.Count == 0)
+        {
+            var contextualParameters = typeParameters
+                .Where(parameter => contextualReturnMapping.ContainsKey(parameter.Identity))
+                .ToArray();
+            for (var i = 0; i < parameterFunction.Parameters.Count && i < argumentFunction.Parameters.Count; i++)
+            {
+                var parameter = parameterFunction.Parameters[i].Type;
+                if (!ContainsAnyTypeParameterIdentity(parameter, contextualParameters))
+                {
+                    continue;
+                }
+
+                var expectedParameter = TypeRelations.Materialize(
+                    TypeRelations.Substitute(parameter, mapping));
+                if (!AreKnownIdentical(expectedParameter, argumentFunction.Parameters[i].Type))
+                {
+                    refineProvisionalContext = true;
+                    break;
+                }
+            }
+        }
+
+        if (!refineProvisionalContext)
+        {
+            InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
+            return;
+        }
+
+        var argumentMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var pair in mapping)
+        {
+            if (!contextualReturnMapping.TryGetValue(pair.Key, out var provisional) ||
+                !ReferenceEquals(pair.Value, provisional))
+            {
+                argumentMapping[pair.Key] = pair.Value;
+            }
+        }
+
+        InferTypeArguments(parameterType, argumentType, argumentMapping, typeParameters);
+        foreach (var pair in argumentMapping)
+        {
+            if (!mapping.ContainsKey(pair.Key))
+            {
+                mapping[pair.Key] = pair.Value;
+                continue;
+            }
+
+            if (contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(mapping[pair.Key], provisional))
+            {
+                mapping[pair.Key] = pair.Value;
+                contextualReturnMapping.Remove(pair.Key);
+            }
+        }
     }
 
     private static int ScoreOverloadCandidate(
@@ -5137,7 +5247,7 @@ public sealed partial class Checker
                 return;
             }
 
-            if (argumentType is LiteralType &&
+            if ((argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
             {
@@ -7413,7 +7523,7 @@ public sealed partial class Checker
                     constructorSignature,
                     expression.Arguments,
                     explicitTypeArguments,
-                    contextualReturnType: null,
+                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
                     isNew: true).ArgumentTypes
                 : expression.Arguments.Select(CheckExpression).ToArray();
             IReadOnlyDictionary<object, TsType>? mapping = null;
@@ -7470,7 +7580,7 @@ public sealed partial class Checker
                 callee,
                 expression.Arguments,
                 explicitTypeArguments,
-                contextualReturnType: null,
+                contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
                 isNew: true);
         }
         else
@@ -7853,6 +7963,7 @@ public sealed partial class Checker
         var previousReturn = _currentReturnType;
         var previousAsyncReturn = _currentAsyncReturnType;
         var previousContextualReturn = _currentReturnTypeIsContextual;
+        var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
@@ -7871,6 +7982,18 @@ public sealed partial class Checker
             ? declaredReturnType
             : null;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
+        var collectInferredReturns = explicitReturnType is null &&
+            !isAsync &&
+            arrow.Body is BlockSyntax &&
+            contextualType?.ReturnType is { } contextualReturnType &&
+            TypeRelations.Materialize(contextualReturnType) is ArrayType;
+        _currentReturnTypeWasInferred = collectInferredReturns;
+        List<TsType>? collectedReturnTypes = null;
+        if (collectInferredReturns)
+        {
+            collectedReturnTypes = [];
+            _returnTypeCollectors.Push(collectedReturnTypes);
+        }
         _inGeneratorFunction = false;
         _currentGeneratorHasReturnType = false;
         _inStaticBlockControlContext = false;
@@ -7933,7 +8056,12 @@ public sealed partial class Checker
                     }
                 }
 
-                returnType = explicitReturnType ?? contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
+                var inferredBlockReturnType = collectedReturnTypes is { Count: > 0 }
+                    ? collectedReturnTypes.Count == 1
+                        ? collectedReturnTypes[0]
+                        : new UnionType(collectedReturnTypes)
+                    : null;
+                returnType = explicitReturnType ?? inferredBlockReturnType ?? contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
             }
             else
             {
@@ -7953,6 +8081,11 @@ public sealed partial class Checker
             _currentReturnType = previousReturn;
             _currentAsyncReturnType = previousAsyncReturn;
             _currentReturnTypeIsContextual = previousContextualReturn;
+            _currentReturnTypeWasInferred = previousInferredReturn;
+            if (collectInferredReturns)
+            {
+                _returnTypeCollectors.Pop();
+            }
             _hasReturnValue = previousHasReturn;
             _inStaticBlockControlContext = previousStaticBlockControlContext;
             _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;

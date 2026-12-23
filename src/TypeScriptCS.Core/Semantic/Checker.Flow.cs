@@ -1679,7 +1679,110 @@ public sealed partial class Checker
             return;
         }
 
+        if (nextPathType is PrimitiveType { IsNever: true } &&
+            (path.Property.Contains(FlowPathSeparator) ||
+             TypeRelations.Materialize(path.Root.Type) is not (UnionType or TypeParameterType)))
+        {
+            // Identifier resolution turns a symbol into `never` when any required property
+            // path on it is `never`. For an ordinary object or an impossible nested leaf,
+            // project the narrowed path into a parent object instead so that the leaf stays
+            // `never` without poisoning every later access through the root symbol.
+            if (TryProjectImpossibleFlowPath(state, path, effectiveRootType, nextPathType))
+            {
+                return;
+            }
+        }
+
         state.Paths[path] = nextPathType;
+    }
+
+    private bool TryProjectImpossibleFlowPath(
+        FlowState state,
+        FlowPath path,
+        TsType rootType,
+        TsType leafType)
+    {
+        if (path.Property is not { Length: > 0 } propertyPath)
+        {
+            return false;
+        }
+
+        var projected = ProjectFlowPathType(rootType, propertyPath.Split(FlowPathSeparator), 0, leafType);
+        if (projected is null)
+        {
+            return false;
+        }
+
+        state.Paths.Remove(path);
+        ActivateFlowChecker();
+        state.Owner ??= this;
+        _flowMutationEpoch++;
+        state.Narrowed[path.Root] = projected;
+        return true;
+    }
+
+    private static TsType? ProjectFlowPathType(
+        TsType rawType,
+        string[] segments,
+        int index,
+        TsType leafType)
+    {
+        if (index == segments.Length)
+        {
+            return leafType;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not ObjectType obj)
+        {
+            return null;
+        }
+
+        var properties = obj.Properties;
+        var propertyIndex = -1;
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (properties[i].Name == segments[index])
+            {
+                propertyIndex = i;
+                break;
+            }
+        }
+
+        if (propertyIndex < 0)
+        {
+            return null;
+        }
+
+        var property = properties[propertyIndex];
+        var projectedPropertyType = ProjectFlowPathType(property.Type, segments, index + 1, leafType);
+        if (projectedPropertyType is null)
+        {
+            return null;
+        }
+
+        var projectedProperties = properties.ToArray();
+        projectedProperties[propertyIndex] = property with
+        {
+            Type = projectedPropertyType,
+            IsOptional = index == segments.Length - 1 ? false : property.IsOptional,
+        };
+        var projected = new ObjectType(
+            obj.Name,
+            () => projectedProperties,
+            obj.TypeArguments,
+            obj.IndexValueType,
+            obj.ConstructSignatures,
+            obj.CallSignatures,
+            obj.ArrayElementType,
+            obj.IsArrayDerived,
+            obj.AliasDisplayName,
+            obj.IndexSignatures)
+        {
+            GenericSymbol = obj.GenericSymbol,
+            GenericArguments = obj.GenericArguments,
+        };
+        return projected;
     }
 
     private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
