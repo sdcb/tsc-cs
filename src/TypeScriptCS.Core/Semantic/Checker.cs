@@ -2142,10 +2142,41 @@ public sealed partial class Checker
             SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
             SyntaxKind.TypeOfKeyword => PrimitiveType.String,
             SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
-            SyntaxKind.AwaitKeyword => operand,
+            SyntaxKind.AwaitKeyword => UnwrapAwaitType(operand),
             SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken => operand,
             _ => PrimitiveType.Number,
         };
+    }
+
+    private static TsType UnwrapAwaitType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return rawType;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            return new UnionType(union.Types.Select(member => UnwrapAwaitType(member, depth + 1)));
+        }
+
+        if (type is ObjectType { Name: { } name } promise)
+        {
+            var genericStart = name.IndexOf('<');
+            var baseName = genericStart < 0 ? name : name[..genericStart];
+            if (baseName is "Promise" or "PromiseLike" &&
+                promise.TypeArguments is { Count: > 0 } arguments)
+            {
+                var awaited = arguments.Values.FirstOrDefault();
+                if (awaited is not null)
+                {
+                    return UnwrapAwaitType(awaited, depth + 1);
+                }
+            }
+        }
+
+        return type;
     }
 
     private TsType CheckYieldExpression(YieldExpressionSyntax expression)
