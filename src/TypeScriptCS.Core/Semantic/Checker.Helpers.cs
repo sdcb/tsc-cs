@@ -327,7 +327,8 @@ public sealed partial class Checker
                     indexValueType: obj.IndexValueType is null ? null : WidenType(obj.IndexValueType),
                     constructSignatures: obj.ConstructSignatures,
                     callSignatures: obj.CallSignatures,
-                    indexSignatures: obj.IndexSignatures.Select(signature => new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType))).ToArray());
+                    indexSignatures: obj.IndexSignatures.Select(signature =>
+                        new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray());
             default:
                 return type;
         }

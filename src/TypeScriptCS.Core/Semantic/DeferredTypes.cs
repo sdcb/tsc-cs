@@ -1145,10 +1145,14 @@ internal static class TypeOperations
     private static TsType ResolveIndexMapped(MappedType mapped, TsType indexKey, string? aliasDisplayName)
     {
         var value = SubstituteMappedParameter(mapped, indexKey);
-        var indexSignatures = new List<IndexSignatureType> { new(indexKey, value) };
+        var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
+        var indexSignatures = new List<IndexSignatureType> { new(indexKey, value, isReadonly) };
         if (indexKey is PrimitiveType { DisplayName: "string" } && mapped.Parameter is not null)
         {
-            indexSignatures.Add(new IndexSignatureType(PrimitiveType.Number, SubstituteMappedParameter(mapped, PrimitiveType.Number)));
+            indexSignatures.Add(new IndexSignatureType(
+                PrimitiveType.Number,
+                SubstituteMappedParameter(mapped, PrimitiveType.Number),
+                isReadonly));
         }
 
         var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
@@ -1262,7 +1266,8 @@ internal static class TypeOperations
                 var value = mapped.IsOptional && !mapped.RemoveOptional
                     ? new UnionType([SubstituteMappedParameter(mapped, key), PrimitiveType.Undefined])
                     : SubstituteMappedParameter(mapped, key);
-                indexSignatures.Add(new IndexSignatureType(key, value));
+                var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || signature.IsReadonly;
+                indexSignatures.Add(new IndexSignatureType(key, value, isReadonly));
             }
 
             var stringIndex = indexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;

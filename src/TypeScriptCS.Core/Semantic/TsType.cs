@@ -1685,11 +1685,19 @@ public static class TypeRelations
 
             if (source is IntersectionType sourceIntersection)
             {
-                RelationFailure? intersectionObjectFailure = null;
-                if (target is ObjectType targetIntersectionObject &&
-                    IsIntersectionAssignableToObject(sourceIntersection, targetIntersectionObject, active, out intersectionObjectFailure))
+                if (target is ObjectType targetIntersectionObject)
                 {
-                    return true;
+                    if (IsIntersectionAssignableToObject(
+                            sourceIntersection,
+                            targetIntersectionObject,
+                            active,
+                            out var intersectionObjectFailure))
+                    {
+                        return true;
+                    }
+
+                    failure = intersectionObjectFailure ?? Mismatch(source, target);
+                    return false;
                 }
 
                 foreach (var type in sourceIntersection.Types)
@@ -1700,7 +1708,7 @@ public static class TypeRelations
                     }
                 }
 
-                failure = intersectionObjectFailure ?? Mismatch(source, target);
+                failure = Mismatch(source, target);
                 return false;
             }
 
@@ -1963,22 +1971,17 @@ public static class TypeRelations
             if (source is ObjectType constructable && target is ConstructorType targetConstructor &&
                 constructable.ConstructSignatures.Count > 0)
             {
-                RelationFailure? constructorFailure = null;
-                foreach (var signature in constructable.ConstructSignatures)
-                {
-                    var boundSignature = CanBindReceiverThis(constructable)
-                        ? (ConstructorType)SubstituteThis(signature, constructable)
-                        : signature;
-                    if (IsConstructorAssignableTo(boundSignature, targetConstructor, active, out var signatureFailure))
-                    {
-                        return true;
-                    }
-
-                    constructorFailure ??= signatureFailure;
-                }
-
-                failure = constructorFailure ?? Mismatch(source, target);
-                return false;
+                var sourceConstructSignatures = BindConstructSignaturesForRelation(
+                    constructable.ConstructSignatures,
+                    constructable,
+                    CanBindReceiverThis(constructable));
+                return AreConstructSignaturesAssignableTo(
+                    sourceConstructSignatures,
+                    [targetConstructor],
+                    source,
+                    targetConstructor,
+                    active,
+                    out failure);
             }
 
             if (source is FunctionType sourceCallableFunction &&
@@ -2017,22 +2020,17 @@ public static class TypeRelations
             if (source is ObjectType sourceCallable && target is FunctionType && sourceCallable.CallSignatures.Count > 0)
             {
                 var targetSignatureType = (FunctionType)target;
-                RelationFailure? callableFailure = null;
-                foreach (var callSignature in sourceCallable.CallSignatures)
-                {
-                    var boundSignature = CanBindReceiverThis(sourceCallable)
-                        ? (FunctionType)SubstituteThis(callSignature, sourceCallable)
-                        : callSignature;
-                    if (IsFunctionAssignableTo(boundSignature, targetSignatureType, active, out var signatureFailure))
-                    {
-                        return true;
-                    }
-
-                    callableFailure ??= signatureFailure;
-                }
-
-                failure = callableFailure ?? Mismatch(source, target);
-                return false;
+                var sourceCallSignatures = BindCallSignaturesForRelation(
+                    sourceCallable.CallSignatures,
+                    sourceCallable,
+                    CanBindReceiverThis(sourceCallable));
+                return AreCallSignaturesAssignableTo(
+                    sourceCallSignatures,
+                    [targetSignatureType],
+                    source,
+                    targetSignatureType,
+                    active,
+                    out failure);
             }
 
             if (ReferenceEquals(source, target) || source.GetType() == target.GetType() && source.DisplayName == target.DisplayName)
@@ -2133,7 +2131,7 @@ public static class TypeRelations
             }
         }
 
-        return true;
+        return AreIntersectionSignaturesAssignableToObject(source, sources, target, active, out failure);
     }
 
     internal static TsType Materialize(TsType type)
@@ -3125,6 +3123,315 @@ public static class TypeRelations
                 }
 
                 failure = new RelationFailure(outer.Message, lines, outer.PreferredCode);
+                return false;
+            }
+        }
+
+        if (target.CallSignatures.Count > 0)
+        {
+            var sourceCallSignatures = BindCallSignaturesForRelation(source.CallSignatures, source, bindSourceThis);
+            var targetCallSignatures = BindCallSignaturesForRelation(target.CallSignatures, target, bindTargetThis);
+            if (!AreCallSignaturesAssignableTo(
+                    sourceCallSignatures,
+                    targetCallSignatures,
+                    source,
+                    target,
+                    active,
+                    out var callableFailure))
+            {
+                failure = callableFailure;
+                return false;
+            }
+        }
+
+        // Preserve lone construct signatures on generic instantiations through the existing
+        // generic-instantiation path; enforcing that pair here exposes contextual-return
+        // inference in generic alias arguments. Multi-signature construct relations still run.
+        var checkConstructSignatures = target.ConstructSignatures.Count > 1 ||
+            target.ConstructSignatures.Count == 1 &&
+            (source.ConstructSignatures.Count != 1 || target.GenericSymbol is null);
+        if (checkConstructSignatures)
+        {
+            var sourceConstructSignatures = BindConstructSignaturesForRelation(source.ConstructSignatures, source, bindSourceThis);
+            var targetConstructSignatures = BindConstructSignaturesForRelation(target.ConstructSignatures, target, bindTargetThis);
+            if (!AreConstructSignaturesAssignableTo(
+                    sourceConstructSignatures,
+                    targetConstructSignatures,
+                    source,
+                    target,
+                    active,
+                    out var constructorFailure))
+            {
+                failure = constructorFailure;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static IReadOnlyList<FunctionType> BindCallSignaturesForRelation(
+        IReadOnlyList<FunctionType> signatures,
+        ObjectType owner,
+        bool bind)
+    {
+        if (!bind || signatures.Count == 0)
+        {
+            return signatures;
+        }
+
+        FunctionType[]? bound = null;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var substituted = (FunctionType)SubstituteThis(signatures[i], owner);
+            if (ReferenceEquals(substituted, signatures[i]))
+            {
+                continue;
+            }
+
+            bound ??= signatures.ToArray();
+            bound[i] = substituted;
+        }
+
+        return bound ?? signatures;
+    }
+
+    private static IReadOnlyList<ConstructorType> BindConstructSignaturesForRelation(
+        IReadOnlyList<ConstructorType> signatures,
+        ObjectType owner,
+        bool bind)
+    {
+        if (!bind || signatures.Count == 0)
+        {
+            return signatures;
+        }
+
+        ConstructorType[]? bound = null;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var substituted = (ConstructorType)SubstituteThis(signatures[i], owner);
+            if (ReferenceEquals(substituted, signatures[i]))
+            {
+                continue;
+            }
+
+            bound ??= signatures.ToArray();
+            bound[i] = substituted;
+        }
+
+        return bound ?? signatures;
+    }
+
+    private static FunctionType EraseCallSignatureGenerics(FunctionType signature)
+    {
+        if (signature.TypeParameters.Count == 0)
+        {
+            return signature;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            mapping[typeParameter.Identity] = PrimitiveType.Any;
+        }
+
+        var parameters = signature.Parameters
+            .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
+            .ToArray();
+        var returnType = Substitute(signature.ReturnType, mapping);
+        var typePredicate = signature.TypePredicate is { } predicate
+            ? new TypePredicateInfo(predicate.ParameterName, Substitute(predicate.AssertedType, mapping))
+            : null;
+        return new FunctionType(
+            parameters,
+            returnType,
+            name: signature.Name,
+            typeParameters: [],
+            typePredicate: typePredicate,
+            aliasDisplayName: signature.AliasDisplayName);
+    }
+
+    private static ConstructorType EraseConstructSignatureGenerics(ConstructorType signature)
+    {
+        if (signature.TypeParameters.Count == 0)
+        {
+            return signature;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            mapping[typeParameter.Identity] = PrimitiveType.Any;
+        }
+
+        var parameters = signature.Parameters
+            .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
+            .ToArray();
+        var instanceType = Substitute(signature.InstanceType, mapping);
+        return new ConstructorType(parameters, instanceType, signature.Name, []);
+    }
+
+    private static bool AreCallSignaturesAssignableTo(
+        IReadOnlyList<FunctionType> sourceSignatures,
+        IReadOnlyList<FunctionType> targetSignatures,
+        TsType sourceDisplay,
+        TsType targetDisplay,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        // Provenance: pinned internal/checker/relater.go signaturesRelatedTo. Each target
+        // signature must match at least one source signature. A single-to-single relation uses
+        // inference, while overload relations erase signature type parameters.
+        failure = null;
+        if (targetSignatures.Count == 0)
+        {
+            return true;
+        }
+
+        if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
+        {
+            sourceSignatures = sourceSignatures.Select(EraseCallSignatureGenerics).ToArray();
+            targetSignatures = targetSignatures.Select(EraseCallSignatureGenerics).ToArray();
+        }
+
+        foreach (var targetSignature in targetSignatures)
+        {
+            RelationFailure? matchFailure = null;
+            var matched = false;
+            foreach (var sourceSignature in sourceSignatures)
+            {
+                if (IsFunctionAssignableTo(sourceSignature, targetSignature, active, out var signatureFailure))
+                {
+                    matched = true;
+                    break;
+                }
+
+                matchFailure ??= signatureFailure;
+            }
+
+            if (!matched)
+            {
+                failure = matchFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreConstructSignaturesAssignableTo(
+        IReadOnlyList<ConstructorType> sourceSignatures,
+        IReadOnlyList<ConstructorType> targetSignatures,
+        TsType sourceDisplay,
+        TsType targetDisplay,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        // Provenance: pinned internal/checker/relater.go signaturesRelatedTo. Match every
+        // target signature and erase signature type parameters for overload relations.
+        failure = null;
+        if (targetSignatures.Count == 0)
+        {
+            return true;
+        }
+
+        if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
+        {
+            sourceSignatures = sourceSignatures.Select(EraseConstructSignatureGenerics).ToArray();
+            targetSignatures = targetSignatures.Select(EraseConstructSignatureGenerics).ToArray();
+        }
+
+        foreach (var targetSignature in targetSignatures)
+        {
+            RelationFailure? matchFailure = null;
+            var matched = false;
+            foreach (var sourceSignature in sourceSignatures)
+            {
+                if (IsConstructorAssignableTo(sourceSignature, targetSignature, active, out var signatureFailure))
+                {
+                    matched = true;
+                    break;
+                }
+
+                matchFailure ??= signatureFailure;
+            }
+
+            if (!matched)
+            {
+                failure = matchFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreIntersectionSignaturesAssignableToObject(
+        IntersectionType source,
+        IReadOnlyList<TsType> sources,
+        ObjectType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        // Provenance: checker.go resolveIntersectionTypeMembers combines call and construct
+        // signatures from every constituent; relater.go then relates that combined source
+        // signature set against every target signature.
+        failure = null;
+        var bindTargetThis = CanBindReceiverThis(target);
+        if (target.CallSignatures.Count > 0)
+        {
+            var sourceCallSignatures = new List<FunctionType>();
+            foreach (var member in sources)
+            {
+                if (member is FunctionType function)
+                {
+                    sourceCallSignatures.Add(function);
+                }
+                else if (member is ObjectType obj)
+                {
+                    sourceCallSignatures.AddRange(
+                        BindCallSignaturesForRelation(obj.CallSignatures, obj, CanBindReceiverThis(obj)));
+                }
+            }
+
+            var targetCallSignatures = BindCallSignaturesForRelation(target.CallSignatures, target, bindTargetThis);
+            if (!AreCallSignaturesAssignableTo(
+                    sourceCallSignatures,
+                    targetCallSignatures,
+                    source,
+                    target,
+                    active,
+                    out failure))
+            {
+                return false;
+            }
+        }
+
+        if (target.ConstructSignatures.Count > 0)
+        {
+            var sourceConstructSignatures = new List<ConstructorType>();
+            foreach (var member in sources)
+            {
+                if (member is ConstructorType constructor)
+                {
+                    sourceConstructSignatures.Add(constructor);
+                }
+                else if (member is ObjectType obj)
+                {
+                    sourceConstructSignatures.AddRange(
+                        BindConstructSignaturesForRelation(obj.ConstructSignatures, obj, CanBindReceiverThis(obj)));
+                }
+            }
+
+            var targetConstructSignatures = BindConstructSignaturesForRelation(target.ConstructSignatures, target, bindTargetThis);
+            if (!AreConstructSignaturesAssignableTo(
+                    sourceConstructSignatures,
+                    targetConstructSignatures,
+                    source,
+                    target,
+                    active,
+                    out failure))
+            {
                 return false;
             }
         }
@@ -6563,7 +6870,7 @@ public static class TypeRelations
             if (source is FunctionType sourceCallable && target is ObjectType targetCallable &&
                 targetCallable.CallSignatures.Count > 0)
             {
-                return targetCallable.CallSignatures.Any(targetSignature =>
+                return targetCallable.CallSignatures.All(targetSignature =>
                     AreFunctionsComparable(sourceCallable, targetSignature, active, depth + 1));
             }
 
@@ -6578,7 +6885,7 @@ public static class TypeRelations
                 targetConstructable.ConstructSignatures.Count > 0)
             {
                 var sourceConstructableFunction = new FunctionType(sourceConstructable.Parameters, sourceConstructable.InstanceType);
-                return targetConstructable.ConstructSignatures.Any(targetSignature =>
+                return targetConstructable.ConstructSignatures.All(targetSignature =>
                     AreFunctionsComparable(
                         sourceConstructableFunction,
                         new FunctionType(targetSignature.Parameters, targetSignature.InstanceType),
