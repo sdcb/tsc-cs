@@ -2171,6 +2171,538 @@ public static class TypeRelations
 
     public static bool AreEqual(TsType left, TsType right) => IsAssignableTo(left, right) && IsAssignableTo(right, left);
 
+    /// <summary>
+    /// Type identity used by interface inheritance checks. Bidirectional assignability is not
+    /// sufficient here because any/unknown and optional members can be assignable in both
+    /// directions without being identical. Recursive object and generic-method comparisons are
+    /// coinductive and bounded so recursive interface graphs cannot cause runaway work.
+    /// </summary>
+    internal static bool AreIdentical(TsType left, TsType right)
+    {
+        var context = new IdentityComparisonContext();
+        return AreIdenticalCore(left, right, context, depth: 0);
+    }
+
+    private sealed class IdentityComparisonContext
+    {
+        public const int MaxDepth = 64;
+        public const int MaxSteps = 4096;
+
+        public HashSet<ComparisonPair> Active { get; } = [];
+
+        public Dictionary<ComparisonPair, bool> Memo { get; } = [];
+
+        public int Steps { get; set; }
+    }
+
+    private static bool AreIdenticalCore(
+        TsType rawLeft,
+        TsType rawRight,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        var left = Materialize(rawLeft);
+        var right = Materialize(rawRight);
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (depth > IdentityComparisonContext.MaxDepth || context.Steps >= IdentityComparisonContext.MaxSteps)
+        {
+            // Relations in the pinned checker also stop conservatively at recursion limits.
+            // Treating an over-budget edge as identical avoids manufacturing TS2320.
+            return true;
+        }
+
+        context.Steps++;
+
+        if (left is ErrorType or InferTypePlaceholder || right is ErrorType or InferTypePlaceholder)
+        {
+            return true;
+        }
+
+        if (left is DeferredType || right is DeferredType)
+        {
+            // Concrete instantiations materialize above. Remaining unevaluated conditional,
+            // mapped, indexed-access, keyof, and alias types are opaque to this bootstrap
+            // relation; preserving the previous conservative behavior avoids cascade errors.
+            return true;
+        }
+
+        switch (left)
+        {
+            case PrimitiveType leftPrimitive:
+                return right is PrimitiveType rightPrimitive && leftPrimitive.DisplayName == rightPrimitive.DisplayName;
+            case LiteralType leftLiteral:
+                return right is LiteralType rightLiteral &&
+                    leftLiteral.Value == rightLiteral.Value &&
+                    ReferenceEquals(leftLiteral.BaseType, rightLiteral.BaseType);
+            case ArrayType leftArray:
+                return right is ArrayType rightArray &&
+                    leftArray.IsReadonly == rightArray.IsReadonly &&
+                    AreIdenticalCore(leftArray.ElementType, rightArray.ElementType, context, depth + 1);
+            case TupleType leftTuple:
+                return right is TupleType rightTuple && TuplesIdentical(leftTuple, rightTuple, context, depth + 1);
+            case TypeParameterType leftParameter:
+                return right is TypeParameterType rightParameter &&
+                    ReferenceEquals(leftParameter.Identity, rightParameter.Identity);
+            case EnumType leftEnum:
+                return right is EnumType rightEnum && EnumsIdentical(leftEnum, rightEnum);
+            case OpaqueType leftOpaque:
+                return right is OpaqueType rightOpaque && leftOpaque.DisplayName == rightOpaque.DisplayName;
+            case UnionType leftUnion:
+                return right is UnionType rightUnion && CompareTypeSets(leftUnion.Types, rightUnion.Types, context, depth + 1);
+            case IntersectionType leftIntersection:
+                return right is IntersectionType rightIntersection && CompareTypeSets(leftIntersection.Types, rightIntersection.Types, context, depth + 1);
+            case ObjectType or FunctionType or ConstructorType when right is ObjectType or FunctionType or ConstructorType:
+                return CompareStructuralIdentity(left, right, context, depth + 1);
+            default:
+                return left.GetType() == right.GetType() && left.DisplayName == right.DisplayName;
+        }
+    }
+
+    private static bool TuplesIdentical(
+        TupleType left,
+        TupleType right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        if (left.IsReadonly != right.IsReadonly || left.ElementTypes.Count != right.ElementTypes.Count)
+        {
+            return false;
+        }
+
+        var leftOptional = left.OptionalElements;
+        var rightOptional = right.OptionalElements;
+        if ((leftOptional is null) != (rightOptional is null))
+        {
+            return false;
+        }
+
+        if (leftOptional is not null && rightOptional is not null)
+        {
+            if (leftOptional.Count != rightOptional.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < leftOptional.Count; i++)
+            {
+                if (leftOptional[i] != rightOptional[i])
+                {
+                    return false;
+                }
+            }
+        }
+
+        for (var i = 0; i < left.ElementTypes.Count; i++)
+        {
+            if (!AreIdenticalCore(left.ElementTypes[i], right.ElementTypes[i], context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool EnumsIdentical(EnumType left, EnumType right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.Name != right.Name || left.IsNumeric != right.IsNumeric ||
+            left.HasUnknownValues != right.HasUnknownValues ||
+            left.KnownNumericValues.Count != right.KnownNumericValues.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.KnownNumericValues.Count; i++)
+        {
+            if (Math.Abs(left.KnownNumericValues[i] - right.KnownNumericValues[i]) >= double.Epsilon)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CompareTypeSets(
+        IReadOnlyList<TsType> left,
+        IReadOnlyList<TsType> right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        var matched = new bool[right.Count];
+        for (var i = 0; i < left.Count; i++)
+        {
+            var found = false;
+            for (var j = 0; j < right.Count; j++)
+            {
+                if (!matched[j] && AreIdenticalCore(left[i], right[j], context, depth + 1))
+                {
+                    matched[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CompareStructuralIdentity(
+        TsType left,
+        TsType right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        var pair = new ComparisonPair(GetIdentityComparisonKey(left), GetIdentityComparisonKey(right));
+        if (context.Memo.TryGetValue(pair, out var cached))
+        {
+            return cached;
+        }
+
+        if (!context.Active.Add(pair))
+        {
+            return true;
+        }
+
+        try
+        {
+            var result = CompareStructuralIdentityCore(left, right, context, depth);
+            context.Memo[pair] = result;
+            return result;
+        }
+        finally
+        {
+            context.Active.Remove(pair);
+        }
+    }
+
+    private static bool CompareStructuralIdentityCore(
+        TsType left,
+        TsType right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        var leftObject = left as ObjectType;
+        var rightObject = right as ObjectType;
+        if (leftObject?.Name is not null && rightObject?.Name is not null &&
+            leftObject.TypeArguments is { Count: > 0 } leftArguments &&
+            rightObject.TypeArguments is { Count: > 0 } rightArguments &&
+            leftArguments.Count == rightArguments.Count &&
+            BaseGenericName(leftObject.Name) == BaseGenericName(rightObject.Name))
+        {
+            // Same generic target: compare its arguments before expanding members. Besides
+            // matching the checker's type-reference fast path, this prevents nested recursive
+            // library interfaces (Promise/PromiseLike, Array-like helpers) from expanding into
+            // large structural graphs merely to prove identical instantiations identical.
+            var argumentsIdentical = true;
+            foreach (var pair in leftArguments)
+            {
+                if (!rightArguments.TryGetValue(pair.Key, out var rightArgument) ||
+                    !AreIdenticalCore(pair.Value, rightArgument, context, depth + 1))
+                {
+                    argumentsIdentical = false;
+                    break;
+                }
+            }
+
+            if (argumentsIdentical)
+            {
+                return true;
+            }
+        }
+
+        var leftProperties = leftObject?.Properties ?? Array.Empty<TsProperty>();
+        var rightProperties = rightObject?.Properties ?? Array.Empty<TsProperty>();
+        var leftCalls = GetIdentityCallSignatures(left);
+        var rightCalls = GetIdentityCallSignatures(right);
+        var leftConstructs = GetIdentityConstructSignatures(left);
+        var rightConstructs = GetIdentityConstructSignatures(right);
+        var leftIndexes = leftObject?.IndexSignatures ?? Array.Empty<IndexSignatureType>();
+        var rightIndexes = rightObject?.IndexSignatures ?? Array.Empty<IndexSignatureType>();
+
+        if (IsProvisional(leftProperties) || IsProvisional(rightProperties) ||
+            IsProvisional(leftCalls) || IsProvisional(rightCalls) ||
+            IsProvisional(leftConstructs) || IsProvisional(rightConstructs) ||
+            IsProvisional(leftIndexes) || IsProvisional(rightIndexes))
+        {
+            return true;
+        }
+
+        if (leftObject is not null && rightObject is not null)
+        {
+            if (leftObject.IsArrayDerived != rightObject.IsArrayDerived ||
+                (leftObject.ArrayElementType is null) != (rightObject.ArrayElementType is null))
+            {
+                return false;
+            }
+
+            if (leftObject.ArrayElementType is { } leftElement && rightObject.ArrayElementType is { } rightElement &&
+                !AreIdenticalCore(leftElement, rightElement, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        if (leftProperties.Count != rightProperties.Count)
+        {
+            return false;
+        }
+
+        var rightPropertiesByName = new Dictionary<string, TsProperty>(rightProperties.Count, StringComparer.Ordinal);
+        foreach (var property in rightProperties)
+        {
+            if (!rightPropertiesByName.TryAdd(property.Name, property))
+            {
+                return false;
+            }
+        }
+
+        foreach (var leftProperty in leftProperties)
+        {
+            if (!rightPropertiesByName.TryGetValue(leftProperty.Name, out var rightProperty) ||
+                leftProperty.IsOptional != rightProperty.IsOptional ||
+                leftProperty.IsReadonly != rightProperty.IsReadonly ||
+                !AreIdenticalCore(leftProperty.Type, rightProperty.Type, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        if (leftCalls.Count != rightCalls.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < leftCalls.Count; i++)
+        {
+            if (!FunctionsIdentical(leftCalls[i], rightCalls[i], context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        if (leftConstructs.Count != rightConstructs.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < leftConstructs.Count; i++)
+        {
+            if (!ConstructorsIdentical(leftConstructs[i], rightConstructs[i], context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        if (leftIndexes.Count != rightIndexes.Count)
+        {
+            return false;
+        }
+
+        var matchedIndexes = new bool[rightIndexes.Count];
+        foreach (var leftIndex in leftIndexes)
+        {
+            var found = false;
+            for (var i = 0; i < rightIndexes.Count; i++)
+            {
+                if (!matchedIndexes[i] &&
+                    AreIdenticalCore(leftIndex.KeyType, rightIndexes[i].KeyType, context, depth + 1) &&
+                    AreIdenticalCore(leftIndex.ValueType, rightIndexes[i].ValueType, context, depth + 1))
+                {
+                    matchedIndexes[i] = true;
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool FunctionsIdentical(
+        FunctionType left,
+        FunctionType right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.TypeParameters.Count != right.TypeParameters.Count || left.Parameters.Count != right.Parameters.Count)
+        {
+            return false;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < left.TypeParameters.Count; i++)
+        {
+            mapping[left.TypeParameters[i].Identity] = right.TypeParameters[i];
+        }
+
+        var substituter = mapping.Count == 0 ? null : new TypeSubstituter(mapping);
+        TsType MapLeft(TsType type) => substituter is null ? type : substituter.Apply(type);
+
+        for (var i = 0; i < left.TypeParameters.Count; i++)
+        {
+            var leftConstraint = MapLeft(left.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown);
+            var rightConstraint = right.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown;
+            if (!AreIdenticalCore(leftConstraint, rightConstraint, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < left.Parameters.Count; i++)
+        {
+            var leftParameter = left.Parameters[i];
+            var rightParameter = right.Parameters[i];
+            if (leftParameter.IsOptional != rightParameter.IsOptional ||
+                leftParameter.IsRest != rightParameter.IsRest ||
+                !AreIdenticalCore(MapLeft(leftParameter.Type), rightParameter.Type, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        var leftPredicate = left.TypePredicate;
+        var rightPredicate = right.TypePredicate;
+        if (leftPredicate is null || rightPredicate is null)
+        {
+            return leftPredicate is null && rightPredicate is null &&
+                AreIdenticalCore(MapLeft(left.ReturnType), right.ReturnType, context, depth + 1);
+        }
+
+        if (FindPredicateParameterIndex(left) != FindPredicateParameterIndex(right))
+        {
+            return false;
+        }
+
+        if (FindPredicateParameterIndex(left) < 0 && leftPredicate.ParameterName != rightPredicate.ParameterName)
+        {
+            return false;
+        }
+
+        return AreIdenticalCore(MapLeft(leftPredicate.AssertedType), rightPredicate.AssertedType, context, depth + 1);
+    }
+
+    private static bool ConstructorsIdentical(
+        ConstructorType left,
+        ConstructorType right,
+        IdentityComparisonContext context,
+        int depth)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.TypeParameters.Count != right.TypeParameters.Count || left.Parameters.Count != right.Parameters.Count)
+        {
+            return false;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < left.TypeParameters.Count; i++)
+        {
+            mapping[left.TypeParameters[i].Identity] = right.TypeParameters[i];
+        }
+
+        var substituter = mapping.Count == 0 ? null : new TypeSubstituter(mapping);
+        TsType MapLeft(TsType type) => substituter is null ? type : substituter.Apply(type);
+
+        for (var i = 0; i < left.TypeParameters.Count; i++)
+        {
+            var leftConstraint = MapLeft(left.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown);
+            var rightConstraint = right.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown;
+            if (!AreIdenticalCore(leftConstraint, rightConstraint, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < left.Parameters.Count; i++)
+        {
+            var leftParameter = left.Parameters[i];
+            var rightParameter = right.Parameters[i];
+            if (leftParameter.IsOptional != rightParameter.IsOptional ||
+                leftParameter.IsRest != rightParameter.IsRest ||
+                !AreIdenticalCore(MapLeft(leftParameter.Type), rightParameter.Type, context, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return AreIdenticalCore(MapLeft(left.InstanceType), right.InstanceType, context, depth + 1);
+    }
+
+    private static int FindPredicateParameterIndex(FunctionType function)
+    {
+        if (function.TypePredicate is null)
+        {
+            return -1;
+        }
+
+        for (var i = 0; i < function.Parameters.Count; i++)
+        {
+            if (function.Parameters[i].Name == function.TypePredicate.ParameterName)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static IReadOnlyList<FunctionType> GetIdentityCallSignatures(TsType type) => type switch
+    {
+        FunctionType function => [function],
+        ObjectType obj => obj.CallSignatures,
+        _ => Array.Empty<FunctionType>(),
+    };
+
+    private static IReadOnlyList<ConstructorType> GetIdentityConstructSignatures(TsType type) => type switch
+    {
+        ConstructorType constructor => [constructor],
+        ObjectType obj => obj.ConstructSignatures,
+        _ => Array.Empty<ConstructorType>(),
+    };
+
+    private static bool IsProvisional<T>(IReadOnlyList<T> types) =>
+        ReferenceEquals(types, ProvisionalTypeList<T>.Instance);
+
+    private static object GetIdentityComparisonKey(TsType type) => type switch
+    {
+        TypeParameterType parameter => parameter.Identity,
+        InferTypePlaceholder infer => infer.Identity,
+        _ => type,
+    };
+
     public static bool AreComparable(TsType left, TsType right)
     {
         var source = Materialize(left);

@@ -1149,6 +1149,7 @@ public sealed class TypeResolver
             var callSignatures = new List<FunctionType>();
             var constructSignatures = new List<ConstructorType>();
             var inheritedOrigins = new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
+            var inheritedPairs = new List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>();
             foreach (var extended in declaration.Extends)
             {
                 var resolvedBase = ResolveType(extended, environment);
@@ -1156,15 +1157,15 @@ public sealed class TypeResolver
                 {
                     foreach (var baseProperty in baseType.Properties)
                     {
-                        if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous) &&
-                            !PropertiesIdentical(previous.Property, baseProperty))
+                        if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
                         {
-                            var message = DiagnosticMessages.Format(2320, declaration.Name.Value, previous.Owner.DisplayName, baseType.DisplayName) +
-                                $"\n  Named property '{baseProperty.Name}' of types '{previous.Owner.DisplayName}' and '{baseType.DisplayName}' are not identical.";
-                            _diagnostics.ReportError(_source, declaration.Name.Span, 2320, message);
+                            inheritedPairs.Add((previous.Owner, previous.Property, baseType, baseProperty));
+                        }
+                        else
+                        {
+                            inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
                         }
 
-                        inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
                         AddOrReplaceProperty(properties, baseProperty.Name, baseProperty.Type, baseProperty.IsOptional, baseProperty.IsReadonly);
                     }
 
@@ -1183,6 +1184,23 @@ public sealed class TypeResolver
             }
 
             var own = ResolveMembers(declaration.Members, environment);
+            var declaredNames = own.Properties.Select(static property => property.Name).ToHashSet(StringComparer.Ordinal);
+            foreach (var pair in inheritedPairs)
+            {
+                // The pinned checker seeds its inheritance table with members declared on the
+                // current interface and skips base-vs-base identity checks for those names.
+                // Keep this TS2320 check scoped to pairs with distinct inherited origins.
+                if (declaredNames.Contains(pair.SecondProperty.Name) ||
+                    PropertiesIdentical(pair.FirstProperty, pair.SecondProperty))
+                {
+                    continue;
+                }
+
+                var message = DiagnosticMessages.Format(2320, declaration.Name.Value, pair.FirstOwner.DisplayName, pair.SecondOwner.DisplayName) +
+                    $"\n  Named property '{pair.SecondProperty.Name}' of types '{pair.FirstOwner.DisplayName}' and '{pair.SecondOwner.DisplayName}' are not identical.";
+                _diagnostics.ReportError(_source, declaration.Name.Span, 2320, message);
+            }
+
             if (declaration.Name.Value.Length > 0)
             {
                 var recursivePrefix = declaration.Name.Value + "<";
@@ -1246,44 +1264,12 @@ public sealed class TypeResolver
 
     private static bool PropertiesIdentical(TsProperty left, TsProperty right)
     {
-        if (left.IsOptional != right.IsOptional)
+        if (left.IsOptional != right.IsOptional || left.IsReadonly != right.IsReadonly)
         {
             return false;
         }
 
-        if (left.Type is FunctionType leftFunction && right.Type is FunctionType rightFunction)
-        {
-            return FunctionsIdentical(leftFunction, rightFunction);
-        }
-
-        return TypeRelations.AreEqual(left.Type, right.Type);
-    }
-
-    private static bool FunctionsIdentical(FunctionType left, FunctionType right)
-    {
-        if (left.TypeParameters.Count != right.TypeParameters.Count || left.Parameters.Count != right.Parameters.Count)
-        {
-            return false;
-        }
-
-        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < left.TypeParameters.Count; i++)
-        {
-            mapping[left.TypeParameters[i].Identity] = right.TypeParameters[i];
-        }
-
-        for (var i = 0; i < left.Parameters.Count; i++)
-        {
-            var leftParameter = left.Parameters[i];
-            var rightParameter = right.Parameters[i];
-            if (leftParameter.IsOptional != rightParameter.IsOptional || leftParameter.IsRest != rightParameter.IsRest ||
-                !TypeRelations.AreEqual(TypeRelations.Substitute(leftParameter.Type, mapping), rightParameter.Type))
-            {
-                return false;
-            }
-        }
-
-        return TypeRelations.AreEqual(TypeRelations.Substitute(left.ReturnType, mapping), right.ReturnType);
+        return TypeRelations.AreIdentical(left.Type, right.Type);
     }
 
     internal ResolvedObjectMembers ResolveClassMembers(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
