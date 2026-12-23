@@ -7748,7 +7748,7 @@ public sealed partial class Checker
             return classSymbol.Instantiate(instantiatedArguments);
         }
 
-        var callee = CheckExpression(expression.Expression);
+        var callee = TypeRelations.Materialize(CheckExpression(expression.Expression));
         if (callee.IsAny)
         {
             foreach (var argument in expression.Arguments)

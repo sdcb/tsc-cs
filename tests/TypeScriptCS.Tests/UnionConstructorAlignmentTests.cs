@@ -36,6 +36,29 @@ public sealed class UnionConstructorAlignmentTests
         Assert.Contains("is not assignable to type 'string'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void MaterializesDeferredConstructorTypeFromGenericConstraintProperty()
+    {
+        const string source = """
+            interface ZodTypeInternals<O = unknown, I = unknown> {
+              output: O;
+              input: I;
+              parent?: ZodType;
+              constr: new (def: any) => ZodType;
+            }
+            interface ZodType<O = unknown, I = unknown, Internals extends ZodTypeInternals<O, I> = ZodTypeInternals<O, I>> {
+              _zod: Internals;
+            }
+            function clone<T extends ZodType>(inst: T) {
+              const cloned = new inst._zod.constr(null);
+              cloned._zod.parent = inst;
+              return cloned;
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var config = """
