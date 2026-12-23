@@ -16,6 +16,7 @@ public sealed class Parser
     private bool _awaitContext;
     private bool _disallowIn;
     private int _functionBodyDepth;
+    private bool _inModuleElementContext;
     private int _diagnosticCountAtStart;
     private List<TextSpan>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
@@ -52,18 +53,27 @@ public sealed class Parser
         var isExternalModule = false;
         var hasAnyExport = false;
 
-        while (!At(SyntaxKind.EndOfFileToken))
+        var previousModuleElementContext = _inModuleElementContext;
+        _inModuleElementContext = true;
+        try
         {
-            var startPosition = _current.Start;
-            var statement = ParseStatement();
-            statements.Add(statement);
-            var (containsModuleSyntax, containsExport) = GetTopLevelModuleFlags(statement);
-            isExternalModule |= containsModuleSyntax;
-            hasAnyExport |= containsExport;
-            if (_current.Start == startPosition && !At(SyntaxKind.EndOfFileToken))
+            while (!At(SyntaxKind.EndOfFileToken))
             {
-                NextToken();
+                var startPosition = _current.Start;
+                var statement = ParseStatement();
+                statements.Add(statement);
+                var (containsModuleSyntax, containsExport) = GetTopLevelModuleFlags(statement);
+                isExternalModule |= containsModuleSyntax;
+                hasAnyExport |= containsExport;
+                if (_current.Start == startPosition && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
             }
+        }
+        finally
+        {
+            _inModuleElementContext = previousModuleElementContext;
         }
 
         FlushReservedWordDiagnostics();
@@ -134,6 +144,20 @@ public sealed class Parser
         }
 
         return ParseExpressionOrLabeledStatement();
+    }
+
+    private StatementSyntax ParseEmbeddedStatement()
+    {
+        var previousModuleElementContext = _inModuleElementContext;
+        _inModuleElementContext = false;
+        try
+        {
+            return ParseStatement();
+        }
+        finally
+        {
+            _inModuleElementContext = previousModuleElementContext;
+        }
     }
 
     // Simplified port of Parser.scanStartOfDeclaration in internal/parser/parser.go.
@@ -228,7 +252,15 @@ public sealed class Parser
     private StatementSyntax ParseDeclaration()
     {
         var start = _current.Start;
+        var firstTokenSpan = _current.Span;
         var parsedModifiers = ParseModifiers();
+        var statement = ParseDeclarationAfterModifiers(start, parsedModifiers);
+        ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
+        return statement;
+    }
+
+    private StatementSyntax ParseDeclarationAfterModifiers(int start, ModifierParseResult parsedModifiers)
+    {
         var modifiers = parsedModifiers.Modifiers;
         var decorators = parsedModifiers.Decorators;
 
@@ -311,10 +343,66 @@ public sealed class Parser
         SyntaxKind.ClassKeyword or SyntaxKind.FunctionKeyword or SyntaxKind.InterfaceKeyword or SyntaxKind.EnumKeyword or
         SyntaxKind.AbstractKeyword or SyntaxKind.AsyncKeyword;
 
+    // Mirrors the pinned checker's module-element context and first-illegal-modifier rules,
+    // using the parser's current statement-list context instead of AST parent pointers.
+    private void ReportModuleElementContextErrorIfNeeded(
+        StatementSyntax statement,
+        TextSpan firstTokenSpan,
+        ModifierParseResult parsedModifiers)
+    {
+        if (_inModuleElementContext)
+        {
+            return;
+        }
+
+        switch (statement)
+        {
+            case ImportDeclarationSyntax or ImportEqualsDeclarationSyntax:
+                _diagnostics.ReportError(_source, firstTokenSpan, 1232, DiagnosticMessages.Format(1232));
+                return;
+            case ExportDeclarationSyntax:
+                _diagnostics.ReportError(_source, firstTokenSpan, 1233, DiagnosticMessages.Format(1233));
+                return;
+            case ExportAssignmentSyntax { IsExportEquals: true }:
+                _diagnostics.ReportError(_source, firstTokenSpan, 1231, DiagnosticMessages.Format(1231));
+                return;
+            case ExportAssignmentSyntax:
+                _diagnostics.ReportError(_source, firstTokenSpan, 1258, DiagnosticMessages.Format(1258));
+                return;
+            case ModuleDeclarationSyntax module:
+                var code = module.Keyword == SyntaxKind.GlobalKeyword || module.Name is LiteralExpressionSyntax ? 1234 : 1235;
+                _diagnostics.ReportError(_source, firstTokenSpan, code, DiagnosticMessages.Format(code));
+                return;
+            // The pinned parser represents `export as namespace` without an `export` modifier,
+            // so it does not enter the module-element or illegal-modifier diagnostics.
+            case NamespaceExportDeclarationSyntax:
+                return;
+        }
+
+        if (parsedModifiers.Modifiers == SyntaxModifiers.None)
+        {
+            return;
+        }
+
+        var illegalModifierSpan = statement switch
+        {
+            FunctionDeclarationSyntax => parsedModifiers.FirstNonAsyncModifierSpan,
+            ClassDeclarationSyntax => parsedModifiers.FirstNonAbstractModifierSpan,
+            _ => parsedModifiers.FirstModifierSpan,
+        };
+        if (illegalModifierSpan is { } span)
+        {
+            _diagnostics.ReportError(_source, span, 1184, DiagnosticMessages.Format(1184));
+        }
+    }
+
     private ModifierParseResult ParseModifiers()
     {
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
+        TextSpan? firstModifierSpan = null;
+        TextSpan? firstNonAsyncModifierSpan = null;
+        TextSpan? firstNonAbstractModifierSpan = null;
         while (true)
         {
             if (At(SyntaxKind.AtToken))
@@ -345,10 +433,26 @@ public sealed class Parser
                 break;
             }
 
+            var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
+            firstModifierSpan ??= modifierSpan;
+            if (modifier != SyntaxModifiers.Async)
+            {
+                firstNonAsyncModifierSpan ??= modifierSpan;
+            }
+
+            if (modifier != SyntaxModifiers.Abstract)
+            {
+                firstNonAbstractModifierSpan ??= modifierSpan;
+            }
         }
 
-        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
+        return new ModifierParseResult(
+            modifiers,
+            decorators is null ? [] : decorators,
+            firstModifierSpan,
+            firstNonAsyncModifierSpan,
+            firstNonAbstractModifierSpan);
     }
 
     private DecoratorSyntax ParseDecorator()
@@ -1355,14 +1459,23 @@ public sealed class Parser
         var start = _current.Start;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var statements = new SyntaxListBuilder<StatementSyntax>();
-        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousModuleElementContext = _inModuleElementContext;
+        _inModuleElementContext = true;
+        try
         {
-            var before = _current.Start;
-            statements.Add(ParseStatement());
-            if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                NextToken();
+                var before = _current.Start;
+                statements.Add(ParseStatement());
+                if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
             }
+        }
+        finally
+        {
+            _inModuleElementContext = previousModuleElementContext;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -1487,25 +1600,34 @@ public sealed class Parser
         var start = _current.Start;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var statements = new SyntaxListBuilder<StatementSyntax>();
-        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousModuleElementContext = _inModuleElementContext;
+        _inModuleElementContext = false;
+        try
         {
-            // Mirrors PCBlockStatements list recovery in parseListIndex /
-            // abortParsingListOrMoveToNextToken: tokens that cannot start a statement
-            // report TS1128 (deduplicated at the previous diagnostic's position) and are
-            // skipped without synthesizing an empty statement.
-            if (!IsStartOfStatement())
+            while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
-                NextToken();
-                continue;
-            }
+                // Mirrors PCBlockStatements list recovery in parseListIndex /
+                // abortParsingListOrMoveToNextToken: tokens that cannot start a statement
+                // report TS1128 (deduplicated at the previous diagnostic's position) and are
+                // skipped without synthesizing an empty statement.
+                if (!IsStartOfStatement())
+                {
+                    _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                    NextToken();
+                    continue;
+                }
 
-            var previous = _current.Start;
-            statements.Add(ParseStatement());
-            if (_current.Start == previous && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
-            {
-                NextToken();
+                var previous = _current.Start;
+                statements.Add(ParseStatement());
+                if (_current.Start == previous && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
             }
+        }
+        finally
+        {
+            _inModuleElementContext = previousModuleElementContext;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -1545,11 +1667,11 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var condition = ParseExpression();
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-        var thenStatement = ParseStatement();
+        var thenStatement = ParseEmbeddedStatement();
         StatementSyntax? elseStatement = null;
         if (Take(SyntaxKind.ElseKeyword))
         {
-            elseStatement = ParseStatement();
+            elseStatement = ParseEmbeddedStatement();
         }
 
         return new IfStatementSyntax(_source, SpanFrom(start), condition, thenStatement, elseStatement);
@@ -1562,7 +1684,7 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var condition = ParseExpression();
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-        return new WhileStatementSyntax(_source, SpanFrom(start), condition, ParseStatement());
+        return new WhileStatementSyntax(_source, SpanFrom(start), condition, ParseEmbeddedStatement());
     }
 
     private StatementSyntax ParseForStatement()
@@ -1599,7 +1721,7 @@ public sealed class Parser
             NextToken();
             var expression = isOf ? ParseAssignmentExpression() : ParseExpression();
             Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-            var body = ParseStatement();
+            var body = ParseEmbeddedStatement();
             return isOf
                 ? new ForOfStatementSyntax(_source, SpanFrom(start), isAwait, initializerDeclaration, initializerExpression, expression, body)
                 : new ForInStatementSyntax(_source, SpanFrom(start), initializerDeclaration, initializerExpression, expression, body);
@@ -1620,14 +1742,14 @@ public sealed class Parser
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-        return new ForStatementSyntax(_source, SpanFrom(start), initializerDeclaration, initializerExpression, condition, incrementor, ParseStatement());
+        return new ForStatementSyntax(_source, SpanFrom(start), initializerDeclaration, initializerExpression, condition, incrementor, ParseEmbeddedStatement());
     }
 
     private DoStatementSyntax ParseDoStatement()
     {
         var start = _current.Start;
         NextToken();
-        var statement = ParseStatement();
+        var statement = ParseEmbeddedStatement();
         Expect(SyntaxKind.WhileKeyword, 1005, "'while' expected.");
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var condition = ParseExpression();
@@ -1692,7 +1814,7 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var expression = ParseExpression();
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-        return new WithStatementSyntax(_source, SpanFrom(start), expression, ParseStatement());
+        return new WithStatementSyntax(_source, SpanFrom(start), expression, ParseEmbeddedStatement());
     }
 
     private SwitchStatementSyntax ParseSwitchStatement()
@@ -1763,16 +1885,25 @@ public sealed class Parser
     private IReadOnlyList<StatementSyntax> ParseSwitchClauseStatements()
     {
         var statements = new SyntaxListBuilder<StatementSyntax>();
-        while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
-               !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        var previousModuleElementContext = _inModuleElementContext;
+        _inModuleElementContext = false;
+        try
         {
-            var before = _current.Start;
-            statements.Add(ParseStatement());
-            if (_current.Start == before && !At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
-                !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+            while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
+                   !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                NextToken();
+                var before = _current.Start;
+                statements.Add(ParseStatement());
+                if (_current.Start == before && !At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
+                    !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
             }
+        }
+        finally
+        {
+            _inModuleElementContext = previousModuleElementContext;
         }
 
         return statements.ToList();
@@ -1858,7 +1989,7 @@ public sealed class Parser
         if (expression is IdentifierExpressionSyntax identifier && Take(SyntaxKind.ColonToken))
         {
             var label = new IdentifierNameSyntax(_source, identifier.Span);
-            return new LabeledStatementSyntax(_source, SpanFrom(start), label, ParseStatement());
+            return new LabeledStatementSyntax(_source, SpanFrom(start), label, ParseEmbeddedStatement());
         }
 
         MatchSemicolon();
@@ -5147,7 +5278,10 @@ public sealed class Parser
 
     private readonly record struct ModifierParseResult(
         SyntaxModifiers Modifiers,
-        IReadOnlyList<DecoratorSyntax> Decorators);
+        IReadOnlyList<DecoratorSyntax> Decorators,
+        TextSpan? FirstModifierSpan = null,
+        TextSpan? FirstNonAsyncModifierSpan = null,
+        TextSpan? FirstNonAbstractModifierSpan = null);
 
     // Mirrors the pinned parser's diagnostic deduplication in parseErrorAtRange:
     // another diagnostic at the exact previous position is suppressed. Speculative
