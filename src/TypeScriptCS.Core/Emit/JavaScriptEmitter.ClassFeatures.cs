@@ -1349,7 +1349,7 @@ public sealed partial class JavaScriptEmitter
         var body = constructor.Body!;
         var hasParameterProperties = constructor.Parameters.Any(static parameter =>
             (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0);
-        if (body.Statements.Count == 0 && instanceInitializers.Count == 0 && !hasParameterProperties)
+        if (body.Statements.Count == 0 && instanceInitializers.Count == 0 && !hasParameterProperties && !HasBlockComments(body))
         {
             _writer.Write("constructor");
             WriteParameterListPreservingDecorators(constructor.Parameters);

@@ -853,6 +853,10 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine();
         _writer.Indent();
         EmitStatementList(block.Statements, isTopLevel: false);
+        if (block.Statements.Count == 0)
+        {
+            EmitBlockComments(block);
+        }
 
         _writer.Unindent();
         WriteCloseBraceToken(block);
@@ -864,7 +868,7 @@ public sealed partial class JavaScriptEmitter
     {
         // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: even an
         // empty block written across source lines is printed compactly as `{ }`.
-        if (block.Statements.Count == 0 && !StatementsContainUsing(block.Statements))
+        if (block.Statements.Count == 0 && !HasBlockComments(block))
         {
             _writer.Write("{ ");
             WriteCloseBraceToken(block);
@@ -895,6 +899,10 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine("{");
         _writer.Indent();
         EmitStatementList(block.Statements, isTopLevel: false);
+        if (block.Statements.Count == 0)
+        {
+            EmitBlockComments(block);
+        }
 
         _writer.Unindent();
         WriteCloseBraceToken(block);
@@ -1557,6 +1565,12 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        if (literal.Properties.Any(static property => property is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax))
+        {
+            WriteObjectLiteralWithMembers(literal);
+            return;
+        }
+
         _writer.Write("{ ");
         for (var i = 0; i < literal.Properties.Count; i++)
         {
@@ -1594,6 +1608,87 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write(" }");
+    }
+
+    private void WriteObjectLiteralWithMembers(ObjectLiteralExpressionSyntax literal)
+    {
+        _writer.WriteLine("{");
+        _writer.Indent();
+        for (var i = 0; i < literal.Properties.Count; i++)
+        {
+            var property = literal.Properties[i];
+            EnterNode(property);
+            switch (property)
+            {
+                case PropertyAssignmentSyntax assignment:
+                    WriteIdentifier(assignment.Name);
+                    _writer.Write(": ");
+                    WriteExpression(assignment.Initializer);
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthand:
+                    WriteIdentifier(shorthand.Name);
+                    if (shorthand.Initializer is not null)
+                    {
+                        _writer.Write(" = ");
+                        WriteExpression(shorthand.Initializer);
+                    }
+
+                    break;
+                case SpreadAssignmentSyntax spread:
+                    _writer.Write("...");
+                    WriteExpression(spread.Expression);
+                    break;
+                case MethodDeclarationSyntax method:
+                    WriteMemberModifiers(method.Modifiers);
+                    if (method.IsGenerator)
+                    {
+                        _writer.Write('*');
+                    }
+
+                    WritePropertyName(method.Name);
+                    WriteObjectMethodBody(method.Parameters, method.Body);
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    WriteMemberModifiers(getter.Modifiers);
+                    _writer.Write("get ");
+                    WritePropertyName(getter.Name);
+                    WriteObjectMethodBody(getter.Parameters, getter.Body);
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    WriteMemberModifiers(setter.Modifiers);
+                    _writer.Write("set ");
+                    WritePropertyName(setter.Name);
+                    WriteObjectMethodBody(setter.Parameters, setter.Body);
+                    break;
+            }
+
+            if (i + 1 < literal.Properties.Count)
+            {
+                _writer.Write(',');
+            }
+
+            _writer.WriteLine();
+        }
+
+        _writer.Unindent();
+        _writer.Write('}');
+    }
+
+    private void WriteObjectMethodBody(IReadOnlyList<ParameterSyntax> parameters, BlockSyntax? body)
+    {
+        WriteParameterListPreservingDecorators(parameters);
+        _writer.Write(' ');
+        PushCjsShadowScope(parameters);
+        if (body is not null)
+        {
+            EmitFunctionBody(body);
+        }
+        else
+        {
+            _writer.Write("{ }");
+        }
+
+        PopCjsShadowScope();
     }
 
     private void WriteTemplateExpression(TemplateExpressionSyntax template)
@@ -1938,6 +2033,67 @@ public sealed partial class JavaScriptEmitter
         }
 
         return end;
+    }
+
+    private static bool HasBlockComments(BlockSyntax block)
+    {
+        var bytes = block.Source.Bytes;
+        var position = Math.Clamp(block.Span.Start + 1, 0, bytes.Length);
+        var end = FindCloseBracePosition(block);
+        while (position + 1 < end)
+        {
+            if (bytes[position] == (byte)'/' && bytes[position + 1] is (byte)'/' or (byte)'*')
+            {
+                return true;
+            }
+
+            position++;
+        }
+
+        return false;
+    }
+
+    private void EmitBlockComments(BlockSyntax block)
+    {
+        var bytes = block.Source.Bytes;
+        var position = Math.Clamp(block.Span.Start + 1, 0, bytes.Length);
+        var end = FindCloseBracePosition(block);
+        while (position + 1 < end)
+        {
+            if (bytes[position] != (byte)'/' || bytes[position + 1] is not ((byte)'/' or (byte)'*'))
+            {
+                position++;
+                continue;
+            }
+
+            var commentStart = position;
+            if (bytes[position + 1] == (byte)'/')
+            {
+                position += 2;
+                while (position < end && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                {
+                    position++;
+                }
+
+                MapSourcePosition(commentStart);
+                _writer.Write(block.Source.ToString(commentStart, position - commentStart).TrimEnd());
+                MapSourcePosition(position);
+                _writer.WriteLine();
+                continue;
+            }
+
+            position += 2;
+            while (position + 1 < end && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+            {
+                position++;
+            }
+
+            position = Math.Min(end, position + 2);
+            MapSourcePosition(commentStart);
+            _writer.Write(block.Source.ToString(commentStart, position - commentStart));
+            MapSourcePosition(position);
+            _writer.WriteLine();
+        }
     }
 
     private void WriteTrailingLineComment(StatementSyntax statement)
