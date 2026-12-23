@@ -778,6 +778,628 @@ public sealed partial class Checker
             : null;
     }
 
+    // Provenance: ported from internal/checker/checker.go at the pinned typescript-go
+    // commit 89d5d5b2849a0db0957065889ca58536fa6d2e4a. Object-literal methods historically
+    // only consulted the single-signature FindContextualSignature path; overloaded callable
+    // properties and callable intersections need getContextualCallSignature's arity filter and
+    // getIntersectedSignatures's constraint-aware signature combination.
+    private FunctionType? FindContextualMethodFunctionType(TsType rawContext, MethodDeclarationSyntax method)
+    {
+        var materializedContext = TypeRelations.Materialize(rawContext);
+        if (materializedContext is TypeParameterType { Constraint: { } constraint })
+        {
+            materializedContext = TypeRelations.Materialize(constraint);
+        }
+
+        // Preserve existing single-signature and union contextual rules verbatim. Only overloaded
+        // callable objects and intersections take the upstream overload-selection path.
+        if (materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }))
+        {
+            return FindContextualFunctionType(materializedContext);
+        }
+
+        var candidates = new List<(FunctionType Signature, ObjectType? Owner)>();
+        CollectContextualCallSignatures(
+            materializedContext,
+            candidates,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        if (candidates.Count == 0)
+        {
+            return FindContextualFunctionType(materializedContext);
+        }
+
+        var applicable = candidates
+            .Where(candidate => !IsAritySmaller(candidate.Signature, method))
+            .ToArray();
+        if (applicable.Length == 0)
+        {
+            return null;
+        }
+
+        if (applicable.Length == 1)
+        {
+            return WithContextualObjectParameters(applicable[0]);
+        }
+
+        // Mirrors getIntersectedSignatures: combining an overload set is only meaningful when
+        // noImplicitAny is enabled. The candidate checker models effective strictness via Strict.
+        if (!Strict)
+        {
+            return null;
+        }
+
+        FunctionType? combined = null;
+        foreach (var candidate in applicable)
+        {
+            if (combined is null)
+            {
+                combined = candidate.Signature;
+                continue;
+            }
+
+            if (!CompareTypeParametersIdentical(combined.TypeParameters, candidate.Signature.TypeParameters))
+            {
+                return null;
+            }
+
+            combined = CombineUnionOrIntersectionMemberSignatures(combined, candidate.Signature, isUnion: false);
+        }
+
+        return combined;
+    }
+
+    private static void CollectContextualCallSignatures(
+        TsType rawType,
+        List<(FunctionType Signature, ObjectType? Owner)> signatures,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType { Constraint: { } constraint })
+        {
+            type = TypeRelations.Materialize(constraint);
+        }
+
+        switch (type)
+        {
+            case FunctionType function:
+                signatures.Add((function, null));
+                break;
+            case ObjectType obj:
+                foreach (var signature in obj.CallSignatures)
+                {
+                    signatures.Add((signature, obj));
+                }
+
+                break;
+            case IntersectionType intersection:
+                if (!active.Add(intersection))
+                {
+                    return;
+                }
+
+                try
+                {
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectContextualCallSignatures(member, signatures, active, depth + 1);
+                    }
+                }
+                finally
+                {
+                    active.Remove(intersection);
+                }
+
+                break;
+        }
+    }
+
+    private static FunctionType WithContextualObjectParameters((FunctionType Signature, ObjectType? Owner) candidate)
+    {
+        if (candidate.Owner is not { } owner)
+        {
+            return candidate.Signature;
+        }
+
+        var parameters = GetContextualObjectParameters(owner, candidate.Signature.Parameters);
+        if (ReferenceEquals(parameters, candidate.Signature.Parameters))
+        {
+            return candidate.Signature;
+        }
+
+        return new FunctionType(
+            parameters,
+            candidate.Signature.ReturnType,
+            candidate.Signature.Name,
+            typeParameterNames: candidate.Signature.TypeParameterNames,
+            typeParameters: candidate.Signature.TypeParameters,
+            typePredicate: candidate.Signature.TypePredicate,
+            aliasDisplayName: candidate.Signature.AliasDisplayName);
+    }
+
+    private static bool IsAritySmaller(FunctionType signature, MethodDeclarationSyntax method)
+    {
+        var targetParameterCount = 0;
+        while (targetParameterCount < method.Parameters.Count)
+        {
+            var parameter = method.Parameters[targetParameterCount];
+            if (parameter.Initializer is not null || parameter.IsOptional || parameter.IsRest)
+            {
+                break;
+            }
+
+            targetParameterCount++;
+        }
+
+        if (method.Parameters.Count > 0 &&
+            method.Parameters[0].Name is IdentifierNameSyntax { Value: "this" })
+        {
+            targetParameterCount--;
+        }
+
+        return !HasEffectiveRestParameter(signature) &&
+            GetSignatureParameterCount(signature) < targetParameterCount;
+    }
+
+    private static bool HasEffectiveRestParameter(FunctionType signature)
+    {
+        if (signature.Parameters.Count == 0 || !signature.Parameters[^1].IsRest)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(signature.Parameters[^1].Type) is not TupleType tuple ||
+            FindTupleRestIndex(tuple) >= 0;
+    }
+
+    private static int FindTupleRestIndex(TupleType tuple)
+    {
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.ElementTypes[i] is ArrayType)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int GetSignatureParameterCount(FunctionType signature)
+    {
+        var count = signature.Parameters.Count;
+        if (count > 0 &&
+            signature.Parameters[^1] is { IsRest: true } rest &&
+            TypeRelations.Materialize(rest.Type) is TupleType tuple)
+        {
+            var restIndex = FindTupleRestIndex(tuple);
+            return restIndex >= 0
+                ? count + restIndex
+                : count + tuple.ElementTypes.Count - 1;
+        }
+
+        return count;
+    }
+
+    private static int GetSignatureMinArgumentCount(FunctionType signature)
+    {
+        if (signature.Parameters.Count == 0)
+        {
+            return 0;
+        }
+
+        var hasRest = signature.Parameters[^1].IsRest;
+        var nonRestCount = signature.Parameters.Count - (hasRest ? 1 : 0);
+        var minimum = 0;
+        for (var i = 0; i < nonRestCount; i++)
+        {
+            if (!signature.Parameters[i].IsOptional)
+            {
+                minimum++;
+            }
+        }
+
+        if (hasRest && TypeRelations.Materialize(signature.Parameters[^1].Type) is TupleType tuple)
+        {
+            var restIndex = FindTupleRestIndex(tuple);
+            var requiredLimit = restIndex >= 0 ? restIndex : tuple.ElementTypes.Count;
+            for (var i = 0; i < requiredLimit; i++)
+            {
+                if (tuple.IsOptionalElement(i))
+                {
+                    break;
+                }
+
+                minimum++;
+            }
+        }
+
+        return minimum;
+    }
+
+    private static TsType? TryGetSignatureParameterTypeAtPosition(FunctionType signature, int position)
+    {
+        var parameters = signature.Parameters;
+        if (position < 0 || parameters.Count == 0)
+        {
+            return null;
+        }
+
+        var hasRest = parameters[^1].IsRest;
+        var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
+        if (position < nonRestCount)
+        {
+            return parameters[position].Type;
+        }
+
+        if (!hasRest)
+        {
+            return null;
+        }
+
+        var restType = TypeRelations.Materialize(parameters[^1].Type);
+        var restPosition = position - nonRestCount;
+        if (restType is TupleType tuple)
+        {
+            if (restPosition < tuple.ElementTypes.Count)
+            {
+                var element = tuple.ElementTypes[restPosition];
+                return element is ArrayType restElement
+                    ? restElement.ElementType
+                    : element;
+            }
+
+            var restIndex = FindTupleRestIndex(tuple);
+            return restIndex >= 0 && tuple.ElementTypes[restIndex] is ArrayType variableRest
+                ? variableRest.ElementType
+                : null;
+        }
+
+        return restType is ArrayType array ? array.ElementType : null;
+    }
+
+    private static string GetSignatureParameterNameAtPosition(FunctionType signature, int position)
+    {
+        var parameters = signature.Parameters;
+        if (position < 0 || parameters.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var hasRest = parameters[^1].IsRest;
+        var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
+        if (position < nonRestCount)
+        {
+            return parameters[position].Name;
+        }
+
+        return hasRest ? parameters[^1].Name : string.Empty;
+    }
+
+    private static bool CompareTypeParametersIdentical(
+        IReadOnlyList<TypeParameterType> sourceParameters,
+        IReadOnlyList<TypeParameterType> targetParameters)
+    {
+        if (sourceParameters.Count != targetParameters.Count)
+        {
+            return false;
+        }
+
+        if (sourceParameters.Count == 0)
+        {
+            return true;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < targetParameters.Count; i++)
+        {
+            mapping[targetParameters[i].Identity] = sourceParameters[i];
+        }
+
+        for (var i = 0; i < sourceParameters.Count; i++)
+        {
+            var source = sourceParameters[i];
+            var target = targetParameters[i];
+            if (ReferenceEquals(source, target))
+            {
+                continue;
+            }
+
+            var sourceConstraint = TypeRelations.Materialize(source.ActualConstraint ?? PrimitiveType.Unknown);
+            var targetConstraint = TypeRelations.Materialize(TypeRelations.Substitute(
+                target.ActualConstraint ?? PrimitiveType.Unknown,
+                mapping));
+            if (!TypeRelations.AreIdentical(sourceConstraint, targetConstraint))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static FunctionType CombineUnionOrIntersectionMemberSignatures(
+        FunctionType left,
+        FunctionType right,
+        bool isUnion)
+    {
+        var typeParameters = left.TypeParameters.Count > 0
+            ? left.TypeParameters
+            : right.TypeParameters;
+        Dictionary<object, TsType>? rightMapping = null;
+        if (left.TypeParameters.Count > 0 && right.TypeParameters.Count > 0)
+        {
+            rightMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            var sharedCount = Math.Min(left.TypeParameters.Count, right.TypeParameters.Count);
+            for (var i = 0; i < sharedCount; i++)
+            {
+                rightMapping[right.TypeParameters[i].Identity] = left.TypeParameters[i];
+            }
+        }
+
+        var parameters = CombineUnionOrIntersectionParameters(left, right, rightMapping, isUnion);
+        var leftReturnType = TypeRelations.Materialize(left.ReturnType);
+        var rightReturnType = MapContextualType(right.ReturnType, rightMapping);
+        var returnType = isUnion
+            ? CreateContextualUnionType([leftReturnType, rightReturnType])
+            : CreateContextualIntersectionType([leftReturnType, rightReturnType]);
+
+        TypePredicateInfo? typePredicate = null;
+        if (left.TypePredicate is { } leftPredicate &&
+            right.TypePredicate is { } rightPredicate &&
+            leftPredicate.ParameterName == rightPredicate.ParameterName)
+        {
+            var leftAssertedType = TypeRelations.Materialize(leftPredicate.AssertedType);
+            var rightAssertedType = MapContextualType(rightPredicate.AssertedType, rightMapping);
+            var assertedType = isUnion
+                ? CreateContextualUnionType([leftAssertedType, rightAssertedType])
+                : CreateContextualIntersectionType([leftAssertedType, rightAssertedType]);
+            typePredicate = new TypePredicateInfo(leftPredicate.ParameterName, assertedType);
+        }
+
+        return new FunctionType(
+            parameters,
+            returnType,
+            typeParameters: typeParameters,
+            typePredicate: typePredicate);
+    }
+
+    private static IReadOnlyList<ParameterType> CombineUnionOrIntersectionParameters(
+        FunctionType left,
+        FunctionType right,
+        IReadOnlyDictionary<object, TsType>? rightMapping,
+        bool isUnion)
+    {
+        var leftCount = GetSignatureParameterCount(left);
+        var rightCount = GetSignatureParameterCount(right);
+        int longestCount;
+        FunctionType longest;
+        FunctionType shorter;
+        if (leftCount >= rightCount)
+        {
+            longestCount = leftCount;
+            longest = left;
+            shorter = right;
+        }
+        else
+        {
+            longestCount = rightCount;
+            longest = right;
+            shorter = left;
+        }
+
+        var eitherHasEffectiveRest = HasEffectiveRestParameter(left) || HasEffectiveRestParameter(right);
+        var needsExtraRestElement = eitherHasEffectiveRest && !HasEffectiveRestParameter(longest);
+        var parameters = new List<ParameterType>(longestCount + (needsExtraRestElement ? 1 : 0));
+        var longestMinimum = GetSignatureMinArgumentCount(longest);
+        var shorterMinimum = GetSignatureMinArgumentCount(shorter);
+        for (var i = 0; i < longestCount; i++)
+        {
+            var longestParameterType = TryGetSignatureParameterTypeAtPosition(longest, i) ?? PrimitiveType.Any;
+            if (ReferenceEquals(longest, right))
+            {
+                longestParameterType = MapContextualType(longestParameterType, rightMapping);
+            }
+
+            var shorterParameterType = TryGetSignatureParameterTypeAtPosition(shorter, i) ?? PrimitiveType.Unknown;
+            if (ReferenceEquals(shorter, right))
+            {
+                shorterParameterType = MapContextualType(shorterParameterType, rightMapping);
+            }
+
+            // Parameters are contravariant: intersections of callable signatures union their
+            // parameter types, while unions of signatures intersect them.
+            var combinedParameterType = isUnion
+                ? CreateContextualIntersectionType([longestParameterType, shorterParameterType])
+                : CreateContextualUnionType([longestParameterType, shorterParameterType]);
+            var isRestParameter = eitherHasEffectiveRest &&
+                !needsExtraRestElement &&
+                i == longestCount - 1;
+            var isOptional = i >= longestMinimum && i >= shorterMinimum;
+            var leftName = i < leftCount ? GetSignatureParameterNameAtPosition(left, i) : string.Empty;
+            var rightName = i < rightCount ? GetSignatureParameterNameAtPosition(right, i) : string.Empty;
+            var parameterName = leftName == rightName
+                ? leftName
+                : leftName.Length == 0
+                    ? rightName
+                    : rightName.Length == 0
+                        ? leftName
+                        : string.Empty;
+            if (parameterName.Length == 0)
+            {
+                parameterName = $"arg{i}";
+            }
+
+            parameters.Add(isRestParameter
+                ? new ParameterType(parameterName, new ArrayType(combinedParameterType), isOptional: false, isRest: true)
+                : new ParameterType(parameterName, combinedParameterType, isOptional, isRest: false));
+        }
+
+        if (needsExtraRestElement)
+        {
+            var restElementType = TryGetSignatureParameterTypeAtPosition(shorter, longestCount) ?? PrimitiveType.Any;
+            if (ReferenceEquals(shorter, right))
+            {
+                restElementType = MapContextualType(restElementType, rightMapping);
+            }
+
+            parameters.Add(new ParameterType("args", new ArrayType(restElementType), isOptional: false, isRest: true));
+        }
+
+        return parameters;
+    }
+
+    private static TsType MapContextualType(TsType rawType, IReadOnlyDictionary<object, TsType>? mapping)
+    {
+        var type = mapping is null ? rawType : TypeRelations.Substitute(rawType, mapping);
+        return TypeRelations.Materialize(type);
+    }
+
+    private static TsType CreateContextualUnionType(IEnumerable<TsType> rawTypes)
+    {
+        var types = rawTypes.Select(TypeRelations.Materialize).ToArray();
+        if (types.Any(static type => type.IsAny))
+        {
+            return PrimitiveType.Any;
+        }
+
+        if (types.Any(static type => type is PrimitiveType { DisplayName: "unknown" }))
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        var nonNever = types.Where(static type => !type.IsNever).ToArray();
+        if (nonNever.Length == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var hasString = nonNever.Any(static type => type is PrimitiveType { DisplayName: "string" });
+        var hasNumber = nonNever.Any(static type => type is PrimitiveType { DisplayName: "number" });
+        var hasBigInt = nonNever.Any(static type => type is PrimitiveType { DisplayName: "bigint" });
+        var hasVoid = nonNever.Any(static type => type is PrimitiveType { DisplayName: "void" });
+        nonNever = nonNever
+            .Where(type => !(type is LiteralType { BaseType.DisplayName: "string" } && hasString ||
+                type is LiteralType { BaseType.DisplayName: "number" } && hasNumber ||
+                type is LiteralType { BaseType.DisplayName: "bigint" } && hasBigInt ||
+                type is PrimitiveType { DisplayName: "undefined" } && hasVoid))
+            .ToArray();
+        if (nonNever.Length == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var union = new UnionType(nonNever);
+        return union.Types.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => union.Types[0],
+            _ => union,
+        };
+    }
+
+    private static TsType CreateContextualIntersectionType(IEnumerable<TsType> rawTypes)
+    {
+        var flattened = new List<TsType>();
+        foreach (var rawType in rawTypes)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type is ErrorType)
+            {
+                return ErrorType.Instance;
+            }
+
+            if (type.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            if (type.IsNever)
+            {
+                return PrimitiveType.Never;
+            }
+
+            if (type is PrimitiveType { DisplayName: "unknown" })
+            {
+                continue;
+            }
+
+            if (type is IntersectionType nestedIntersection)
+            {
+                foreach (var member in nestedIntersection.Types)
+                {
+                    var materialized = TypeRelations.Materialize(member);
+                    if (materialized is ErrorType)
+                    {
+                        return ErrorType.Instance;
+                    }
+
+                    if (materialized.IsAny)
+                    {
+                        return PrimitiveType.Any;
+                    }
+
+                    if (materialized.IsNever)
+                    {
+                        return PrimitiveType.Never;
+                    }
+
+                    if (materialized is not PrimitiveType { DisplayName: "unknown" })
+                    {
+                        flattened.Add(materialized);
+                    }
+                }
+            }
+            else
+            {
+                flattened.Add(type);
+            }
+        }
+
+        if (flattened.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        var intersection = new IntersectionType(flattened);
+        var types = intersection.Types;
+        if (types.Count <= 1)
+        {
+            return types.Count == 0 ? PrimitiveType.Unknown : types[0];
+        }
+
+        var hasStringLiteral = types.Any(static type => type is LiteralType { BaseType.DisplayName: "string" });
+        var hasNumberLiteral = types.Any(static type => type is LiteralType { BaseType.DisplayName: "number" });
+        var hasBigIntLiteral = types.Any(static type => type is LiteralType { BaseType.DisplayName: "bigint" });
+        var hasUndefined = types.Any(static type => type is PrimitiveType { DisplayName: "undefined" });
+        static bool IsRedundantSupertype(
+            TsType type,
+            bool stringLiteral,
+            bool numberLiteral,
+            bool bigIntLiteral,
+            bool undefined) =>
+            type is PrimitiveType { DisplayName: "string" } && stringLiteral ||
+            type is PrimitiveType { DisplayName: "number" } && numberLiteral ||
+            type is PrimitiveType { DisplayName: "bigint" } && bigIntLiteral ||
+            type is PrimitiveType { DisplayName: "void" } && undefined;
+
+        var reduced = types
+            .Where(type => !IsRedundantSupertype(type, hasStringLiteral, hasNumberLiteral, hasBigIntLiteral, hasUndefined))
+            .ToArray();
+        return reduced.Length switch
+        {
+            0 => PrimitiveType.Unknown,
+            1 => reduced[0],
+            _ => new IntersectionType(reduced),
+        };
+    }
+
     private FlowState NarrowStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
         var narrowed = NarrowState(state, condition, whenTrue);
@@ -1520,7 +2142,7 @@ public sealed partial class Checker
                     var methodName = GetPropertyName(method.Name);
                     var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
                     var contextualMethodType = contextualMethodProperty is not null
-                        ? FindContextualFunctionType(contextualMethodProperty.Type)
+                        ? FindContextualMethodFunctionType(contextualMethodProperty.Type, method)
                         : null;
                     var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
                     var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
