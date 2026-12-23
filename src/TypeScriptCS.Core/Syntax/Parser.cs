@@ -2245,6 +2245,16 @@ public sealed class Parser
                 return false;
             }
 
+            // A parenthesized function type can itself be followed by an arrow body,
+            // e.g. `<A>(): ((value: A) => A) => ...`. In that case the outer `(` is not
+            // a parameter list; reject it here and let ParsePrimaryType parse the group.
+            var first = PeekToken(1);
+            if (first.Kind is not (SyntaxKind.CloseParenToken or SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or SyntaxKind.DotDotDotToken) &&
+                !IsIdentifier(first.Kind) && first.Kind != SyntaxKind.ThisKeyword)
+            {
+                return false;
+            }
+
             var depth = 0;
             while (!At(SyntaxKind.EndOfFileToken))
             {

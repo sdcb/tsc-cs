@@ -52,4 +52,28 @@ public sealed class ParserGenericArrowTemplateTests
             Assert.IsType<TypeReferenceSyntax>(assertion.Type);
         }
     }
+
+    [Fact]
+    public void ParsesGenericArrowWithParenthesizedFunctionReturnType()
+    {
+        const string source = """
+            type DestructuredFunction = ({ value }: { value: string }) => number;
+            const factory = <A>(value: A): ((input: Array<A>) => Array<A>) => input => input;
+            const literal = <A>(value: A): ((input: A) => A) => input => value;
+            """;
+
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source), diagnostics);
+
+        Assert.Empty(diagnostics.Diagnostics);
+        Assert.Equal(3, file.Statements.Count);
+        Assert.IsType<TypeAliasDeclarationSyntax>(file.Statements[0]);
+        foreach (var statement in file.Statements.Skip(1))
+        {
+            var declaration = Assert.IsType<VariableStatementSyntax>(statement).DeclarationList.Declarations[0];
+            var arrow = Assert.IsType<ArrowFunctionSyntax>(declaration.Initializer);
+            var parenthesized = Assert.IsType<ParenthesizedTypeSyntax>(arrow.ReturnType);
+            Assert.IsType<FunctionTypeSyntax>(parenthesized.Type);
+        }
+    }
 }
