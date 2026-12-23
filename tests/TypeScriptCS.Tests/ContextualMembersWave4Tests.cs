@@ -405,4 +405,3 @@ public sealed class ContextualMembersWave4Tests
     }
 }
 
-

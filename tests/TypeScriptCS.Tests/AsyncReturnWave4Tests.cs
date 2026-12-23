@@ -116,4 +116,3 @@ public sealed class AsyncReturnWave4Tests
     }
 }
 
-
