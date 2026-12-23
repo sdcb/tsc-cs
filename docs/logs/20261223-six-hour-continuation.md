@@ -310,7 +310,8 @@ uncommitted until full review and differential verification.
   TS2300 for `declDestructuring5`. It was reverted in `38c2fcd`; the net code tree is
   identical to the clean verified `8f88079` state and the next-wave scope distinction is
   documented in `docs/research/extra-probes.md`.
-- **Authoritative clean Native AOT verification**: a detached worktree at `8f88079`
+- **Authoritative clean Native AOT verification**: a detached worktree at final head `015fb78`
+  (code tree identical to `8f88079`)
   (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final3`) was published with
   `PublishAot=true` and run against the pinned oracle over all 159 sources / 209 curated
   configurations:
@@ -319,7 +320,7 @@ uncommitted until full review and differential verification.
     oracle-vs-historical-baseline discrepancies where candidate matches oracle);
   - wave-6 regression gate **PASS**, **0 candidate regressions**, 0 new skips, 0 missing
     tests; reports in `artifacts/conformance/final-015fb78-aot/`.
-- **Clean AOT extra probes** (`final-8f88079-*` artifacts): JSX **10 pass / 5 retained
+- **Clean AOT extra probes** (`final-015fb78-*` artifacts): JSX **10 pass / 5 retained
   baseline-only / 1 skip**, classes/enums **28 pass / 4 retained baseline-only / 1 skip**,
   standard decorators **25/25**, declaration portability **5 pass / 0 fail / 4 skipped**,
   declarations-more **10 pass / 2 fail**, declarations-more2 **6 pass / 13 fail / 2 skip**.
