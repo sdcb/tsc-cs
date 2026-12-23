@@ -221,6 +221,28 @@ public sealed class InterfaceSymbol : TypeSymbol
             .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument : PrimitiveType.Unknown)
             .ToArray();
 
+    internal IReadOnlyList<TsType?> GetInstantiationConstraints(ObjectType instance)
+    {
+        if (_declaration.TypeParameters.Count == 0 ||
+            instance.GenericArguments is not { Count: > 0 } arguments ||
+            arguments.Count != _declaration.TypeParameters.Count)
+        {
+            return [];
+        }
+
+        var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+        if (environment is not TypeParameterEnvironment parameterEnvironment)
+        {
+            return [];
+        }
+
+        return _declaration.TypeParameters
+            .Select(parameter => parameterEnvironment.DeclaredConstraints.TryGetValue(parameter.Name.Value, out var constraint)
+                ? constraint
+                : null)
+            .ToArray();
+    }
+
     private static bool IsSafeDefaultType(TypeSyntax? type, int depth = 0)
     {
         if (type is null || depth > 3)

@@ -23,10 +23,15 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
 
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
-        var substituted = Arguments.Select(substituter.Apply).ToArray();
-        return substituted.Zip(Arguments).All(static pair => ReferenceEquals(pair.First, pair.Second))
-            ? this
-            : new TypeAliasReference(Alias, substituted);
+        var substituted = new TsType[Arguments.Count];
+        var changed = false;
+        for (var i = 0; i < substituted.Length; i++)
+        {
+            substituted[i] = substituter.Apply(Arguments[i]);
+            changed |= !ReferenceEquals(substituted[i], Arguments[i]);
+        }
+
+        return changed ? new TypeAliasReference(Alias, substituted) : this;
     }
 }
 
@@ -182,9 +187,12 @@ internal sealed class ConditionalType(
             DistributiveArgumentIndex >= 0 &&
             DistributiveArgumentIndex < originalArguments.Count)
         {
-            var substitutedArguments = originalArguments.Select(substituter.Apply).ToArray();
-            distributiveArgumentsChanged = !substitutedArguments.Zip(originalArguments)
-                .All(static pair => ReferenceEquals(pair.First, pair.Second));
+            var substitutedArguments = new TsType[originalArguments.Count];
+            for (var i = 0; i < substitutedArguments.Length; i++)
+            {
+                substitutedArguments[i] = substituter.Apply(originalArguments[i]);
+                distributiveArgumentsChanged |= !ReferenceEquals(substitutedArguments[i], originalArguments[i]);
+            }
             distributiveArguments = substitutedArguments;
             var distributedCheck = TypeRelations.MaterializeFresh(substitutedArguments[DistributiveArgumentIndex]);
             if (distributiveArgumentsChanged && distributedCheck is UnionType distributedUnion)
@@ -705,7 +713,13 @@ internal static class TypeOperations
 
     private static TsType? EvaluateConditionalBranch(TsType checkType, TsType extendsType, TsType trueType, TsType falseType)
     {
-        if (ContainsUnresolved(checkType))
+        // A concrete object type may contain self-referential members (for example `this` in
+        // a fluent interface) while still having enough structure to decide this conditional.
+        // Only defer when the check type itself is still a naked type parameter or contains
+        // one at the top level in a union.
+        if (checkType is TypeParameterType or InferTypePlaceholder or DeferredType ||
+            checkType is UnionType checkUnion && checkUnion.Types.Any(static member =>
+                member is TypeParameterType or InferTypePlaceholder or DeferredType))
         {
             return null;
         }
