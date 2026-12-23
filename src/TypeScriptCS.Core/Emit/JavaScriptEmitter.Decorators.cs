@@ -227,7 +227,7 @@ public sealed partial class JavaScriptEmitter
     private bool HasDecoratedParameters(IReadOnlyList<ParameterSyntax> parameters) =>
         _preserveDecorators && parameters.Any(static parameter => parameter.HasDecorators);
 
-    private void WriteParameterListPreservingDecorators(IReadOnlyList<ParameterSyntax> parameters)
+    private void WriteParameterListPreservingDecorators(IReadOnlyList<ParameterSyntax> parameters, SyntaxNode? owner = null)
     {
         // A TypeScript `this` parameter is type-only and must never be emitted as a
         // JavaScript parameter. Filter it out before deciding on layout so a
@@ -248,7 +248,20 @@ public sealed partial class JavaScriptEmitter
             emittedParameters = filtered;
         }
 
+        var source = owner?.Source;
+        var openParen = source is not null && owner is not null && emittedParameters.Count > 0
+            ? FindLastByteOutsideComments(source, owner.Span.Start, emittedParameters[0].Span.Start, (byte)'(')
+            : -1;
+        var closeParen = source is not null && owner is not null && emittedParameters.Count > 0
+            ? FindFirstByteOutsideComments(source, emittedParameters[^1].Span.End, owner.Span.End, (byte)')')
+            : -1;
+
         _writer.Write('(');
+        if (source is not null && openParen >= 0 && !HasDecoratedParameters(emittedParameters))
+        {
+            EmitCommentsInRange(source, openParen + 1, emittedParameters[0].Span.Start);
+        }
+
         if (HasDecoratedParameters(emittedParameters))
         {
             _writer.WriteLine();
@@ -256,14 +269,19 @@ public sealed partial class JavaScriptEmitter
             {
                 if (i > 0)
                 {
+                    _writer.Write(',');
                     if (emittedParameters[i].HasDecorators)
                     {
-                        _writer.Write(',');
                         _writer.WriteLine();
                     }
                     else
                     {
-                        _writer.Write(", ");
+                        var wroteComment = source is not null &&
+                            EmitCommentsInSiblingGap(source, emittedParameters[i - 1].Span.End, emittedParameters[i].Span.Start);
+                        if (!wroteComment && !_writer.IsAtStartOfLine)
+                        {
+                            _writer.Write(' ');
+                        }
                     }
                 }
 
@@ -277,11 +295,22 @@ public sealed partial class JavaScriptEmitter
             {
                 if (i > 0)
                 {
-                    _writer.Write(", ");
+                    _writer.Write(',');
+                    var wroteComment = source is not null &&
+                        EmitCommentsInSiblingGap(source, emittedParameters[i - 1].Span.End, emittedParameters[i].Span.Start);
+                    if (!wroteComment && !_writer.IsAtStartOfLine)
+                    {
+                        _writer.Write(' ');
+                    }
                 }
 
                 EmitParameter(emittedParameters[i]);
             }
+        }
+
+        if (source is not null && closeParen >= 0)
+        {
+            EmitCommentsInRange(source, emittedParameters[^1].Span.End, closeParen);
         }
 
         _writer.Write(')');

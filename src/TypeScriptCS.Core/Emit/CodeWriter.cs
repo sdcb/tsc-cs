@@ -16,6 +16,8 @@ public sealed class CodeWriter
 
     public int NextWriteColumn => _column + (_atStartOfLine ? IndentLevel * 4 : 0);
 
+    public bool IsAtStartOfLine => _atStartOfLine;
+
     public void EnsureCapacity(int capacity) => _builder.EnsureCapacity(capacity);
 
     public void AppendBeforeTrailingNewLine(string text)
@@ -114,6 +116,24 @@ public sealed class CodeWriter
         {
             _column++;
         }
+    }
+
+    // Mirrors textWriter.RawWrite in the pinned typescript-go printer. Multiline
+    // comment continuation lines compute their own alignment from the source column
+    // and must not have the current structural indent prepended again.
+    public void WriteRaw(string text)
+    {
+        if (text.Length == 0)
+        {
+            // Go's RawWrite marks the writer as no longer at column zero even for an
+            // empty write; comment alignment depends on that distinction.
+            _atStartOfLine = false;
+            return;
+        }
+
+        _builder.Append(text);
+        Advance(text);
+        _atStartOfLine = _column == 0;
     }
 
     public void WriteLine(string text = "")

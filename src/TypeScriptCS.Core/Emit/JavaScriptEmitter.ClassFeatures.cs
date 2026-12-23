@@ -1007,21 +1007,29 @@ public sealed partial class JavaScriptEmitter
         while (true)
         {
             var index = _nextTempIndex++;
-            var builder = new System.Text.StringBuilder();
-            builder.Append('_');
-            do
+            if (IsReservedTempSlot(index))
             {
-                builder.Append((char)('a' + (index % 26)));
-                index = (index / 26) - 1;
+                continue;
             }
-            while (index >= 0);
-            var name = builder.ToString();
+
+            var name = FormatTempVariableName(index);
             if (_reservedIdentifiers.Add(name))
             {
                 return name;
             }
         }
     }
+
+    // Mirrors NameGenerator.makeTempVariableName in internal/printer/namegenerator.go:
+    // temp names use _a.._z, skip _i and _n, then continue with _0, _1, ... .
+    private static string FormatTempVariableName(int index)
+    {
+        return index < 26
+            ? "_" + (char)('a' + index)
+            : "_" + (index - 26).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static bool IsReservedTempSlot(int index) => index is 8 or 13;
 
     private string AllocateUniqueName(string baseName)
     {
@@ -1500,7 +1508,10 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
-            WriteLeadingLineComments(member);
+            if (WillEmitClassMember(member, plan))
+            {
+                WriteLeadingLineComments(member);
+            }
             if (_preserveDecorators && member.HasDecorators && WillEmitClassMember(member, plan))
             {
                 EmitDecoratorSyntaxLines(member.Decorators);
@@ -1878,6 +1889,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitInstanceFieldInitializer(PropertyDeclarationSyntax field, bool isPrivate, ClassFieldPlan? plan)
     {
+        WriteLeadingLineComments(field);
         MapSourcePosition(SourceMapRanges.GetStart(field.Name));
         if (isPrivate && plan is not null && plan.PrivateFields.TryGetValue(field.Name.Value, out var privateInfo))
         {

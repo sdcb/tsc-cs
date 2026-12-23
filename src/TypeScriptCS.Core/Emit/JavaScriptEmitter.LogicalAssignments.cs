@@ -16,6 +16,16 @@ public sealed partial class JavaScriptEmitter
     private readonly Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations = new(ReferenceEqualityComparer.Instance);
     private BlockSyntax? _logicalFunctionScope;
 
+    private sealed class LogicalTempScope
+    {
+        public int NextIndex;
+        public HashSet<string> GeneratedNames { get; } = new(StringComparer.Ordinal);
+    }
+
+    private readonly Dictionary<BlockSyntax, LogicalTempScope> _scopedLogicalTempSequences =
+        new(ReferenceEqualityComparer.Instance);
+    private LogicalTempScope? _topLevelLogicalTempSequence;
+
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
     {
         _logicalCaptureTemps.Clear();
@@ -28,6 +38,8 @@ public sealed partial class JavaScriptEmitter
         _logicalPendingScopes.Clear();
         _scopedNullishTempDeclarations.Clear();
         _scopedLogicalTempDeclarations.Clear();
+        _scopedLogicalTempSequences.Clear();
+        _topLevelLogicalTempSequence = null;
         _logicalFunctionScope = null;
 
         // The pinned estransforms chain applies the ES2021 logical-assignment transformer for
@@ -48,7 +60,7 @@ public sealed partial class JavaScriptEmitter
         {
             foreach (var assignment in _pendingNullishAssignments)
             {
-                var temp = AllocateTempName();
+                var temp = AllocateLogicalTempName(_logicalPendingScopes[assignment]);
                 if (_logicalPendingScopes.TryGetValue(assignment, out var scope) && scope is not null)
                 {
                     AddScopedTemp(_scopedNullishTempDeclarations, scope, temp);
@@ -64,7 +76,7 @@ public sealed partial class JavaScriptEmitter
 
         foreach (var expression in _pendingLogicalCaptures)
         {
-            var temp = AllocateTempName();
+            var temp = AllocateLogicalTempName(_logicalPendingScopes[expression]);
             if (_logicalPendingScopes.TryGetValue(expression, out var scope) && scope is not null)
             {
                 AddScopedTemp(_scopedLogicalTempDeclarations, scope, temp);
@@ -76,6 +88,43 @@ public sealed partial class JavaScriptEmitter
 
             _logicalCaptureTemps[expression] = temp;
         }
+    }
+
+    private string AllocateLogicalTempName(BlockSyntax? scope)
+    {
+        var state = scope is null
+            ? (_topLevelLogicalTempSequence ??= new LogicalTempScope())
+            : GetScopedLogicalTempSequence(scope);
+        while (true)
+        {
+            var index = state.NextIndex++;
+            if (IsReservedTempSlot(index))
+            {
+                continue;
+            }
+
+            var name = FormatTempVariableName(index);
+            // User identifiers and class-feature temporaries are file-level reservations.
+            // Logical-assignment temporaries are local to their function scope and may reuse
+            // the same short names in sibling/nested scopes, matching the oracle name generator.
+            if (_reservedIdentifiers.Contains(name) || !state.GeneratedNames.Add(name))
+            {
+                continue;
+            }
+
+            return name;
+        }
+    }
+
+    private LogicalTempScope GetScopedLogicalTempSequence(BlockSyntax scope)
+    {
+        if (!_scopedLogicalTempSequences.TryGetValue(scope, out var state))
+        {
+            state = new LogicalTempScope();
+            _scopedLogicalTempSequences[scope] = state;
+        }
+
+        return state;
     }
 
     private static void AddScopedTemp(Dictionary<BlockSyntax, List<string>> scopes, BlockSyntax block, string temp)
