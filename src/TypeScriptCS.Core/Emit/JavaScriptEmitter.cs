@@ -77,7 +77,9 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine("\"use strict\";");
             }
 
+            EmitDetachedLeadingFileComments();
             EmitRequestedHelpers();
+            EmitAwaiterHelperIfNeeded();
             EmitCommonJsPrologue();
             EmitJsxRuntimeRequireIfNeeded();
             EmitHoistedTempDeclarations();
@@ -100,13 +102,17 @@ public sealed partial class JavaScriptEmitter
                 }
             }
 
+            EmitDetachedLeadingFileComments();
             EmitRequestedHelpers();
+            EmitAwaiterHelperIfNeeded();
             EmitHoistedTempDeclarations();
             emittedRuntimeStatement = true;
         }
         else
         {
+            EmitDetachedLeadingFileComments();
             EmitRequestedHelpers();
+            EmitAwaiterHelperIfNeeded();
             EmitHoistedTempDeclarations();
         }
 
@@ -283,11 +289,11 @@ public sealed partial class JavaScriptEmitter
             case IfStatementSyntax ifStatement:
                 _writer.Write("if (");
                 WriteExpression(ifStatement.Condition);
-                _writer.Write(") ");
+                _writer.Write(')');
                 EmitEmbeddedStatement(ifStatement.ThenStatement);
                 if (ifStatement.ElseStatement is not null)
                 {
-                    _writer.Write(" else ");
+                    _writer.Write("else");
                     EmitEmbeddedStatement(ifStatement.ElseStatement);
                 }
 
@@ -295,7 +301,7 @@ public sealed partial class JavaScriptEmitter
             case WhileStatementSyntax whileStatement:
                 _writer.Write("while (");
                 WriteExpression(whileStatement.Condition);
-                _writer.Write(") ");
+                _writer.Write(')');
                 EmitEmbeddedStatement(whileStatement.Statement);
                 break;
             case ForStatementSyntax forStatement:
@@ -324,12 +330,12 @@ public sealed partial class JavaScriptEmitter
             case LabeledStatementSyntax labeled:
                 WriteIdentifier(labeled.Label);
                 _writer.Write(": ");
-                EmitEmbeddedStatement(labeled.Statement);
+                EmitStatement(labeled.Statement);
                 break;
             case WithStatementSyntax withStatement:
                 _writer.Write("with (");
                 WriteExpression(withStatement.Expression);
-                _writer.Write(") ");
+                _writer.Write(')');
                 EmitEmbeddedStatement(withStatement.Statement);
                 break;
             case DebuggerStatementSyntax:
@@ -338,9 +344,9 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine();
                 break;
             case DoStatementSyntax doStatement:
-                _writer.Write("do ");
+                _writer.Write("do");
                 EmitEmbeddedStatement(doStatement.Statement);
-                _writer.Write(" while (");
+                _writer.Write("while (");
                 WriteExpression(doStatement.Condition);
                 _writer.Write(");");
                 ExitNode(doStatement);
@@ -486,7 +492,19 @@ public sealed partial class JavaScriptEmitter
 
             EnterNode(clause);
             _writer.Write(" extends ");
-            WriteExpression(clause.Types[0].Expression);
+            if (_currentClassPlan?.SuperClassTempName is { } superTempName)
+            {
+                _writer.Write('(');
+                _writer.Write(superTempName);
+                _writer.Write(" = ");
+                WriteExpression(clause.Types[0].Expression);
+                _writer.Write(')');
+            }
+            else
+            {
+                WriteExpression(clause.Types[0].Expression);
+            }
+
             ExitNode(clause);
         }
     }
@@ -558,9 +576,32 @@ public sealed partial class JavaScriptEmitter
         {
             EnterNode(computed);
             _writer.Write('[');
-            WriteExpression(computed.Expression);
+            WriteComputedPropertyNameExpression(computed.Expression);
             _writer.Write(']');
             ExitNode(computed);
+            return;
+        }
+
+        WriteIdentifier(name);
+    }
+
+    private void WriteComputedPropertyNameExpression(ExpressionSyntax expression)
+    {
+        WriteExpression(expression);
+        if (_classStaticBlockAwaitDepth > 0 &&
+            expression is IdentifierExpressionSyntax { Value: "await" })
+        {
+            _writer.Write(' ');
+        }
+    }
+
+    private void WriteObjectLiteralPropertyName(NameSyntax name)
+    {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            _writer.Write('[');
+            WriteComputedPropertyNameExpression(computed.Expression);
+            _writer.Write(']');
             return;
         }
 
@@ -905,6 +946,17 @@ public sealed partial class JavaScriptEmitter
         {
             EmitExportPrefix(function.Modifiers, function);
         }
+        if ((function.Modifiers & SyntaxModifiers.Async) != 0 &&
+            ShouldDownlevelAsyncFunctions &&
+            function.Body is not null &&
+            !function.IsGenerator)
+        {
+            EmitDownleveledAsyncFunctionDeclaration(function, nameOverride);
+            ExitNode(function);
+            _writer.WriteLine();
+            return;
+        }
+
         if ((function.Modifiers & SyntaxModifiers.Async) != 0)
         {
             _writer.Write("async ");
@@ -970,6 +1022,18 @@ public sealed partial class JavaScriptEmitter
     {
         EnterNode(block);
         MapSourcePosition(block.Span.Start);
+        var emptyBlockEnd = block.Span.Length > 0 ? block.Span.End - 1 : block.Span.Start;
+        if (block.Statements.Count == 0 &&
+            !HasBlockComments(block) &&
+            block.Source.GetLinePosition(block.Span.Start).Line == block.Source.GetLinePosition(emptyBlockEnd).Line)
+        {
+            _writer.Write("{ ");
+            WriteCloseBraceToken(block);
+            ExitNode(block);
+            _writer.WriteLine();
+            return;
+        }
+
         _writer.Write('{');
         MapSourcePosition(block.Span.Start + 1);
         _writer.WriteLine();
@@ -1022,7 +1086,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022)) && ShouldEmitFunctionBodyOnSingleLine(block))
+        if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022) || _classStaticBlockAwaitDepth > 0) &&
+            ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
             for (var i = 0; i < block.Statements.Count; i++)
@@ -1045,6 +1110,7 @@ public sealed partial class JavaScriptEmitter
         // is emitted as a token and therefore carries start/end mappings.
         _writer.WriteLine("{");
         _writer.Indent();
+        EmitDeferredClassScopeTempDeclarations(block.Statements);
         EmitStatementList(block.Statements, isTopLevel: false);
         if (block.Statements.Count == 0)
         {
@@ -1160,26 +1226,56 @@ public sealed partial class JavaScriptEmitter
         foreach (var clause in statement.Clauses)
         {
             EnterNode(clause);
+            var colonSearchStart = clause is CaseClauseSyntax caseClauseForColon
+                ? SourceMapRanges.GetEnd(caseClauseForColon.Expression)
+                : clause.Span.Start;
+            var colonPosition = SourceMapRanges.FindToken(clause.Source, colonSearchStart, clause.Span.End, ":");
+            var inlineSingleStatement = clause.Statements.Count == 1 &&
+                colonPosition >= 0 &&
+                clause.Source.GetLinePosition(colonPosition).Line ==
+                clause.Source.GetLinePosition(clause.Statements[0].Span.Start).Line;
             if (clause is CaseClauseSyntax caseClause)
             {
                 _writer.Write("case ");
                 WriteExpression(caseClause.Expression);
-                _writer.WriteLine(":");
+                if (inlineSingleStatement)
+                {
+                    _writer.Write(": ");
+                }
+                else
+                {
+                    _writer.WriteLine(":");
+                }
             }
             else
             {
-                _writer.WriteLine("default:");
+                if (inlineSingleStatement)
+                {
+                    _writer.Write("default: ");
+                }
+                else
+                {
+                    _writer.WriteLine("default:");
+                }
             }
 
-            _writer.Indent();
-            foreach (var child in clause.Statements)
+            if (inlineSingleStatement)
             {
-                WriteLeadingLineComments(child);
-                EmitStatement(child);
-                WriteTrailingLineComment(child);
+                EmitStatement(clause.Statements[0]);
+                WriteTrailingLineComment(clause.Statements[0]);
             }
+            else
+            {
+                _writer.Indent();
+                foreach (var child in clause.Statements)
+                {
+                    WriteLeadingLineComments(child);
+                    EmitStatement(child);
+                    WriteTrailingLineComment(child);
+                }
 
-            _writer.Unindent();
+                _writer.Unindent();
+            }
         }
 
         _writer.Unindent();
@@ -1247,7 +1343,14 @@ public sealed partial class JavaScriptEmitter
         {
             case ObjectBindingPatternSyntax objectPattern:
                 EnterNode(objectPattern);
-                _writer.Write('{');
+                if (objectPattern.Elements.Count == 0)
+                {
+                    _writer.Write("{}");
+                    ExitNode(objectPattern);
+                    break;
+                }
+
+                _writer.Write("{ ");
                 for (var i = 0; i < objectPattern.Elements.Count; i++)
                 {
                     if (i > 0)
@@ -1275,7 +1378,7 @@ public sealed partial class JavaScriptEmitter
                     }
                 }
 
-                _writer.Write('}');
+                _writer.Write(" }");
                 ExitNode(objectPattern);
                 break;
             case ArrayBindingPatternSyntax arrayPattern:
@@ -1320,6 +1423,7 @@ public sealed partial class JavaScriptEmitter
     {
         if (statement is BlockSyntax)
         {
+            _writer.Write(' ');
             EmitStatement(statement);
         }
         else
@@ -1360,7 +1464,7 @@ public sealed partial class JavaScriptEmitter
             WriteExpression(statement.Incrementor);
         }
 
-        _writer.Write(") ");
+        _writer.Write(')');
         EmitEmbeddedStatement(statement.Statement);
     }
 
@@ -1396,7 +1500,7 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(keyword);
         _writer.Write(' ');
         WriteExpression(expression);
-        _writer.Write(") ");
+        _writer.Write(')');
         EmitEmbeddedStatement(statement);
     }
 
@@ -1591,8 +1695,10 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case PrefixUnaryExpressionSyntax prefix:
-                _writer.Write(prefix.OperatorToken.GetText());
-                if (prefix.OperatorToken is SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword or SyntaxKind.AwaitKeyword)
+                var downlevelAwait = prefix.OperatorToken == SyntaxKind.AwaitKeyword && ShouldDownlevelAwaitExpression();
+                _writer.Write(downlevelAwait ? "yield" : prefix.OperatorToken.GetText());
+                if (downlevelAwait ||
+                    prefix.OperatorToken is SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword or SyntaxKind.AwaitKeyword)
                 {
                     _writer.Write(' ');
                 }
@@ -1917,7 +2023,7 @@ public sealed partial class JavaScriptEmitter
             switch (literal.Properties[i])
             {
                 case PropertyAssignmentSyntax property:
-                    WriteIdentifier(property.Name);
+                    WriteObjectLiteralPropertyName(property.Name);
                     _writer.Write(": ");
                     WriteExpression(property.Initializer);
                     break;
@@ -1963,7 +2069,7 @@ public sealed partial class JavaScriptEmitter
             switch (literal.Properties[i])
             {
                 case PropertyAssignmentSyntax property:
-                    WriteIdentifier(property.Name);
+                    WriteObjectLiteralPropertyName(property.Name);
                     _writer.Write(": ");
                     WriteExpression(property.Initializer);
                     break;
@@ -2035,7 +2141,7 @@ public sealed partial class JavaScriptEmitter
             switch (property)
             {
                 case PropertyAssignmentSyntax assignment:
-                    WriteIdentifier(assignment.Name);
+                    WriteObjectLiteralPropertyName(assignment.Name);
                     _writer.Write(": ");
                     WriteExpression(assignment.Initializer);
                     break;
@@ -2544,13 +2650,27 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void WriteTrailingLineComment(SyntaxNode statement)
+    private void WriteTrailingLineComment(SyntaxNode statement, bool skipSemicolon = false)
     {
+        while (statement is LabeledStatementSyntax labeled)
+        {
+            statement = labeled.Statement;
+        }
+
         var bytes = statement.Source.Bytes;
         var position = statement.Span.End;
         while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
         {
             position++;
+        }
+
+        if (skipSemicolon && position < bytes.Length && bytes[position] == (byte)';')
+        {
+            position++;
+            while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
+            {
+                position++;
+            }
         }
 
         if (position + 1 >= bytes.Length || bytes[position] != '/' || bytes[position + 1] != '/')

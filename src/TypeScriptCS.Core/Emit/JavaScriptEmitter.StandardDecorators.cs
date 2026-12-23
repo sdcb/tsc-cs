@@ -406,7 +406,9 @@ public sealed partial class JavaScriptEmitter
 
     private bool IsStandardDecoratedClass(SyntaxNode node, IReadOnlyList<ClassElementSyntax> members) =>
         !_options.ExperimentalDecorators &&
-        (node.HasDecorators || members.Any(static member => member.HasDecorators || ContainsParameterDecoratorsOnMember(member)));
+        (node.HasDecorators || members.Any(static member =>
+            member is not ClassStaticBlockDeclarationSyntax &&
+            (member.HasDecorators || ContainsParameterDecoratorsOnMember(member))));
 
     private static bool IsDerivedClass(SyntaxNode classNode) => classNode switch
     {
