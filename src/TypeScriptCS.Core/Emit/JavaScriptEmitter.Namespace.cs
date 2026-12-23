@@ -873,10 +873,13 @@ public sealed partial class JavaScriptEmitter
             _writer.WriteLine(") {");
             _writer.Indent();
             var childNestedDeclarations = new HashSet<string>(StringComparer.Ordinal);
+            _blockScopedStatementDepth++;
             foreach (var statement in block.Statements)
             {
                 EmitNamespaceBlockStatement(statement, blockInfo, childNestedDeclarations);
             }
+
+            _blockScopedStatementDepth--;
 
             EmitNamespaceTrailingComments(block);
             _writer.Unindent();

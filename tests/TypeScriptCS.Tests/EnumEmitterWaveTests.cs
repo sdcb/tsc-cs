@@ -142,6 +142,31 @@ public sealed class EnumEmitterWaveTests
             EmitJavaScript(source));
     }
 
+    [Fact]
+    public void EmitsBlockScopedEnumsWithLetAtTopLevelWithVar()
+    {
+        const string source = """
+            { enum Block { A } }
+            enum Top { A }
+            """ + "\n";
+
+        Assert.Equal(
+            """
+            "use strict";
+            {
+                let Block;
+                (function (Block) {
+                    Block[Block["A"] = 0] = "A";
+                })(Block || (Block = {}));
+            }
+            var Top;
+            (function (Top) {
+                Top[Top["A"] = 0] = "A";
+            })(Top || (Top = {}));
+            """ + "\n",
+            EmitJavaScript(source));
+    }
+
     private static string EmitJavaScript(string source)
     {
         var diagnostics = new DiagnosticBag();

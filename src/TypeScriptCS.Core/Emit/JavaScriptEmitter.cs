@@ -16,6 +16,7 @@ public sealed partial class JavaScriptEmitter
     private readonly HashSet<string> _emittedNamespaceDeclarations = new(StringComparer.Ordinal);
     private readonly Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan> _enumDeclarationPlans =
         new(ReferenceEqualityComparer.Instance);
+    private int _blockScopedStatementDepth;
 
     private sealed record EnumDeclarationPlan(
         bool EmitVariable,
@@ -581,7 +582,7 @@ public sealed partial class JavaScriptEmitter
                 EmitExportPrefix(declaration.Modifiers, declaration);
             }
 
-            _writer.Write("var ");
+            _writer.Write(_blockScopedStatementDepth > 0 && _options.IsTargetAtLeast(2015) ? "let " : "var ");
             WriteIdentifier(declaration.Name);
             _writer.WriteLine(";");
         }
@@ -955,6 +956,7 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine();
         _writer.Indent();
         PushNamespaceShadowScope(GetBlockScopedNames(block.Statements));
+        _blockScopedStatementDepth++;
         try
         {
             EmitStatementList(block.Statements, isTopLevel: false);
@@ -965,6 +967,7 @@ public sealed partial class JavaScriptEmitter
         }
         finally
         {
+            _blockScopedStatementDepth--;
             PopNamespaceShadowScope();
         }
 
@@ -977,12 +980,14 @@ public sealed partial class JavaScriptEmitter
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
     {
         EnterNamespaceFunctionBody();
+        _blockScopedStatementDepth++;
         try
         {
             EmitFunctionBodyCore(block, allowCompact);
         }
         finally
         {
+            _blockScopedStatementDepth--;
             ExitNamespaceFunctionBody();
         }
     }
