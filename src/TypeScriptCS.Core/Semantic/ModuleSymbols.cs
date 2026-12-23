@@ -245,11 +245,13 @@ internal sealed class NamespaceValueSymbol(
     public ModuleNamespaceType? NamespaceType { get; } = target is null ? null : new ModuleNamespaceType(target, isTypeOnlyImport);
 }
 
-internal sealed class ModuleNamespaceType(ModuleBinder target, bool isTypeOnlyImport) : TsType
+internal sealed class ModuleNamespaceType(ModuleBinder target, bool isTypeOnlyImport, bool isCjsModuleExports = false) : TsType
 {
     public ModuleBinder Target { get; } = target;
 
     public bool IsTypeOnlyImport { get; } = isTypeOnlyImport;
+
+    public bool IsCjsModuleExports { get; } = isCjsModuleExports;
 
     public override string DisplayName => $"typeof import(\"{Target.Module.ModuleId}\")";
 }

@@ -749,7 +749,10 @@ public sealed partial class Checker
                 imported.Type = resolution.Symbol.Type;
                 break;
             case ValueResolutionStatus.SyntheticDefault when resolution.Owner is not null:
-                imported.Type = new ModuleNamespaceType(resolution.Owner, imported.IsTypeOnlyImport);
+                imported.Type = new ModuleNamespaceType(
+                    resolution.Owner,
+                    imported.IsTypeOnlyImport,
+                    isCjsModuleExports: imported.UseNodeCjsDefaultWrapper);
                 break;
             case ValueResolutionStatus.OnlyType:
                 imported.Issue = ImportedValueIssue.OnlyType;
@@ -3807,6 +3810,16 @@ public sealed partial class Checker
 
     private TsType CheckNamespacePropertyAccess(ModuleNamespaceType namespaceType, PropertyAccessExpressionSyntax access)
     {
+        if (!namespaceType.IsCjsModuleExports &&
+            access.Name.Value == "default" &&
+            ShouldTreatDefaultNamespacePropertyAsCjsExports(namespaceType))
+        {
+            return new ModuleNamespaceType(
+                namespaceType.Target,
+                namespaceType.IsTypeOnlyImport,
+                isCjsModuleExports: true);
+        }
+
         var result = _linkContext?.LookupExport(namespaceType.Target, access.Name.Value);
         if (result.HasValue &&
             result.Value.Status == ExportLookupStatus.Found &&
@@ -3861,6 +3874,13 @@ public sealed partial class Checker
         Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, namespaceType.DisplayName));
         return ErrorType.Instance;
     }
+
+    private bool ShouldTreatDefaultNamespacePropertyAsCjsExports(ModuleNamespaceType namespaceType) =>
+        _module is not null &&
+        _linkContext is not null &&
+        ModuleFormatHelpers.IsNodeModuleKind(_linkContext.Options.Module) &&
+        _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
+        namespaceType.Target.Module.ImpliedNodeFormat == ModuleFormat.CommonJs;
 
     private TsType CheckElementAccess(ElementAccessExpressionSyntax access)
     {
