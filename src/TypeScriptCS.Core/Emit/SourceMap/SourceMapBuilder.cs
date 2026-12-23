@@ -64,6 +64,15 @@ public sealed class SourceMapBuilder
         _deferredMappings.Add(new MappingSegment(generatedLine, generatedColumn, sourceIndex, originalLine, originalColumn, nameIndex));
     }
 
+    // Lets a lowering pass discard a mapping that the statement dispatcher added before it
+    // rewrote the node (for example, a decorated class declaration whose oracle output starts
+    // mapping at the local binding rather than at the original class position).
+    public void RemoveMappingsAt(int generatedLine, int generatedColumn)
+    {
+        _mappings.RemoveAll(mapping =>
+            mapping.GeneratedLine == generatedLine && mapping.GeneratedColumn == generatedColumn);
+    }
+
     public string EncodeMappings()
     {
         if (_mappings.Count == 0)

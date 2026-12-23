@@ -30,6 +30,30 @@ public sealed partial class JavaScriptEmitter
 
         public bool SubstituteClassReferences { get; set; }
 
+        public bool HasStandardDecorators { get; init; }
+
+        public bool HasPrivateMember { get; init; }
+
+        public bool HasAutoAccessor { get; init; }
+
+        public bool HasClassDecorators { get; init; }
+
+        public bool HasDecoratedMethodOrAccessor { get; init; }
+
+        public bool HasDecoratedPrivateDescriptor { get; init; }
+
+        public bool HasStaticPrivateElement { get; init; }
+
+        public bool HasStaticAutoAccessor { get; init; }
+
+        public bool HasPublicAutoAccessor { get; init; }
+
+        public bool HasPrivateBodyRead { get; init; }
+
+        public bool HasPrivateBodyWrite { get; init; }
+
+        public bool IsAnonymousClassExpression { get; init; }
+
         public Dictionary<string, PrivateFieldPlan> PrivateFields { get; } = new(StringComparer.Ordinal);
     }
 
@@ -386,6 +410,104 @@ public sealed partial class JavaScriptEmitter
         var movePublicInstanceFields = !emitStandardPublicFields;
         var transformPublicStaticFields = !targetAtLeast2022;
         var transformStaticFieldsToBlocks = targetAtLeast2022 && explicitUseDefine == false;
+        var hasPrivateMember = members.Any(static member => member switch
+        {
+            PropertyDeclarationSyntax property => IsPrivateProperty(property),
+            MethodDeclarationSyntax method => IsPrivateName(method.Name),
+            GetAccessorDeclarationSyntax getter => IsPrivateName(getter.Name),
+            SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
+            _ => false,
+        });
+        var hasAutoAccessor = members.OfType<PropertyDeclarationSyntax>().Any(static property => (property.Modifiers & SyntaxModifiers.Accessor) != 0);
+        var hasDecoratedMethodOrAccessor = members.Any(static member =>
+            member.HasDecorators && member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax);
+        var hasDecoratedPrivateDescriptor = members.Any(static member =>
+            member.HasDecorators &&
+            (member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax ||
+             member is PropertyDeclarationSyntax { } accessorProperty && (accessorProperty.Modifiers & SyntaxModifiers.Accessor) != 0) &&
+            member switch
+            {
+                PropertyDeclarationSyntax property => IsPrivateProperty(property),
+                MethodDeclarationSyntax method => IsPrivateName(method.Name),
+                GetAccessorDeclarationSyntax getter => IsPrivateName(getter.Name),
+                SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
+                _ => false,
+            });
+        var hasStaticPrivateElement = members.Any(static member =>
+        {
+            var isPrivate = member switch
+            {
+                PropertyDeclarationSyntax property => IsPrivateProperty(property),
+                MethodDeclarationSyntax method => IsPrivateName(method.Name),
+                GetAccessorDeclarationSyntax getter => IsPrivateName(getter.Name),
+                SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
+                _ => false,
+            };
+            if (!isPrivate)
+            {
+                return false;
+            }
+
+            return member switch
+            {
+                PropertyDeclarationSyntax property => (property.Modifiers & SyntaxModifiers.Static) != 0,
+                MethodDeclarationSyntax method => (method.Modifiers & SyntaxModifiers.Static) != 0,
+                GetAccessorDeclarationSyntax getter => (getter.Modifiers & SyntaxModifiers.Static) != 0,
+                SetAccessorDeclarationSyntax setter => (setter.Modifiers & SyntaxModifiers.Static) != 0,
+                _ => false,
+            };
+        });
+        var hasStaticAutoAccessor = members.OfType<PropertyDeclarationSyntax>().Any(static property =>
+            (property.Modifiers & SyntaxModifiers.Accessor) != 0 && (property.Modifiers & SyntaxModifiers.Static) != 0);
+        var hasPublicAutoAccessor = members.OfType<PropertyDeclarationSyntax>().Any(static property =>
+            (property.Modifiers & SyntaxModifiers.Accessor) != 0 && !IsPrivateProperty(property));
+        var hasPrivateBodyRead = false;
+        var hasPrivateBodyWrite = false;
+        if (hasPrivateMember)
+        {
+            var privateWriteNodes = new HashSet<PropertyAccessExpressionSyntax>();
+            foreach (var member in members)
+            {
+                foreach (var expression in EnumerateMemberExpressions(member))
+                {
+                    Walk(expression, current =>
+                    {
+                        if (current is AssignmentExpressionSyntax assignment &&
+                            assignment.Left is PropertyAccessExpressionSyntax left &&
+                            IsPrivateName(left.Name))
+                        {
+                            privateWriteNodes.Add(left);
+                        }
+
+                        return true;
+                    });
+                }
+            }
+
+            foreach (var member in members)
+            {
+                foreach (var expression in EnumerateMemberExpressions(member))
+                {
+                    Walk(expression, current =>
+                    {
+                        if (current is PropertyAccessExpressionSyntax access &&
+                            IsPrivateName(access.Name) &&
+                            !privateWriteNodes.Contains(access))
+                        {
+                            hasPrivateBodyRead = true;
+                        }
+                        else if (current is AssignmentExpressionSyntax assignment &&
+                                 assignment.Left is PropertyAccessExpressionSyntax left &&
+                                 IsPrivateName(left.Name))
+                        {
+                            hasPrivateBodyWrite = true;
+                        }
+
+                        return true;
+                    });
+                }
+            }
+        }
         var plan = new ClassFieldPlan
         {
             ClassName = className,
@@ -396,7 +518,27 @@ public sealed partial class JavaScriptEmitter
             TransformPublicStaticFields = transformPublicStaticFields,
             TransformStaticFieldsToBlocks = transformStaticFieldsToBlocks,
             IncludeUninitializedPublicInstanceFields = !targetAtLeast2022 && useDefine,
+            HasStandardDecorators = hasDecorators && !_options.ExperimentalDecorators,
+            HasPrivateMember = hasPrivateMember,
+            HasAutoAccessor = hasAutoAccessor,
+            HasClassDecorators = node.HasDecorators,
+            HasDecoratedMethodOrAccessor = hasDecoratedMethodOrAccessor,
+            HasDecoratedPrivateDescriptor = hasDecoratedPrivateDescriptor,
+            HasStaticPrivateElement = hasStaticPrivateElement,
+            HasStaticAutoAccessor = hasStaticAutoAccessor,
+            HasPublicAutoAccessor = hasPublicAutoAccessor,
+            HasPrivateBodyRead = hasPrivateBodyRead,
+            HasPrivateBodyWrite = hasPrivateBodyWrite,
+            IsAnonymousClassExpression = node is ClassExpressionSyntax && className is null,
         };
+
+        if (hasDecorators &&
+            !_options.ExperimentalDecorators &&
+            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields))
+        {
+            _classPlans[node] = plan;
+            return;
+        }
 
         var needsConstructorTemp = false;
         if (transformPrivate)
@@ -982,6 +1124,20 @@ public sealed partial class JavaScriptEmitter
         bool isExpression,
         string? nameOverride)
     {
+        if (IsStandardDecoratedClass(node, members))
+        {
+            if (_standardDecoratorsTransform)
+            {
+                WriteStandardTransformedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+            }
+            else
+            {
+                WriteStandardPreservedClassCore(node, name, modifiers, heritageClauses, members, suppressExport, isExpression, nameOverride);
+            }
+
+            return;
+        }
+
         var previousPlan = _currentClassPlan;
         var previousReplaceThis = _replaceThisWith;
         var previousSuppressAlias = _suppressClassAliasSubstitution;
@@ -1267,6 +1423,11 @@ public sealed partial class JavaScriptEmitter
         if (IsStaticProperty(field))
         {
             _writer.Write("static ");
+        }
+
+        if ((field.Modifiers & SyntaxModifiers.Accessor) != 0)
+        {
+            _writer.Write("accessor ");
         }
 
         if (field.Name is ComputedPropertyNameSyntax computed)

@@ -11,6 +11,7 @@ internal enum EmitHelperKind
     ImportDefault,
     RunInitializers,
     EsDecorate,
+    SetFunctionName,
     Decorate,
     Metadata,
     Param,
@@ -98,6 +99,7 @@ internal static class EmitHelperTexts
         EmitHelperKind.ClassPrivateFieldIn => ClassPrivateFieldIn,
         EmitHelperKind.EsDecorate => EsDecorate,
         EmitHelperKind.RunInitializers => RunInitializers,
+        EmitHelperKind.SetFunctionName => SetFunctionName,
         EmitHelperKind.CreateBinding => CreateBinding,
         EmitHelperKind.SetModuleDefault => SetModuleDefault,
         EmitHelperKind.ImportStar => ImportStar,
@@ -227,6 +229,11 @@ internal static class EmitHelperTexts
         "        value = useValue ? initializers[i].call(thisArg, value) : initializers[i].call(thisArg);\n" +
         "    }\n" +
         "    return useValue ? value : void 0;\n" +
+        "};";
+
+    private const string SetFunctionName = "var __setFunctionName = (this && this.__setFunctionName) || function (f, name, prefix) {\n" +
+        "    if (typeof name === \"symbol\") name = name.description ? \"[\".concat(name.description, \"]\") : \"\";\n" +
+        "    return Object.defineProperty(f, \"name\", { configurable: true, value: prefix ? \"\".concat(prefix, \" \", name) : name });\n" +
         "};";
 
     private const string CreateBinding = "var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {\n" +

@@ -1,3 +1,4 @@
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -6,12 +7,15 @@ public sealed partial class JavaScriptEmitter
 {
     private bool _legacyDecorators;
     private bool _preserveDecorators;
+    private bool _standardDecoratorsTransform;
     private int _legacyDefaultCounter;
 
     private void PrepareDecoratorFeatures(SourceFileSyntax sourceFile)
     {
         _legacyDecorators = _options.ExperimentalDecorators;
-        _preserveDecorators = !_legacyDecorators;
+        _standardDecoratorsTransform = !_legacyDecorators &&
+            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields);
+        _preserveDecorators = !_legacyDecorators && !_standardDecoratorsTransform;
         _legacyDefaultCounter = 0;
         if (!ContainsDecorators(sourceFile))
         {
@@ -30,6 +34,10 @@ public sealed partial class JavaScriptEmitter
             {
                 RequestHelper(EmitHelperKind.Metadata);
             }
+        }
+        else if (_standardDecoratorsTransform)
+        {
+            PrepareStandardDecoratorHelpers(sourceFile);
         }
     }
 
@@ -200,6 +208,7 @@ public sealed partial class JavaScriptEmitter
     {
         foreach (var decorator in decorators)
         {
+            MapSourcePosition(SourceMapRanges.GetStart(decorator));
             _writer.Write('@');
             WriteExpression(decorator.Expression);
             _writer.WriteLine();
