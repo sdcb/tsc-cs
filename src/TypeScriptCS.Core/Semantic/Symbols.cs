@@ -1,6 +1,7 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace TypeScriptCS.Semantic;
 
@@ -21,6 +22,7 @@ public sealed class InterfaceSymbol : TypeSymbol
     private readonly TypeResolver _resolver;
     private readonly InterfaceDeclarationSyntax _declaration;
     private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedDeclarations = [];
+    private readonly Dictionary<string, ObjectType> _instances = new(StringComparer.Ordinal);
     private ObjectType? _type;
 
     public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
@@ -34,8 +36,26 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     internal TypeResolver Resolver => _resolver;
 
+    internal IEnumerable<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> AllDeclarations
+    {
+        get
+        {
+            yield return (_declaration, _resolver);
+            foreach (var merged in _mergedDeclarations)
+            {
+                yield return merged;
+            }
+        }
+    }
+
     internal void AddMergedDeclaration(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
+        if (ReferenceEquals(declaration, _declaration) ||
+            _mergedDeclarations.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
+        {
+            return;
+        }
+
         _mergedDeclarations.Add((declaration, resolver));
         _type = null;
     }
@@ -49,9 +69,22 @@ public sealed class InterfaceSymbol : TypeSymbol
             return Type;
         }
 
+        var key = string.Join("|", arguments.Select(static argument => argument switch
+        {
+            TypeParameterType parameter => "tp:" + RuntimeHelpers.GetHashCode(parameter.Identity),
+            InferTypePlaceholder infer => "infer:" + RuntimeHelpers.GetHashCode(infer.Identity),
+            _ => argument.DisplayName,
+        }));
+        if (_instances.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
         var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = $"{Name}<{string.Join(", ", arguments.Select(static type => type.DisplayName))}>";
-        return CreateObjectType(displayName, environment);
+        var displayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
+        var instance = CreateObjectType(displayName, environment);
+        _instances[key] = instance;
+        return instance;
     }
 
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)
@@ -167,6 +200,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     {
                         unionType.AliasDisplayName = Name;
                     }
+                    else if (resolved is IntersectionType { AliasDisplayName: null } intersectionType)
+                    {
+                        intersectionType.AliasDisplayName = Name;
+                    }
                 }
 
                 _type = resolved;
@@ -197,9 +234,6 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return Type;
         }
 
-        var aliasDisplayName = _declaration.TypeParameters.Count > 0
-            ? $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>"
-            : Name;
         if (_resolving)
         {
             return new TypeAliasReference(this, arguments);
@@ -229,6 +263,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+            var aliasDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
             var result = _resolver.ResolveTypeAlias(_declaration, environment);
             if (result is DeferredType)
             {
@@ -252,6 +287,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 else if (result is UnionType { AliasDisplayName: null } unionType)
                 {
                     unionType.AliasDisplayName = aliasDisplayName;
+                }
+                else if (result is IntersectionType { AliasDisplayName: null } intersectionType)
+                {
+                    intersectionType.AliasDisplayName = aliasDisplayName;
                 }
             }
 
@@ -284,6 +323,11 @@ public sealed class ClassSymbol : TypeSymbol
 
     internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
+        if (_mergedInterfaces.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
+        {
+            return;
+        }
+
         _mergedInterfaces.Add((declaration, resolver));
         _type = null;
     }
@@ -523,6 +567,16 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     public TypeSymbol? DeclarationTypeSymbol { get; init; }
 
     public bool IsTypeResolved { get; set; }
+
+    /// <summary>
+    /// A variable declared without a type annotation or initializer has an evolving any type.
+    /// Top-level uses narrow from undefined; uses captured by nested functions report TS7005.
+    /// </summary>
+    internal bool IsEvolvingAny { get; set; }
+
+    internal int ImplicitAnyDeclarationDepth { get; set; }
+
+    internal bool ImplicitAnyDeclarationReported { get; set; }
 
     internal bool HasMergedNamespaces => _mergedNamespaceValues is { Count: > 0 };
 

@@ -124,36 +124,38 @@ internal sealed class ModuleLinkContext
                     continue;
                 }
 
+                // A string-literal module declaration inside an external module is a module
+                // augmentation when its specifier resolves to an external module in the program.
+                // Otherwise it contributes declarations to an ambient external module, which may
+                // be assembled from several files (mirroring the oracle's ambient module merging).
+                if (module.Syntax.IsExternalModule &&
+                    resolver.Resolve(module.FilePath, name) is { } resolved &&
+                    _modules.TryGetValue(resolved.FilePath, out var targetModule) &&
+                    targetModule.Syntax.IsExternalModule)
+                {
+                    moduleAugmentations.Add(new ModuleAugmentation(
+                        targetModule,
+                        module,
+                        block.Statements));
+                    continue;
+                }
+
                 if (!ambientBuilders.TryGetValue(name, out var builder))
                 {
-                    builder = new AmbientModuleBuilder(name, module.Source, module.FilePath);
+                    builder = new AmbientModuleBuilder(name, module.Source);
                     ambientBuilders[name] = builder;
                 }
 
-                builder.Statements.AddRange(block.Statements);
+                builder.AddStatements(module.FilePath, block.Statements);
             }
         }
 
         if (ambientBuilders.Count > 0)
         {
-            var ambientOrigins = new Dictionary<string, string>(StringComparer.Ordinal);
+            var ambientOrigins = new Dictionary<string, IReadOnlyDictionary<StatementSyntax, string>>(StringComparer.Ordinal);
             var ambientBinders = new List<ModuleBinder>(ambientBuilders.Count);
             foreach (var builder in ambientBuilders.Values)
             {
-                var resolvedAugmentationTarget = resolver.Resolve(builder.OriginFilePath, builder.Name) is { } resolved
-                    ? GetModule(resolved.FilePath)
-                    : null;
-                if (resolvedAugmentationTarget is not null &&
-                    resolvedAugmentationTarget.Syntax.IsExternalModule &&
-                    _modules.TryGetValue(builder.OriginFilePath, out var originModule))
-                {
-                    moduleAugmentations.Add(new ModuleAugmentation(
-                        resolvedAugmentationTarget,
-                        originModule,
-                        builder.Statements));
-                    continue;
-                }
-
                 var syntax = new SourceFileSyntax(
                     builder.Source,
                     builder.Statements,
@@ -167,12 +169,13 @@ internal sealed class ModuleLinkContext
                     isGeneratedLibrary: true)
                 {
                     ImpliedNodeFormat = ModuleFormat.CommonJs,
+                    IsAmbientContext = true,
                 };
                 var checker = new Checker(ambientModule, this, libraries);
                 ambientModule.Checker = checker;
                 var binder = new ModuleBinder(ambientModule, this, checker.Resolver);
                 ambientModule.Binder = binder;
-                ambientOrigins[builder.Name] = builder.OriginFilePath;
+                ambientOrigins[builder.Name] = builder.StatementOrigins;
                 if (builder.Name.Contains('*'))
                 {
                     _ambientPatternModules[builder.Name] = ambientModule;
@@ -217,8 +220,10 @@ internal sealed class ModuleLinkContext
         {
             augmentation.Target.Binder.MergeAugmentedModule(
                 augmentation.Statements,
-                augmentation.Origin.Checker.Resolver);
+                augmentation.Origin.Binder);
         }
+
+        BindUmdGlobalNamespaces(binders);
 
         foreach (var binder in binders)
         {
@@ -226,7 +231,63 @@ internal sealed class ModuleLinkContext
         }
     }
 
-    private void PopulateAmbientEdges(SourceModule ambientModule, string originFilePath, ModuleResolver resolver)
+    private static void BindUmdGlobalNamespaces(IReadOnlyList<ModuleBinder> binders)
+    {
+        var umdNamespaces = new Dictionary<string, (ModuleBinder Target, TextSpan Span)>(StringComparer.Ordinal);
+        foreach (var binder in binders)
+        {
+            if (!binder.Module.Syntax.IsExternalModule)
+            {
+                continue;
+            }
+
+            foreach (var statement in binder.Module.Syntax.Statements)
+            {
+                if (statement is NamespaceExportDeclarationSyntax namespaceExport)
+                {
+                    umdNamespaces.TryAdd(namespaceExport.Name.Value, (binder, namespaceExport.Name.Span));
+                }
+            }
+        }
+
+        if (umdNamespaces.Count == 0)
+        {
+            return;
+        }
+
+        // `export as namespace X` exposes the module namespace as a global in scripts.
+        // Values are installed directly on each script's module scope so both value access
+        // (typeof import) and qualified type references (X.Member) resolve through the
+        // existing ModuleNamespaceType path. The oracle uses first-in-wins semantics for
+        // duplicate UMD global names.
+        foreach (var script in binders)
+        {
+            if (script.Module.Syntax.IsExternalModule)
+            {
+                continue;
+            }
+
+            foreach (var pair in umdNamespaces)
+            {
+                if (script.Module.Types.ContainsKey(pair.Key) || script.Module.Values.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                var symbol = new NamespaceValueSymbol(pair.Value.Target, pair.Key, pair.Value.Span, isTypeOnlyImport: false)
+                {
+                    Type = new ModuleNamespaceType(pair.Value.Target, isTypeOnlyImport: false),
+                    IsTypeResolved = true,
+                };
+                script.Module.Values[pair.Key] = symbol;
+            }
+        }
+    }
+
+    private void PopulateAmbientEdges(
+        SourceModule ambientModule,
+        IReadOnlyDictionary<StatementSyntax, string> statementOrigins,
+        ModuleResolver resolver)
     {
         foreach (var statement in ambientModule.Syntax.Statements)
         {
@@ -249,6 +310,9 @@ internal sealed class ModuleLinkContext
             }
 
             var specifier = ModuleGraph.Unquote(rawSpecifier);
+            var originFilePath = statementOrigins.TryGetValue(statement, out var statementOrigin)
+                ? statementOrigin
+                : ambientModule.FilePath;
             ResolvedModule? resolution = GetAmbientModule(specifier) is { } ambientTarget
                 ? new ResolvedModule(ambientTarget.FilePath, IsDeclarationFile: true, MappedFromJavaScript: false)
                 : resolver.Resolve(originFilePath, specifier);
@@ -262,15 +326,24 @@ internal sealed class ModuleLinkContext
         }
     }
 
-    private sealed class AmbientModuleBuilder(string name, SourceText source, string originFilePath)
+    private sealed class AmbientModuleBuilder(string name, SourceText source)
     {
         public string Name { get; } = name;
 
         public SourceText Source { get; } = source;
 
-        public string OriginFilePath { get; } = originFilePath;
-
         public List<StatementSyntax> Statements { get; } = [];
+
+        public Dictionary<StatementSyntax, string> StatementOrigins { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public void AddStatements(string statementOriginFilePath, IReadOnlyList<StatementSyntax> statements)
+        {
+            foreach (var statement in statements)
+            {
+                Statements.Add(statement);
+                StatementOrigins[statement] = statementOriginFilePath;
+            }
+        }
     }
 
     private sealed record ModuleAugmentation(
@@ -413,6 +486,8 @@ internal sealed class ModuleBinder
     private readonly Dictionary<string, ModuleBinder> _nestedNamespaceBindersByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _namespaceSymbolsByName = new(StringComparer.Ordinal);
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
+    private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
+    private static long s_augmentationScopeSequence;
     private bool _exportEqualsUnknown;
 
     public ModuleBinder(SourceModule module, ModuleLinkContext context, TypeResolver resolver)
@@ -485,10 +560,14 @@ internal sealed class ModuleBinder
                             VariableDeclaration = declaration,
                         };
                         RegisterValue(symbol);
-                        if (IsExported(variableStatement.Modifiers) && (!isDefaultVariable || index == 0))
+                        if ((IsExported(variableStatement.Modifiers) || _module.ImplicitlyExportsDeclarations) &&
+                            (!isDefaultVariable || index == 0))
                         {
                             var exportName = isDefaultVariable ? "default" : declaration.Name.Value;
-                            AddDirectExport(exportName, typeSymbol: null, symbol);
+                            AddDirectExport(
+                                exportName,
+                                typeSymbol: null,
+                                _module.Values.GetValueOrDefault(declaration.Name.Value) ?? symbol);
                         }
                     }
 
@@ -550,49 +629,50 @@ internal sealed class ModuleBinder
 
     private void CreateNestedNamespaceBinders()
     {
-        var blocksByName = new Dictionary<string, List<StatementSyntax>>(StringComparer.Ordinal);
+        var blocksByName = new Dictionary<string, NamespaceBlockBuilder>(StringComparer.Ordinal);
         foreach (var statement in _module.Syntax.Statements)
         {
-            if (statement is not ModuleDeclarationSyntax
-                {
-                    Name: IdentifierNameSyntax namespaceName,
-                    ModuleBlock: { } block,
-                })
+            if (statement is not ModuleDeclarationSyntax moduleDeclaration ||
+                moduleDeclaration.Name is not IdentifierNameSyntax namespaceName ||
+                moduleDeclaration.ModuleBlock is not { } block)
             {
                 continue;
             }
 
-            if (!blocksByName.TryGetValue(namespaceName.Value, out var statements))
+            if (!blocksByName.TryGetValue(namespaceName.Value, out var builder))
             {
-                statements = [];
-                blocksByName[namespaceName.Value] = statements;
+                builder = new NamespaceBlockBuilder(namespaceName.Value);
+                blocksByName[namespaceName.Value] = builder;
             }
 
-            statements.AddRange(block.Statements);
+            builder.IsAmbient |= _module.IsAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            builder.Statements.AddRange(block.Statements);
         }
 
         foreach (var pair in blocksByName)
         {
+            var builder = pair.Value;
             var syntax = new SourceFileSyntax(
                 _module.Source,
-                pair.Value,
+                builder.Statements,
                 isExternalModule: true,
                 hasAnyExport: true);
             var nestedModule = new SourceModule(
-                $"{_module.FilePath}::{pair.Key}",
+                $"{_module.FilePath}::{builder.Name}",
                 _module.Source,
                 syntax,
                 new DiagnosticBag(),
                 isGeneratedLibrary: true)
             {
                 ImpliedNodeFormat = _module.ImpliedNodeFormat,
+                IsAmbientContext = builder.IsAmbient,
             };
             var checker = new Checker(nestedModule, Context, Context.Libraries);
             nestedModule.Checker = checker;
             var binder = new ModuleBinder(nestedModule, Context, checker.Resolver);
             nestedModule.Binder = binder;
             binder.RegisterDeclarations();
-            _nestedNamespaceBindersByName[pair.Key] = binder;
+            _nestedNamespaceBindersByName[builder.Name] = binder;
             _nestedNamespaceBinders.Add(binder);
         }
     }
@@ -1468,10 +1548,13 @@ internal sealed class ModuleBinder
             }
         }
 
+        // Inner namespaces resolve names from their enclosing module/namespace scope. The
+        // propagation must originate at this binder (recursing into its descendants), after
+        // this binder's imports and exports have been registered.
+        PropagateOuterScopeToNestedNamespaces();
         foreach (var nested in _nestedNamespaceBinders)
         {
             nested.BindExports();
-            nested.PropagateOuterScopeToNestedNamespaces();
         }
     }
 
@@ -1814,6 +1897,15 @@ internal sealed class ModuleBinder
                 return result;
             }
 
+            foreach (var mergedNamespace in _mergedNamespaceBinders)
+            {
+                var result = mergedNamespace.ResolveExportCore(exportName, active);
+                if (result.Status != ExportLookupStatus.NotFound)
+                {
+                    return result;
+                }
+            }
+
             if (_exportEqualsUnknown)
             {
                 if (!_unknownExportBindings.TryGetValue(exportName, out var unknown))
@@ -1882,7 +1974,18 @@ internal sealed class ModuleBinder
         return names;
     }
 
-    internal bool DeclaresLocally(string name) => _module.Types.ContainsKey(name) || _module.Values.ContainsKey(name);
+    internal void AddMergedNamespaceBinder(ModuleBinder binder)
+    {
+        if (!ReferenceEquals(binder, this) && !_mergedNamespaceBinders.Contains(binder))
+        {
+            _mergedNamespaceBinders.Add(binder);
+        }
+    }
+
+    internal bool DeclaresLocally(string name) =>
+        _module.Types.ContainsKey(name) ||
+        _module.Values.ContainsKey(name) ||
+        _mergedNamespaceBinders.Any(merged => merged.DeclaresLocally(name));
 
     private static void CollectExportedNames(
         ModuleBinder binder,
@@ -1908,6 +2011,11 @@ internal sealed class ModuleBinder
         foreach (var moduleExport in binder._moduleExports)
         {
             AddName(moduleExport.ExportedName);
+        }
+
+        foreach (var mergedNamespace in binder._mergedNamespaceBinders)
+        {
+            CollectExportedNames(mergedNamespace, names, seenNames, visitedModules);
         }
 
         foreach (var star in binder._starExports)
@@ -2058,19 +2166,36 @@ internal sealed class ModuleBinder
                 return;
             }
 
-            if (existing is ClassSymbol && symbol is InterfaceSymbol)
+            if (existing is ClassSymbol existingClass && symbol is InterfaceSymbol incomingInterface)
             {
+                existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
                 return;
             }
 
-            if (existing is InterfaceSymbol && symbol is ClassSymbol)
+            if (existing is InterfaceSymbol existingInterface && symbol is ClassSymbol incomingClass)
             {
                 _module.Types[symbol.Name] = symbol;
+                foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+                {
+                    incomingClass.AddMergedInterface(declaration, resolver);
+                }
+
+                if (_directExports.TryGetValue(symbol.Name, out var exportBinding) &&
+                    ReferenceEquals(exportBinding.TypeSymbol, existingInterface))
+                {
+                    _directExports[symbol.Name] = new ExportBinding(
+                        exportBinding.Owner,
+                        incomingClass,
+                        exportBinding.ValueSymbol,
+                        exportBinding.IsTypeOnly);
+                }
+
                 return;
             }
 
-            if (existing is InterfaceSymbol && symbol is InterfaceSymbol)
+            if (existing is InterfaceSymbol existingInterfaceSame && symbol is InterfaceSymbol incomingInterfaceSame)
             {
+                existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
                 return;
             }
 
@@ -2083,35 +2208,229 @@ internal sealed class ModuleBinder
 
     internal void MergeAugmentedModule(
         IReadOnlyList<StatementSyntax> statements,
-        TypeResolver augmentationResolver)
+        ModuleBinder augmentationOrigin)
     {
+        var augmentationResolver = augmentationOrigin.Module.Checker.Resolver;
+
+        // Declarations inside a module augmentation block resolve against the containing
+        // augmentation file's scope plus the declarations merged into the target module.
+        // A private namespace scope is attached to each declaration so ResolveInterfaceMembers
+        // and ResolveClassMembers push the merged target symbols while resolving member types
+        // (for example, `interface Foo { self: Foo }` resolves `Foo` to the augmented symbol).
+        var scopeName = "\0augmentation:" + System.Threading.Interlocked.Increment(ref s_augmentationScopeSequence);
+        var scope = augmentationResolver.GetOrCreateNamespace(scopeName);
+        var scopeTypes = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        var scopeValues = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+
         foreach (var statement in statements)
         {
-            if (statement is not InterfaceDeclarationSyntax declaration)
+            switch (statement)
             {
-                continue;
-            }
+                case InterfaceDeclarationSyntax declaration:
+                    var name = declaration.Name.Value;
+                    scopeTypes[name] = MergeAugmentedInterface(name, declaration, augmentationResolver);
+                    if (FindExportValueSymbol(name) is { } valueSymbol)
+                    {
+                        scopeValues[name] = valueSymbol;
+                    }
 
-            var name = declaration.Name.Value;
-            if (_module.Types.TryGetValue(name, out var existing))
-            {
-                switch (existing)
+                    augmentationResolver.RegisterNamespaceMember(
+                        [scopeName],
+                        new InterfaceSymbol(declaration, augmentationResolver),
+                        null);
+                    break;
+                case ModuleDeclarationSyntax
                 {
-                    case InterfaceSymbol interfaceSymbol:
-                        interfaceSymbol.AddMergedDeclaration(declaration, augmentationResolver);
-                        break;
-                    case ClassSymbol classSymbol:
-                        classSymbol.AddMergedInterface(declaration, augmentationResolver);
-                        break;
-                }
+                    Name: IdentifierNameSyntax namespaceName,
+                    ModuleBlock: { } namespaceBlock,
+                }:
+                    MergeAugmentedNamespace(namespaceName.Value, namespaceBlock, augmentationOrigin);
+                    break;
+            }
+        }
 
-                continue;
+        foreach (var pair in scopeTypes)
+        {
+            scope.Types[pair.Key] = pair.Value;
+        }
+
+        foreach (var pair in scopeValues)
+        {
+            scope.Values[pair.Key] = pair.Value;
+        }
+    }
+
+    private TypeSymbol MergeAugmentedInterface(
+        string name,
+        InterfaceDeclarationSyntax declaration,
+        TypeResolver augmentationResolver)
+    {
+        // Mirror the pinned checker's module augmentation merge: an augmentation of a symbol
+        // that reaches the target module through `export *` merges into the resolved export
+        // symbol rather than shadowing it with a new direct export.
+        var lookup = ResolveExportCore(name, new HashSet<ExportLookupKey>());
+        if (lookup.Status == ExportLookupStatus.Found && lookup.Binding is { } binding)
+        {
+            switch (binding.TypeSymbol)
+            {
+                case InterfaceSymbol interfaceSymbol:
+                    interfaceSymbol.AddMergedDeclaration(declaration, augmentationResolver);
+                    return interfaceSymbol;
+                case ClassSymbol classSymbol:
+                    classSymbol.AddMergedInterface(declaration, augmentationResolver);
+                    return classSymbol;
+                case { } existingType:
+                    return existingType;
+                default:
+                    var createdForValue = new InterfaceSymbol(declaration, augmentationResolver);
+                    if (ReferenceEquals(binding.Owner, this) && _directExports.TryGetValue(name, out var direct))
+                    {
+                        _directExports[name] = new ExportBinding(direct.Owner, createdForValue, direct.ValueSymbol, direct.IsTypeOnly);
+                        _module.Types[name] = createdForValue;
+                    }
+
+                    return createdForValue;
+            }
+        }
+
+        if (_module.Types.TryGetValue(name, out var existing))
+        {
+            switch (existing)
+            {
+                case InterfaceSymbol interfaceSymbol:
+                    interfaceSymbol.AddMergedDeclaration(declaration, augmentationResolver);
+                    break;
+                case ClassSymbol classSymbol:
+                    classSymbol.AddMergedInterface(declaration, augmentationResolver);
+                    break;
             }
 
-            var symbol = new InterfaceSymbol(declaration, augmentationResolver);
-            _module.Types[name] = symbol;
-            AddDirectExport(name, symbol, valueSymbol: null);
+            return existing;
         }
+
+        var symbol = new InterfaceSymbol(declaration, augmentationResolver);
+        _module.Types[name] = symbol;
+        AddDirectExport(name, symbol, valueSymbol: null);
+        return symbol;
+    }
+
+    private ValueSymbol? FindExportValueSymbol(string name)
+    {
+        var lookup = ResolveExportCore(name, new HashSet<ExportLookupKey>());
+        if (lookup.Status == ExportLookupStatus.Found && lookup.Binding?.ValueSymbol is { } valueSymbol)
+        {
+            return valueSymbol;
+        }
+
+        return _module.Values.GetValueOrDefault(name);
+    }
+
+    private void MergeAugmentedNamespace(
+        string name,
+        ModuleBlockSyntax block,
+        ModuleBinder augmentationOrigin)
+    {
+        var augmentationBinder = CreateAugmentationNamespaceBinder(name, block, augmentationOrigin);
+        if (ResolveNamespaceTargetBinder(name) is { } targetBinder)
+        {
+            targetBinder.AddMergedNamespaceBinder(augmentationBinder);
+            return;
+        }
+
+        _nestedNamespaceBindersByName[name] = augmentationBinder;
+        var namespaceValue = new ValueSymbol(name, block.Span)
+        {
+            Type = new ModuleNamespaceType(augmentationBinder, isTypeOnlyImport: false),
+            IsTypeResolved = true,
+        };
+        _namespaceSymbolsByName[name] = namespaceValue;
+        _namespaceValueSymbols.Add(namespaceValue);
+        RegisterValue(namespaceValue);
+        AddDirectExport(name, typeSymbol: null, valueSymbol: _module.Values.GetValueOrDefault(name) ?? namespaceValue);
+    }
+
+    private ModuleBinder? ResolveNamespaceTargetBinder(string name)
+    {
+        if (_nestedNamespaceBindersByName.TryGetValue(name, out var nested))
+        {
+            return nested;
+        }
+
+        var lookup = ResolveExportCore(name, new HashSet<ExportLookupKey>());
+        if (lookup.Status == ExportLookupStatus.Found &&
+            lookup.Binding is { ValueSymbol: { } exportValue } &&
+            ResolveNamespaceTarget(lookup.Binding.Owner, exportValue) is { } exportNamespace)
+        {
+            return exportNamespace;
+        }
+
+        if (_module.Values.TryGetValue(name, out var localValue) &&
+            ResolveNamespaceTarget(this, localValue) is { } localNamespace)
+        {
+            return localNamespace;
+        }
+
+        return null;
+    }
+
+    private static ModuleBinder? ResolveNamespaceTarget(ModuleBinder owner, ValueSymbol value)
+    {
+        owner.Module.Checker.ResolveValueSymbolType(value, topLevel: false);
+        return value.Type is ModuleNamespaceType namespaceType ? namespaceType.Target : null;
+    }
+
+    private ModuleBinder CreateAugmentationNamespaceBinder(
+        string name,
+        ModuleBlockSyntax block,
+        ModuleBinder augmentationOrigin)
+    {
+        var syntax = new SourceFileSyntax(
+            augmentationOrigin.Module.Source,
+            block.Statements,
+            isExternalModule: true,
+            hasAnyExport: true);
+        var nestedModule = new SourceModule(
+            $"{_module.FilePath}::{name}::augmentation",
+            augmentationOrigin.Module.Source,
+            syntax,
+            new DiagnosticBag(),
+            isGeneratedLibrary: true)
+        {
+            ImpliedNodeFormat = _module.ImpliedNodeFormat,
+            IsAmbientContext = true,
+        };
+        var checker = new Checker(nestedModule, Context, Context.Libraries);
+        nestedModule.Checker = checker;
+        var binder = new ModuleBinder(nestedModule, Context, checker.Resolver);
+        nestedModule.Binder = binder;
+        binder.RegisterDeclarations();
+
+        // Resolve names from the augmentation's containing file, then the target module's
+        // outer scope. Inner declarations were registered first so they shadow outer names.
+        foreach (var pair in augmentationOrigin.Module.Types)
+        {
+            nestedModule.Types.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in augmentationOrigin.Module.Values)
+        {
+            nestedModule.Values.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in _module.Types)
+        {
+            nestedModule.Types.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in _module.Values)
+        {
+            nestedModule.Values.TryAdd(pair.Key, pair.Value);
+        }
+
+        binder.BindImports();
+        binder.BindExports();
+        binder.PropagateOuterScopeToNestedNamespaces();
+        return binder;
     }
 
     private void RegisterNamespaceDeclarations(IReadOnlyList<string> namespacePath, ModuleBlockSyntax block)
@@ -2181,6 +2500,16 @@ internal sealed class ModuleBinder
             {
                 symbol.AddMergedNamespaceValue(existing);
                 _module.Values[symbol.Name] = symbol;
+                if (_directExports.TryGetValue(symbol.Name, out var exportBinding) &&
+                    ReferenceEquals(exportBinding.ValueSymbol, existing))
+                {
+                    _directExports[symbol.Name] = new ExportBinding(
+                        exportBinding.Owner,
+                        exportBinding.TypeSymbol,
+                        symbol,
+                        exportBinding.IsTypeOnly);
+                }
+
                 return;
             }
 
@@ -2245,7 +2574,7 @@ internal sealed class ModuleBinder
 
     private void AddDeclarationExport(SyntaxModifiers modifiers, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol)
     {
-        if (!IsExported(modifiers))
+        if (!IsExported(modifiers) && !_module.ImplicitlyExportsDeclarations)
         {
             return;
         }
@@ -2322,4 +2651,13 @@ internal sealed class ModuleBinder
     private sealed record StarExportDirective(ModuleBinder Target, string RawSpecifier, TextSpan StatementSpan, bool IsTypeOnly);
 
     private sealed record StarExportOrigin(StarExportDirective Star, ExportBinding Binding);
+
+    private sealed class NamespaceBlockBuilder(string name)
+    {
+        public string Name { get; } = name;
+
+        public List<StatementSyntax> Statements { get; } = [];
+
+        public bool IsAmbient { get; set; }
+    }
 }

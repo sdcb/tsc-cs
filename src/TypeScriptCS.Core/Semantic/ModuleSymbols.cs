@@ -71,6 +71,21 @@ internal sealed class SourceModule(
 
     public bool IsDeclarationFile { get; } = isGeneratedLibrary || IsDeclarationPath(filePath);
 
+    /// <summary>
+    /// True when top-level declarations live in an ambient context (declaration files,
+    /// ambient external modules, and ambient namespaces). Mirrors the binder's ambient
+    /// flag that drives export-context handling in the pinned oracle.
+    /// </summary>
+    public bool IsAmbientContext { get; init; } = IsDeclarationPath(filePath);
+
+    /// <summary>
+    /// True when the container has explicit export declarations or export assignments.
+    /// A declaration-only ambient container without them treats declarations as exports.
+    /// </summary>
+    public bool HasExportDeclarations { get; init; } = HasTopLevelExportDeclarations(syntax.Statements);
+
+    public bool ImplicitlyExportsDeclarations => IsAmbientContext && !HasExportDeclarations;
+
     public ModuleFormat ImpliedNodeFormat { get; set; }
 
     public bool IsJsonFile { get; set; }
@@ -95,6 +110,19 @@ internal sealed class SourceModule(
         path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
         path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
         path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool HasTopLevelExportDeclarations(IReadOnlyList<StatementSyntax> statements)
+    {
+        foreach (var statement in statements)
+        {
+            if (statement is ExportDeclarationSyntax or ExportAssignmentSyntax)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static string GetModuleId(string path)
     {
