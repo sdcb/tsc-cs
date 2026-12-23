@@ -2663,6 +2663,10 @@ public sealed partial class Checker
             SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
             SyntaxKind.AwaitKeyword => UnwrapAwaitType(operand),
             SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken => operand,
+            SyntaxKind.MinusToken when TypeRelations.Materialize(operand) is LiteralType { BaseType.DisplayName: "number", Value: var numericValue } =>
+                new LiteralType(
+                    new ExpressionSyntaxValue(numericValue.StartsWith('-') ? numericValue[1..] : "-" + numericValue),
+                    PrimitiveType.Number),
             _ => PrimitiveType.Number,
         };
     }
@@ -4736,6 +4740,8 @@ public sealed partial class Checker
     {
         private int _remainingTargets;
 
+        private readonly Dictionary<object, TypeParameterType> _targetParameters = new(ReferenceEqualityComparer.Instance);
+
         public InferenceState(
             Dictionary<object, TsType> mapping,
             IReadOnlyList<TypeParameterType> typeParameters,
@@ -4747,6 +4753,7 @@ public sealed partial class Checker
             TargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             foreach (var parameter in typeParameters)
             {
+                _targetParameters[parameter.Identity] = parameter;
                 if (!TargetIdentities.Add(parameter.Identity))
                 {
                     continue;
@@ -4780,6 +4787,13 @@ public sealed partial class Checker
             if (!TargetIdentities.Contains(identity) || Mapping.ContainsKey(identity))
             {
                 return;
+            }
+
+            if (argumentType is LiteralType &&
+                _targetParameters.TryGetValue(identity, out var targetParameter) &&
+                targetParameter.Constraint is null)
+            {
+                argumentType = WidenType(argumentType);
             }
 
             Mapping[identity] = argumentType;
