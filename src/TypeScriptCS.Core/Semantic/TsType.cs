@@ -325,9 +325,10 @@ public sealed record TsProperty(
     bool IsReadonly,
     string? DeclarationName = null,
     TextSpan? NameSpan = null,
-    TextSpan? TypeSpan = null);
+    TextSpan? TypeSpan = null,
+    CheckFlags CheckFlags = CheckFlags.None);
 
-public sealed record IndexSignatureType(TsType KeyType, TsType ValueType);
+public sealed record IndexSignatureType(TsType KeyType, TsType ValueType, bool IsReadonly = false);
 
 public sealed class ObjectType : TsType
 {
