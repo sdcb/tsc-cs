@@ -1889,6 +1889,7 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(';');
         MapSourcePosition(SourceMapRanges.GetEnd(field));
         _writer.WriteLine();
+        WriteTrailingLineComment(field, skipSemicolon: true);
     }
 
     private void EmitDefineProperty(string receiver, NameSyntax name, ExpressionSyntax? initializer, bool isStatic, bool commaTerminated = false)

@@ -79,7 +79,7 @@ public sealed class ModernLogicalAssignmentTests
     }
 
     [Fact]
-    public void KeepsEmptyMultilineConstructorBodyCompact()
+    public void PreservesEmptyMultilineConstructorBodyLines()
     {
         const string source =
             "const x = 1;\n" +
@@ -94,7 +94,8 @@ public sealed class ModernLogicalAssignmentTests
             "const x = 1;\n" +
             "class C {\n" +
             "    p = x;\n" +
-            "    constructor(x) { }\n" +
+            "    constructor(x) {\n" +
+            "    }\n" +
             "}\n",
             Emit(source, "esnext", useDefineForClassFields: true));
     }

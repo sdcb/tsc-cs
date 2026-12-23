@@ -1101,11 +1101,24 @@ public sealed partial class JavaScriptEmitter
     private void EmitFunctionBodyCore(BlockSyntax block, bool allowCompact)
     {
         // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: even an
-        // empty block written across source lines is printed compactly as `{ }`.
+        // same-line empty block is printed compactly as `{ }`; a source block spanning lines
+        // keeps its braces on separate lines, matching the pinned printer.
         if (block.Statements.Count == 0 && !HasBlockComments(block))
         {
-            _writer.Write("{ ");
-            WriteCloseBraceToken(block);
+            var endOffset = block.Span.Length > 0 ? block.Span.End - 1 : block.Span.Start;
+            if (block.Source.GetLinePosition(block.Span.Start).Line == block.Source.GetLinePosition(endOffset).Line)
+            {
+                _writer.Write("{ ");
+                WriteCloseBraceToken(block);
+            }
+            else
+            {
+                _writer.WriteLine("{");
+                _writer.Indent();
+                _writer.Unindent();
+                WriteCloseBraceToken(block);
+            }
+
             return;
         }
 
@@ -1420,7 +1433,7 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write("...");
                     }
 
-                    if (element.Name.Span.Length == 0 && element.PropertyName is null && element.Initializer is null)
+                    if (DeclaredBindingPattern.IsOmittedArrayElement(element))
                     {
                         continue;
                     }
@@ -1894,8 +1907,26 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write(' ');
+                var arrowTokenPosition = FindArrowTokenPosition(arrow);
                 WriteArrowToken(arrow);
                 _writer.Write(' ');
+                IReadOnlyList<string> leadingBodyComments = [];
+                if (arrowTokenPosition >= 0 && arrow.Body is ExpressionSyntax arrowBodyExpression)
+                {
+                    leadingBodyComments = FindCommentsBetween(
+                        arrow,
+                        arrowTokenPosition + 2,
+                        arrowBodyExpression.Span.Start);
+                    if (leadingBodyComments.Count > 0)
+                    {
+                        _writer.WriteLine();
+                        foreach (var comment in leadingBodyComments)
+                        {
+                            _writer.WriteLine(comment);
+                        }
+                    }
+                }
+
                 PushCjsShadowScope(arrow.Parameters);
                 EnterNamespaceFunctionBody();
                 try
@@ -1906,7 +1937,7 @@ public sealed partial class JavaScriptEmitter
                     }
                     else
                     {
-                        WriteExpression((ExpressionSyntax)arrow.Body);
+                        WriteArrowExpressionBody((ExpressionSyntax)arrow.Body);
                     }
                 }
                 finally

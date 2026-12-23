@@ -263,16 +263,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteArrowToken(ArrowFunctionSyntax arrow)
     {
-        var arrowStart = arrow.ReturnType is not null
-            ? SourceMapRanges.GetEnd(arrow.ReturnType)
-            : arrow.Parameters.Count > 0
-                ? SourceMapRanges.GetEnd(arrow.Parameters[^1])
-                : arrow.Span.Start;
-        var arrowPos = SourceMapRanges.FindToken(
-            arrow.Source,
-            arrowStart,
-            arrow.Body.Span.Start,
-            "=>");
+        var arrowPos = FindArrowTokenPosition(arrow);
         if (arrowPos >= 0)
         {
             MapSourcePosition(arrowPos);
@@ -283,6 +274,97 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.Write("=>");
         }
+    }
+
+    private static int FindArrowTokenPosition(ArrowFunctionSyntax arrow)
+    {
+        var arrowStart = arrow.ReturnType is not null
+            ? SourceMapRanges.GetEnd(arrow.ReturnType)
+            : arrow.Parameters.Count > 0
+                ? SourceMapRanges.GetEnd(arrow.Parameters[^1])
+                : arrow.Span.Start;
+        return SourceMapRanges.FindToken(
+            arrow.Source,
+            arrowStart,
+            arrow.Body.Span.Start,
+            "=>");
+    }
+
+    private static IReadOnlyList<string> FindCommentsBetween(SyntaxNode sourceNode, int start, int end)
+    {
+        var bytes = sourceNode.Source.Bytes;
+        var position = Math.Clamp(start, 0, Math.Clamp(end, 0, bytes.Length));
+        var limit = Math.Clamp(end, 0, bytes.Length);
+        var comments = new List<string>();
+        while (position < limit)
+        {
+            while (position < limit && bytes[position] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                position++;
+            }
+
+            if (position + 1 >= limit || bytes[position] != (byte)'/')
+            {
+                break;
+            }
+
+            var commentStart = position;
+            if (bytes[position + 1] == (byte)'/')
+            {
+                position += 2;
+                while (position < limit && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                {
+                    position++;
+                }
+
+                comments.Add(sourceNode.Source.ToString(commentStart, position - commentStart));
+                continue;
+            }
+
+            if (bytes[position + 1] == (byte)'*')
+            {
+                position += 2;
+                while (position + 1 < limit && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+                {
+                    position++;
+                }
+
+                position = Math.Min(limit, position + 2);
+                comments.Add(sourceNode.Source.ToString(commentStart, position - commentStart));
+                continue;
+            }
+
+            break;
+        }
+
+        return comments;
+    }
+
+    private static bool IsObjectLiteralAfterAssertions(ExpressionSyntax expression) => expression switch
+    {
+        ParenthesizedExpressionSyntax parenthesized => IsObjectLiteralAfterAssertions(parenthesized.Expression),
+        AsExpressionSyntax assertion => IsObjectLiteralAfterAssertions(assertion.Expression),
+        TypeAssertionExpressionSyntax assertion => IsObjectLiteralAfterAssertions(assertion.Expression),
+        NonNullExpressionSyntax nonNull => IsObjectLiteralAfterAssertions(nonNull.Expression),
+        ObjectLiteralExpressionSyntax => true,
+        _ => false,
+    };
+
+    private void WriteArrowExpressionBody(ExpressionSyntax expression)
+    {
+        if (expression is ParenthesizedExpressionSyntax
+            {
+                Expression: AsExpressionSyntax or TypeAssertionExpressionSyntax or NonNullExpressionSyntax,
+            } parenthesized &&
+            IsObjectLiteralAfterAssertions(parenthesized.Expression))
+        {
+            _writer.Write('(');
+            WriteExpression(parenthesized.Expression);
+            _writer.Write(')');
+            return;
+        }
+
+        WriteExpression(expression);
     }
 
     private sealed class LegacyTransformScan
