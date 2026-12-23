@@ -4346,7 +4346,7 @@ public static class TypeRelations
     }
 
     /// <summary>
-    /// Instantiation entry point backed by the upstream-shaped 
+    /// Instantiation entry point backed by the upstream-shaped
     /// <see cref="TypeMapper"/> model (provenance: internal/checker/types.go
     /// instantiateType / internal/checker/mapper.go).</summary>
     public static TsType Substitute(TsType type, TypeMapper mapper)
