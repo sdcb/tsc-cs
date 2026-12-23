@@ -3083,37 +3083,25 @@ public sealed class Parser
                         return true;
                     }
 
-                    if (!Take(SyntaxKind.ColonToken))
+                    if (!At(SyntaxKind.ColonToken))
                     {
                         return false;
                     }
 
-                    var returnTypeDepth = 0;
-                    while (!At(SyntaxKind.EndOfFileToken))
+                    // Parse the return type with the real type grammar instead of balancing raw
+                    // tokens. Template literal types contain `${...}` tokens whose closing brace
+                    // is only re-scanned by ParseTemplateLiteralType, so raw token counting can
+                    // drop to a negative depth and miss the arrow that follows the type.
+                    var reportsBeforeReturnType = _diagnostics.ReportCount;
+                    NextToken();
+                    if (At(SyntaxKind.EndOfFileToken))
                     {
-                        if (At(SyntaxKind.EqualsGreaterThanToken) && returnTypeDepth == 0)
-                        {
-                            return true;
-                        }
-
-                        if (returnTypeDepth == 0 && At(SyntaxKind.SemicolonToken) || returnTypeDepth == 0 && At(SyntaxKind.EqualsToken) || returnTypeDepth == 0 && At(SyntaxKind.CommaToken))
-                        {
-                            return false;
-                        }
-
-                        if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.LessThanToken))
-                        {
-                            returnTypeDepth++;
-                        }
-                        else if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.CloseBraceToken) || At(SyntaxKind.GreaterThanToken))
-                        {
-                            returnTypeDepth--;
-                        }
-
-                        NextToken();
+                        return false;
                     }
 
-                    return false;
+                    ParseReturnType();
+                    return _diagnostics.ReportCount == reportsBeforeReturnType &&
+                        At(SyntaxKind.EqualsGreaterThanToken);
                 }
 
                 if (depth == 0)
