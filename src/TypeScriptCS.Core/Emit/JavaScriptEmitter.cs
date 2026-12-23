@@ -167,7 +167,7 @@ public sealed partial class JavaScriptEmitter
         SourceFileSyntax sourceFile,
         ref HashSet<string>? unusedImportIdentifiers)
     {
-        if (_jsxTransformEnabled || (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata))
+        if (_jsxTransformEnabled || HasConfiguredJsxValueReferences() || (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata))
         {
             return false;
         }

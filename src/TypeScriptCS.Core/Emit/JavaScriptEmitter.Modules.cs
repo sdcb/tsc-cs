@@ -153,7 +153,7 @@ public sealed partial class JavaScriptEmitter
         var usedImportNames = _options.ExperimentalDecorators && _options.EmitDecoratorMetadata
             ? GetAllIdentifierNamesOutsideImports(sourceFile)
             : GetValueIdentifierNamesOutsideImports(sourceFile);
-        var allowUnusedImportElision = !_jsxTransformEnabled;
+        var allowUnusedImportElision = !_jsxTransformEnabled && !HasConfiguredJsxValueReferences();
         foreach (var statement in sourceFile.Statements)
         {
             if (statement is not ImportDeclarationSyntax import || IsTypeOnlyImport(import))
@@ -1051,6 +1051,17 @@ public sealed partial class JavaScriptEmitter
         }
 
         return true;
+    }
+
+    private bool HasConfiguredJsxValueReferences()
+    {
+        static bool IsCustom(string? value, string fallback) =>
+            !string.IsNullOrWhiteSpace(value) && !string.Equals(value, fallback, StringComparison.Ordinal);
+
+        return IsCustom(_options.ReactNamespace, "React") ||
+               IsCustom(_options.JsxFactory, "React.createElement") ||
+               IsCustom(_options.JsxFragmentFactory, "React.Fragment") ||
+               IsCustom(_options.JsxImportSource, "react");
     }
 
     private static void CollectValueStatement(StatementSyntax statement, HashSet<string> names)
