@@ -1161,7 +1161,7 @@ public sealed partial class Checker
             var bodyResult = CheckStatement(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
             if (!isConstructor &&
-                !ReturnTypeAllowsMissingValue(parameters.ReturnType) &&
+                !ReturnTypeAllowsMissingValue(declaration.ReturnType, parameters.ReturnType) &&
                 bodyResult.Normals.Count > 0)
             {
                 if (!_hasReturnValue)
@@ -1208,6 +1208,13 @@ public sealed partial class Checker
         }
 
         return type is UnionType union && union.Types.Any(ReturnTypeAllowsMissingValue);
+    }
+
+    private static bool ReturnTypeAllowsMissingValue(TypeSyntax? syntax, TsType rawType)
+    {
+        // Assertion signatures have an effective void return and may fall through without
+        // a return statement, even though their predicate is not represented as void.
+        return syntax is TypePredicateSyntax { IsAsserts: true } || ReturnTypeAllowsMissingValue(rawType);
     }
 
     private bool IsNullishFlowInitializer(ExpressionSyntax? initializer)
@@ -1339,6 +1346,7 @@ public sealed partial class Checker
                 return FlowResult.FallThrough(_flow.Clone());
             case ExpressionStatementSyntax expressionStatement:
                 var suppressYieldDiagnostic = UnwrapParentheses(expressionStatement.Expression) is YieldExpressionSyntax;
+                TsType expressionStatementType;
                 if (suppressYieldDiagnostic)
                 {
                     _suppressYieldImplicitAnyDepth++;
@@ -1346,7 +1354,7 @@ public sealed partial class Checker
 
                 try
                 {
-                    CheckExpression(expressionStatement.Expression);
+                    expressionStatementType = TypeRelations.Materialize(CheckExpression(expressionStatement.Expression));
                 }
                 finally
                 {
@@ -1354,6 +1362,11 @@ public sealed partial class Checker
                     {
                         _suppressYieldImplicitAnyDepth--;
                     }
+                }
+
+                if (expressionStatementType is PrimitiveType { IsNever: true })
+                {
+                    return FlowResult.Terminate(_flow.Clone());
                 }
 
                 return FlowResult.FallThrough(_flow.Clone());
@@ -1383,6 +1396,8 @@ public sealed partial class Checker
             case ReturnStatementSyntax returnStatement:
                 CheckReturnStatement(returnStatement);
                 return FlowResult.Terminate(_flow.Clone());
+            case TryStatementSyntax tryStatement:
+                return CheckTryStatement(tryStatement);
             case ThrowStatementSyntax throwStatement:
                 CheckExpression(throwStatement.Expression);
                 return FlowResult.Terminate(_flow.Clone());
@@ -2073,7 +2088,7 @@ public sealed partial class Checker
                 FindContextualFunctionType(contextualType) is { } contextualFunction
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(arrow),
-            AsExpressionSyntax assertion => CheckAssertion(assertion),
+            AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
             NonNullExpressionSyntax nonNull => RemoveNullish(CheckNonNullAssertion(nonNull)),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } functionContext
@@ -2134,6 +2149,12 @@ public sealed partial class Checker
             case ObjectLiteralExpressionSyntax literal when context is ObjectType objectContext:
                 foreach (var property in literal.Properties)
                 {
+                    if (property is SpreadAssignmentSyntax spreadAssignment)
+                    {
+                        RegisterContextualExpressionTypes(spreadAssignment.Expression, objectContext);
+                        continue;
+                    }
+
                     if (property is not PropertyAssignmentSyntax assignment)
                     {
                         continue;
@@ -3142,6 +3163,16 @@ public sealed partial class Checker
                     // still valid contextual types for the callback parameters.
                     parameterType = new FunctionType(functionContext.Parameters, PrimitiveType.Any);
                 }
+                else if (UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
+                {
+                    // Keep aggregate argument contexts even while call type parameters are
+                    // open, without baking unfinished type parameters into the outer
+                    // argument's inferred result. Nested callbacks retain their contexts.
+                    var aggregateArgument = UnwrapParentheses(arguments[i]);
+                    RegisterContextualExpressionTypes(aggregateArgument, parameterType);
+                    _contextualExpressionTypes.Remove(aggregateArgument);
+                    parameterType = null;
+                }
                 else
                 {
                     parameterType = null;
@@ -3427,7 +3458,7 @@ public sealed partial class Checker
                 var construct = constructableObject.ConstructSignatures[0];
                 return (construct.Parameters, construct.TypeParameters, construct.InstanceType);
             case UnionType union:
-                (IReadOnlyList<ParameterType>, IReadOnlyList<TypeParameterType>, TsType)? found = null;
+                var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)>();
                 foreach (var member in union.Types)
                 {
                     var candidate = FindContextualSignature(member, isNew);
@@ -3436,18 +3467,62 @@ public sealed partial class Checker
                         continue;
                     }
 
-                    if (found is not null)
-                    {
-                        return null;
-                    }
-
-                    found = candidate;
+                    candidates.Add(candidate.Value);
                 }
 
-                return found;
+                if (candidates.Count == 0)
+                {
+                    return null;
+                }
+
+                if (candidates.Count == 1)
+                {
+                    return candidates[0];
+                }
+
+                // Conditional return types often form unions of overload-like callbacks of
+                // different arity, such as `(b, f) => ... | (fa) => ...`. A target whose arity
+                // uniquely identifies the widest candidate can still provide a clean context.
+                var widest = candidates.Max(static candidate => candidate.Parameters.Count);
+                var widestCandidates = candidates.Where(candidate => candidate.Parameters.Count == widest).ToArray();
+                if (widestCandidates.Length == 1 &&
+                    candidates.Any(candidate => candidate.Parameters.Count < widest))
+                {
+                    return widestCandidates[0];
+                }
+
+                var first = candidates[0];
+                if (candidates.All(candidate => ParametersEquivalent(first.Parameters, candidate.Parameters)))
+                {
+                    return first;
+                }
+
+                return null;
             default:
                 return null;
         }
+    }
+
+    private static bool ParametersEquivalent(
+        IReadOnlyList<ParameterType> left,
+        IReadOnlyList<ParameterType> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (left[i].IsOptional != right[i].IsOptional ||
+                left[i].IsRest != right[i].IsRest ||
+                !AreKnownIdentical(left[i].Type, right[i].Type))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static IReadOnlyList<ParameterType> GetContextualObjectParameters(
@@ -5118,6 +5193,12 @@ public sealed partial class Checker
                         return true;
                     }
 
+                    if (name is "Array" or "ReadonlyArray")
+                    {
+                        elementType = arguments[0];
+                        return true;
+                    }
+
                     if (name is "Set" or "ReadonlySet" or "WeakSet" or "Iterable" or "Iterator" or "Generator" ||
                         name.Contains("Iterator", StringComparison.Ordinal))
                     {
@@ -5131,6 +5212,18 @@ public sealed partial class Checker
 
         elementType = PrimitiveType.Any;
         return false;
+    }
+
+    private static bool IsIterableMappedTarget(TsType rawTarget)
+    {
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is TypeParameterType parameter)
+        {
+            return parameter.Constraint is not null && TryGetIterableElementType(parameter.Constraint, out _) ||
+                parameter.DeclaredConstraint is not null && TryGetIterableElementType(parameter.DeclaredConstraint, out _);
+        }
+
+        return TryGetIterableElementType(target, out _);
     }
 
     private static bool IsTupleRestParameter(TsType type)
@@ -5458,7 +5551,9 @@ public sealed partial class Checker
         string targetDisplayName)
     {
         var type = TypeRelations.Materialize(rawType);
-        if (type.IsAny || type is ErrorType or DeferredType || type is PrimitiveType { DisplayName: "unknown" })
+        if (type.IsAny ||
+            type is ErrorType or PrimitiveType { DisplayName: "unknown" } ||
+            type is DeferredType and not MappedType)
         {
             return PrimitiveType.Any;
         }
@@ -5592,8 +5687,33 @@ public sealed partial class Checker
 
                 propertyType = PrimitiveType.Any;
                 return false;
-            case TupleType:
-                propertyType = propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
+            case TupleType tupleType:
+                if (propertyName == "length")
+                {
+                    propertyType = PrimitiveType.Number;
+                    return true;
+                }
+
+                var tupleElements = new List<TsType>(tupleType.ElementTypes.Count);
+                for (var i = 0; i < tupleType.ElementTypes.Count; i++)
+                {
+                    var tupleElement = tupleType.ElementTypes[i];
+                    tupleElements.Add(i == tupleType.ElementTypes.Count - 1 && tupleElement is ArrayType restTupleElement
+                        ? restTupleElement.ElementType
+                        : tupleElement);
+                }
+
+                var tupleElementType = tupleElements.Count == 0
+                    ? PrimitiveType.Never
+                    : tupleElements.Count == 1
+                        ? tupleElements[0]
+                        : new UnionType(tupleElements);
+                if (TryGetArrayLikePropertyType(tupleElementType, tupleType.IsReadonly, propertyName, out propertyType))
+                {
+                    return true;
+                }
+
+                propertyType = PrimitiveType.Any;
                 return true;
             case PrimitiveType { DisplayName: "string" }:
                 return TryGetStringPropertyType(propertyName, out propertyType);
@@ -5638,6 +5758,23 @@ public sealed partial class Checker
 
                 propertyType = types.Count == 1 ? types[0] : new UnionType(types);
                 return types.Count > 0;
+            case MappedType mappedType when
+                mappedType.ValueType is not null &&
+                mappedType.Constraint is KeyOfType mappedKeyOf &&
+                IsIterableMappedTarget(mappedKeyOf.Target):
+                var mappedIndex = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                {
+                    [mappedType.Parameter.Identity] = PrimitiveType.Number,
+                };
+                var mappedElementType = TypeRelations.Materialize(
+                    TypeRelations.Substitute(mappedType.ValueType, mappedIndex));
+                if (TryGetArrayLikePropertyType(mappedElementType, mappedType.IsReadonly, propertyName, out propertyType))
+                {
+                    return true;
+                }
+
+                propertyType = PrimitiveType.Any;
+                return true;
             case DeferredType:
                 propertyType = PrimitiveType.Any;
                 return true;
@@ -6237,7 +6374,16 @@ public sealed partial class Checker
 
         if (expressionType is TypeParameterType { Constraint: not null } parameter)
         {
-            return ResolveElementAccessType(parameter.Constraint, indexType);
+            var constraintResult = ResolveElementAccessType(parameter.Constraint, indexType);
+            if (constraintResult is PrimitiveType { DisplayName: "unknown" } &&
+                TypeRelations.Materialize(indexType) is PrimitiveType { DisplayName: "number" })
+            {
+                // A constrained generic indexed by number preserves the relationship
+                // between the source parameter and targets such as `A[number]`.
+                return new IndexedAccessType(parameter, PrimitiveType.Number);
+            }
+
+            return constraintResult;
         }
 
         return expressionType switch
@@ -6297,14 +6443,27 @@ public sealed partial class Checker
 
     private TsType CheckNew(NewExpressionSyntax expression, TsType? contextualType = null)
     {
-        var argumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
         var explicitTypeArguments = expression.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
+        var hasContextualCallbackArgument = expression.Arguments.Any(ContainsFunctionLikeExpression);
         if (TryResolveClassSymbol(expression.Expression, out var classSymbol))
         {
             var declaration = classSymbol.Declaration;
             var classEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
             var parameters = ResolveClassConstructorParameters(declaration, classEnvironment, null);
             var typeParameters = TypeResolver.GetTypeParameters(classEnvironment, declaration.TypeParameters);
+            var constructorSignature = new ConstructorType(
+                parameters,
+                classSymbol.Type,
+                classSymbol.Name,
+                typeParameters: typeParameters);
+            var argumentTypes = hasContextualCallbackArgument
+                ? CheckArgumentsWithContext(
+                    constructorSignature,
+                    expression.Arguments,
+                    explicitTypeArguments,
+                    contextualReturnType: null,
+                    isNew: true).ArgumentTypes
+                : expression.Arguments.Select(CheckExpression).ToArray();
             IReadOnlyDictionary<object, TsType>? mapping = null;
             if (typeParameters.Count > 0)
             {
@@ -6343,7 +6502,28 @@ public sealed partial class Checker
         var callee = CheckExpression(expression.Expression);
         if (callee.IsAny)
         {
+            foreach (var argument in expression.Arguments)
+            {
+                CheckExpression(argument);
+            }
+
             return PrimitiveType.Any;
+        }
+
+        TsType[] checkedArgumentTypes;
+        if (hasContextualCallbackArgument &&
+            callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
+        {
+            (checkedArgumentTypes, _) = CheckArgumentsWithContext(
+                callee,
+                expression.Arguments,
+                explicitTypeArguments,
+                contextualReturnType: null,
+                isNew: true);
+        }
+        else
+        {
+            checkedArgumentTypes = expression.Arguments.Select(CheckExpression).ToArray();
         }
 
         if (callee is ObjectType { ConstructSignatures.Count: > 0 } objectType)
@@ -6353,7 +6533,7 @@ public sealed partial class Checker
                 expression.Span,
                 expression.Expression.Span,
                 expression.Arguments,
-                argumentTypes,
+                checkedArgumentTypes,
                 explicitTypeArguments,
                 null,
                 2345,
@@ -6367,7 +6547,7 @@ public sealed partial class Checker
                 expression.Span,
                 expression.Expression.Span,
                 expression.Arguments,
-                argumentTypes,
+                checkedArgumentTypes,
                 explicitTypeArguments,
                 null,
                 2345,
@@ -6415,10 +6595,54 @@ public sealed partial class Checker
         return false;
     }
 
+    private static bool ContainsFunctionLikeExpression(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            ArrowFunctionSyntax or FunctionExpressionSyntax => true,
+            AsExpressionSyntax assertion => ContainsFunctionLikeExpression(assertion.Expression),
+            ConditionalExpressionSyntax conditional =>
+                ContainsFunctionLikeExpression(conditional.WhenTrue) ||
+                ContainsFunctionLikeExpression(conditional.WhenFalse),
+            BinaryExpressionSyntax binary => ContainsFunctionLikeExpression(binary.Right),
+            ArrayLiteralExpressionSyntax array => array.Elements.Any(ContainsFunctionLikeExpression),
+            ObjectLiteralExpressionSyntax literal => literal.Properties.Any(property => property switch
+            {
+                PropertyAssignmentSyntax assignment => ContainsFunctionLikeExpression(assignment.Initializer),
+                SpreadAssignmentSyntax spread => ContainsFunctionLikeExpression(spread.Expression),
+                _ => false,
+            }),
+            _ => false,
+        };
+    }
+
     private TsType CheckAssignment(AssignmentExpressionSyntax assignment, TsType? contextualType = null)
     {
         if (assignment.OperatorToken != SyntaxKind.EqualsToken)
         {
+            if (assignment.OperatorToken is SyntaxKind.BarBarEqualsToken or
+                SyntaxKind.AmpersandAmpersandEqualsToken or
+                SyntaxKind.QuestionQuestionEqualsToken)
+            {
+                var logicalTarget = ResolveAssignmentTarget(assignment.Left);
+                var rightContext = logicalTarget.Type ?? contextualType;
+                var logicalRightType = rightContext is null
+                    ? CheckExpression(assignment.Right)
+                    : CheckExpressionWithContextPropagated(assignment.Right, rightContext).Type;
+                if (logicalTarget.Symbol is { } logicalSymbol)
+                {
+                    _flow.Assigned[logicalSymbol] = true;
+                    SetFlowType(_flow, logicalSymbol, WidenForAssignment(logicalRightType, logicalSymbol.Type));
+                }
+                else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
+                {
+                    _flow.Paths[logicalPath] = WidenForAssignment(logicalRightType, logicalTarget.Type);
+                }
+
+                return logicalRightType;
+            }
+
             CheckExpression(assignment.Left);
             return contextualType is null
                 ? CheckExpression(assignment.Right)
@@ -6730,7 +6954,7 @@ public sealed partial class Checker
                 }
 
                 if (explicitReturnType is not null &&
-                    !ReturnTypeAllowsMissingValue(explicitReturnType) &&
+                    !ReturnTypeAllowsMissingValue(arrow.ReturnType, explicitReturnType) &&
                     bodyResult is { Normals.Count: > 0 })
                 {
                     if (!_hasReturnValue)
@@ -6971,7 +7195,7 @@ public sealed partial class Checker
         return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
     }
 
-    private TsType CheckAssertion(AsExpressionSyntax assertion)
+    private TsType CheckAssertion(AsExpressionSyntax assertion, TsType? contextualType = null)
     {
         if (assertion.Type is TypeReferenceSyntax { TypeName.Value: "const" } ||
             assertion.Type.Text.Trim() == "const")
@@ -7008,9 +7232,54 @@ public sealed partial class Checker
             return sourceType;
         }
 
-        var asSourceType = CheckExpression(assertion.Expression);
+        var assertionSource = UnwrapParentheses(assertion.Expression);
+        var asSourceType = assertionSource is ArrowFunctionSyntax or FunctionExpressionSyntax
+            ? CheckExpressionWithContextPropagated(assertion.Expression, ResolveAssertionContextType(targetType)).Type
+            : CheckExpression(assertion.Expression);
         CheckAssertionCompatibility(asSourceType, targetType, assertion.Span);
         return targetType;
+    }
+
+    private TsType ResolveAssertionContextType(TsType targetType)
+    {
+        var materialized = TypeRelations.Materialize(targetType);
+        TsType? indexedObject = null;
+        TsType? indexedKey = null;
+        if (materialized is IndexedAccessType indexedAccess)
+        {
+            indexedObject = indexedAccess.ObjectType;
+            indexedKey = indexedAccess.IndexType;
+        }
+        else if (materialized is IntersectionAwareIndexedAccess intersectionAware)
+        {
+            indexedObject = intersectionAware.ObjectType;
+            indexedKey = intersectionAware.IndexType;
+        }
+
+        if (indexedObject is null ||
+            indexedKey is null ||
+            !TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(indexedKey), out var propertyName))
+        {
+            return materialized;
+        }
+
+        var objectType = TypeRelations.Materialize(indexedObject);
+        if (objectType is ConstructorType { Name: { } constructorName } &&
+            TryLookupValueIncludingGlobals(constructorName, out var constructorValue) &&
+            constructorValue.DeclarationTypeSymbol is ClassSymbol classSymbol)
+        {
+            var environment = classSymbol.Declaration.TypeParameters.Count == 0
+                ? EmptyTypeEnvironment
+                : _resolver.CreateTypeArgumentMap(classSymbol.Declaration.TypeParameters);
+            var staticProperty = ResolveClassStaticProperties(classSymbol.Declaration, environment)
+                .FirstOrDefault(property => property.Name == propertyName);
+            if (staticProperty is not null)
+            {
+                return TypeRelations.Materialize(staticProperty.Type);
+            }
+        }
+
+        return materialized;
     }
 
     private TsType CheckTypeAssertion(TypeAssertionExpressionSyntax assertion)

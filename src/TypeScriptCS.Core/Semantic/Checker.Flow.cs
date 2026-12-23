@@ -228,6 +228,69 @@ public sealed partial class Checker
         return merged;
     }
 
+    private FlowResult CheckTryStatement(TryStatementSyntax tryStatement)
+    {
+        var tryEntry = _flow.Clone();
+        var tryResult = CheckStatement(tryStatement.TryBlock);
+        var result = new FlowResult();
+        result.AddBranches(tryResult);
+
+        if (tryStatement.CatchClause is { } catchClause)
+        {
+            // A catch may be entered after any prefix of the try block. Starting from the
+            // merged entry and visible normal state stays conservative while accounting for
+            // catch returns/throws when deciding whether the function has a normal exit.
+            _flow = MergeStates([tryEntry, .. tryResult.Normals]) ?? tryEntry.Clone();
+            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+            try
+            {
+                if (catchClause.VariableDeclaration is { } catchVariable)
+                {
+                    var catchType = catchVariable.Type is not null
+                        ? _resolver.ResolveType(catchVariable.Type, CurrentTypeEnvironment)
+                        : StrictNullChecks ? PrimitiveType.Unknown : PrimitiveType.Any;
+                    BindParameterPattern(
+                        catchVariable.Name,
+                        catchType,
+                        _localScopes.Peek(),
+                        _flow);
+                }
+
+                var catchResult = CheckStatement(catchClause.Block);
+                result.AddBranches(catchResult);
+            }
+            finally
+            {
+                _localScopes.Pop();
+            }
+        }
+
+        if (tryStatement.FinallyBlock is { } finallyBlock)
+        {
+            var pendingExits = result.Normals
+                .Concat(result.Terminating)
+                .Concat(result.Breaks)
+                .Concat(result.Continues)
+                .ToArray();
+            _flow = MergeStates(pendingExits) ?? tryEntry.Clone();
+            var finallyResult = CheckStatement(finallyBlock);
+            if (finallyResult.Normals.Count == 0)
+            {
+                // An unconditional return/throw/break in finally replaces the pending exit.
+                result = finallyResult;
+            }
+            else
+            {
+                result.Terminating.AddRange(finallyResult.Terminating);
+                result.Breaks.AddRange(finallyResult.Breaks);
+                result.Continues.AddRange(finallyResult.Continues);
+            }
+        }
+
+        _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+        return result;
+    }
+
     private TsType GetFlowType(ValueSymbol symbol)
     {
         return GetFlowType(_flow, symbol);
@@ -1192,7 +1255,7 @@ public sealed partial class Checker
             return;
         }
 
-        if (rootType is DeferredType)
+        if (effectiveRootType is DeferredType)
         {
             return;
         }
@@ -1206,7 +1269,7 @@ public sealed partial class Checker
         }
         else
         {
-            currentPathType = GetPropertyPathTypeForNarrowing(rootType, path.Property, out exists);
+            currentPathType = GetPropertyPathTypeForNarrowing(effectiveRootType, path.Property, out exists);
         }
         if (!exists && rootType is not UnionType)
         {
