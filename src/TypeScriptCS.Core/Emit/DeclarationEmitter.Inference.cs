@@ -1,10 +1,17 @@
 using System.Globalization;
+using System.Text.Json;
+using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
 
 public sealed partial class DeclarationEmitter
 {
+    private readonly Dictionary<MethodDeclarationSyntax, DeclaredType> _methodReturnCache = [];
+    private readonly Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType> _classMemberTypeCache = [];
+    private readonly HashSet<(ClassDeclarationSyntax Class, string Name, bool IsStatic)> _inferringClassMembers = [];
+    private readonly Dictionary<string, JsonModuleShape?> _jsonModuleShapeCache = new(StringComparer.OrdinalIgnoreCase);
+
     private sealed class InferenceScope
     {
         public InferenceScope? Parent { get; init; }
@@ -12,6 +19,8 @@ public sealed partial class DeclarationEmitter
         public Dictionary<string, DeclaredType> Locals { get; } = new(StringComparer.Ordinal);
 
         public ClassDeclarationSyntax? ClassDeclaration { get; init; }
+
+        public SourceFileSyntax? SourceFile { get; init; }
 
         public bool TryGetLocal(string name, out DeclaredType type)
         {
@@ -27,6 +36,21 @@ public sealed partial class DeclarationEmitter
             return false;
         }
     }
+
+    private sealed class FileDeclarationIndex
+    {
+        public Dictionary<string, List<IndexedDeclaration>> DeclarationsByName { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, ImportBinding> ImportsByName { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<ResolvedDeclaration>> ExportedDeclarationsByName { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> LocalExportAliases { get; } = new(StringComparer.Ordinal);
+        public List<ReexportBinding> Reexports { get; } = [];
+    }
+
+    private sealed record ResolvedDeclaration(IndexedDeclaration Declaration, SourceFileSyntax File);
+
+    private sealed record ReexportBinding(string ModuleSpecifier, string ImportedName, string ExportedName);
+
+    private sealed record JsonModuleShape(DeclaredType RootType, IReadOnlyList<DeclaredProperty> Properties);
 
     private DeclaredType InferVariableDeclarationType(VariableDeclarationSyntax declaration, InferenceScope? scope)
     {
@@ -80,6 +104,7 @@ public sealed partial class DeclarationEmitter
         {
             Parent = parent,
             ClassDeclaration = parent?.ClassDeclaration,
+            SourceFile = parent?.SourceFile ?? SourceFileForNode(function) ?? _sourceFile,
         };
 
         foreach (var parameter in function.Parameters)
@@ -301,7 +326,7 @@ public sealed partial class DeclarationEmitter
                     return localType;
                 }
 
-                return ResolveTopLevelType(identifier.Value);
+                return ResolveTopLevelType(identifier.Value, CurrentFile(scope), scope);
             case ObjectLiteralExpressionSyntax objectLiteral:
                 return InferObjectLiteralType(objectLiteral, scope);
             case ArrayLiteralExpressionSyntax arrayLiteral:
@@ -328,36 +353,27 @@ public sealed partial class DeclarationEmitter
                     InferExpressionType(conditional.WhenFalse, scope),
                 ]);
             case CallExpressionSyntax call:
-                if (call.Expression is IdentifierExpressionSyntax callee)
-                {
-                    return TryGetFunctionReturnTypeByName(callee.Value);
-                }
-
-                return new KeywordDeclaredType("any");
+                return InferCallExpressionType(call, scope);
             case NewExpressionSyntax newExpression:
-                return newExpression.Expression switch
-                {
-                    IdentifierExpressionSyntax identifier => new NamedDeclaredType(identifier.Value),
-                    PropertyAccessExpressionSyntax access => new NamedDeclaredType(access.Source.ToString(access.Span)),
-                    _ => new KeywordDeclaredType("any"),
-                };
+                return InferNewExpressionType(newExpression, scope);
             case PropertyAccessExpressionSyntax access:
                 if (access.Expression is ThisExpressionSyntax && scope?.ClassDeclaration is not null)
                 {
-                    var propertyType = TryGetClassPropertyType(scope.ClassDeclaration, access.Name.Value);
-                    if (propertyType is not null)
+                    if (TryGetClassMemberType(
+                            scope.ClassDeclaration,
+                            CurrentFile(scope),
+                            access.Name.Value,
+                            isStatic: false,
+                            out var propertyType))
                     {
                         return propertyType;
                     }
                 }
 
-                if (InferExpressionType(access.Expression, scope) is ObjectDeclaredType objectType)
+                var receiverType = InferExpressionType(access.Expression, scope);
+                if (TryGetMemberType(receiverType, access.Name.Value, scope) is { } memberType)
                 {
-                    var property = objectType.Properties.FirstOrDefault(item => string.Equals(item.Name, access.Name.Value, StringComparison.Ordinal));
-                    if (property is not null)
-                    {
-                        return property.Type;
-                    }
+                    return memberType;
                 }
 
                 return new KeywordDeclaredType("any");
@@ -374,7 +390,7 @@ public sealed partial class DeclarationEmitter
             case TemplateExpressionSyntax:
                 return new KeywordDeclaredType("string");
             case ArrowFunctionSyntax arrow:
-                return new FunctionDeclaredType(arrow.TypeParameters, arrow.Parameters, InferArrowReturnType(arrow));
+                return new FunctionDeclaredType(arrow.TypeParameters, arrow.Parameters, InferArrowReturnType(arrow, scope));
             case FunctionExpressionSyntax functionExpression:
                 return new FunctionDeclaredType(
                     functionExpression.Declaration.TypeParameters,
@@ -385,14 +401,18 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private DeclaredType InferArrowReturnType(ArrowFunctionSyntax arrow)
+    private DeclaredType InferArrowReturnType(ArrowFunctionSyntax arrow, InferenceScope? parent = null)
     {
         if (arrow.ReturnType is not null)
         {
             return new SyntaxDeclaredType(arrow.ReturnType);
         }
 
-        var scope = new InferenceScope();
+        var scope = new InferenceScope
+        {
+            Parent = parent,
+            SourceFile = parent?.SourceFile ?? SourceFileForNode(arrow) ?? _sourceFile,
+        };
         foreach (var parameter in arrow.Parameters)
         {
             if (parameter.Name is IdentifierNameSyntax identifier)
@@ -429,7 +449,8 @@ public sealed partial class DeclarationEmitter
                     properties.Add(new DeclaredProperty(
                         property.Name.Source.ToString(property.Name.Span),
                         Optional: false,
-                        InferExpressionType(property.Initializer, scope)));
+                        InferExpressionType(property.Initializer, scope),
+                        property.Name));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     properties.Add(new DeclaredProperty(
@@ -437,7 +458,8 @@ public sealed partial class DeclarationEmitter
                         Optional: false,
                         scope?.TryGetLocal(shorthand.Name.Value, out var localType) == true
                             ? localType
-                            : ResolveTopLevelType(shorthand.Name.Value)));
+                            : ResolveTopLevelType(shorthand.Name.Value, CurrentFile(scope), scope),
+                        shorthand.Name));
                     break;
                 case SpreadAssignmentSyntax spread:
                     if (InferExpressionType(spread.Expression, scope) is ObjectDeclaredType spreadType)
@@ -576,104 +598,377 @@ public sealed partial class DeclarationEmitter
         NamedDeclaredType named => "n:" + named.Name,
         KeywordDeclaredType keyword => "k:" + keyword.Keyword,
         ArrayDeclaredType array => "a:" + TypeFingerprint(array.ElementType),
-        ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(static property => property.Name + ":" + property.Type.ToString())),
+        ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(property => property.Name + ":" + TypeFingerprint(property.Type))),
         UnionDeclaredType union => "u:" + string.Join("|", union.Types.Select(TypeFingerprint)),
         FunctionDeclaredType function => "f:" + function.Parameters.Count.ToString(CultureInfo.InvariantCulture),
         _ => type.ToString() ?? string.Empty,
     };
 
-    private DeclaredType ResolveTopLevelType(string name)
+    private static string NormalizeProjectPath(string path)
     {
-        if (_topLevelTypes.TryGetValue(name, out var cached))
+        try
+        {
+            return Path.GetFullPath(path).Replace('\\', '/');
+        }
+        catch
+        {
+            return path.Replace('\\', '/');
+        }
+    }
+
+    private SourceFileSyntax? SourceFileForNode(SyntaxNode node)
+    {
+        if (_sourceFile is not null && ReferenceEquals(node.Source, _sourceFile.Source))
+        {
+            return _sourceFile;
+        }
+
+        return _projectFilesByPath.TryGetValue(NormalizeProjectPath(node.Source.FilePath), out var file) ? file : null;
+    }
+
+    private SourceFileSyntax CurrentFile(InferenceScope? scope) => scope?.SourceFile ?? _sourceFile;
+
+    private DeclaredType ResolveTopLevelType(string name, SourceFileSyntax? file = null, InferenceScope? scope = null)
+    {
+        file ??= CurrentFile(scope);
+        var key = (file, name);
+        if (_topLevelTypes.TryGetValue(key, out var cached))
         {
             return cached;
         }
 
-        if (!_inferringTopLevel.Add(name))
+        if (!_inferringTopLevel.Add(key))
         {
             return new KeywordDeclaredType("any");
         }
 
         try
         {
-            if (!_declarationsByName.TryGetValue(name, out var entries) || entries.Count == 0)
+            if (TryResolveJsonImportType(file, name) is { } jsonType)
+            {
+                _topLevelTypes[key] = jsonType;
+                return jsonType;
+            }
+
+            var declaration = ResolveNameDeclaration(file, name);
+            if (declaration is null)
             {
                 return new KeywordDeclaredType("any");
             }
 
-            var entry = entries[0];
+            var declarationFile = declaration.File;
+            var entry = declaration.Declaration;
+            var declarationScope = new InferenceScope { SourceFile = declarationFile };
             DeclaredType result = entry.Statement switch
             {
                 VariableStatementSyntax variable when entry.VariableDeclaration is not null =>
-                    InferVariableDeclarationType(entry.VariableDeclaration, scope: null),
+                    InferVariableDeclarationType(entry.VariableDeclaration, declarationScope),
                 FunctionDeclarationSyntax function => new FunctionDeclaredType(
                     function.TypeParameters,
                     function.Parameters,
-                    InferFunctionReturnType(function)),
-                ClassDeclarationSyntax or EnumDeclarationSyntax or InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax or ModuleDeclarationSyntax =>
+                    InferFunctionReturnType(function, declarationScope)),
+                ClassDeclarationSyntax classDeclaration =>
+                    new NamedDeclaredType(name, classDeclaration, declarationFile, IsClassReference: true),
+                EnumDeclarationSyntax or InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax or ModuleDeclarationSyntax =>
                     new NamedDeclaredType(name),
                 _ => new KeywordDeclaredType("any"),
             };
-            _topLevelTypes[name] = result;
+            _topLevelTypes[key] = result;
             return result;
         }
         finally
         {
-            _inferringTopLevel.Remove(name);
+            _inferringTopLevel.Remove(key);
         }
     }
 
-    private DeclaredType TryGetFunctionReturnTypeByName(string name)
+    private DeclaredType InferCallExpressionType(CallExpressionSyntax call, InferenceScope? scope)
     {
-        if (_functionReturnByNameCache.TryGetValue(name, out var cached))
+        DeclaredType calleeType;
+        if (call.Expression is IdentifierExpressionSyntax identifier)
         {
-            return cached;
+            if (scope?.TryGetLocal(identifier.Value, out var localType) == true)
+            {
+                calleeType = localType;
+            }
+            else
+            {
+                calleeType = ResolveTopLevelType(identifier.Value, CurrentFile(scope), scope);
+            }
+        }
+        else
+        {
+            calleeType = InferExpressionType(call.Expression, scope);
         }
 
-        if (!_declarationsByName.TryGetValue(name, out var entries))
-        {
-            return new KeywordDeclaredType("any");
-        }
-
-        var function = entries.Select(static entry => entry.Statement).OfType<FunctionDeclarationSyntax>().FirstOrDefault();
-        if (function is null)
-        {
-            return new KeywordDeclaredType("any");
-        }
-
-        var result = InferFunctionReturnType(function);
-        _functionReturnByNameCache[name] = result;
-        return result;
+        return calleeType is FunctionDeclaredType function
+            ? function.ReturnType
+            : new KeywordDeclaredType("any");
     }
 
-    private DeclaredType? TryGetClassPropertyType(ClassDeclarationSyntax classDeclaration, string name)
+    private DeclaredType InferNewExpressionType(NewExpressionSyntax newExpression, InferenceScope? scope)
     {
-        if (!_classPropertyTypeCache.TryGetValue(classDeclaration, out var properties))
+        if (newExpression.Expression is IdentifierExpressionSyntax identifier)
         {
-            properties = new Dictionary<string, DeclaredType>(StringComparer.Ordinal);
-            var classScope = new InferenceScope { ClassDeclaration = classDeclaration };
+            var declaration = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
+            if (declaration?.Declaration.Statement is ClassDeclarationSyntax classDeclaration)
+            {
+                return new NamedDeclaredType(identifier.Value, classDeclaration, declaration.File, IsClassReference: false);
+            }
+
+            return new NamedDeclaredType(identifier.Value);
+        }
+
+        if (newExpression.Expression is PropertyAccessExpressionSyntax access)
+        {
+            if (TryResolveNamespaceClass(access, scope) is { } resolved)
+            {
+                return new NamedDeclaredType(
+                    access.Source.ToString(access.Span),
+                    resolved.Declaration.Statement as ClassDeclarationSyntax,
+                    resolved.File,
+                    IsClassReference: false);
+            }
+
+            return new NamedDeclaredType(access.Source.ToString(access.Span));
+        }
+
+        return new KeywordDeclaredType("any");
+    }
+
+    private ResolvedDeclaration? TryResolveNamespaceClass(PropertyAccessExpressionSyntax access, InferenceScope? scope)
+    {
+        if (access.Expression is not IdentifierExpressionSyntax namespaceIdentifier ||
+            access.Name is not IdentifierNameSyntax memberName)
+        {
+            return null;
+        }
+
+        var file = CurrentFile(scope);
+        var index = GetFileDeclarationIndex(file);
+        if (!index.ImportsByName.TryGetValue(namespaceIdentifier.Value, out var binding) ||
+            binding.Import.NamespaceImport?.Value != namespaceIdentifier.Value)
+        {
+            return null;
+        }
+
+        var targetFile = ResolveImportedFile(file, binding.Import.ModuleSpecifier);
+        return targetFile is null ? null : ResolveExportedDeclaration(targetFile, memberName.Value, []);
+    }
+
+    private DeclaredType? TryGetMemberType(DeclaredType receiverType, string name, InferenceScope? scope)
+    {
+        switch (receiverType)
+        {
+            case NamedDeclaredType { ClassDeclaration: not null } named:
+                return TryGetClassMemberType(
+                    named.ClassDeclaration,
+                    named.SourceFile ?? CurrentFile(scope),
+                    name,
+                    named.IsClassReference,
+                    out var classMember)
+                    ? classMember
+                    : null;
+            case ObjectDeclaredType objectType:
+                return objectType.Properties
+                    .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal))?.Type;
+            case UnionDeclaredType union:
+            {
+                var members = new List<DeclaredType>();
+                foreach (var constituent in union.Types)
+                {
+                    var member = TryGetMemberType(constituent, name, scope);
+                    if (member is null)
+                    {
+                        return null;
+                    }
+
+                    members.Add(member);
+                }
+
+                return members.Count == 0 ? null : CombineTypes(members);
+            }
+            case SyntaxDeclaredType syntax:
+                return TryGetSyntaxMemberType(syntax.Syntax, name, scope);
+        }
+
+        return null;
+    }
+
+    private DeclaredType? TryGetSyntaxMemberType(TypeSyntax type, string name, InferenceScope? scope)
+    {
+        switch (type)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                return TryGetSyntaxMemberType(parenthesized.Type, name, scope);
+            case ObjectTypeSyntax objectType:
+                return TryGetObjectTypeMemberType(objectType, name);
+            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier }:
+                var declaration = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
+                if (declaration?.Declaration.Statement is InterfaceDeclarationSyntax interfaceDeclaration)
+                {
+                    return TryGetInterfaceMemberType(interfaceDeclaration, declaration.File, name, []);
+                }
+
+                if (declaration?.Declaration.Statement is ClassDeclarationSyntax classDeclaration)
+                {
+                    return TryGetClassMemberType(classDeclaration, declaration.File, name, isStatic: false, out var classMember)
+                        ? classMember
+                        : null;
+                }
+
+                if (declaration?.Declaration.Statement is TypeAliasDeclarationSyntax { Type: ObjectTypeSyntax aliasObject })
+                {
+                    return TryGetObjectTypeMemberType(aliasObject, name);
+                }
+
+                return null;
+        }
+
+        return null;
+    }
+
+    private static DeclaredType? TryGetObjectTypeMemberType(ObjectTypeSyntax objectType, string name)
+    {
+        foreach (var member in objectType.Members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax property when NameMatches(property.Name, name):
+                    return property.Type is not null
+                        ? new SyntaxDeclaredType(property.Type, MapSource: false)
+                        : new KeywordDeclaredType("any");
+                case MethodSignatureSyntax method when NameMatches(method.Name, name):
+                    return new FunctionDeclaredType(
+                        method.TypeParameters,
+                        method.Parameters,
+                        method.ReturnType is not null
+                            ? new SyntaxDeclaredType(method.ReturnType, MapSource: false)
+                            : new KeywordDeclaredType("any"));
+            }
+        }
+
+        return null;
+    }
+
+    private DeclaredType? TryGetInterfaceMemberType(
+        InterfaceDeclarationSyntax declaration,
+        SourceFileSyntax file,
+        string name,
+        HashSet<InterfaceDeclarationSyntax> visited)
+    {
+        if (!visited.Add(declaration))
+        {
+            return null;
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax property when NameMatches(property.Name, name):
+                    return property.Type is not null
+                        ? new SyntaxDeclaredType(property.Type, MapSource: false)
+                        : new KeywordDeclaredType("any");
+                case MethodSignatureSyntax method when NameMatches(method.Name, name):
+                    return new FunctionDeclaredType(
+                        method.TypeParameters,
+                        method.Parameters,
+                        method.ReturnType is not null
+                            ? new SyntaxDeclaredType(method.ReturnType, MapSource: false)
+                            : new KeywordDeclaredType("any"));
+            }
+        }
+
+        foreach (var extension in declaration.Extends)
+        {
+            if (extension is TypeReferenceSyntax { TypeName: IdentifierNameSyntax baseName })
+            {
+                var resolved = ResolveNameDeclaration(file, baseName.Value);
+                if (resolved?.Declaration.Statement is InterfaceDeclarationSyntax baseInterface &&
+                    TryGetInterfaceMemberType(baseInterface, resolved.File, name, visited) is { } inherited)
+                {
+                    return inherited;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryGetClassMemberType(
+        ClassDeclarationSyntax classDeclaration,
+        SourceFileSyntax file,
+        string name,
+        bool isStatic,
+        out DeclaredType type)
+    {
+        var key = (classDeclaration, name, isStatic);
+        if (_classMemberTypeCache.TryGetValue(key, out type!))
+        {
+            return true;
+        }
+
+        if (!_inferringClassMembers.Add(key))
+        {
+            type = new KeywordDeclaredType("any");
+            return true;
+        }
+
+        try
+        {
+            var classScope = new InferenceScope
+            {
+                ClassDeclaration = classDeclaration,
+                SourceFile = file,
+            };
+
             foreach (var member in classDeclaration.Members)
             {
                 switch (member)
                 {
-                    case PropertyDeclarationSyntax property when property.Name is IdentifierNameSyntax identifier:
-                        properties[identifier.Value] = property.Type is not null
+                    case PropertyDeclarationSyntax property when
+                        !IsPrivateIdentifierName(property.Name) &&
+                        NameMatches(property.Name, name) &&
+                        ((property.Modifiers & SyntaxModifiers.Static) != 0) == isStatic:
+                        type = property.Type is not null
                             ? new SyntaxDeclaredType(property.Type)
                             : property.Initializer is not null
                                 ? InferExpressionType(property.Initializer, classScope)
                                 : new KeywordDeclaredType("any");
-                        break;
-                    case ConstructorDeclarationSyntax constructor:
+                        _classMemberTypeCache[key] = type;
+                        return true;
+                    case MethodDeclarationSyntax method when
+                        !IsPrivateIdentifierName(method.Name) &&
+                        NameMatches(method.Name, name) &&
+                        ((method.Modifiers & SyntaxModifiers.Static) != 0) == isStatic:
+                        type = new FunctionDeclaredType(
+                            method.TypeParameters,
+                            method.Parameters,
+                            InferMethodReturnType(method, classScope));
+                        _classMemberTypeCache[key] = type;
+                        return true;
+                    case GetAccessorDeclarationSyntax getter when
+                        !IsPrivateIdentifierName(getter.Name) &&
+                        NameMatches(getter.Name, name) &&
+                        ((getter.Modifiers & SyntaxModifiers.Static) != 0) == isStatic:
+                        type = InferGetterReturnType(classDeclaration, getter, classScope);
+                        _classMemberTypeCache[key] = type;
+                        return true;
+                    case ConstructorDeclarationSyntax constructor when !isStatic:
                         foreach (var parameter in constructor.Parameters)
                         {
                             if (parameter.Name is IdentifierNameSyntax parameterName &&
+                                parameterName.Value == name &&
                                 (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
                             {
-                                properties[parameterName.Value] = parameter.Type is not null
+                                type = parameter.Type is not null
                                     ? new SyntaxDeclaredType(parameter.Type)
                                     : parameter.Initializer is not null
                                         ? InferExpressionType(parameter.Initializer, classScope)
                                         : new KeywordDeclaredType("any");
+                                _classMemberTypeCache[key] = type;
+                                return true;
                             }
                         }
 
@@ -681,10 +976,648 @@ public sealed partial class DeclarationEmitter
                 }
             }
 
-            _classPropertyTypeCache[classDeclaration] = properties;
+            foreach (var clause in classDeclaration.HeritageClauses)
+            {
+                if (clause.Token != SyntaxKind.ExtendsKeyword)
+                {
+                    continue;
+                }
+
+                foreach (var baseType in clause.Types)
+                {
+                    if (baseType.Expression is IdentifierExpressionSyntax baseName)
+                    {
+                        var resolved = ResolveNameDeclaration(file, baseName.Value);
+                        if (resolved?.Declaration.Statement is ClassDeclarationSyntax baseClass &&
+                            TryGetClassMemberType(baseClass, resolved.File, name, isStatic, out type))
+                        {
+                            _classMemberTypeCache[key] = type;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            type = null!;
+            return false;
+        }
+        finally
+        {
+            _inferringClassMembers.Remove(key);
+        }
+    }
+
+    private static bool NameMatches(NameSyntax name, string expected) => name switch
+    {
+        IdentifierNameSyntax identifier => string.Equals(identifier.Value, expected, StringComparison.Ordinal),
+        _ => string.Equals(name.Value, expected, StringComparison.Ordinal),
+    };
+
+    private FileDeclarationIndex GetFileDeclarationIndex(SourceFileSyntax file)
+    {
+        if (_fileIndexCache.TryGetValue(file, out var cached))
+        {
+            return cached;
         }
 
-        return properties.TryGetValue(name, out var type) ? type : null;
+        var index = new FileDeclarationIndex();
+        foreach (var statement in file.Statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax declaration:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case TypeAliasDeclarationSyntax declaration:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case ClassDeclarationSyntax declaration when declaration.Name is not null:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case EnumDeclarationSyntax declaration:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case FunctionDeclarationSyntax declaration when declaration.Name.Span.Length > 0:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case VariableStatementSyntax declaration:
+                    foreach (var variable in declaration.DeclarationList.Declarations)
+                    {
+                        if (variable.Name is IdentifierNameSyntax identifier)
+                        {
+                            AddIndexedDeclaration(index.DeclarationsByName, identifier.Value, statement, variable);
+                        }
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax declaration when declaration.Name is IdentifierNameSyntax identifier:
+                    AddIndexedDeclaration(index.DeclarationsByName, identifier.Value, statement);
+                    break;
+                case ImportEqualsDeclarationSyntax declaration:
+                    AddIndexedDeclaration(index.DeclarationsByName, declaration.Name.Value, statement);
+                    break;
+                case ImportDeclarationSyntax import:
+                    AddImportBindings(index.ImportsByName, import);
+                    break;
+            }
+        }
+
+        foreach (var statement in file.Statements)
+        {
+            var modifiers = GetModifiers(statement);
+            if (modifiers is null || (modifiers.Value & SyntaxModifiers.Export) == 0)
+            {
+                continue;
+            }
+
+            foreach (var name in GetDeclarationNames(statement))
+            {
+                if (!index.DeclarationsByName.TryGetValue(name, out var entries))
+                {
+                    continue;
+                }
+
+                AddExportedDeclarations(index.ExportedDeclarationsByName, name, entries, file);
+                if ((modifiers.Value & SyntaxModifiers.Default) != 0)
+                {
+                    AddExportedDeclarations(index.ExportedDeclarationsByName, "default", entries, file);
+                }
+            }
+        }
+
+        foreach (var statement in file.Statements)
+        {
+            switch (statement)
+            {
+                case ExportDeclarationSyntax exportDeclaration when exportDeclaration.ModuleSpecifier is null:
+                    foreach (var specifier in exportDeclaration.NamedExports)
+                    {
+                        var localName = specifier.LocalName.Value;
+                        var exportedName = specifier.ExportedName.Value;
+                        if (index.DeclarationsByName.TryGetValue(localName, out var localEntries))
+                        {
+                            AddExportedDeclarations(index.ExportedDeclarationsByName, exportedName, localEntries, file);
+                        }
+                        else
+                        {
+                            index.LocalExportAliases[exportedName] = localName;
+                        }
+                    }
+
+                    break;
+                case ExportAssignmentSyntax { IsExportEquals: false, Expression: IdentifierExpressionSyntax defaultIdentifier }:
+                    if (index.DeclarationsByName.TryGetValue(defaultIdentifier.Value, out var defaultEntries))
+                    {
+                        AddExportedDeclarations(index.ExportedDeclarationsByName, "default", defaultEntries, file);
+                    }
+
+                    break;
+                case ExportDeclarationSyntax exportDeclaration when exportDeclaration.ModuleSpecifier is not null:
+                    if (exportDeclaration.NamedExports.Count == 0 && exportDeclaration.NamespaceExport is null)
+                    {
+                        index.Reexports.Add(new ReexportBinding(exportDeclaration.ModuleSpecifier, "*", "*"));
+                    }
+                    else
+                    {
+                        foreach (var specifier in exportDeclaration.NamedExports)
+                        {
+                            index.Reexports.Add(new ReexportBinding(
+                                exportDeclaration.ModuleSpecifier,
+                                specifier.LocalName.Value,
+                                specifier.ExportedName.Value));
+                        }
+                    }
+
+                    break;
+            }
+        }
+
+        _fileIndexCache[file] = index;
+        return index;
+    }
+
+    private static void AddIndexedDeclaration(
+        Dictionary<string, List<IndexedDeclaration>> map,
+        string name,
+        StatementSyntax statement,
+        VariableDeclarationSyntax? variableDeclaration = null)
+    {
+        if (!map.TryGetValue(name, out var entries))
+        {
+            entries = [];
+            map[name] = entries;
+        }
+
+        entries.Add(new IndexedDeclaration(name, statement, variableDeclaration));
+    }
+
+    private static void AddExportedDeclarations(
+        Dictionary<string, List<ResolvedDeclaration>> map,
+        string name,
+        List<IndexedDeclaration> entries,
+        SourceFileSyntax file)
+    {
+        if (!map.TryGetValue(name, out var resolved))
+        {
+            resolved = [];
+            map[name] = resolved;
+        }
+
+        foreach (var entry in entries)
+        {
+            resolved.Add(new ResolvedDeclaration(entry, file));
+        }
+    }
+
+    private static void AddImportBindings(Dictionary<string, ImportBinding> map, ImportDeclarationSyntax import)
+    {
+        if (import.DefaultImport is not null)
+        {
+            map[import.DefaultImport.Value] = new ImportBinding(import, import.DefaultImport.Value);
+        }
+
+        if (import.NamespaceImport is not null)
+        {
+            map[import.NamespaceImport.Value] = new ImportBinding(import, import.NamespaceImport.Value);
+        }
+
+        foreach (var specifier in import.NamedImports)
+        {
+            map[specifier.LocalName.Value] = new ImportBinding(import, specifier.LocalName.Value);
+        }
+    }
+
+    private ResolvedDeclaration? ResolveNameDeclaration(SourceFileSyntax file, string name)
+    {
+        var index = GetFileDeclarationIndex(file);
+        if (index.ImportsByName.TryGetValue(name, out var binding))
+        {
+            var importedName = GetImportedName(binding, name);
+            if (importedName is null)
+            {
+                return null;
+            }
+
+            var targetFile = ResolveImportedFile(file, binding.Import.ModuleSpecifier);
+            return targetFile is null ? null : ResolveExportedDeclaration(targetFile, importedName, []);
+        }
+
+        if (index.DeclarationsByName.TryGetValue(name, out var entries) && entries.Count > 0)
+        {
+            return new ResolvedDeclaration(entries[0], file);
+        }
+
+        return null;
+    }
+
+    private static string? GetImportedName(ImportBinding binding, string localName)
+    {
+        if (binding.Import.DefaultImport?.Value == localName)
+        {
+            return "default";
+        }
+
+        if (binding.Import.NamespaceImport?.Value == localName)
+        {
+            return null;
+        }
+
+        foreach (var specifier in binding.Import.NamedImports)
+        {
+            if (specifier.LocalName.Value == localName)
+            {
+                return specifier.ImportedName.Value;
+            }
+        }
+
+        return localName;
+    }
+
+    private ResolvedDeclaration? ResolveExportedDeclaration(
+        SourceFileSyntax file,
+        string exportedName,
+        HashSet<(SourceFileSyntax File, string Name)> visited)
+    {
+        if (!visited.Add((file, exportedName)))
+        {
+            return null;
+        }
+
+        var index = GetFileDeclarationIndex(file);
+        if (index.ExportedDeclarationsByName.TryGetValue(exportedName, out var entries) && entries.Count > 0)
+        {
+            return entries[0];
+        }
+
+        if (index.LocalExportAliases.TryGetValue(exportedName, out var localName))
+        {
+            if (index.ImportsByName.TryGetValue(localName, out var importBinding))
+            {
+                var importedName = GetImportedName(importBinding, localName);
+                if (importedName is not null)
+                {
+                    var targetFile = ResolveImportedFile(file, importBinding.Import.ModuleSpecifier);
+                    if (targetFile is not null && ResolveExportedDeclaration(targetFile, importedName, visited) is { } resolvedImport)
+                    {
+                        return resolvedImport;
+                    }
+                }
+            }
+
+            if (index.DeclarationsByName.TryGetValue(localName, out var localEntries) && localEntries.Count > 0)
+            {
+                return new ResolvedDeclaration(localEntries[0], file);
+            }
+        }
+
+        foreach (var reexport in index.Reexports)
+        {
+            if (reexport.ExportedName != exportedName && reexport.ExportedName != "*")
+            {
+                continue;
+            }
+
+            var targetFile = ResolveImportedFile(file, reexport.ModuleSpecifier);
+            if (targetFile is null)
+            {
+                continue;
+            }
+
+            var importedName = reexport.ImportedName == "*" ? exportedName : reexport.ImportedName;
+            if (ResolveExportedDeclaration(targetFile, importedName, visited) is { } resolved)
+            {
+                return resolved;
+            }
+        }
+
+        return null;
+    }
+
+    private SourceFileSyntax? ResolveImportedFile(SourceFileSyntax fromFile, string moduleSpecifier)
+    {
+        var specifier = UnquoteModuleSpecifier(moduleSpecifier);
+        if (string.IsNullOrEmpty(specifier) || _projectFilesByPath.Count == 0)
+        {
+            return null;
+        }
+
+        if (!specifier.StartsWith('.') && !Path.IsPathRooted(specifier))
+        {
+            return null;
+        }
+
+        var baseDirectory = Path.GetDirectoryName(fromFile.Source.FilePath);
+        if (string.IsNullOrEmpty(baseDirectory))
+        {
+            baseDirectory = ".";
+        }
+
+        string combined;
+        try
+        {
+            combined = Path.GetFullPath(Path.Combine(baseDirectory, specifier));
+        }
+        catch
+        {
+            return null;
+        }
+
+        var candidates = new List<string> { combined };
+        var extension = Path.GetExtension(combined);
+        if (extension.Length > 0)
+        {
+            var replacement = extension.ToLowerInvariant() switch
+            {
+                ".js" => ".ts",
+                ".jsx" => ".tsx",
+                ".mjs" => ".mts",
+                ".cjs" => ".cts",
+                _ => null,
+            };
+            if (replacement is not null)
+            {
+                candidates.Add(Path.ChangeExtension(combined, replacement));
+            }
+        }
+        else
+        {
+            foreach (var suffix in new[] { ".ts", ".tsx", ".mts", ".cts", ".d.ts" })
+            {
+                candidates.Add(combined + suffix);
+            }
+
+            foreach (var indexName in new[] { "index.ts", "index.tsx", "index.mts", "index.cts", "index.d.ts" })
+            {
+                candidates.Add(Path.Combine(combined, indexName));
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (_projectFilesByPath.TryGetValue(NormalizeProjectPath(candidate), out var file))
+            {
+                return file;
+            }
+        }
+
+        return null;
+    }
+
+    private static string UnquoteModuleSpecifier(string moduleSpecifier)
+    {
+        if (moduleSpecifier.Length >= 2 &&
+            (moduleSpecifier[0] == '"' || moduleSpecifier[0] == '\'') &&
+            moduleSpecifier[^1] == moduleSpecifier[0])
+        {
+            return moduleSpecifier[1..^1];
+        }
+
+        return moduleSpecifier;
+    }
+
+    private DeclaredType? TryResolveJsonImportType(SourceFileSyntax file, string localName)
+    {
+        if (!_resolveJsonModule)
+        {
+            return null;
+        }
+
+        var index = GetFileDeclarationIndex(file);
+        if (!index.ImportsByName.TryGetValue(localName, out var binding))
+        {
+            return null;
+        }
+
+        var jsonPath = ResolveJsonModulePath(file, binding.Import.ModuleSpecifier);
+        if (jsonPath is null)
+        {
+            return null;
+        }
+
+        var shape = GetJsonModuleShape(jsonPath);
+        if (shape is null)
+        {
+            return null;
+        }
+
+        if (binding.Import.DefaultImport?.Value == localName)
+        {
+            return shape.RootType;
+        }
+
+        if (binding.Import.NamespaceImport?.Value == localName)
+        {
+            return CreateJsonNamespaceType(shape, file);
+        }
+
+        foreach (var specifier in binding.Import.NamedImports)
+        {
+            if (specifier.LocalName.Value != localName)
+            {
+                continue;
+            }
+
+            var importedName = specifier.ImportedName.Value;
+            if (importedName == "default")
+            {
+                return shape.RootType;
+            }
+
+            foreach (var property in shape.Properties)
+            {
+                if (property.Name == importedName)
+                {
+                    return property.Type;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private string? ResolveJsonModulePath(SourceFileSyntax fromFile, string moduleSpecifier)
+    {
+        if (!_resolveJsonModule)
+        {
+            return null;
+        }
+
+        var specifier = UnquoteModuleSpecifier(moduleSpecifier);
+        if (!specifier.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var baseDirectory = Path.GetDirectoryName(fromFile.Source.FilePath);
+        if (string.IsNullOrEmpty(baseDirectory))
+        {
+            baseDirectory = ".";
+        }
+
+        try
+        {
+            var fullPath = Path.GetFullPath(Path.Combine(baseDirectory, specifier));
+            return File.Exists(fullPath) ? fullPath : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private JsonModuleShape? GetJsonModuleShape(string jsonPath)
+    {
+        var key = NormalizeProjectPath(jsonPath);
+        if (_jsonModuleShapeCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(jsonPath));
+            var rootType = ConvertJsonType(document.RootElement, 0);
+            var properties = new List<DeclaredProperty>();
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in document.RootElement.EnumerateObject())
+                {
+                    properties.Add(new DeclaredProperty(property.Name, Optional: false, ConvertJsonType(property.Value, 0)));
+                }
+            }
+
+            var shape = new JsonModuleShape(rootType, properties);
+            _jsonModuleShapeCache[key] = shape;
+            return shape;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _jsonModuleShapeCache[key] = null;
+            return null;
+        }
+    }
+
+    private DeclaredType ConvertJsonType(JsonElement element, int depth)
+    {
+        if (depth > 64)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+            {
+                var properties = new List<DeclaredProperty>();
+                foreach (var property in element.EnumerateObject())
+                {
+                    properties.Add(new DeclaredProperty(property.Name, Optional: false, ConvertJsonType(property.Value, depth + 1)));
+                }
+
+                return new ObjectDeclaredType(properties);
+            }
+            case JsonValueKind.Array:
+            {
+                var elementTypes = new List<DeclaredType>();
+                foreach (var item in element.EnumerateArray())
+                {
+                    var itemType = ConvertJsonType(item, depth + 1);
+                    if (itemType is KeywordDeclaredType { Keyword: "any" })
+                    {
+                        continue;
+                    }
+
+                    elementTypes.Add(itemType);
+                }
+
+                if (elementTypes.Count == 0)
+                {
+                    return new ArrayDeclaredType(new KeywordDeclaredType("any"));
+                }
+
+                return new ArrayDeclaredType(CombineJsonTypes(elementTypes));
+            }
+            case JsonValueKind.String:
+                return new KeywordDeclaredType("string");
+            case JsonValueKind.Number:
+                return new KeywordDeclaredType("number");
+            case JsonValueKind.True or JsonValueKind.False:
+                return new KeywordDeclaredType("boolean");
+            case JsonValueKind.Null:
+                return new KeywordDeclaredType(_strictNullChecks ? "null" : "any");
+            default:
+                return new KeywordDeclaredType("any");
+        }
+    }
+
+    private DeclaredType CombineJsonTypes(IReadOnlyList<DeclaredType> types)
+    {
+        var unique = new List<DeclaredType>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var type in types)
+        {
+            var key = TypeFingerprint(type);
+            if (seen.Add(key))
+            {
+                unique.Add(type);
+            }
+        }
+
+        if (unique.Count > 1)
+        {
+            unique = unique.OrderBy(static type => CompareJsonUnionRank(type)).ToList();
+        }
+
+        return unique.Count == 1 ? unique[0] : new UnionDeclaredType(unique);
+    }
+
+    private static int CompareJsonUnionRank(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "string" } => 0,
+        KeywordDeclaredType { Keyword: "number" } => 1,
+        KeywordDeclaredType { Keyword: "bigint" } => 2,
+        KeywordDeclaredType { Keyword: "boolean" } => 3,
+        KeywordDeclaredType { Keyword: "null" } => 4,
+        _ => 5,
+    };
+
+    private ObjectDeclaredType CreateJsonNamespaceType(JsonModuleShape shape, SourceFileSyntax file)
+    {
+        if (UsesEsmJsonNamespace(file))
+        {
+            return new ObjectDeclaredType([new DeclaredProperty("default", Optional: false, shape.RootType)]);
+        }
+
+        var properties = new List<DeclaredProperty>(shape.Properties.Count);
+        foreach (var property in shape.Properties)
+        {
+            if (string.Equals(property.Name, "default", StringComparison.Ordinal))
+            {
+                properties.Add(new DeclaredProperty("default", property.Optional, shape.RootType, property.NameNode));
+            }
+            else
+            {
+                properties.Add(property);
+            }
+        }
+
+        return new ObjectDeclaredType(properties);
+    }
+
+    private bool UsesEsmJsonNamespace(SourceFileSyntax file)
+    {
+        var impliedFormat = ModuleFormatHelpers.GetImpliedNodeFormatForFile(file.Source.FilePath);
+        if (_moduleKind is null)
+        {
+            return impliedFormat == ModuleFormat.EsModule;
+        }
+
+        if (_moduleKind is not ("node16" or "node18" or "node20" or "nodenext"))
+        {
+            return false;
+        }
+
+        return impliedFormat == ModuleFormat.EsModule;
     }
 
     private static TypePrintContext? ContextForScope(InferenceScope? scope, TypePrintContext? parent)

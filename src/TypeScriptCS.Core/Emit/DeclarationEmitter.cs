@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -10,6 +11,8 @@ public sealed partial class DeclarationEmitter
     private readonly TypePrinter _typePrinter;
     private readonly DeclaredTypePrinter _declaredTypePrinter;
     private readonly bool _strictNullChecks;
+    private readonly string? _moduleKind;
+    private readonly bool _resolveJsonModule;
     private SourceFileSyntax _sourceFile = null!;
     private SourceMapBuilder? _sourceMap;
     private int _sourceIndex;
@@ -33,21 +36,43 @@ public sealed partial class DeclarationEmitter
     private readonly HashSet<StatementSyntax> _selectedStatements = [];
     private readonly HashSet<string> _usedImportLocals = new(StringComparer.Ordinal);
     private readonly Dictionary<FunctionDeclarationSyntax, DeclaredType> _functionReturnCache = [];
-    private readonly Dictionary<string, DeclaredType> _functionReturnByNameCache = new(StringComparer.Ordinal);
-    private readonly Dictionary<ClassDeclarationSyntax, Dictionary<string, DeclaredType>> _classPropertyTypeCache = [];
-    private readonly Dictionary<string, DeclaredType> _topLevelTypes = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _inferringTopLevel = new(StringComparer.Ordinal);
+    private readonly Dictionary<(SourceFileSyntax File, string Name), DeclaredType> _topLevelTypes = [];
+    private readonly HashSet<(SourceFileSyntax File, string Name)> _inferringTopLevel = [];
+    private readonly Dictionary<string, SourceFileSyntax> _projectFilesByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<SourceFileSyntax, FileDeclarationIndex> _fileIndexCache = [];
     private bool _sawNonExportedDeclaration;
     private bool _hasExternalModuleIndicator;
-    private bool _hasExplicitModuleMarker;
+    private bool _hasScopeMarker;
 
     private sealed record IndexedDeclaration(string Name, StatementSyntax Statement, VariableDeclarationSyntax? VariableDeclaration = null);
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
-    public DeclarationEmitter(bool strictNullChecks = true)
+    private static readonly Regex TripleSlashReferencePattern = new(
+        @"^///\s*<reference\s+(?<attributes>[^>]*)>",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ReferenceAttributePattern = new(
+        @"(?<name>[A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)')",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public DeclarationEmitter(
+        bool strictNullChecks = true,
+        IEnumerable<SourceFileSyntax>? projectSyntax = null,
+        string? moduleKind = null,
+        bool resolveJsonModule = true)
     {
         _strictNullChecks = strictNullChecks;
+        _moduleKind = string.IsNullOrWhiteSpace(moduleKind) ? null : moduleKind.Trim().ToLowerInvariant();
+        _resolveJsonModule = resolveJsonModule;
+        if (projectSyntax is not null)
+        {
+            foreach (var file in projectSyntax)
+            {
+                _projectFilesByPath[NormalizeProjectPath(file.Source.FilePath)] = file;
+            }
+        }
+
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
         _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter);
     }
@@ -55,7 +80,9 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
+        _projectFilesByPath[NormalizeProjectPath(sourceFile.Source.FilePath)] = sourceFile;
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
+        EmitLeadingLibReferenceDirectives(sourceFile);
         if (!sourceFile.IsExternalModule)
         {
             EmitScriptStatements(sourceFile.Statements);
@@ -90,6 +117,62 @@ public sealed partial class DeclarationEmitter
         return new DeclarationEmitResult(declaration, sourceMap, generatedBaseName + ".map");
     }
 
+    private void EmitLeadingLibReferenceDirectives(SourceFileSyntax sourceFile)
+    {
+        var limit = sourceFile.Statements.Count > 0 ? sourceFile.Statements[0].Span.Start : sourceFile.Source.Length;
+        if (limit <= 0)
+        {
+            return;
+        }
+
+        var prefix = sourceFile.Source.ToString(new TextSpan(0, limit));
+        foreach (var rawLine in prefix.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r').TrimStart();
+            if (line.Length > 0 && line[0] == '\uFEFF')
+            {
+                line = line[1..].TrimStart();
+            }
+
+            if (!line.StartsWith("///", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var match = TripleSlashReferencePattern.Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            string? lib = null;
+            string? preserve = null;
+            foreach (Match attribute in ReferenceAttributePattern.Matches(match.Groups["attributes"].Value))
+            {
+                var name = attribute.Groups["name"].Value;
+                var value = attribute.Groups["double"].Success
+                    ? attribute.Groups["double"].Value
+                    : attribute.Groups["single"].Value;
+                if (string.Equals(name, "lib", StringComparison.Ordinal))
+                {
+                    lib = value;
+                }
+                else if (string.Equals(name, "preserve", StringComparison.Ordinal))
+                {
+                    preserve = value;
+                }
+            }
+
+            if (lib is not null && string.Equals(preserve, "true", StringComparison.Ordinal))
+            {
+                _writer.Write("/// <reference lib=\"");
+                _writer.Write(lib);
+                _writer.Write("\" preserve=\"true\" />");
+                _writer.WriteLine();
+            }
+        }
+    }
+
     private void EmitScriptStatements(IReadOnlyList<StatementSyntax> statements)
     {
         foreach (var statement in statements)
@@ -118,21 +201,17 @@ public sealed partial class DeclarationEmitter
                     break;
                 case ExportDeclarationSyntax exportDeclaration:
                     _selectedStatements.Add(exportDeclaration);
-                    if (exportDeclaration.ModuleSpecifier is null && exportDeclaration.NamedExports.Count == 0 && exportDeclaration.NamespaceExport is null)
-                    {
-                        _hasExplicitModuleMarker = true;
-                    }
-
+                    _hasScopeMarker = true;
                     break;
                 case ExportAssignmentSyntax:
                     _selectedStatements.Add(statement);
-                    _hasExplicitModuleMarker = true;
+                    _hasScopeMarker = true;
                     break;
                 case NamespaceExportDeclarationSyntax:
                     _selectedStatements.Add(statement);
                     break;
                 default:
-                    if (HasExportOrDeclareModifier(statement))
+                    if (HasExportModifier(statement) || IsAmbientModuleDeclaration(statement))
                     {
                         SelectStatement(statement);
                     }
@@ -240,7 +319,7 @@ public sealed partial class DeclarationEmitter
                             _hasExternalModuleIndicator = true;
                         }
 
-                        if (!IsExportedStatement(statement))
+                        if (!HasExportModifier(statement) && !IsAmbientModuleDeclaration(statement))
                         {
                             _sawNonExportedDeclaration = true;
                         }
@@ -252,7 +331,7 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        if ((_sawNonExportedDeclaration && !_hasExplicitModuleMarker) || !_hasExternalModuleIndicator)
+        if ((_sawNonExportedDeclaration && !_hasScopeMarker) || !_hasExternalModuleIndicator)
         {
             _writer.WriteLine("export {};");
         }
@@ -431,11 +510,12 @@ public sealed partial class DeclarationEmitter
         return import.NamedImports.Any(specifier => _usedImportLocals.Contains(specifier.LocalName.Value));
     }
 
-    private static bool HasExportOrDeclareModifier(StatementSyntax statement) => GetModifiers(statement) is SyntaxModifiers modifiers &&
-        (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Declare | SyntaxModifiers.Default)) != 0;
-
     private static bool HasExportModifier(StatementSyntax statement) => GetModifiers(statement) is SyntaxModifiers modifiers &&
         (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) != 0;
+
+    private static bool IsAmbientModuleDeclaration(StatementSyntax statement) =>
+        statement is ModuleDeclarationSyntax moduleDeclaration &&
+        (moduleDeclaration.Keyword == SyntaxKind.GlobalKeyword || moduleDeclaration.Name is not IdentifierNameSyntax);
 
     private bool IsExportedStatement(StatementSyntax statement)
     {
@@ -724,9 +804,14 @@ public sealed partial class DeclarationEmitter
             declaration.Modifiers,
             inNamespace,
             keepExport,
-            addDeclare: false,
+            addDeclare: (declaration.Modifiers & SyntaxModifiers.Declare) != 0,
             mappedExportEnd: FindExportEnd(declaration),
             mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
                 declaration.Source,
                 declaration.Span.Start,
                 declaration.Name.Span.Start,
@@ -782,9 +867,14 @@ public sealed partial class DeclarationEmitter
             declaration.Modifiers,
             inNamespace,
             keepExport,
-            addDeclare: false,
+            addDeclare: (declaration.Modifiers & SyntaxModifiers.Declare) != 0,
             mappedExportEnd: FindExportEnd(declaration),
             mappedDefaultEnd: FindDefaultEnd(
+                declaration.Source,
+                declaration.Span.Start,
+                declaration.Name.Span.Start,
+                declaration.Modifiers),
+            mappedDeclareEnd: FindDeclareEnd(
                 declaration.Source,
                 declaration.Span.Start,
                 declaration.Name.Span.Start,
@@ -1102,6 +1192,11 @@ public sealed partial class DeclarationEmitter
         _writer.WriteLine(" {");
         _writer.Indent();
 
+        if (declaration.Members.Any(IsPrivateIdentifierMember))
+        {
+            _writer.WriteLine("#private;");
+        }
+
         var expandParameterProperties = true;
         if (expandParameterProperties)
         {
@@ -1123,6 +1218,11 @@ public sealed partial class DeclarationEmitter
         var classScope = new InferenceScope { ClassDeclaration = declaration };
         foreach (var member in declaration.Members)
         {
+            if (IsPrivateIdentifierMember(member))
+            {
+                continue;
+            }
+
             EmitClassMember(declaration, member, classContext, classScope, expandParameterProperties);
         }
 
@@ -1158,6 +1258,22 @@ public sealed partial class DeclarationEmitter
 
         _writer.WriteLine(";");
     }
+
+    private static NameSyntax? GetClassMemberName(ClassElementSyntax member) => member switch
+    {
+        PropertyDeclarationSyntax property => property.Name,
+        MethodDeclarationSyntax method => method.Name,
+        GetAccessorDeclarationSyntax getter => getter.Name,
+        SetAccessorDeclarationSyntax setter => setter.Name,
+        _ => null,
+    };
+
+    private static bool IsPrivateIdentifierName(NameSyntax name) =>
+        name.Kind == SyntaxKind.PrivateIdentifier ||
+        (name is IdentifierNameSyntax identifier && identifier.Value.StartsWith("#", StringComparison.Ordinal));
+
+    private static bool IsPrivateIdentifierMember(ClassElementSyntax member) =>
+        GetClassMemberName(member) is { } name && IsPrivateIdentifierName(name);
 
     private void PrintHeritage(IReadOnlyList<HeritageClauseSyntax> clauses, TypePrintContext? context)
     {
@@ -1208,6 +1324,11 @@ public sealed partial class DeclarationEmitter
             case PropertyDeclarationSyntax property:
                 EnterNode(property);
                 EmitMemberModifiers(property, property.Modifiers);
+                if ((property.Modifiers & SyntaxModifiers.Accessor) != 0)
+                {
+                    WriteMappedModifier(property, "accessor");
+                }
+
                 PrintName(property.Name);
                 if (property.IsOptional)
                 {
@@ -1314,11 +1435,7 @@ public sealed partial class DeclarationEmitter
                 _writer.Write('(');
                 PrintParameterList(getter.Parameters, classContext, classScope);
                 _writer.Write(')');
-                var getterReturn = getter.ReturnType is not null
-                    ? new SyntaxDeclaredType(getter.ReturnType)
-                    : getter.Body is not null
-                        ? InferAccessorReturnType(getter.Body, classScope)
-                        : new KeywordDeclaredType("any");
+                var getterReturn = InferGetterReturnType(declaration, getter, classScope);
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(getterReturn, classContext);
                 _writer.Write(';');
@@ -1396,7 +1513,18 @@ public sealed partial class DeclarationEmitter
             return new KeywordDeclaredType("any");
         }
 
-        var scope = new InferenceScope { Parent = classScope, ClassDeclaration = classScope.ClassDeclaration };
+        if (_methodReturnCache.TryGetValue(method, out var cached))
+        {
+            return cached;
+        }
+
+        _methodReturnCache[method] = new KeywordDeclaredType("any");
+        var scope = new InferenceScope
+        {
+            Parent = classScope,
+            ClassDeclaration = classScope.ClassDeclaration,
+            SourceFile = classScope.SourceFile ?? _sourceFile,
+        };
         foreach (var parameter in method.Parameters)
         {
             if (parameter.Name is IdentifierNameSyntax identifier)
@@ -1409,15 +1537,54 @@ public sealed partial class DeclarationEmitter
 
         var returns = new List<DeclaredType>();
         CollectReturnTypes(method.Body.Statements, scope, returns);
-        return returns.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returns);
+        var inferred = returns.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returns);
+        _methodReturnCache[method] = inferred;
+        return inferred;
     }
 
     private DeclaredType InferAccessorReturnType(BlockSyntax body, InferenceScope classScope)
     {
-        var scope = new InferenceScope { Parent = classScope, ClassDeclaration = classScope.ClassDeclaration };
+        var scope = new InferenceScope
+        {
+            Parent = classScope,
+            ClassDeclaration = classScope.ClassDeclaration,
+            SourceFile = classScope.SourceFile ?? _sourceFile,
+        };
         var returns = new List<DeclaredType>();
         CollectReturnTypes(body.Statements, scope, returns);
         return returns.Count == 0 ? new KeywordDeclaredType("void") : CombineTypes(returns);
+    }
+
+    private DeclaredType InferGetterReturnType(
+        ClassDeclarationSyntax declaration,
+        GetAccessorDeclarationSyntax getter,
+        InferenceScope classScope)
+    {
+        if (getter.ReturnType is not null)
+        {
+            return new SyntaxDeclaredType(getter.ReturnType);
+        }
+
+        foreach (var candidate in declaration.Members)
+        {
+            if (candidate is SetAccessorDeclarationSyntax setter &&
+                setter.Name.Value == getter.Name.Value &&
+                (setter.Modifiers & SyntaxModifiers.Static) == (getter.Modifiers & SyntaxModifiers.Static) &&
+                setter.Parameters.Count > 0)
+            {
+                var parameterType = setter.Parameters[0].Type;
+                if (parameterType is not null)
+                {
+                    return new SyntaxDeclaredType(parameterType);
+                }
+
+                break;
+            }
+        }
+
+        return getter.Body is not null
+            ? InferAccessorReturnType(getter.Body, classScope)
+            : new KeywordDeclaredType("any");
     }
 
     private void EmitMemberModifiers(SyntaxNode member, SyntaxModifiers modifiers)
@@ -2212,6 +2379,11 @@ public sealed partial class DeclarationEmitter
 
     private void EnterNode(SyntaxNode node)
     {
+        if (_sourceFile is null || !IsCurrentSource(node))
+        {
+            return;
+        }
+
         MapSourcePosition(SourceMapRanges.GetStart(node));
         if (_sourceMap is null)
         {
@@ -2229,6 +2401,11 @@ public sealed partial class DeclarationEmitter
 
     private void ExitNode(SyntaxNode node)
     {
+        if (_sourceFile is null || !IsCurrentSource(node))
+        {
+            return;
+        }
+
         if (_sourceMap is not null)
         {
             var frameIndex = FindMappingFrame(node);
@@ -2251,6 +2428,11 @@ public sealed partial class DeclarationEmitter
 
         MapSourcePosition(SourceMapRanges.GetEnd(node));
     }
+
+    private bool IsCurrentSource(SyntaxNode node) =>
+        _sourceFile is not null &&
+        (ReferenceEquals(node.Source, _sourceFile.Source) ||
+         string.Equals(node.Source.FilePath, _sourceFile.Source.FilePath, StringComparison.Ordinal));
 
     private int FindMappingFrame(SyntaxNode node)
     {
@@ -2331,6 +2513,21 @@ public sealed partial class DeclarationEmitter
             method.IsOptional)
         {
             InjectQuestionTokenMappings(name, frame.EndLine, frame.EndColumn);
+            return;
+        }
+
+        if (parent.Node is ParameterSyntax directParameter && ReferenceEquals(directParameter.Name, name))
+        {
+            if (directParameter.IsRest)
+            {
+                AddDeferredSourceMapping(frame.Line, frame.Column - 3, SourceMapRanges.GetStart(directParameter));
+            }
+
+            if (directParameter.IsOptional)
+            {
+                InjectQuestionTokenMappings(name, frame.EndLine, frame.EndColumn);
+            }
+
             return;
         }
 

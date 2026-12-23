@@ -4,9 +4,13 @@ namespace TypeScriptCS.Emit;
 
 internal abstract record DeclaredType;
 
-internal sealed record SyntaxDeclaredType(TypeSyntax Syntax) : DeclaredType;
+internal sealed record SyntaxDeclaredType(TypeSyntax Syntax, bool MapSource = true) : DeclaredType;
 
-internal sealed record NamedDeclaredType(string Name) : DeclaredType;
+internal sealed record NamedDeclaredType(
+    string Name,
+    ClassDeclarationSyntax? ClassDeclaration = null,
+    SourceFileSyntax? SourceFile = null,
+    bool IsClassReference = false) : DeclaredType;
 
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
@@ -21,7 +25,7 @@ internal sealed record FunctionDeclaredType(
     IReadOnlyList<ParameterSyntax> Parameters,
     DeclaredType ReturnType) : DeclaredType;
 
-internal sealed record DeclaredProperty(string Name, bool Optional, DeclaredType Type);
+internal sealed record DeclaredProperty(string Name, bool Optional, DeclaredType Type, NameSyntax? NameNode = null);
 
 internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePrinter)
 {
@@ -30,7 +34,15 @@ internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePri
         switch (type)
         {
             case SyntaxDeclaredType syntax:
-                typePrinter.Print(syntax.Syntax, context);
+                if (syntax.MapSource)
+                {
+                    typePrinter.Print(syntax.Syntax, context);
+                }
+                else
+                {
+                    typePrinter.PrintSynthesized(syntax.Syntax, context);
+                }
+
                 break;
             case NamedDeclaredType named:
                 writer.Write(named.Name);
@@ -119,7 +131,15 @@ internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePri
         writer.Indent();
         foreach (var property in objectType.Properties)
         {
-            writer.Write(property.Name);
+            if (property.NameNode is not null)
+            {
+                typePrinter.PrintSourceName(property.NameNode);
+            }
+            else
+            {
+                writer.Write(property.Name);
+            }
+
             if (property.Optional)
             {
                 writer.Write('?');

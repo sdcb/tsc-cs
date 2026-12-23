@@ -53,11 +53,29 @@ public sealed class TypePrinter(
     Action<SyntaxNode>? enterNode = null,
     Action<SyntaxNode>? exitNode = null)
 {
+    private bool _suppressSourceMaps;
+
     public void Print(TypeSyntax type) => Print(type, context: null);
+
+    public void PrintSynthesized(TypeSyntax type, TypePrintContext? context = null)
+    {
+        var previous = _suppressSourceMaps;
+        _suppressSourceMaps = true;
+        try
+        {
+            Print(type, context);
+        }
+        finally
+        {
+            _suppressSourceMaps = previous;
+        }
+    }
+
+    public void PrintSourceName(SyntaxNode node) => WriteIdentifier(node);
 
     public void Print(TypeSyntax type, TypePrintContext? context)
     {
-        var map = type.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = !_suppressSourceMaps && type.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(type);
@@ -309,6 +327,12 @@ public sealed class TypePrinter(
 
     public void PrintParameter(ParameterSyntax parameter, bool includeParameterProperties = false, TypePrintContext? context = null)
     {
+        var map = !_suppressSourceMaps && parameter.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        if (map)
+        {
+            enterNode?.Invoke(parameter);
+        }
+
         if (includeParameterProperties)
         {
             if ((parameter.Modifiers & SyntaxModifiers.Public) != 0) writer.Write("public ");
@@ -338,6 +362,11 @@ public sealed class TypePrinter(
             // Declaration emit makes implicit parameter types explicit (for example, call
             // signatures inside interfaces print `(value: any)`).
             writer.Write(": any");
+        }
+
+        if (map)
+        {
+            exitNode?.Invoke(parameter);
         }
     }
 
@@ -501,7 +530,7 @@ public sealed class TypePrinter(
 
     public void PrintTypeElement(TypeElementSyntax member, TypePrintContext? context = null)
     {
-        var map = member.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = !_suppressSourceMaps && member.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(member);
@@ -804,7 +833,7 @@ public sealed class TypePrinter(
 
     private void WriteIdentifier(SyntaxNode identifier)
     {
-        var map = identifier.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = !_suppressSourceMaps && identifier.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(identifier);

@@ -117,9 +117,18 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        var classScope = new InferenceScope { ClassDeclaration = declaration };
+        var classScope = new InferenceScope
+        {
+            ClassDeclaration = declaration,
+            SourceFile = SourceFileForNode(declaration) ?? _sourceFile,
+        };
         foreach (var member in declaration.Members)
         {
+            if (IsPrivateIdentifierMember(member))
+            {
+                continue;
+            }
+
             switch (member)
             {
                 case PropertyDeclarationSyntax property:
