@@ -874,7 +874,10 @@ public sealed partial class DeclarationEmitter
     private string MapEmittedModuleExtension(string path)
     {
         var lower = path.ToLowerInvariant();
-        if (string.Equals(_moduleKind, "commonjs", StringComparison.Ordinal))
+        var normalizedPath = path.Replace('\\', '/');
+        if (string.Equals(_moduleKind, "commonjs", StringComparison.Ordinal) &&
+            (normalizedPath.Contains("/node_modules/", StringComparison.OrdinalIgnoreCase) ||
+             normalizedPath.StartsWith("node_modules/", StringComparison.OrdinalIgnoreCase)))
         {
             if (lower.EndsWith(".d.ts", StringComparison.Ordinal))
             {
