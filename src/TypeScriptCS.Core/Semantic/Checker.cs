@@ -5514,14 +5514,58 @@ public sealed partial class Checker
                 }
                 else
                 {
-                    foreach (var parameterMember in parameterUnion.Types)
+                    // Provenance: upstream `inferToMultipleTypes` (internal/checker/inference.go)
+                    // infers to non-naked union members first and only falls back to a naked
+                    // type variable for source types not matched by a structural member.  This
+                    // lets callback return `T[]` infer `T` from `U | readonly U[]` instead of
+                    // binding `U = T[]` and producing `T[][]` (for example Array.flatMap).
+                    var nakedMembers = parameterUnion.Types
+                        .OfType<TypeParameterType>()
+                        .ToArray();
+                    var structuralMembers = parameterUnion.Types
+                        .Where(static member => member is not TypeParameterType)
+                        .ToArray();
+                    if (nakedMembers.Length > 0 && structuralMembers.Length > 0)
                     {
-                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        var matchedStructuralMember = false;
+                        foreach (var parameterMember in structuralMembers)
                         {
-                            break;
+                            if (state.IsComplete || state.RemainingSteps <= 0)
+                            {
+                                break;
+                            }
+
+                            var mappingCount = state.Mapping.Count;
+                            InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
+                            if (state.Mapping.Count > mappingCount)
+                            {
+                                matchedStructuralMember = true;
+                            }
                         }
 
-                        InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
+                        if (!matchedStructuralMember && !state.IsComplete && state.RemainingSteps > 0)
+                        {
+                            foreach (var nakedMember in nakedMembers)
+                            {
+                                InferTypeArgumentsCore(nakedMember, argumentType, state, depth + 1);
+                                if (state.IsComplete || state.RemainingSteps <= 0)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (var parameterMember in parameterUnion.Types)
+                        {
+                            if (state.IsComplete || state.RemainingSteps <= 0)
+                            {
+                                break;
+                            }
+
+                            InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
+                        }
                     }
                 }
 
