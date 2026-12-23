@@ -47,7 +47,7 @@ public sealed class DeclarationEmitterAdvancedTests
     {
         Assert.Equal("declare module \"foo\";\n", Emit("declare module \"foo\";\n"));
         Assert.Equal(
-            "export declare enum Direction {\n    Up,\n    Down = 2,\n}\n",
+            "export declare enum Direction {\n    Up = 0,\n    Down = 2\n}\n",
             Emit("export enum Direction { Up, Down = 2 }\n"));
 
         var objectOutput = Emit("export interface Callable { (x: string): number; new (x: string): object; run?(flag: boolean): void; }\n");

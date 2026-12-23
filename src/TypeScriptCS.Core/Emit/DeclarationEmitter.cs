@@ -1685,17 +1685,45 @@ public sealed partial class DeclarationEmitter
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(" {");
         _writer.Indent();
-        foreach (var member in declaration.Members)
+        var previousMembers = new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
+        var previousValue = EnumConstantValue.Unknown;
+        var hasPrevious = false;
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
         {
+            var member = declaration.Members[memberIndex];
             EnterNode(member);
             PrintName(member.Name);
+            var value = EnumConstantValue.Unknown;
             if (member.Initializer is not null)
             {
+                if (EnumConstantEvaluator.TryEvaluate(member.Initializer, previousMembers, out value) && value.IsKnown)
+                {
+                    _writer.Write(" = ");
+                    _writer.Write(value.ToLiteral());
+                }
+            }
+            else if (!hasPrevious)
+            {
+                value = EnumConstantValue.FromNumber(0);
                 _writer.Write(" = ");
-                _writer.WriteUtf8(member.Initializer.Source.Slice(member.Initializer.Span));
+                _writer.Write(value.ToLiteral());
+            }
+            else if (previousValue.Kind == EnumConstantValueKind.Number)
+            {
+                value = EnumConstantValue.FromNumber(previousValue.Number + 1);
+                _writer.Write(" = ");
+                _writer.Write(value.ToLiteral());
             }
 
-            _writer.Write(',');
+            previousMembers[GetEnumMemberName(member.Name)] = value;
+            previousValue = value;
+            hasPrevious = true;
+
+            if (memberIndex + 1 < declaration.Members.Count)
+            {
+                _writer.Write(',');
+            }
+
             ExitNode(member);
             _writer.WriteLine();
         }
@@ -1704,6 +1732,14 @@ public sealed partial class DeclarationEmitter
         _writer.Write('}');
         ExitNode(declaration);
         _writer.WriteLine();
+    }
+
+    private static string GetEnumMemberName(NameSyntax name)
+    {
+        var text = name.Text;
+        return name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral && text.Length >= 2
+            ? text[1..^1]
+            : text;
     }
 
     private void EmitModule(

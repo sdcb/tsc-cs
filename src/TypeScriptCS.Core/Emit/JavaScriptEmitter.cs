@@ -1,6 +1,7 @@
 using System.Text;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Emit;
 
@@ -557,6 +558,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteEnumDeclaration(EnumDeclarationSyntax declaration, bool suppressExport = false)
     {
+        if ((declaration.Modifiers & SyntaxModifiers.Const) != 0 && !_options.PreserveConstEnums)
+        {
+            return;
+        }
+
         if (!suppressExport)
         {
             EmitExportPrefix(declaration.Modifiers, declaration);
@@ -568,19 +574,56 @@ public sealed partial class JavaScriptEmitter
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(") {");
         _writer.Indent();
-        var nextValue = 0;
-        var numeric = true;
+        var values = new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
+        var memberNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var member in declaration.Members)
         {
-            var displayName = QuoteJavaScriptString(member.Name is LiteralNameSyntax && member.Name.Kind == SyntaxKind.StringLiteral
-                ? UnquoteEnumName(member.Name.Text)
-                : member.Name.Text);
+            memberNames.Add(GetEnumMemberName(member.Name));
+        }
+
+        var previousValue = EnumConstantValue.Unknown;
+        var hasPrevious = false;
+        foreach (var member in declaration.Members)
+        {
+            var memberName = GetEnumMemberName(member.Name);
+            var displayName = QuoteJavaScriptString(memberName);
+            EnumConstantValue value;
             if (member.Initializer is not null)
             {
-                numeric = TryGetNumericEnumValue(member.Initializer, out nextValue);
+                EnumConstantEvaluator.TryEvaluate(member.Initializer, values, out value);
+            }
+            else if (!hasPrevious)
+            {
+                value = EnumConstantValue.FromNumber(0);
+            }
+            else if (previousValue.Kind == EnumConstantValueKind.Number)
+            {
+                value = EnumConstantValue.FromNumber(previousValue.Number + 1);
+            }
+            else
+            {
+                value = EnumConstantValue.Unknown;
             }
 
-            if (numeric)
+            var isString = member.Initializer is not null && EnumConstantEvaluator.IsStringExpression(member.Initializer, values);
+            if (isString)
+            {
+                WriteIdentifier(declaration.Name);
+                _writer.Write('[');
+                _writer.Write(displayName);
+                _writer.Write("] = ");
+                if (value.IsString)
+                {
+                    _writer.Write(QuoteJavaScriptString(value.Text));
+                }
+                else
+                {
+                    WriteEnumInitializerExpression(declaration, member.Initializer!, memberNames);
+                }
+
+                _writer.WriteLine(";");
+            }
+            else
             {
                 WriteIdentifier(declaration.Name);
                 _writer.Write('[');
@@ -590,35 +633,111 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write("] = ");
                 if (member.Initializer is null)
                 {
-                    _writer.Write(nextValue.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    if (value.IsKnown)
+                    {
+                        _writer.Write(value.ToLiteral());
+                    }
+                    else
+                    {
+                        _writer.Write("void 0");
+                    }
+                }
+                else if (value.IsKnown)
+                {
+                    _writer.Write(value.ToLiteral());
                 }
                 else
                 {
-                    WriteExpression(member.Initializer);
+                    WriteEnumInitializerExpression(declaration, member.Initializer, memberNames);
                 }
 
                 _writer.Write("] = ");
                 _writer.Write(displayName);
                 _writer.WriteLine(";");
-                nextValue++;
             }
-            else
-            {
-                WriteIdentifier(declaration.Name);
-                _writer.Write('[');
-                _writer.Write(displayName);
-                _writer.Write("] = ");
-                WriteExpression(member.Initializer!);
-                _writer.WriteLine(";");
-            }
+
+            WriteTrailingLineComment(member);
+            values[memberName] = value;
+            previousValue = value;
+            hasPrevious = true;
         }
 
         _writer.Unindent();
-        _writer.Write("}(");
+        _writer.Write("})(");
         WriteIdentifier(declaration.Name);
         _writer.Write(" || (");
         WriteIdentifier(declaration.Name);
-        _writer.WriteLine(" = {})));");
+        _writer.WriteLine(" = {}));");
+    }
+
+    private static string GetEnumMemberName(NameSyntax name) =>
+        name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral
+            ? UnquoteEnumName(name.Text)
+            : name.Text;
+
+    private void WriteEnumInitializerExpression(
+        EnumDeclarationSyntax declaration,
+        ExpressionSyntax expression,
+        IReadOnlySet<string> memberNames)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier when memberNames.Contains(identifier.Value):
+                WriteIdentifier(declaration.Name);
+                _writer.Write('.');
+                WriteExpression(identifier);
+                break;
+            case ParenthesizedExpressionSyntax parenthesized:
+                _writer.Write('(');
+                WriteEnumInitializerExpression(declaration, parenthesized.Expression, memberNames);
+                _writer.Write(')');
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                _writer.Write(prefix.OperatorToken.GetText());
+                if (prefix.OperatorToken is SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword or SyntaxKind.AwaitKeyword)
+                {
+                    _writer.Write(' ');
+                }
+
+                WriteEnumInitializerExpression(declaration, prefix.Operand, memberNames);
+                break;
+            case BinaryExpressionSyntax binary:
+                WriteEnumInitializerExpression(declaration, binary.Left, memberNames);
+                if (binary.OperatorToken == SyntaxKind.CommaToken)
+                {
+                    _writer.Write(", ");
+                }
+                else
+                {
+                    _writer.Write(' ');
+                    _writer.Write(binary.OperatorToken.GetText());
+                    _writer.Write(' ');
+                }
+
+                WriteEnumInitializerExpression(declaration, binary.Right, memberNames);
+                break;
+            case PropertyAccessExpressionSyntax access:
+                WriteEnumInitializerExpression(declaration, access.Expression, memberNames);
+                _writer.Write(access.IsOptional ? "?." : ".");
+                WriteIdentifier(access.Name);
+                break;
+            case ElementAccessExpressionSyntax element:
+                WriteEnumInitializerExpression(declaration, element.Expression, memberNames);
+                _writer.Write(element.IsOptional ? "?.[" : "[");
+                WriteEnumInitializerExpression(declaration, element.ArgumentExpression, memberNames);
+                _writer.Write(']');
+                break;
+            case ConditionalExpressionSyntax conditional:
+                WriteEnumInitializerExpression(declaration, conditional.Condition, memberNames);
+                _writer.Write(" ? ");
+                WriteEnumInitializerExpression(declaration, conditional.WhenTrue, memberNames);
+                _writer.Write(" : ");
+                WriteEnumInitializerExpression(declaration, conditional.WhenFalse, memberNames);
+                break;
+            default:
+                WriteExpression(expression);
+                break;
+        }
     }
 
     private static string UnquoteEnumName(string name) => name.Length >= 2 && (name[0] == '\'' || name[0] == '"') ? name[1..^1] : name;
@@ -654,25 +773,6 @@ public sealed partial class JavaScriptEmitter
 
         builder.Append('"');
         return builder.ToString();
-    }
-
-    private static bool TryGetNumericEnumValue(ExpressionSyntax expression, out int value)
-    {
-        if (expression is LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal &&
-            int.TryParse(literal.Source.Slice(literal.Span), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value))
-        {
-            return true;
-        }
-
-        if (expression is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.MinusToken, Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } operand } &&
-            int.TryParse(operand.Source.Slice(operand.Span), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value))
-        {
-            value = -value;
-            return true;
-        }
-
-        value = 0;
-        return false;
     }
 
     private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false, string? nameOverride = null)
@@ -1245,6 +1345,24 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
+    private static bool HasLineBreakBetween(SourceText source, int start, int end)
+    {
+        if (end <= start)
+        {
+            return false;
+        }
+
+        foreach (var value in source.Slice(start, end - start))
+        {
+            if (value is (byte)'\n' or (byte)'\r')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private void WriteExpression(ExpressionSyntax expression)
     {
         EnterNode(expression);
@@ -1285,15 +1403,37 @@ public sealed partial class JavaScriptEmitter
                 WriteExpression(taggedTemplate.Template);
                 break;
             case ArrayLiteralExpressionSyntax arrayLiteral:
+                var multilineArray = arrayLiteral.Elements.Count > 0 &&
+                    HasLineBreakBetween(arrayLiteral.Source, arrayLiteral.Span.Start + 1, arrayLiteral.Elements[0].Span.Start);
                 _writer.Write('[');
+                if (multilineArray)
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
+                }
+
                 for (var i = 0; i < arrayLiteral.Elements.Count; i++)
                 {
                     if (i > 0)
                     {
-                        _writer.Write(", ");
+                        _writer.Write(',');
+                        if (multilineArray && HasLineBreakBetween(arrayLiteral.Source, arrayLiteral.Elements[i - 1].Span.End, arrayLiteral.Elements[i].Span.Start))
+                        {
+                            _writer.WriteLine();
+                        }
+                        else
+                        {
+                            _writer.Write(' ');
+                        }
                     }
 
                     WriteExpression(arrayLiteral.Elements[i]);
+                }
+
+                if (multilineArray)
+                {
+                    _writer.WriteLine();
+                    _writer.Unindent();
                 }
 
                 _writer.Write(']');
@@ -2257,7 +2397,7 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void WriteTrailingLineComment(StatementSyntax statement)
+    private void WriteTrailingLineComment(SyntaxNode statement)
     {
         var bytes = statement.Source.Bytes;
         var position = statement.Span.End;
@@ -2379,7 +2519,13 @@ public sealed partial class JavaScriptEmitter
                 break;
             }
 
-            (comments ??= []).Add((start, cursor));
+            var commentEnd = cursor;
+            while (commentEnd < bytes.Length && bytes[commentEnd] is not (byte)'\r' and not (byte)'\n')
+            {
+                commentEnd++;
+            }
+
+            (comments ??= []).Add((start, commentEnd));
             cursor = lineStart;
         }
 
