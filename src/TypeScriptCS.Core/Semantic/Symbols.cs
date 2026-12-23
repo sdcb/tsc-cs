@@ -885,9 +885,15 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     private List<EnumDeclarationSyntax>? _enumDeclarations;
     private List<ValueSymbol>? _mergedNamespaceValues;
     private List<TextSpan>? _additionalDeclarationSpans;
-    private Func<TsType>? _deferredTypeResolver;
 
-    public TsType Type { get; set; } = PrimitiveType.Any;
+    /// <summary>Checker-owned caches and derived links, separated from declaration metadata.</summary>
+    public ValueSymbolLinks Links { get; } = new();
+
+    public TsType Type
+    {
+        get => Links.ResolvedType;
+        set => Links.ResolvedType = value;
+    }
 
     public SyntaxModifiers Modifiers { get; init; }
 
@@ -950,14 +956,18 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public TypeSymbol? DeclarationTypeSymbol { get; set; }
 
-    public bool IsTypeResolved { get; set; }
+    public bool IsTypeResolved
+    {
+        get => Links.IsTypeResolved;
+        set => Links.IsTypeResolved = value;
+    }
 
     internal Func<TsType>? DeferredTypeResolver
     {
-        get => _deferredTypeResolver;
+        get => Links.DeferredTypeResolver;
         init
         {
-            _deferredTypeResolver = value;
+            Links.DeferredTypeResolver = value;
             if (value is not null)
             {
                 // Upstream newSymbolEx sets CheckFlagsDeferredType together with the
@@ -971,11 +981,23 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     /// A variable declared without a type annotation or initializer has an evolving any type.
     /// Top-level uses narrow from undefined; uses captured by nested functions report TS7005.
     /// </summary>
-    internal bool IsEvolvingAny { get; set; }
+    internal bool IsEvolvingAny
+    {
+        get => Links.IsEvolvingAny;
+        set => Links.IsEvolvingAny = value;
+    }
 
-    internal int ImplicitAnyDeclarationDepth { get; set; }
+    internal int ImplicitAnyDeclarationDepth
+    {
+        get => Links.ImplicitAnyDeclarationDepth;
+        set => Links.ImplicitAnyDeclarationDepth = value;
+    }
 
-    internal bool ImplicitAnyDeclarationReported { get; set; }
+    internal bool ImplicitAnyDeclarationReported
+    {
+        get => Links.ImplicitAnyDeclarationReported;
+        set => Links.ImplicitAnyDeclarationReported = value;
+    }
 
     internal bool HasMergedNamespaces => _mergedNamespaceValues is { Count: > 0 };
 
