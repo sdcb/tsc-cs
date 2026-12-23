@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -2261,6 +2262,11 @@ public sealed class TypeResolver
             return classSymbol.Instantiate(arguments);
         }
 
+        if (symbol is EnumSymbol enumSymbol)
+        {
+            return GetEnumType(enumSymbol);
+        }
+
         return symbol.Type;
     }
 
@@ -2445,22 +2451,39 @@ public sealed class TypeResolver
                             : ReportTypeOnlyNamespace(qualifiedName.Right.Span, 2749, string.Join(".", segments));
                     }
 
+                    if (i == 1 && TryGetRootEnumSymbol(root, referenceSpan, out var rootEnum))
+                    {
+                        return ResolveEnumMemberReference(rootEnum, segment, qualifiedName);
+                    }
+
                     ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
                     return ErrorType.Instance;
                 }
 
-                if (!localScope.Namespaces.TryGetValue(segment, out var nestedScope))
+                if (localScope.Namespaces.TryGetValue(segment, out var nestedScope))
                 {
-                    ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
-                    return ErrorType.Instance;
+                    localScope = nestedScope;
+                    continue;
                 }
 
-                localScope = nestedScope;
+                if (i == segments.Count - 2 &&
+                    TryGetLocalEnumSymbol(localScope, segment, referenceSpan, out var localEnum))
+                {
+                    return ResolveEnumMemberReference(localEnum, segments[i + 1], qualifiedName);
+                }
+
+                ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
+                return ErrorType.Instance;
             }
         }
 
         if (!TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
         {
+            if (TryGetRootEnumSymbol(root, referenceSpan, out var rootEnum))
+            {
+                return ResolveEnumMemberReference(rootEnum, segments[^1], qualifiedName);
+            }
+
             if (!alreadyReported)
             {
                 _diagnostics.ReportError(_source, referenceSpan, 2503, DiagnosticMessages.Format(2503, root));
@@ -2505,16 +2528,119 @@ public sealed class TypeResolver
                 return ErrorType.Instance;
             }
 
-            if (binding.ValueSymbol is null || ResolveLinkedValueType(binding.Owner, binding.ValueSymbol) is not ModuleNamespaceType nestedNamespace)
+            if (binding.ValueSymbol is not null &&
+                ResolveLinkedValueType(binding.Owner, binding.ValueSymbol) is ModuleNamespaceType nestedNamespace)
             {
-                ReportNamespaceMemberMissing(namespaceType, segment, qualifiedName.Right.Span);
-                return ErrorType.Instance;
+                namespaceType = nestedNamespace;
+                continue;
             }
 
-            namespaceType = nestedNamespace;
+            if (i == segments.Count - 2 &&
+                TryGetEnumSymbol(binding.TypeSymbol, binding.ValueSymbol, referenceSpan, out var exportedEnum))
+            {
+                return ResolveEnumMemberReference(exportedEnum, segments[i + 1], qualifiedName);
+            }
+
+            ReportNamespaceMemberMissing(namespaceType, segment, qualifiedName.Right.Span);
+            return ErrorType.Instance;
         }
 
         return ErrorType.Instance;
+    }
+
+    private TsType ResolveEnumMemberReference(EnumSymbol enumSymbol, string memberName, QualifiedNameSyntax qualifiedName)
+    {
+        if (TryGetEnumMemberType(enumSymbol, memberName, out var memberType))
+        {
+            return memberType;
+        }
+
+        _diagnostics.ReportError(
+            _source,
+            qualifiedName.Right.Span,
+            2694,
+            DiagnosticMessages.Format(2694, enumSymbol.Name, memberName));
+        return ErrorType.Instance;
+    }
+
+    private bool TryGetRootEnumSymbol(string name, TextSpan referenceSpan, out EnumSymbol enumSymbol)
+    {
+        TypeSymbol? symbol = null;
+        if (_types.TryGetValue(name, out var localType))
+        {
+            symbol = localType;
+        }
+        else if (_libraries is not null && _libraries.TryGetType(name, out var libraryType))
+        {
+            symbol = libraryType;
+        }
+
+        if (symbol is not null)
+        {
+            return TryUnwrapEnumSymbol(symbol, referenceSpan, out enumSymbol);
+        }
+
+        enumSymbol = null!;
+        return false;
+    }
+
+    private bool TryGetLocalEnumSymbol(
+        NamespaceScope scope,
+        string name,
+        TextSpan referenceSpan,
+        out EnumSymbol enumSymbol)
+    {
+        if (scope.Types.TryGetValue(name, out var type) && TryUnwrapEnumSymbol(type, referenceSpan, out enumSymbol))
+        {
+            return true;
+        }
+
+        if (scope.Values.TryGetValue(name, out var value))
+        {
+            return TryGetEnumSymbol(null, value, referenceSpan, out enumSymbol);
+        }
+
+        enumSymbol = null!;
+        return false;
+    }
+
+    private bool TryGetEnumSymbol(
+        TypeSymbol? typeSymbol,
+        ValueSymbol? valueSymbol,
+        TextSpan referenceSpan,
+        out EnumSymbol enumSymbol)
+    {
+        if (typeSymbol is not null && TryUnwrapEnumSymbol(typeSymbol, referenceSpan, out enumSymbol))
+        {
+            return true;
+        }
+
+        if (valueSymbol?.DeclarationTypeSymbol is EnumSymbol declarationEnum)
+        {
+            enumSymbol = declarationEnum;
+            return true;
+        }
+
+        enumSymbol = null!;
+        return false;
+    }
+
+    private bool TryUnwrapEnumSymbol(TypeSymbol symbol, TextSpan referenceSpan, out EnumSymbol enumSymbol)
+    {
+        if (symbol is EnumSymbol direct)
+        {
+            enumSymbol = direct;
+            return true;
+        }
+
+        if (symbol is ImportedTypeSymbol && UnwrapImportedType(symbol, referenceSpan) is EnumSymbol imported)
+        {
+            enumSymbol = imported;
+            return true;
+        }
+
+        enumSymbol = null!;
+        return false;
     }
 
     private TsType ReportTypeOnlyNamespace(TextSpan span, int code, string name)
@@ -3434,6 +3560,293 @@ public sealed class TypeResolver
                 segments.Add(name.Value);
             }
         }
+    }
+
+    private enum EnumMemberConstantKind
+    {
+        Unknown,
+        Number,
+        String,
+    }
+
+    private readonly record struct EnumMemberConstant(EnumMemberConstantKind Kind, double Number)
+    {
+        public static EnumMemberConstant Unknown => new(EnumMemberConstantKind.Unknown, 0);
+
+        public static EnumMemberConstant FromNumber(double value) => new(EnumMemberConstantKind.Number, value);
+
+        public static EnumMemberConstant FromString() => new(EnumMemberConstantKind.String, 0);
+    }
+
+    private sealed record EnumMemberInfo(string Name, EnumMemberConstant Constant);
+
+    internal TsType GetEnumMemberType(EnumSymbol symbol, string memberName) =>
+        TryGetEnumMemberType(symbol, memberName, out var memberType)
+            ? memberType
+            : GetEnumType(symbol);
+
+    internal TsType GetEnumValueMemberType(EnumSymbol symbol, string memberName)
+    {
+        var member = GetEnumMembers(symbol).FirstOrDefault(candidate => candidate.Name == memberName);
+        return member is null ? GetEnumType(symbol) : BuildEnumValueMemberType((EnumType)symbol.Type, symbol.Name, member);
+    }
+
+    private TsType GetEnumType(EnumSymbol symbol)
+    {
+        var enumType = (EnumType)symbol.Type;
+        var members = GetEnumMembers(symbol);
+        if (members.Count == 0 ||
+            enumType.IsNumeric && members.All(static member => member.Constant.Kind == EnumMemberConstantKind.Number))
+        {
+            return enumType;
+        }
+
+        // String and mixed enums are unions of their nominal member types. Numeric enums retain
+        // EnumType for their established numeric relation and narrowing behavior, while each
+        // qualified numeric member is still exposed as a literal member type below.
+        var union = new UnionType(members.Select(member => BuildEnumValueMemberType(enumType, symbol.Name, member)));
+        union.AliasDisplayName = symbol.Name;
+        return union;
+    }
+
+    private bool TryGetEnumMemberType(EnumSymbol symbol, string memberName, out TsType memberType)
+    {
+        var member = GetEnumMembers(symbol).FirstOrDefault(candidate => candidate.Name == memberName);
+        if (member is null)
+        {
+            memberType = null!;
+            return false;
+        }
+
+        memberType = BuildEnumMemberType((EnumType)symbol.Type, symbol.Name, member);
+        return true;
+    }
+
+    private static TsType BuildEnumMemberType(EnumType enumType, string enumName, EnumMemberInfo member)
+    {
+        var displayName = $"{enumName}.{member.Name}";
+        switch (member.Constant.Kind)
+        {
+            case EnumMemberConstantKind.Number:
+                // A numeric enum member type accepts both its nominal member spelling and its
+                // underlying numeric literal, while still rejecting sibling members.
+                var qualified = new UnionType(
+                [
+                    new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.Number),
+                    new LiteralType(
+                        new ExpressionSyntaxValue(FormatEnumMemberNumber(member.Constant.Number)),
+                        PrimitiveType.Number),
+                ]);
+                qualified.AliasDisplayName = displayName;
+                return qualified;
+            case EnumMemberConstantKind.String:
+                return new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.String);
+            default:
+                var fallback = new UnionType([enumType]);
+                fallback.AliasDisplayName = displayName;
+                return fallback;
+        }
+    }
+
+    private static TsType BuildEnumValueMemberType(EnumType enumType, string enumName, EnumMemberInfo member)
+    {
+        var displayName = $"{enumName}.{member.Name}";
+        return member.Constant.Kind switch
+        {
+            EnumMemberConstantKind.Number => new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.Number),
+            EnumMemberConstantKind.String => new LiteralType(new ExpressionSyntaxValue(displayName), PrimitiveType.String),
+            _ => enumType,
+        };
+    }
+
+    private static IReadOnlyList<EnumMemberInfo> GetEnumMembers(EnumSymbol symbol)
+    {
+        var result = new List<EnumMemberInfo>();
+        var known = new Dictionary<string, EnumMemberConstant>(StringComparer.Ordinal);
+        foreach (var declaration in symbol.AllDeclarations)
+        {
+            double? nextValue = 0;
+            foreach (var member in declaration.Members)
+            {
+                var name = UnquotePropertyName(member.Name.Value);
+                var constant = member.Initializer is { } initializer
+                    ? EvaluateEnumMemberConstant(initializer, known)
+                    : nextValue is { } next
+                        ? EnumMemberConstant.FromNumber(next)
+                        : EnumMemberConstant.Unknown;
+                known[name] = constant;
+                nextValue = constant.Kind == EnumMemberConstantKind.Number ? constant.Number + 1 : null;
+                result.Add(new EnumMemberInfo(name, constant));
+            }
+        }
+
+        return result;
+    }
+
+    private static EnumMemberConstant EvaluateEnumMemberConstant(
+        ExpressionSyntax expression,
+        IReadOnlyDictionary<string, EnumMemberConstant> known)
+    {
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax parenthesized:
+                return EvaluateEnumMemberConstant(parenthesized.Expression, known);
+            case LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal
+                when TryParseEnumMemberNumber(literal.Text, out var numericValue):
+                return EnumMemberConstant.FromNumber(numericValue);
+            case LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral }:
+                return EnumMemberConstant.FromString();
+            case TemplateExpressionSyntax template:
+                return template.Spans.All(span => EvaluateEnumMemberConstant(span.Expression, known).Kind != EnumMemberConstantKind.Unknown)
+                    ? EnumMemberConstant.FromString()
+                    : EnumMemberConstant.Unknown;
+            case IdentifierExpressionSyntax identifier:
+                if (known.TryGetValue(identifier.Value, out var referenced))
+                {
+                    return referenced;
+                }
+
+                return identifier.Value is "Infinity" or "NaN"
+                    ? EnumMemberConstant.FromNumber(identifier.Value == "NaN" ? double.NaN : double.PositiveInfinity)
+                    : EnumMemberConstant.Unknown;
+            case PrefixUnaryExpressionSyntax prefix:
+                var operand = EvaluateEnumMemberConstant(prefix.Operand, known);
+                if (operand.Kind != EnumMemberConstantKind.Number)
+                {
+                    return EnumMemberConstant.Unknown;
+                }
+
+                return prefix.OperatorToken switch
+                {
+                    SyntaxKind.PlusToken => operand,
+                    SyntaxKind.MinusToken => EnumMemberConstant.FromNumber(-operand.Number),
+                    SyntaxKind.TildeToken => EnumMemberConstant.FromNumber(~(int)operand.Number),
+                    _ => EnumMemberConstant.Unknown,
+                };
+            case BinaryExpressionSyntax binary:
+                var left = EvaluateEnumMemberConstant(binary.Left, known);
+                var right = EvaluateEnumMemberConstant(binary.Right, known);
+                if (left.Kind == EnumMemberConstantKind.Unknown || right.Kind == EnumMemberConstantKind.Unknown)
+                {
+                    return EnumMemberConstant.Unknown;
+                }
+
+                if (binary.OperatorToken == SyntaxKind.PlusToken &&
+                    (left.Kind == EnumMemberConstantKind.String || right.Kind == EnumMemberConstantKind.String))
+                {
+                    return EnumMemberConstant.FromString();
+                }
+
+                if (left.Kind != EnumMemberConstantKind.Number || right.Kind != EnumMemberConstantKind.Number)
+                {
+                    return EnumMemberConstant.Unknown;
+                }
+
+                var l = left.Number;
+                var r = right.Number;
+                return binary.OperatorToken switch
+                {
+                    SyntaxKind.PlusToken => EnumMemberConstant.FromNumber(l + r),
+                    SyntaxKind.MinusToken => EnumMemberConstant.FromNumber(l - r),
+                    SyntaxKind.AsteriskToken => EnumMemberConstant.FromNumber(l * r),
+                    SyntaxKind.SlashToken => EnumMemberConstant.FromNumber(l / r),
+                    SyntaxKind.PercentToken => EnumMemberConstant.FromNumber(l % r),
+                    SyntaxKind.AsteriskAsteriskToken => EnumMemberConstant.FromNumber(Math.Pow(l, r)),
+                    SyntaxKind.LessThanLessThanToken => EnumMemberConstant.FromNumber((int)l << (int)r),
+                    SyntaxKind.GreaterThanGreaterThanToken => EnumMemberConstant.FromNumber((int)l >> (int)r),
+                    SyntaxKind.GreaterThanGreaterThanGreaterThanToken => EnumMemberConstant.FromNumber((uint)(int)l >> (int)r),
+                    SyntaxKind.AmpersandToken => EnumMemberConstant.FromNumber((int)l & (int)r),
+                    SyntaxKind.BarToken => EnumMemberConstant.FromNumber((int)l | (int)r),
+                    SyntaxKind.CaretToken => EnumMemberConstant.FromNumber((int)l ^ (int)r),
+                    _ => EnumMemberConstant.Unknown,
+                };
+            case ConditionalExpressionSyntax conditional:
+                var condition = EvaluateEnumMemberConstant(conditional.Condition, known);
+                if (condition.Kind == EnumMemberConstantKind.Unknown)
+                {
+                    return EnumMemberConstant.Unknown;
+                }
+
+                var isTruthy = condition.Kind == EnumMemberConstantKind.String
+                    ? true
+                    : condition.Number != 0 && !double.IsNaN(condition.Number);
+                return EvaluateEnumMemberConstant(isTruthy ? conditional.WhenTrue : conditional.WhenFalse, known);
+            default:
+                return EnumMemberConstant.Unknown;
+        }
+    }
+
+    private static bool TryParseEnumMemberNumber(string? raw, out double value)
+    {
+        value = 0;
+        if (string.IsNullOrEmpty(raw))
+        {
+            return false;
+        }
+
+        var text = raw.Replace("_", string.Empty, StringComparison.Ordinal);
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+            ulong.TryParse(text[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var hex))
+        {
+            value = hex;
+            return true;
+        }
+
+        if (text.StartsWith("0b", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                value = Convert.ToUInt64(text[2..], 2);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+
+        if (text.StartsWith("0o", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                value = Convert.ToUInt64(text[2..], 8);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static string FormatEnumMemberNumber(double value)
+    {
+        if (double.IsNaN(value))
+        {
+            return "NaN";
+        }
+
+        if (double.IsPositiveInfinity(value))
+        {
+            return "Infinity";
+        }
+
+        if (double.IsNegativeInfinity(value))
+        {
+            return "-Infinity";
+        }
+
+        return value == 0 ? "0" : value.ToString("R", CultureInfo.InvariantCulture);
     }
 
     private TypeSymbol? UnwrapImportedType(TypeSymbol symbol, TextSpan referenceSpan)

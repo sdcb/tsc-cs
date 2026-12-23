@@ -676,14 +676,33 @@ public sealed partial class Checker
             foreach (var heritage in clause.Types)
             {
                 if (heritage.Expression is IdentifierExpressionSyntax baseName &&
-                    TryLookupValueIncludingGlobals(baseName.Value, out var baseValue) &&
-                    baseValue.DeclarationTypeSymbol is ClassSymbol baseClass)
+                    TryLookupValueIncludingGlobals(baseName.Value, out var baseValue))
                 {
                     var baseArguments = heritage.TypeArguments
                         .Select(argument => _resolver.ResolveType(argument, environment))
                         .ToArray();
-                    var baseEnvironment = _resolver.CreateEnvironment(baseClass.Declaration.TypeParameters, baseArguments);
-                    return ResolveClassConstructorParameters(baseClass.Declaration, baseEnvironment, visited);
+                    if (baseValue.DeclarationTypeSymbol is ClassSymbol baseClass)
+                    {
+                        var baseEnvironment = _resolver.CreateEnvironment(baseClass.Declaration.TypeParameters, baseArguments);
+                        return ResolveClassConstructorParameters(baseClass.Declaration, baseEnvironment, visited);
+                    }
+
+                    if (baseValue is ImportedValueSymbol imported && _linkContext is not null)
+                    {
+                        var resolution = _linkContext.ResolveImportedValue(imported);
+                        if (resolution.Owner is { } owner &&
+                            resolution.Symbol?.DeclarationTypeSymbol is ClassSymbol importedBase)
+                        {
+                            var ownerChecker = owner.Module.Checker;
+                            var baseEnvironment = ownerChecker._resolver.CreateEnvironment(
+                                importedBase.Declaration.TypeParameters,
+                                baseArguments);
+                            return ownerChecker.ResolveClassConstructorParameters(
+                                importedBase.Declaration,
+                                baseEnvironment,
+                                visited);
+                        }
+                    }
                 }
             }
         }
@@ -701,7 +720,14 @@ public sealed partial class Checker
                 : [declaration];
         var properties = declarations
             .SelectMany(static item => item.Members)
-            .Select(member => new TsProperty(Unquote(member.Name.Value), enumType, false, true))
+            .Select(member =>
+            {
+                var memberName = Unquote(member.Name.Value);
+                var memberType = symbol.DeclarationTypeSymbol is EnumSymbol enumTypeSymbol
+                    ? _resolver.GetEnumValueMemberType(enumTypeSymbol, memberName)
+                    : enumType;
+                return new TsProperty(memberName, memberType, false, true);
+            })
             .ToArray();
         symbol.Type = new ObjectType(symbol.Name, () => properties);
     }
@@ -3979,16 +4005,7 @@ public sealed partial class Checker
         {
             var declaration = classSymbol.Declaration;
             var classEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
-            var constructorDeclaration = declaration.Members.OfType<ConstructorDeclarationSyntax>()
-                .FirstOrDefault(static candidate => candidate.Body is not null) ??
-                declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
-            var parameters = constructorDeclaration is null
-                ? []
-                : constructorDeclaration.Parameters.Select(parameter => new ParameterType(
-                    parameter.Name.Value,
-                    parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, classEnvironment),
-                    parameter.IsOptional || parameter.Initializer is not null,
-                    parameter.IsRest)).ToArray();
+            var parameters = ResolveClassConstructorParameters(declaration, classEnvironment, null);
             var typeParameters = TypeResolver.GetTypeParameters(classEnvironment, declaration.TypeParameters);
             IReadOnlyDictionary<object, TsType>? mapping = null;
             if (typeParameters.Count > 0)
