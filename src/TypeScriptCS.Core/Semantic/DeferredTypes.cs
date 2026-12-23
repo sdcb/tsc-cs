@@ -110,6 +110,12 @@ internal sealed class ConditionalType(
 
     public object? CheckParameterIdentity { get; } = checkParameterIdentity;
 
+    internal TypeAliasSymbol? DistributiveAlias { get; set; }
+
+    internal IReadOnlyList<TsType>? DistributiveArguments { get; set; }
+
+    internal int DistributiveArgumentIndex { get; set; } = -1;
+
     public string? DisplayText { get; } = displayText;
 
     public string? TrueDisplayText { get; } = trueDisplayText;
@@ -133,14 +139,45 @@ internal sealed class ConditionalType(
         Func<TsType>? falseTypeResolver = _falseType is null && _falseTypeResolver is not null
             ? () => substituter.Apply(_falseTypeResolver())
             : null;
+        IReadOnlyList<TsType>? distributiveArguments = null;
+        var distributiveArgumentsChanged = false;
+        if (DistributiveAlias is not null &&
+            DistributiveArguments is { Count: > 0 } originalArguments &&
+            DistributiveArgumentIndex >= 0 &&
+            DistributiveArgumentIndex < originalArguments.Count)
+        {
+            var substitutedArguments = originalArguments.Select(substituter.Apply).ToArray();
+            distributiveArgumentsChanged = !substitutedArguments.Zip(originalArguments)
+                .All(static pair => ReferenceEquals(pair.First, pair.Second));
+            distributiveArguments = substitutedArguments;
+            var distributedCheck = TypeRelations.MaterializeFresh(substitutedArguments[DistributiveArgumentIndex]);
+            if (distributiveArgumentsChanged && distributedCheck is UnionType distributedUnion)
+            {
+                if (distributedUnion.Types.Count == 0)
+                {
+                    return PrimitiveType.Never;
+                }
+
+                var branches = new List<TsType>(distributedUnion.Types.Count);
+                foreach (var member in distributedUnion.Types)
+                {
+                    var branchArguments = substitutedArguments.ToArray();
+                    branchArguments[DistributiveArgumentIndex] = member;
+                    branches.Add(DistributiveAlias.Instantiate(branchArguments));
+                }
+
+                return new DistributedConditionalType(branches);
+            }
+        }
+
         if (ReferenceEquals(checkType, CheckType) && ReferenceEquals(extendsType, ExtendsType) &&
             ReferenceEquals(resolvedTrueType, _trueType) && ReferenceEquals(resolvedFalseType, _falseType) &&
-            trueTypeResolver is null && falseTypeResolver is null)
+            trueTypeResolver is null && falseTypeResolver is null && !distributiveArgumentsChanged)
         {
             return this;
         }
 
-        return new ConditionalType(
+        var substitutedConditional = new ConditionalType(
             checkType,
             extendsType,
             resolvedTrueType,
@@ -151,6 +188,10 @@ internal sealed class ConditionalType(
             displayText: DisplayText,
             trueDisplayText: TrueDisplayText,
             falseDisplayText: FalseDisplayText);
+        substitutedConditional.DistributiveAlias = DistributiveAlias;
+        substitutedConditional.DistributiveArguments = distributiveArguments ?? DistributiveArguments;
+        substitutedConditional.DistributiveArgumentIndex = DistributiveArgumentIndex;
+        return substitutedConditional;
     }
 }
 
@@ -569,7 +610,8 @@ internal static class TypeOperations
         }
 
         var bindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-        if (InferFromPattern(checkType, extendsType, bindings))
+        var inferred = InferFromPattern(checkType, extendsType, bindings);
+        if (inferred)
         {
             var substitutedExtends = TypeRelations.Substitute(extendsType, bindings);
             if (TypeRelations.IsAssignableTo(checkType, substitutedExtends))
@@ -931,6 +973,19 @@ internal static class TypeOperations
             for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
             {
                 if (!InferFromPattern(checkTuple.ElementTypes[i], patternTuple.ElementTypes[i], bindings))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (pattern is IntersectionType patternIntersection)
+        {
+            foreach (var member in patternIntersection.Types)
+            {
+                if (!InferFromPattern(checkType, member, bindings))
                 {
                     return false;
                 }

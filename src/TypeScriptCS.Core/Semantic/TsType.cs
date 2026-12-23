@@ -132,7 +132,23 @@ public sealed class TupleType(
 public sealed class UnionType : TsType
 {
     public UnionType(IEnumerable<TsType> types)
+        : this(types, freshLiteralElements: null)
     {
+    }
+
+    /// <summary>
+    /// Array-literal checking creates its element union from a <see cref="TsType"/> array so that
+    /// the syntactic element count and per-index element types remain available to relations.
+    /// Ordinary type-level unions arrive through <see cref="IEnumerable{T}"/> and stay widened.
+    /// </summary>
+    public UnionType(TsType[] types)
+        : this(types, types.ToArray())
+    {
+    }
+
+    private UnionType(IEnumerable<TsType> types, TsType[]? freshLiteralElements)
+    {
+        FreshLiteralElements = freshLiteralElements;
         var flattened = new List<TsType>();
         foreach (var type in types)
         {
@@ -169,6 +185,8 @@ public sealed class UnionType : TsType
     }
 
     public IReadOnlyList<TsType> Types { get; }
+
+    internal IReadOnlyList<TsType>? FreshLiteralElements { get; }
 
     public string? AliasDisplayName { get; internal set; }
 
@@ -410,7 +428,188 @@ public sealed class ObjectType : TsType
 
     public override bool IsObjectLike => true;
 
-    public IReadOnlyList<TsProperty> Properties => GetOrCache(ref _properties, _propertyResolver);
+    public IReadOnlyList<TsProperty> Properties
+    {
+        get
+        {
+            if (_properties is not null)
+            {
+                return _properties;
+            }
+
+            var resolved = _propertyResolver?.Invoke() ?? [];
+            if (ReferenceEquals(resolved, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                return resolved;
+            }
+
+            return _properties = IsArrayDerived && ArrayElementType is { } elementType
+                ? AddArrayDerivedMembers(resolved, elementType)
+                : resolved;
+        }
+    }
+
+    private static IReadOnlyList<TsProperty> AddArrayDerivedMembers(
+        IReadOnlyList<TsProperty> declared,
+        TsType elementType)
+    {
+        var names = declared.Select(static property => property.Name).ToHashSet(StringComparer.Ordinal);
+        var properties = new List<TsProperty>(declared);
+        var arrayType = new ArrayType(elementType);
+        var optionalElement = new UnionType([elementType, PrimitiveType.Undefined]);
+
+        void Add(string name, TsType type, bool isReadonly = false)
+        {
+            if (names.Add(name))
+            {
+                properties.Add(new TsProperty(name, type, false, isReadonly));
+            }
+        }
+
+        FunctionType Callback(TsType resultType) => new(
+            [
+                new ParameterType("value", elementType, false, false),
+                new ParameterType("index", PrimitiveType.Number, false, false),
+                new ParameterType("array", arrayType, false, false),
+            ],
+            resultType);
+
+        Add("length", PrimitiveType.Number, isReadonly: true);
+        Add("push", new FunctionType(
+            [new ParameterType("items", new ArrayType(elementType), false, true)],
+            PrimitiveType.Number));
+        Add("pop", new FunctionType([], optionalElement));
+        Add("shift", new FunctionType([], optionalElement));
+        Add("unshift", new FunctionType(
+            [new ParameterType("items", new ArrayType(elementType), false, true)],
+            PrimitiveType.Number));
+        Add("slice", new FunctionType(
+            [
+                new ParameterType("start", PrimitiveType.Number, true, false),
+                new ParameterType("end", PrimitiveType.Number, true, false),
+            ],
+            new ArrayType(elementType)));
+        Add("concat", new FunctionType(
+            [new ParameterType("items", new ArrayType(PrimitiveType.Any), false, true)],
+            new ArrayType(elementType)));
+        Add("reverse", new FunctionType([], new ArrayType(elementType)));
+        Add("sort", new FunctionType(
+            [new ParameterType("compareFn", new FunctionType(
+                [
+                    new ParameterType("a", elementType, false, false),
+                    new ParameterType("b", elementType, false, false),
+                ],
+                PrimitiveType.Number), true, false)],
+            new ArrayType(elementType)));
+        Add("splice", new FunctionType(
+            [
+                new ParameterType("start", PrimitiveType.Number, false, false),
+                new ParameterType("deleteCount", PrimitiveType.Number, true, false),
+                new ParameterType("items", new ArrayType(elementType), false, true),
+            ],
+            new ArrayType(elementType)));
+        Add("every", new FunctionType(
+            [
+                new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            PrimitiveType.Boolean));
+        Add("some", new FunctionType(
+            [
+                new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            PrimitiveType.Boolean));
+        Add("forEach", new FunctionType(
+            [
+                new ParameterType("callbackfn", Callback(PrimitiveType.Void), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            PrimitiveType.Void));
+        Add("filter", new FunctionType(
+            [
+                new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            new ArrayType(elementType)));
+        Add("map", CreateArrayMapFunction(elementType, arrayType, "map"));
+        Add("flatMap", CreateArrayMapFunction(elementType, arrayType, "flatMap"));
+        Add("find", new FunctionType(
+            [
+                new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            optionalElement));
+        Add("findIndex", new FunctionType(
+            [
+                new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            PrimitiveType.Number));
+        Add("indexOf", new FunctionType(
+            [
+                new ParameterType("searchElement", elementType, false, false),
+                new ParameterType("fromIndex", PrimitiveType.Number, true, false),
+            ],
+            PrimitiveType.Number));
+        Add("includes", new FunctionType(
+            [
+                new ParameterType("searchElement", elementType, false, false),
+                new ParameterType("fromIndex", PrimitiveType.Number, true, false),
+            ],
+            PrimitiveType.Boolean));
+        Add("join", new FunctionType(
+            [new ParameterType("separator", PrimitiveType.String, true, false)],
+            PrimitiveType.String));
+        Add("at", new FunctionType(
+            [new ParameterType("index", PrimitiveType.Number, false, false)],
+            optionalElement));
+        Add("reduce", CreateArrayReduceFunction(elementType, arrayType, "reduce"));
+        Add("reduceRight", CreateArrayReduceFunction(elementType, arrayType, "reduceRight"));
+
+        return properties;
+    }
+
+    private static FunctionType CreateArrayMapFunction(TsType elementType, TsType arrayType, string name)
+    {
+        var resultParameter = new TypeParameterType("U");
+        var callback = new FunctionType(
+            [
+                new ParameterType("value", elementType, false, false),
+                new ParameterType("index", PrimitiveType.Number, false, false),
+                new ParameterType("array", arrayType, false, false),
+            ],
+            resultParameter);
+        return new FunctionType(
+            [
+                new ParameterType("callbackfn", callback, false, false),
+                new ParameterType("thisArg", PrimitiveType.Any, true, false),
+            ],
+            new ArrayType(resultParameter),
+            name,
+            typeParameters: [resultParameter]);
+    }
+
+    private static FunctionType CreateArrayReduceFunction(TsType elementType, TsType arrayType, string name)
+    {
+        var accumulatorParameter = new TypeParameterType("U", elementType);
+        var callback = new FunctionType(
+            [
+                new ParameterType("previousValue", accumulatorParameter, false, false),
+                new ParameterType("currentValue", elementType, false, false),
+                new ParameterType("currentIndex", PrimitiveType.Number, false, false),
+                new ParameterType("array", arrayType, false, false),
+            ],
+            accumulatorParameter);
+        return new FunctionType(
+            [
+                new ParameterType("callbackfn", callback, false, false),
+                new ParameterType("initialValue", accumulatorParameter, true, false),
+            ],
+            accumulatorParameter,
+            name,
+            typeParameters: [accumulatorParameter]);
+    }
 
     private static IReadOnlyList<T> GetOrCache<T>(ref IReadOnlyList<T>? cache, Func<IReadOnlyList<T>>? resolver)
     {
@@ -535,7 +734,7 @@ public sealed class FunctionType(
         get
         {
             var parameters = string.Join(", ", Parameters.Select(static parameter =>
-                $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+                $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {FormatParameterType(parameter)}"));
             var typeParameters = TypeParameters is { Count: > 0 }
                 ? $"<{string.Join(", ", TypeParameters.Select(FormatTypeParameter))}>"
                 : string.Empty;
@@ -545,9 +744,68 @@ public sealed class FunctionType(
 
     private static string FormatTypeParameter(TypeParameterType parameter) =>
         parameter.Constraint is null ? parameter.Name : $"{parameter.Name} extends {parameter.Constraint.DisplayName}";
+
+    private static string FormatParameterType(ParameterType parameter)
+    {
+        if (parameter.IsOptional && parameter.Type is UnionType union &&
+            union.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" }))
+        {
+            var nonUndefined = union.Types
+                .Where(static type => type is not PrimitiveType { DisplayName: "undefined" })
+                .ToArray();
+            if (nonUndefined.Length == 1)
+            {
+                return nonUndefined[0].DisplayName;
+            }
+
+            if (nonUndefined.Length > 1)
+            {
+                return new UnionType(nonUndefined.AsEnumerable()).DisplayName;
+            }
+        }
+
+        return parameter.Type.DisplayName;
+    }
 }
 
-public sealed record ParameterType(string Name, TsType Type, bool IsOptional, bool IsRest);
+public sealed record ParameterType
+{
+    public ParameterType(string name, TsType type, bool isOptional, bool isRest)
+    {
+        Name = name;
+        IsOptional = isOptional;
+        IsRest = isRest;
+        Type = isOptional && !isRest && IsValueOptionalParameterType(type) ? AddUndefined(type) : type;
+    }
+
+    public string Name { get; init; }
+
+    public TsType Type { get; init; }
+
+    public bool IsOptional { get; init; }
+
+    public bool IsRest { get; init; }
+
+    private static bool IsValueOptionalParameterType(TsType type) => type switch
+    {
+        PrimitiveType => true,
+        LiteralType or EnumType => true,
+        UnionType union => union.Types.Any(IsValueOptionalParameterType) &&
+            union.Types.All(static member => member is PrimitiveType or LiteralType or EnumType or ObjectType { Name: null }),
+        _ => false,
+    };
+
+    private static TsType AddUndefined(TsType type)
+    {
+        if (type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
+            type is UnionType union && union.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return type;
+        }
+
+        return new UnionType(new[] { type, PrimitiveType.Undefined }.AsEnumerable());
+    }
+}
 
 public sealed class ConstructorType(
     IReadOnlyList<ParameterType> parameters,
@@ -1182,6 +1440,12 @@ public static class TypeRelations
 
         if (target is TypeParameterType nakedTarget)
         {
+            if (source is IntersectionType sourceIntersectionWithParameter &&
+                sourceIntersectionWithParameter.Types.Any(type => IsAssignableTo(type, nakedTarget, active, out _)))
+            {
+                return true;
+            }
+
             if (source is UnionType sourceUnionWithParameter && sourceUnionWithParameter.Types.Any(item => item is TypeParameterType p && ReferenceEquals(p.Identity, nakedTarget.Identity)))
             {
                 return true;
@@ -1245,6 +1509,13 @@ public static class TypeRelations
 
             if (source is IntersectionType sourceIntersection)
             {
+                RelationFailure? intersectionObjectFailure = null;
+                if (target is ObjectType targetIntersectionObject &&
+                    IsIntersectionAssignableToObject(sourceIntersection, targetIntersectionObject, active, out intersectionObjectFailure))
+                {
+                    return true;
+                }
+
                 foreach (var type in sourceIntersection.Types)
                 {
                     if (IsAssignableTo(type, target, active, out _))
@@ -1253,7 +1524,7 @@ public static class TypeRelations
                     }
                 }
 
-                failure = Mismatch(source, target);
+                failure = intersectionObjectFailure ?? Mismatch(source, target);
                 return false;
             }
 
@@ -1281,6 +1552,38 @@ public static class TypeRelations
 
                 if (target is TupleType targetTuple)
                 {
+                    if (sourceArray.ElementType is UnionType { FreshLiteralElements: { } literalElements })
+                    {
+                        if (literalElements.Count != targetTuple.ElementTypes.Count)
+                        {
+                            failure = literalElements.Count < targetTuple.ElementTypes.Count
+                                ? new RelationFailure(
+                                    Mismatch(source, target).Message,
+                                    [$"  Target requires {targetTuple.ElementTypes.Count} element(s) but source may have fewer."])
+                                : new RelationFailure(
+                                    Mismatch(source, target).Message,
+                                    [$"  Source has {literalElements.Count} element(s) but target allows only {targetTuple.ElementTypes.Count}."]);
+                            return false;
+                        }
+
+                        for (var i = 0; i < literalElements.Count; i++)
+                        {
+                            if (!IsAssignableTo(literalElements[i], targetTuple.ElementTypes[i], active, out var literalElementFailure))
+                            {
+                                failure = literalElementFailure is null
+                                    ? Mismatch(source, target)
+                                    : new RelationFailure(
+                                        Mismatch(source, target).Message,
+                                        new[] { "  " + literalElementFailure.Message }
+                                            .Concat(literalElementFailure.Chain.Select(static line => "  " + line))
+                                            .ToArray());
+                                return false;
+                            }
+                        }
+
+                        return true;
+                    }
+
                     if (targetTuple.ElementTypes.Count == 1 && targetTuple.ElementTypes[0] is ArrayType targetRest)
                     {
                         if (IsAssignableTo(sourceArray.ElementType, targetRest.ElementType, active, out var restFailure))
@@ -1312,7 +1615,7 @@ public static class TypeRelations
                 }
 
                 if (target is ObjectType targetArrayObject &&
-                    IsArrayLikeTargetAssignableTo(sourceArray.ElementType, targetArrayObject, active))
+                    IsArrayLikeTargetAssignableTo(sourceArray, targetArrayObject, active))
                 {
                     return true;
                 }
@@ -1379,7 +1682,7 @@ public static class TypeRelations
                             index == sourceTuple.ElementTypes.Count - 1 && element is ArrayType restElement
                                 ? restElement.ElementType
                                 : element));
-                    if (IsArrayLikeTargetAssignableTo(tupleElementType, targetTupleObject, active))
+                    if (IsArrayLikeTargetAssignableTo(sourceTuple, tupleElementType, targetTupleObject, active))
                     {
                         return true;
                     }
@@ -1506,6 +1809,83 @@ public static class TypeRelations
         {
             active.Remove(comparison);
         }
+    }
+
+    private static bool IsIntersectionAssignableToObject(
+        IntersectionType source,
+        ObjectType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        var sources = new List<TsType>();
+        var pending = new Stack<TsType>(source.Types);
+        while (pending.Count > 0)
+        {
+            var member = Materialize(pending.Pop());
+            if (member is IntersectionType nested)
+            {
+                foreach (var nestedMember in nested.Types)
+                {
+                    pending.Push(nestedMember);
+                }
+            }
+            else
+            {
+                sources.Add(member);
+            }
+        }
+
+        foreach (var targetProperty in target.Properties)
+        {
+            var matchingProperties = sources
+                .Select(member => member is ObjectType obj
+                    ? obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name)
+                    : null)
+                .Where(static property => property is not null)
+                .Select(static property => property!)
+                .ToArray();
+            if (matchingProperties.Length == 0)
+            {
+                if (!targetProperty.IsOptional)
+                {
+                    failure = RelationFailure.Simple(
+                        $"Property '{targetProperty.Name}' is missing in type '{source.DisplayName}' but required in type '{target.DisplayName}'.",
+                        2741);
+                    return false;
+                }
+
+                continue;
+            }
+
+            var sourcePropertyType = matchingProperties.Length == 1
+                ? matchingProperties[0].Type
+                : new IntersectionType(matchingProperties.Select(static property => property.Type).ToArray());
+            var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
+                ? new UnionType([targetProperty.Type, PrimitiveType.Undefined])
+                : targetProperty.Type;
+            if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out _))
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+        }
+
+        foreach (var targetSignature in target.IndexSignatures)
+        {
+            var matching = sources
+                .OfType<ObjectType>()
+                .SelectMany(static obj => obj.IndexSignatures)
+                .Where(signature => signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName)
+                .ToArray();
+            if (matching.Length > 0 && !matching.Any(signature => IsAssignableTo(signature.ValueType, targetSignature.ValueType, active, out _)))
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal static TsType Materialize(TsType type)
@@ -1735,8 +2115,30 @@ public static class TypeRelations
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetProperty.Type, PrimitiveType.Undefined])
                 : targetProperty.Type;
-            if (!IsAssignableTo(sourceProperty.Type, targetPropertyType, active, out var propertyFailure))
+            RelationFailure? methodFailure;
+            bool propertyAssignable;
+            var sourcePropertyType = Materialize(sourceProperty.Type);
+            var targetPropertyTypeForMethod = Materialize(targetProperty.Type);
+            if (IsMethodLikeProperty(sourceProperty) &&
+                IsMethodLikeProperty(targetProperty) &&
+                sourcePropertyType is FunctionType sourceMethod &&
+                targetPropertyTypeForMethod is FunctionType targetMethod)
             {
+                propertyAssignable = IsFunctionAssignableTo(
+                    sourceMethod,
+                    targetMethod,
+                    active,
+                    out methodFailure,
+                    bivariantParameters: true);
+            }
+            else
+            {
+                propertyAssignable = IsAssignableTo(sourceProperty.Type, targetPropertyType, active, out methodFailure);
+            }
+
+            if (!propertyAssignable)
+            {
+                var propertyFailure = methodFailure;
                 var outer = Mismatch(source, target);
                 if (propertyFailure is not null &&
                     propertyFailure.Chain.Count > 0 &&
@@ -1773,6 +2175,9 @@ public static class TypeRelations
 
         return true;
     }
+
+    private static bool IsMethodLikeProperty(TsProperty property) =>
+        property.DeclarationName is null && property.NameSpan is null;
 
     private static bool IsNumericPropertyName(string name)
     {
@@ -1839,23 +2244,123 @@ public static class TypeRelations
     }
 
     private static bool IsArrayLikeTargetAssignableTo(
+        ArrayType source,
+        ObjectType target,
+        HashSet<ComparisonPair> active)
+    {
+        var freshElements = source.ElementType is UnionType { FreshLiteralElements: { Count: > 0 } elements }
+            ? elements
+            : null;
+        return IsArrayLikeTargetAssignableTo(
+            source.ElementType,
+            target,
+            active,
+            source.IsReadonly,
+            freshElements?.Count,
+            freshElements is null ? null : index => freshElements[index]);
+    }
+
+    private static bool IsArrayLikeTargetAssignableTo(
+        TupleType source,
         TsType elementType,
         ObjectType target,
         HashSet<ComparisonPair> active)
     {
+        var minimumLength = source.ElementTypes.Count;
+        for (var i = 0; i < source.ElementTypes.Count; i++)
+        {
+            if (source.IsOptionalElement(i))
+            {
+                minimumLength = i;
+                break;
+            }
+        }
+
+        return IsArrayLikeTargetAssignableTo(
+            elementType,
+            target,
+            active,
+            source.IsReadonly,
+            minimumLength,
+            index => index < source.ElementTypes.Count ? source.ElementTypes[index] : elementType);
+    }
+
+    private static bool IsArrayLikeTargetAssignableTo(
+        TsType elementType,
+        ObjectType target,
+        HashSet<ComparisonPair> active,
+        bool sourceIsReadonly,
+        int? knownMinimumLength,
+        Func<int, TsType>? knownElementAt)
+    {
         var targetName = target.Name ?? target.AliasDisplayName;
-        if (targetName is null)
+        var baseName = targetName is null ? null : BaseGenericName(targetName);
+        var isBuiltInArrayLike = baseName is "Iterable" or "IterableIterator" or "ArrayLike" or "ConcatArray" or "Array" or "ReadonlyArray";
+        var isDerivedArray = target.IsArrayDerived && target.ArrayElementType is not null;
+        var numericProperties = target.Properties
+            .Where(static property => TryGetNumericPropertyIndex(property.Name, out _))
+            .ToArray();
+        var numericIndex = target.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "number");
+        if (!isBuiltInArrayLike && !isDerivedArray && numericProperties.Length == 0 && numericIndex is null)
         {
             return false;
         }
 
-        var baseName = BaseGenericName(targetName);
-        if (baseName is not ("Iterable" or "IterableIterator" or "ArrayLike" or "ConcatArray" or "Array" or "ReadonlyArray"))
+        if (sourceIsReadonly &&
+            (baseName == "Array" ||
+             isDerivedArray && target.Properties.Any(static property => property.Name is "push" or "pop" or "shift" or "unshift" or "splice" or "sort" or "reverse")))
         {
             return false;
         }
 
-        if (target.TypeArguments is { Count: > 0 } arguments)
+        if (isDerivedArray && !IsAssignableTo(elementType, target.ArrayElementType!, active, out _))
+        {
+            return false;
+        }
+
+        if (numericIndex is not null && !IsAssignableTo(elementType, numericIndex.ValueType, active, out _))
+        {
+            return false;
+        }
+
+        if (!isBuiltInArrayLike)
+        {
+            foreach (var property in target.Properties)
+            {
+                if (property.IsOptional)
+                {
+                    continue;
+                }
+
+                if (TryGetNumericPropertyIndex(property.Name, out var index))
+                {
+                    if (!knownMinimumLength.HasValue || index >= knownMinimumLength.Value || knownElementAt is null)
+                    {
+                        return false;
+                    }
+
+                    var elementAt = knownElementAt(index);
+                    if (!IsAssignableTo(elementAt, property.Type, active, out _))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (property.Name == "length" && IsAssignableTo(PrimitiveType.Number, property.Type, active, out _))
+                {
+                    continue;
+                }
+
+                if (!isDerivedArray)
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (isBuiltInArrayLike && target.TypeArguments is { Count: > 0 } arguments)
         {
             foreach (var argument in arguments.Values)
             {
@@ -1869,6 +2374,19 @@ public static class TypeRelations
         return true;
     }
 
+    private static bool TryGetNumericPropertyIndex(string name, out int index)
+    {
+        if (name.Length > 0 &&
+            name.All(static character => character is >= '0' and <= '9') &&
+            int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out index))
+        {
+            return true;
+        }
+
+        index = -1;
+        return false;
+    }
+
     private static string BaseGenericName(string name)
     {
         var angle = name.IndexOf('<');
@@ -1879,7 +2397,8 @@ public static class TypeRelations
         FunctionType source,
         FunctionType target,
         HashSet<ComparisonPair> active,
-        out RelationFailure? failure)
+        out RelationFailure? failure,
+        bool bivariantParameters = false)
     {
         failure = null;
         string? top = null;
@@ -2003,7 +2522,8 @@ public static class TypeRelations
                 continue;
             }
 
-            if (!IsAssignableTo(targetParameter.Type, sourceParameter.Type, active, out var parameterFailure))
+            if (!IsAssignableTo(targetParameter.Type, sourceParameter.Type, active, out var parameterFailure) &&
+                !(bivariantParameters && IsAssignableTo(sourceParameter.Type, targetParameter.Type, active, out _)))
             {
                 var detail = parameterFailure ?? new RelationFailure(
                     $"Type '{targetParameter.Type.DisplayName}' is not assignable to type '{sourceParameter.Type.DisplayName}'.",

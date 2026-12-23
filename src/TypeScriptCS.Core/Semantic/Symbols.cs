@@ -235,6 +235,9 @@ public sealed class InterfaceSymbol : TypeSymbol
                 reference.TypeArguments.Count == 0 || reference.TypeArguments.All(argument => IsSafeDefaultType(argument, depth + 1)),
             ArrayTypeSyntax array => IsSafeDefaultType(array.ElementType, depth + 1),
             TupleTypeSyntax tuple => tuple.Elements.All(element => IsSafeDefaultType(element, depth + 1)),
+            TypeOperatorSyntax { Type: var inner } => IsSafeDefaultType(inner, depth + 1),
+            UnionTypeSyntax union => union.Types.All(member => IsSafeDefaultType(member, depth + 1)),
+            IntersectionTypeSyntax intersection => intersection.Types.All(member => IsSafeDefaultType(member, depth + 1)),
             ParenthesizedTypeSyntax parenthesized => IsSafeDefaultType(parenthesized.Type, depth + 1),
             _ => false,
         };
@@ -440,6 +443,32 @@ public sealed class TypeAliasSymbol : TypeSymbol
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
             var result = _resolver.ResolveTypeAlias(_declaration, environment);
+            if (result is ConditionalType conditional &&
+                _declaration.Type is ConditionalTypeSyntax conditionalSyntax &&
+                GetNakedTypeParameterName(conditionalSyntax.CheckType) is { } distributiveParameterName)
+            {
+                var distributiveArgumentIndex = -1;
+                for (var i = 0; i < _declaration.TypeParameters.Count; i++)
+                {
+                    if (_declaration.TypeParameters[i].Name.Value == distributiveParameterName)
+                    {
+                        distributiveArgumentIndex = i;
+                        break;
+                    }
+                }
+
+                if (distributiveArgumentIndex >= 0 && distributiveArgumentIndex < _declaration.TypeParameters.Count)
+                {
+                    conditional.DistributiveAlias = this;
+                    conditional.DistributiveArguments = _declaration.TypeParameters
+                        .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument)
+                            ? argument
+                            : PrimitiveType.Unknown)
+                        .ToArray();
+                    conditional.DistributiveArgumentIndex = distributiveArgumentIndex;
+                }
+            }
+
             if (result is DeferredType)
             {
                 var materialized = TypeRelations.MaterializeFresh(result);
@@ -491,6 +520,18 @@ public sealed class TypeAliasSymbol : TypeSymbol
             _instantiationDepth--;
             active.Remove(key);
         }
+    }
+
+    private static string? GetNakedTypeParameterName(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type is TypeReferenceSyntax { TypeArguments.Count: 0 } reference
+            ? reference.TypeName.Value
+            : null;
     }
 }
 
