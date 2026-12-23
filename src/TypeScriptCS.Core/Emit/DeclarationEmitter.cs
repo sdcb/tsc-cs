@@ -2361,7 +2361,13 @@ public sealed partial class DeclarationEmitter
         switch (name)
         {
             case ObjectBindingPatternSyntax objectPattern:
-                _writer.Write('{');
+                if (objectPattern.Elements.Count == 0)
+                {
+                    _writer.Write("{}");
+                    break;
+                }
+
+                _writer.Write("{ ");
                 for (var i = 0; i < objectPattern.Elements.Count; i++)
                 {
                     if (i > 0) _writer.Write(", ");
@@ -2381,7 +2387,7 @@ public sealed partial class DeclarationEmitter
                     }
                 }
 
-                _writer.Write('}');
+                _writer.Write(" }");
                 break;
             case ArrayBindingPatternSyntax arrayPattern:
                 _writer.Write('[');

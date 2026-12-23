@@ -64,6 +64,14 @@ public sealed class DeclarationEmitterAdvancedTests
             Emit("export default function () { return 1; }\n"));
     }
 
+    [Fact]
+    public void FormatsObjectBindingPatternWithSpacesInsideBraces()
+    {
+        Assert.Equal(
+            "declare function bar({ a1, b1 }: {\n    a1: number;\n    b1: boolean;\n}): void;\n",
+            Emit("declare function bar({ a1, b1 }: { a1: number; b1: boolean }): void;\n"));
+    }
+
     private static string Emit(string text)
     {
         var diagnostics = new DiagnosticBag();
