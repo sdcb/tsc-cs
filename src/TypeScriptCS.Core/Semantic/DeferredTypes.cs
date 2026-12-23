@@ -1120,6 +1120,9 @@ internal static class TypeOperations
     [ThreadStatic]
     private static List<TsType>? t_containsUnresolvedPath;
 
+    [ThreadStatic]
+    private static bool t_containsUnresolvedSawProvisional;
+
     public static bool ContainsUnresolved(TsType type)
     {
         // Scalar types dominate daily queries and need neither path storage nor recursion.
@@ -1140,12 +1143,27 @@ internal static class TypeOperations
 
         var path = t_containsUnresolvedPath ??= new List<TsType>(32);
         var baseIndex = path.Count;
+        var cached = type.ContainsUnresolvedCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
+        var outerSawProvisional = t_containsUnresolvedSawProvisional;
+        t_containsUnresolvedSawProvisional = false;
         try
         {
-            return ContainsUnresolved(type, path, baseIndex, boundTypeParameterIdentities: null, depth: 0);
+            var result = ContainsUnresolved(type, path, baseIndex, boundTypeParameterIdentities: null, depth: 0);
+            if (!t_containsUnresolvedSawProvisional)
+            {
+                type.ContainsUnresolvedCache = result ? (sbyte)2 : (sbyte)1;
+            }
+
+            return result;
         }
         finally
         {
+            t_containsUnresolvedSawProvisional = outerSawProvisional;
             if (path.Count > baseIndex)
             {
                 path.RemoveRange(baseIndex, path.Count - baseIndex);
@@ -1231,6 +1249,12 @@ internal static class TypeOperations
                     return ContainsUnresolvedConstructor(constructor, active, baseIndex, boundTypeParameterIdentities, depth);
                 case ObjectType obj:
                     var properties = obj.Properties;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                    {
+                        t_containsUnresolvedSawProvisional = true;
+                        return false;
+                    }
+
                     for (var i = 0; i < properties.Count; i++)
                     {
                         if (ContainsUnresolved(properties[i].Type, active, baseIndex, boundTypeParameterIdentities, depth + 1))

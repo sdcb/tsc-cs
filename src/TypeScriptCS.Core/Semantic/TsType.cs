@@ -10,6 +10,9 @@ public abstract class TsType
 {
     internal TypeInstantiationIdentity? InstantiationIdentity { get; set; }
 
+    // 0 = unknown, 1 = no unresolved types, 2 = contains unresolved types.
+    internal sbyte ContainsUnresolvedCache { get; set; }
+
     public abstract string DisplayName { get; }
 
     public virtual bool IsAny => false;
