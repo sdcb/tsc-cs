@@ -32,7 +32,7 @@ public sealed class NamespaceVisibilityWave11Tests
             diagnostic =>
             {
                 Assert.Equal(2339, diagnostic.Code);
-                Assert.Contains("Property 'Hidden' does not exist", diagnostic.Message);
+                Assert.Equal("Property 'Hidden' does not exist on type 'typeof N'.", diagnostic.Message);
             });
     }
 

@@ -253,5 +253,18 @@ internal sealed class ModuleNamespaceType(ModuleBinder target, bool isTypeOnlyIm
 
     public bool IsCjsModuleExports { get; } = isCjsModuleExports;
 
-    public override string DisplayName => $"typeof import(\"{Target.Module.ModuleId}\")";
+    public override string DisplayName
+    {
+        get
+        {
+            // Synthetic nested namespace binders use `file::Namespace` module ids; the
+            // pinned checker prints `typeof Namespace`, while real module namespaces print
+            // `typeof import("specifier")`.
+            var path = Target.Module.FilePath;
+            var marker = path.LastIndexOf("::", StringComparison.Ordinal);
+            return marker >= 0
+                ? $"typeof {path[(marker + 2)..]}"
+                : $"typeof import(\"{Target.Module.ModuleId}\")";
+        }
+    }
 }
