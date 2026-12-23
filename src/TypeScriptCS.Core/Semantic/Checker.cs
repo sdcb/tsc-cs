@@ -271,6 +271,32 @@ public sealed partial class Checker
                         DeclarationTypeSymbol = enumSymbol,
                     });
                     break;
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (declaration.Name is IdentifierNameSyntax variableName)
+                        {
+                            _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(variableName.Value, variableName.Span)
+                            {
+                                Modifiers = variableStatement.Modifiers,
+                                VariableDeclaration = declaration,
+                                Type = PrimitiveType.Any,
+                                IsTypeResolved = true,
+                            });
+                        }
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(functionDeclaration.Name.Value, functionDeclaration.Name.Span)
+                    {
+                        Modifiers = functionDeclaration.Modifiers,
+                        FunctionDeclaration = functionDeclaration,
+                        IsFunction = true,
+                        Type = PrimitiveType.Any,
+                        IsTypeResolved = true,
+                    });
+                    break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
                     RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
                     break;
@@ -878,6 +904,7 @@ public sealed partial class Checker
     private void CheckNamespaceBlock(ModuleBlockSyntax block, IReadOnlyList<string> namespacePath)
     {
         _localScopes.Push(CreateNamespaceBlockScope(namespacePath));
+        var pushedScopes = _resolver.PushNamespaceScopes(namespacePath);
         try
         {
             foreach (var statement in block.Statements)
@@ -909,6 +936,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _resolver.PopNamespaceScopes(pushedScopes);
             _localScopes.Pop();
         }
     }
@@ -995,7 +1023,7 @@ public sealed partial class Checker
             BindParameterPattern(parameterSyntax.Name, parameter.Type, functionScope, functionFlow);
         }
 
-        var hoisted = HoistFunctionScope(declaration.Body, functionScope);
+        var hoisted = HoistFunctionScope(declaration.Body, functionScope, environment);
         _hoistedDeclarationScopes.Push(hoisted);
         _typeEnvironments.Push(environment);
         var previousFlow = _flow;
@@ -1063,7 +1091,10 @@ public sealed partial class Checker
         return type is UnionType union && union.Types.Any(ReturnTypeAllowsMissingValue);
     }
 
-    private Dictionary<VariableDeclarationSyntax, ValueSymbol> HoistFunctionScope(BlockSyntax body, Dictionary<string, ValueSymbol> functionScope)
+    private Dictionary<VariableDeclarationSyntax, ValueSymbol> HoistFunctionScope(
+        BlockSyntax body,
+        Dictionary<string, ValueSymbol> functionScope,
+        IReadOnlyDictionary<string, TsType> typeEnvironment)
     {
         var hoisted = new Dictionary<VariableDeclarationSyntax, ValueSymbol>(ReferenceEqualityComparer.Instance);
 
@@ -1130,7 +1161,7 @@ public sealed partial class Checker
                     {
                         functionScope[nestedFunction.Name.Value] = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
                         {
-                            Type = ResolveFunctionSignature(nestedFunction, out _),
+                            Type = ResolveFunctionSignature(nestedFunction, out _, typeEnvironment),
                             IsTypeResolved = true,
                             FunctionDeclaration = nestedFunction,
                             IsFunction = true,
@@ -1163,7 +1194,7 @@ public sealed partial class Checker
                 {
                     symbol = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
                     {
-                        Type = ResolveFunctionSignature(nestedFunction, out _),
+                        Type = ResolveFunctionSignature(nestedFunction, out _, CurrentTypeEnvironment),
                         IsTypeResolved = true,
                         FunctionDeclaration = nestedFunction,
                         IsFunction = true,
@@ -1182,6 +1213,18 @@ public sealed partial class Checker
                 CheckEnumDeclaration(enumDeclaration, null);
                 return FlowResult.FallThrough(_flow.Clone());
             case ClassDeclarationSyntax nestedClass:
+                if (nestedClass.Name is { } nestedClassName && !TryLookupLocalValue(nestedClassName.Value, out _))
+                {
+                    var classValue = new ValueSymbol(nestedClassName.Value, nestedClassName.Span)
+                    {
+                        Type = PrimitiveType.Any,
+                        IsTypeResolved = true,
+                        ClassDeclaration = nestedClass,
+                    };
+                    DeclareLocal(classValue);
+                    _flow.Assigned[classValue] = true;
+                }
+
                 CheckClassStaticBlocks(nestedClass);
                 return FlowResult.FallThrough(_flow.Clone());
             case LabeledStatementSyntax labeledStatement:
@@ -1588,6 +1631,16 @@ public sealed partial class Checker
                     var declaredType = declaration.Type is null
                         ? elementType
                         : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
+                    if (declaration.Name is not IdentifierNameSyntax)
+                    {
+                        if (_localScopes.Count > 0)
+                        {
+                            BindParameterPattern(declaration.Name, declaredType, _localScopes.Peek(), _flow);
+                        }
+
+                        continue;
+                    }
+
                     var symbol = new ValueSymbol(declaration.Name.Value, declaration.Name.Span)
                     {
                         Type = declaredType,
@@ -1632,6 +1685,39 @@ public sealed partial class Checker
     {
         foreach (var declaration in list.Declarations)
         {
+            ValueSymbol? predeclaredSymbol = null;
+            if (declaration.Name is IdentifierNameSyntax predeclaredName)
+            {
+                if (_hoistedDeclarationScopes.Count > 0 &&
+                    _hoistedDeclarationScopes.Peek().TryGetValue(declaration, out var hoistedPredeclared))
+                {
+                    predeclaredSymbol = hoistedPredeclared;
+                }
+                else if (_localScopes.Count > 0)
+                {
+                    var currentScope = _localScopes.Peek();
+                    if (currentScope.TryGetValue(predeclaredName.Value, out var namespacePlaceholder) &&
+                        namespacePlaceholder.Span.Start == 0 && namespacePlaceholder.Span.Length == 0 &&
+                        namespacePlaceholder.VariableDeclaration is null &&
+                        namespacePlaceholder.FunctionDeclaration is null &&
+                        namespacePlaceholder.ClassDeclaration is null)
+                    {
+                        predeclaredSymbol = namespacePlaceholder;
+                    }
+                    else
+                    {
+                        predeclaredSymbol = new ValueSymbol(predeclaredName.Value, predeclaredName.Span)
+                        {
+                            Type = PrimitiveType.Any,
+                            IsTypeResolved = true,
+                            IsConst = list.DeclarationKind == SyntaxKind.ConstKeyword,
+                            VariableDeclaration = declaration,
+                        };
+                        DeclareLocal(predeclaredSymbol);
+                    }
+                }
+            }
+
             var declaredType = declaration.Type is null ? null : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
             TsType? initializerType = null;
             var hadContextualError = false;
@@ -1667,7 +1753,11 @@ public sealed partial class Checker
             }
 
             ValueSymbol symbol;
-            if (_hoistedDeclarationScopes.Count > 0 &&
+            if (predeclaredSymbol is not null)
+            {
+                symbol = predeclaredSymbol;
+            }
+            else if (_hoistedDeclarationScopes.Count > 0 &&
                 _hoistedDeclarationScopes.Peek().TryGetValue(declaration, out var hoistedSymbol))
             {
                 symbol = hoistedSymbol;
@@ -4232,7 +4322,7 @@ public sealed partial class Checker
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
             {
-                var hoisted = HoistFunctionScope(bodyBlock, arrowScope);
+                var hoisted = HoistFunctionScope(bodyBlock, arrowScope, environment);
                 _hoistedDeclarationScopes.Push(hoisted);
                 FlowResult? bodyResult = null;
                 try
@@ -4352,14 +4442,29 @@ public sealed partial class Checker
         if (name is ArrayBindingPatternSyntax arrayPattern)
         {
             var materialized = TypeRelations.Materialize(type);
-            TsType elementType = materialized switch
+            var tuple = materialized as TupleType;
+            var arrayElementType = materialized is ArrayType array ? array.ElementType : PrimitiveType.Any;
+            for (var index = 0; index < arrayPattern.Elements.Count; index++)
             {
-                ArrayType array => array.ElementType,
-                TupleType tuple when tuple.ElementTypes.Count > 0 => new UnionType(tuple.ElementTypes),
-                _ => PrimitiveType.Any,
-            };
-            foreach (var element in arrayPattern.Elements)
-            {
+                var element = arrayPattern.Elements[index];
+                TsType elementType;
+                if (tuple is not null && tuple.ElementTypes.Count > 0)
+                {
+                    if (index < tuple.ElementTypes.Count)
+                    {
+                        elementType = tuple.ElementTypes[index];
+                    }
+                    else
+                    {
+                        var last = tuple.ElementTypes[^1];
+                        elementType = last is ArrayType rest ? rest.ElementType : last;
+                    }
+                }
+                else
+                {
+                    elementType = arrayElementType;
+                }
+
                 if (element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     BindParameterPattern(element.Name, elementType, scope, flow);

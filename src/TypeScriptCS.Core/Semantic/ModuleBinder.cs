@@ -2602,6 +2602,32 @@ internal sealed class ModuleBinder
                         DeclarationTypeSymbol = enumSymbol,
                     });
                     break;
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (declaration.Name is IdentifierNameSyntax variableName)
+                        {
+                            _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(variableName.Value, variableName.Span)
+                            {
+                                Modifiers = variableStatement.Modifiers,
+                                VariableDeclaration = declaration,
+                                Type = PrimitiveType.Any,
+                                IsTypeResolved = true,
+                            });
+                        }
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(functionDeclaration.Name.Value, functionDeclaration.Name.Span)
+                    {
+                        Modifiers = functionDeclaration.Modifiers,
+                        FunctionDeclaration = functionDeclaration,
+                        IsFunction = true,
+                        Type = PrimitiveType.Any,
+                        IsTypeResolved = true,
+                    });
+                    break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
                     RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
                     break;

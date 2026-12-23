@@ -192,6 +192,41 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void BindsNamespaceLocalsSelfReferencesAndDestructuring()
+    {
+        const string source = """
+            export namespace N {
+              export type T = string
+              export const f = (x?: T): string | undefined => x
+              export const objectKeys = (obj: any): string[] => Object.keys(obj)
+              export const get = (obj: any): string[] => objectKeys(obj).filter((key) => key.length > 0)
+            }
+
+            export function outer<T, D>() {
+              function init(inst: T, def: D): void {}
+              const impl = ((...args: any[]) => impl) as any
+              class Definition extends Object {}
+              return { init, impl, instance: new Definition() }
+            }
+
+            export function entries(values: Record<string, number[]>): number {
+              let total = 0
+              for (const [key, items] of Object.entries(values)) {
+                for (const value of items) total += value + key.length
+              }
+              return total
+            }
+
+            export function recurse(): number {
+              const process = (n: number): number => n <= 0 ? 0 : process(n - 1)
+              return process(3)
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>

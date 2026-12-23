@@ -856,6 +856,33 @@ public sealed class TypeResolver
         return scope;
     }
 
+    internal int PushNamespaceScopes(IReadOnlyList<string> path)
+    {
+        var scopes = new List<NamespaceScope>();
+        for (var length = 1; length <= path.Count; length++)
+        {
+            if (FindNamespaceScope(path.Take(length).ToArray()) is { } scope)
+            {
+                scopes.Add(scope);
+            }
+        }
+
+        foreach (var scope in scopes)
+        {
+            _namespaceScopes.Push(scope);
+        }
+
+        return scopes.Count;
+    }
+
+    internal void PopNamespaceScopes(int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            _namespaceScopes.Pop();
+        }
+    }
+
     internal void RegisterNamespaceMember(IReadOnlyList<string> namespacePath, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol)
     {
         var scope = GetOrCreateNamespace(namespacePath[0]);
