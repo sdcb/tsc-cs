@@ -4868,7 +4868,14 @@ public sealed class Parser
         return kind;
     }
 
-    private bool LooksLikeCallTypeArguments()
+    private bool LooksLikeCallTypeArguments() =>
+        LooksLikeTypeArguments(static kind => kind is SyntaxKind.OpenParenToken or
+            SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead);
+
+    private bool LooksLikeInstantiationTypeArguments() =>
+        LooksLikeTypeArguments(static kind => kind is SyntaxKind.DotToken or SyntaxKind.QuestionDotToken);
+
+    private bool LooksLikeTypeArguments(Func<SyntaxKind, bool> follower)
     {
         if (!At(SyntaxKind.LessThanToken) || _current.PrecedingLineBreak)
         {
@@ -4876,71 +4883,49 @@ public sealed class Parser
         }
 
         var state = CaptureState();
+        var reportsBefore = _diagnostics.ReportCount;
         try
         {
+            // A raw token-balance scan cannot distinguish generic arguments from chained
+            // comparisons when a later `>` is followed by `(`. Parse the candidate list
+            // speculatively with the real type grammar and accept it only when every token
+            // belongs to a valid type argument list.
             NextToken();
-            var depth = 1;
-            var scanned = 0;
-            while (!At(SyntaxKind.EndOfFileToken) && scanned++ < 512)
+            if (At(SyntaxKind.GreaterThanToken) || At(SyntaxKind.EndOfFileToken))
             {
-                if (At(SyntaxKind.LessThanToken))
+                return false;
+            }
+
+            var count = 0;
+            while (true)
+            {
+                var before = _current.Start;
+                ParseType();
+                count++;
+                if (_diagnostics.ReportCount != reportsBefore)
                 {
-                    depth++;
+                    return false;
                 }
-                else if (At(SyntaxKind.GreaterThanToken))
+
+                if (!At(SyntaxKind.CommaToken))
                 {
-                    depth--;
-                    if (depth == 0)
-                    {
-                        NextToken();
-                        return At(SyntaxKind.OpenParenToken) || At(SyntaxKind.NoSubstitutionTemplateLiteral) || At(SyntaxKind.TemplateHead);
-                    }
+                    break;
                 }
 
                 NextToken();
+                if (At(SyntaxKind.GreaterThanToken) || At(SyntaxKind.EndOfFileToken) || _current.Start == before)
+                {
+                    return false;
+                }
             }
 
-            return false;
-        }
-        finally
-        {
-            RestoreState(state);
-        }
-    }
-
-    private bool LooksLikeInstantiationTypeArguments()
-    {
-        if (!At(SyntaxKind.LessThanToken) || _current.PrecedingLineBreak)
-        {
-            return false;
-        }
-
-        var state = CaptureState();
-        try
-        {
-            NextToken();
-            var depth = 1;
-            var scanned = 0;
-            while (!At(SyntaxKind.EndOfFileToken) && scanned++ < 512)
+            if (count == 0 || !At(SyntaxKind.GreaterThanToken))
             {
-                if (At(SyntaxKind.LessThanToken))
-                {
-                    depth++;
-                }
-                else if (At(SyntaxKind.GreaterThanToken))
-                {
-                    depth--;
-                    if (depth == 0)
-                    {
-                        NextToken();
-                        return At(SyntaxKind.DotToken) || At(SyntaxKind.QuestionDotToken);
-                    }
-                }
-
-                NextToken();
+                return false;
             }
 
-            return false;
+            NextToken();
+            return _diagnostics.ReportCount == reportsBefore && follower(_current.Kind);
         }
         finally
         {
