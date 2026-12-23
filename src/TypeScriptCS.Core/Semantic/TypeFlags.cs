@@ -114,7 +114,105 @@ public enum TypeFlags : uint
 public static class TypeFlagsClassifier
 {
     public static TypeFlags GetFlags(TsType? type) =>
-        Classify(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+        GetFlagsFast(type) ?? Classify(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+
+    private static TypeFlags? GetFlagsFast(TsType? type)
+    {
+        if (type is null)
+        {
+            return TypeFlags.None;
+        }
+
+        if (TryGetSimpleFlags(type, out var simpleFlags))
+        {
+            return simpleFlags;
+        }
+
+        switch (type)
+        {
+            case UnionType union when union.Types.Count != 1:
+                return union.Types.Count == 0 ? TypeFlags.Never : TypeFlags.Union;
+            case DistributedConditionalType distributed when distributed.Branches.Count != 1:
+                return distributed.Branches.Count == 0 ? TypeFlags.Never : TypeFlags.Union;
+            case IntersectionType intersection:
+                var remainingCount = 0;
+                var remainingFlags = TypeFlags.None;
+                foreach (var member in intersection.Types)
+                {
+                    if (!TryGetSimpleFlags(member, out var memberFlags))
+                    {
+                        return null;
+                    }
+
+                    if ((memberFlags & TypeFlags.Never) != 0)
+                    {
+                        return TypeFlags.Never;
+                    }
+
+                    if ((memberFlags & TypeFlags.Any) != 0)
+                    {
+                        return TypeFlags.Any;
+                    }
+
+                    if ((memberFlags & TypeFlags.Unknown) != 0)
+                    {
+                        continue;
+                    }
+
+                    remainingCount++;
+                    remainingFlags = memberFlags;
+                }
+
+                return remainingCount switch
+                {
+                    0 => TypeFlags.Unknown,
+                    1 => remainingFlags,
+                    _ => TypeFlags.Intersection,
+                };
+            default:
+                return null;
+        }
+    }
+
+    private static bool TryGetSimpleFlags(TsType type, out TypeFlags flags)
+    {
+        switch (type)
+        {
+            case PrimitiveType primitive:
+                flags = ClassifyPrimitive(primitive);
+                return true;
+            case ErrorType:
+                flags = TypeFlags.Any;
+                return true;
+            case LiteralType literal:
+                flags = ClassifyLiteral(literal);
+                return true;
+            case ArrayType or TupleType or ObjectType or FunctionType or ConstructorType or ModuleNamespaceType or MappedType or NamedObjectReference:
+                flags = TypeFlags.Object;
+                return true;
+            case TypeParameterType or InferTypePlaceholder:
+                flags = TypeFlags.TypeParameter;
+                return true;
+            case EnumType enumType:
+                flags = ClassifyEnum(enumType);
+                return true;
+            case KeyOfType:
+                flags = TypeFlags.Index;
+                return true;
+            case IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType:
+                flags = TypeFlags.IndexedAccess;
+                return true;
+            case ConditionalType or InferenceConditionalType:
+                flags = TypeFlags.Conditional;
+                return true;
+            case OpaqueType:
+                flags = TypeFlags.None;
+                return true;
+            default:
+                flags = TypeFlags.None;
+                return false;
+        }
+    }
 
     public static TypeFlags GetTypeFlags(TsType? type) => GetFlags(type);
 

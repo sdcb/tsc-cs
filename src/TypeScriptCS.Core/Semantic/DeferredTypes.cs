@@ -420,7 +420,7 @@ internal static class TypeOperations
     public static TsType? ResolveKeyOf(KeyOfType keyOf)
     {
         var target = TypeRelations.Materialize(keyOf.Target);
-        if (target is DeferredType || ContainsUnresolved(target))
+        if (target is DeferredType or TypeParameterType or InferTypePlaceholder)
         {
             return null;
         }
@@ -432,6 +432,11 @@ internal static class TypeOperations
 
         if (target is ObjectType obj)
         {
+            if (ReferenceEquals(obj.Properties, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                return null;
+            }
+
             var keys = new List<TsType>();
             foreach (var property in obj.Properties)
             {
@@ -493,10 +498,12 @@ internal static class TypeOperations
             var keys = new List<TsType>();
             foreach (var member in intersection.Types)
             {
-                if (ResolveKeyOf(new KeyOfType(member)) is { } memberKeys)
+                if (ResolveKeyOf(new KeyOfType(member)) is not { } memberKeys)
                 {
-                    keys.AddRange(memberKeys is UnionType u ? u.Types : [memberKeys]);
+                    return null;
                 }
+
+                keys.AddRange(memberKeys is UnionType u ? u.Types : [memberKeys]);
             }
 
             return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
@@ -835,9 +842,10 @@ internal static class TypeOperations
 
             var isOptional = mapped.IsOptional;
             var isReadonly = mapped.IsReadonly;
-            if (projectedSource is ObjectType sourceObject && TryGetLiteralKey(keyType, out var keyName))
+            TsProperty? sourceProperty = null;
+            if (projectedSource is not null && TryGetLiteralKey(keyType, out var keyName))
             {
-                var sourceProperty = sourceObject.Properties.FirstOrDefault(property => property.Name == keyName);
+                sourceProperty = FindProjectedProperty(projectedSource, keyName);
                 if (sourceProperty is not null)
                 {
                     if (!mapped.RemoveOptional)
@@ -852,7 +860,12 @@ internal static class TypeOperations
                 }
             }
 
-            var property = ResolveMappedProperty(mapped, keyType, isOptional: isOptional, isReadonly: isReadonly);
+            var property = ResolveMappedProperty(
+                mapped,
+                keyType,
+                isOptional: isOptional,
+                isReadonly: isReadonly,
+                sourcePropertyType: sourceProperty?.Type);
             if (property is not null)
             {
                 properties.Add(property);
@@ -1021,7 +1034,29 @@ internal static class TypeOperations
         }
 
         var source = TypeRelations.Materialize(rawSource);
-        return source is ObjectType ? source : null;
+        return source is ObjectType or IntersectionType ? source : null;
+    }
+
+    private static TsProperty? FindProjectedProperty(TsType source, string name)
+    {
+        source = TypeRelations.Materialize(source);
+        if (source is ObjectType obj)
+        {
+            return obj.Properties.FirstOrDefault(property => property.Name == name);
+        }
+
+        if (source is IntersectionType intersection)
+        {
+            foreach (var member in intersection.Types)
+            {
+                if (FindProjectedProperty(member, name) is { } property)
+                {
+                    return property;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static bool IsMappedParameter(TsType type, TypeParameterType parameter) =>
@@ -1096,7 +1131,10 @@ internal static class TypeOperations
         return new ArrayType(element, isReadonly);
     }
 
-    private static TsType ResolveHomomorphic(MappedType mapped, TsType source)
+    private static TsType ResolveHomomorphic(
+        MappedType mapped,
+        TsType source,
+        bool useDirectSourcePropertiesOverride = false)
     {
         if (source is ArrayType array)
         {
@@ -1118,9 +1156,42 @@ internal static class TypeOperations
             return new TupleType(elements, isReadonly);
         }
 
+        // Provenance: internal/checker/checker.go instantiateMappedType / instantiateConstituent.
+        // A homomorphic mapped type with no key remapping distributes over the constituents of
+        // an intersection before instantiating each mapped constituent. Keeping the mapped type
+        // deferred here loses its properties when the source is an intersection such as the
+        // Flatten<Omit<T, K> & {}> shape used by utility types.
+        if (source is IntersectionType intersection && mapped.NameType is null)
+        {
+            var mappedMembers = new List<TsType>(intersection.Types.Count);
+            foreach (var rawMember in intersection.Types)
+            {
+                var member = TypeRelations.Materialize(rawMember);
+                if (member is not (ObjectType or ArrayType or TupleType or IntersectionType))
+                {
+                    mappedMembers.Add(member);
+                    continue;
+                }
+
+                var mappedMember = ResolveHomomorphic(
+                    mapped,
+                    member,
+                    useDirectSourcePropertiesOverride: IsDirectMappedAccess(mapped, intersection));
+                if (ReferenceEquals(mappedMember, mapped))
+                {
+                    return mapped;
+                }
+
+                mappedMembers.Add(mappedMember);
+            }
+
+            return new IntersectionType(mappedMembers);
+        }
+
         if (source is ObjectType obj)
         {
             var properties = new List<TsProperty>();
+            var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(mapped, obj);
             foreach (var property in obj.Properties)
             {
                 var keyType = StringLiteral(property.Name);
@@ -1132,7 +1203,8 @@ internal static class TypeOperations
                         mapped,
                         keyType,
                         isOptional: mapped.RemoveOptional ? false : mapped.IsOptional || property.IsOptional,
-                        isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly);
+                        isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly,
+                        sourcePropertyType: useDirectSourceProperties ? property.Type : null);
                 }
                 finally
                 {
@@ -1203,7 +1275,39 @@ internal static class TypeOperations
         return mapped;
     }
 
-    private static TsProperty? ResolveMappedProperty(MappedType mapped, TsType keyType, bool isOptional, bool isReadonly)
+    private static bool IsDirectMappedAccess(MappedType mapped, TsType source)
+    {
+        TsType? accessSource = mapped.ValueType switch
+        {
+            IntersectionAwareIndexedAccess intersectionIndexed when IsMappedParameter(intersectionIndexed.IndexType, mapped.Parameter) =>
+                intersectionIndexed.ObjectType,
+            IndexedAccessType indexed when IsMappedParameter(indexed.IndexType, mapped.Parameter) =>
+                indexed.ObjectType,
+            _ => null,
+        };
+        if (accessSource is null)
+        {
+            return false;
+        }
+
+        var materializedSource = TypeRelations.Materialize(source);
+        var materializedAccessSource = TypeRelations.Materialize(accessSource);
+        if (ReferenceEquals(materializedAccessSource, materializedSource))
+        {
+            return true;
+        }
+
+        return materializedAccessSource is IntersectionType intersection &&
+            materializedSource is not IntersectionType &&
+            intersection.Types.Any(member => ReferenceEquals(TypeRelations.Materialize(member), materializedSource));
+    }
+
+    private static TsProperty? ResolveMappedProperty(
+        MappedType mapped,
+        TsType keyType,
+        bool isOptional,
+        bool isReadonly,
+        TsType? sourcePropertyType = null)
     {
         var name = UnquoteLiteralKey(keyType);
         if (name is null)
@@ -1231,7 +1335,8 @@ internal static class TypeOperations
             name = remappedName;
         }
 
-        var value = mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType);
+        var value = sourcePropertyType ??
+            (mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType));
         return new TsProperty(name, value, isOptional, isReadonly);
     }
 

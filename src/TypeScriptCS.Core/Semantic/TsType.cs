@@ -1248,6 +1248,13 @@ public static class TypeRelations
             return true;
         }
 
+        // Provenance: relater.go isRelatedToEx / unionOrIntersectionRelatedTo dispatch on
+        // TypeFlags before structural fallback. Only classify union/intersection envelopes here
+        // so primitive and object relations keep their allocation-free hot path.
+        var sourceFlags = source is UnionType or IntersectionType
+            ? TypeFlagsClassifier.GetFlags(source)
+            : TypeFlags.None;
+
         // With strictNullChecks disabled, null and undefined relate to every type except never.
         if (!StrictNullChecks && source is PrimitiveType { DisplayName: "null" or "undefined" } && !target.IsNever)
         {
@@ -1257,7 +1264,9 @@ public static class TypeRelations
         // See isTypeRelatedTo in the pinned relater: a definitely non-nullable source only needs
         // to relate to the single non-nullable constituent of a nullable union, and errors use
         // that constituent for display (for example string vs number | null | undefined).
-        if (target is UnionType { Types.Count: >= 2 } nullableTarget && IsDefinitelyNonNullable(source))
+        if (target is UnionType { Types.Count: >= 2 } nullableTarget &&
+            (TypeFlagsClassifier.GetFlags(target) & TypeFlags.Union) != 0 &&
+            IsDefinitelyNonNullable(source))
         {
             var nonNullish = nullableTarget.Types
                 .Where(static type => type is not PrimitiveType { DisplayName: "null" or "undefined" })
@@ -1304,7 +1313,7 @@ public static class TypeRelations
             return true;
         }
 
-        if (source is UnionType sourceUnion)
+        if ((sourceFlags & TypeFlags.Union) != 0 && source is UnionType sourceUnion)
         {
             RelationFailure? lastFailure = null;
             foreach (var type in sourceUnion.Types)
@@ -1320,18 +1329,24 @@ public static class TypeRelations
                 return true;
             }
 
-            if (sourceUnion.Types.Count <= 1)
-            {
-                failure = lastFailure;
-                return false;
-            }
-
             var unionMismatch = Mismatch(source, target);
             failure = new RelationFailure(
                 unionMismatch.Message,
                 new[] { "  " + lastFailure.Message }.Concat(lastFailure.Chain.Select(static line => "  " + line)).ToArray(),
                 unionMismatch.PreferredCode);
             return false;
+        }
+
+        // TypeFlagsClassifier normalizes empty and singleton unions to Never and their sole
+        // constituent. Preserve the C# envelope behavior those callers already depend on.
+        if (source is UnionType { Types.Count: 0 })
+        {
+            return true;
+        }
+
+        if (source is UnionType { Types.Count: 1 } singletonSourceUnion)
+        {
+            return IsAssignableTo(singletonSourceUnion.Types[0], target, active, out failure);
         }
 
         if (target is UnionType targetUnion)
@@ -1351,6 +1366,26 @@ public static class TypeRelations
             foreach (var type in targetUnion.Types)
             {
                 if (IsAssignableTo(source, type, active, out _))
+                {
+                    return true;
+                }
+            }
+
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        // Provenance: relater.go unionOrIntersectionRelatedTo deconstructs a source
+        // intersection with someTypeRelatedToType before structured and primitive fallback.
+        // The C# representation retains intersections as envelopes, so TypeFlagsClassifier
+        // supplies the upstream kind when a constituent satisfies a primitive or unit target.
+        if ((sourceFlags & TypeFlags.Intersection) != 0 &&
+            source is IntersectionType sourceIntersectionForPrimitive &&
+            (TypeFlagsClassifier.GetFlags(target) & TypeFlags.Primitive) != 0)
+        {
+            foreach (var constituent in sourceIntersectionForPrimitive.Types)
+            {
+                if (IsAssignableTo(constituent, target, active, out _))
                 {
                     return true;
                 }

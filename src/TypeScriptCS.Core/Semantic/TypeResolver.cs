@@ -1354,7 +1354,7 @@ public sealed class TypeResolver
             var inheritedPairs = new List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>();
             foreach (var extended in declaration.Extends)
             {
-                var resolvedBase = TypeRelations.Materialize(ResolveType(extended, environment));
+                var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
                 if (resolvedBase is ObjectType baseType)
                 {
                     foreach (var baseProperty in baseType.Properties)
@@ -1556,7 +1556,7 @@ public sealed class TypeResolver
 
                 foreach (var heritage in clause.Types)
                 {
-                    var resolvedBase = TypeRelations.Materialize(ResolveHeritageType(heritage, environment));
+                    var resolvedBase = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
                     if (resolvedBase is ObjectType baseType)
                     {
                         foreach (var baseProperty in baseType.Properties)
@@ -2298,7 +2298,7 @@ public sealed class TypeResolver
                         continue;
                     }
 
-                    var resolved = ResolveHeritageType(heritage, environment);
+                    var resolved = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
                     if (resolved is ArrayType arrayType)
                     {
                         return arrayType.ElementType;
@@ -3095,6 +3095,33 @@ public sealed class TypeResolver
         }
 
         return valueSymbol.Type;
+    }
+
+    /// <summary>
+    /// Resolves a deferred generic-alias reference returned by a reentrant heritage instantiation.
+    /// For example, Omit&lt;A &amp; B, K&gt; instantiates Pick while an outer Pick instantiation is
+    /// already active; the pinned checker caches by type arguments and completes the inner
+    /// instantiation, whereas a bare alias reference would otherwise be ignored as a base type.
+    /// </summary>
+    private TsType MaterializeHeritageBase(TsType type)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        for (var depth = 0; depth < 8 && materialized is TypeAliasReference aliasReference; depth++)
+        {
+            var environment = CreateEnvironment(
+                aliasReference.Alias.Declaration.TypeParameters,
+                aliasReference.Arguments);
+            var next = TypeRelations.MaterializeFresh(
+                ResolveTypeAlias(aliasReference.Alias.Declaration, environment));
+            if (ReferenceEquals(next, materialized))
+            {
+                break;
+            }
+
+            materialized = next;
+        }
+
+        return materialized;
     }
 
     private void ReportNamespaceMemberMissing(NamespaceScope scope, string memberName, TextSpan span)
