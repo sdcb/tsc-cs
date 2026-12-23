@@ -675,223 +675,6 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
-    private void EmitNamespaceDeclaration(
-        ModuleDeclarationSyntax declaration,
-        bool suppressExport = false,
-        string? parentNamespace = null,
-        HashSet<string>? nestedDeclarations = null,
-        bool nestedScope = false)
-    {
-        if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
-            declaration.Name is not IdentifierNameSyntax name ||
-            declaration.Body is not ModuleBlockSyntax block ||
-            !block.Statements.Any(HasRuntimeNamespaceStatement))
-        {
-            return;
-        }
-
-        var exportToCommonJs = !nestedScope && parentNamespace is null &&
-                               _cjsPlan?.IsActive == true &&
-                               (declaration.Modifiers & SyntaxModifiers.Export) != 0;
-        if (!suppressExport && !exportToCommonJs)
-        {
-            EmitExportPrefix(declaration.Modifiers, declaration);
-        }
-
-        var closeBracePosition = SourceMapRanges.FindLastByte(
-            declaration.Source,
-            declaration.Span.Start,
-            declaration.Span.End,
-            (byte)'}');
-        var namespaceEnd = closeBracePosition >= 0 ? closeBracePosition + 1 : declaration.Span.End;
-        var declared = nestedScope
-            ? nestedDeclarations!.Contains(name.Value)
-            : _emittedNamespaceDeclarations.Contains(name.Value);
-        var previouslyDeclared = declared;
-        if (!declared)
-        {
-            _writer.Write(nestedScope ? "let " : "var ");
-            WriteIdentifier(name);
-            _writer.Write(';');
-            MapSourcePosition(namespaceEnd);
-            _writer.WriteLine();
-            if (nestedScope)
-            {
-                nestedDeclarations!.Add(name.Value);
-            }
-            else
-            {
-                _emittedNamespaceDeclarations.Add(name.Value);
-            }
-        }
-
-        EnterNode(declaration);
-        _writer.Write("(function (");
-        WriteIdentifier(name);
-        _writer.WriteLine(") {");
-        _writer.Indent();
-        var childNamespace = parentNamespace is null ? name.Value : parentNamespace + "." + name.Value;
-        var childNestedDeclarations = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var statement in block.Statements)
-        {
-            EmitNamespaceStatement(name, statement, childNamespace, childNestedDeclarations);
-        }
-
-        _writer.Unindent();
-        if (closeBracePosition >= 0)
-        {
-            MapSourcePosition(closeBracePosition);
-            _writer.Write('}');
-            MapSourcePosition(closeBracePosition + 1);
-            _writer.Write(")(");
-        }
-        else
-        {
-            _writer.Write("})(");
-        }
-
-        if (parentNamespace is not null)
-        {
-            WriteIdentifier(name);
-            _writer.Write(" = ");
-            _writer.Write(parentNamespace);
-            _writer.Write('.');
-            WriteIdentifier(name);
-            _writer.Write(" || (");
-            _writer.Write(parentNamespace);
-            _writer.Write('.');
-            WriteIdentifier(name);
-            _writer.Write(" = {}));");
-        }
-        else
-        {
-            WriteIdentifier(name);
-            _writer.Write(" || (");
-            if (exportToCommonJs && !previouslyDeclared)
-            {
-                _writer.Write("exports.");
-                WriteIdentifier(name);
-                _writer.Write(" = ");
-                WriteIdentifier(name);
-                _writer.Write(" = {}));");
-            }
-            else
-            {
-                WriteIdentifier(name);
-                _writer.Write(" = {}));");
-            }
-        }
-
-        MapSourcePosition(namespaceEnd);
-        _writer.WriteLine();
-    }
-
-    private static bool HasRuntimeNamespaceStatement(StatementSyntax statement) => statement switch
-    {
-        VariableStatementSyntax variable => (variable.Modifiers & SyntaxModifiers.Declare) == 0 && variable.DeclarationList.Declarations.Any(static item => item.Initializer is not null),
-        FunctionDeclarationSyntax function => (function.Modifiers & SyntaxModifiers.Declare) == 0 && function.Body is not null,
-        ClassDeclarationSyntax classDeclaration => (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0,
-        EnumDeclarationSyntax enumDeclaration => (enumDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 && enumDeclaration.Members.Count > 0,
-        ModuleDeclarationSyntax module => module.Body is ModuleBlockSyntax block && block.Statements.Any(HasRuntimeNamespaceStatement),
-        _ => false,
-    };
-
-    private void EmitNamespaceStatement(
-        IdentifierNameSyntax namespaceName,
-        StatementSyntax statement,
-        string qualifiedNamespace,
-        HashSet<string> nestedDeclarations)
-    {
-        if (ShouldSkipAmbientStatement(statement))
-        {
-            return;
-        }
-
-        var exported = (statement switch
-        {
-            VariableStatementSyntax variable => variable.Modifiers,
-            FunctionDeclarationSyntax function => function.Modifiers,
-            ClassDeclarationSyntax classDeclaration => classDeclaration.Modifiers,
-            EnumDeclarationSyntax enumDeclaration => enumDeclaration.Modifiers,
-            ModuleDeclarationSyntax moduleDeclaration => moduleDeclaration.Modifiers,
-            _ => SyntaxModifiers.None,
-        } & SyntaxModifiers.Export) != 0;
-
-        switch (statement)
-        {
-            case VariableStatementSyntax variable:
-                if (!exported)
-                {
-                    EmitVariableStatement(variable);
-                    break;
-                }
-
-                foreach (var declaration in variable.DeclarationList.Declarations)
-                {
-                    if (declaration.Initializer is null)
-                    {
-                        continue;
-                    }
-
-                    WriteNamespaceMember(namespaceName, declaration.Name);
-                    _writer.Write(" = ");
-                    WriteExpression(declaration.Initializer);
-                    _writer.WriteLine(";");
-                }
-
-                break;
-            case FunctionDeclarationSyntax function when function.Body is not null:
-                EmitFunctionDeclaration(function, suppressExport: true);
-                if (exported)
-                {
-                    WriteNamespaceMember(namespaceName, function.Name);
-                    _writer.Write(" = ");
-                    WriteIdentifier(function.Name);
-                    _writer.WriteLine(";");
-                }
-
-                break;
-            case ClassDeclarationSyntax classDeclaration when classDeclaration.Name is not null:
-                WriteClassDeclaration(classDeclaration, suppressExport: true);
-                if (exported)
-                {
-                    WriteNamespaceMember(namespaceName, classDeclaration.Name);
-                    _writer.Write(" = ");
-                    WriteIdentifier(classDeclaration.Name);
-                    _writer.WriteLine(";");
-                }
-
-                break;
-            case EnumDeclarationSyntax enumDeclaration:
-                WriteEnumDeclaration(enumDeclaration, suppressExport: true);
-                if (exported)
-                {
-                    WriteNamespaceMember(namespaceName, enumDeclaration.Name);
-                    _writer.Write(" = ");
-                    WriteIdentifier(enumDeclaration.Name);
-                    _writer.WriteLine(";");
-                }
-
-                break;
-            case ModuleDeclarationSyntax nested when nested.Name is IdentifierNameSyntax nestedName:
-                EmitNamespaceDeclaration(
-                    nested,
-                    suppressExport: true,
-                    parentNamespace: exported ? qualifiedNamespace : null,
-                    nestedDeclarations: nestedDeclarations,
-                    nestedScope: true);
-
-                break;
-        }
-    }
-
-    private void WriteNamespaceMember(IdentifierNameSyntax namespaceName, NameSyntax memberName)
-    {
-        WriteIdentifier(namespaceName);
-        _writer.Write('.');
-        WriteIdentifier(memberName);
-    }
-
     private void EmitFunctionDeclaration(FunctionDeclarationSyntax function, bool suppressExport = false, string? nameOverride = null)
     {
         EnterNode(function);
@@ -968,10 +751,18 @@ public sealed partial class JavaScriptEmitter
         MapSourcePosition(block.Span.Start + 1);
         _writer.WriteLine();
         _writer.Indent();
-        EmitStatementList(block.Statements, isTopLevel: false);
-        if (block.Statements.Count == 0)
+        PushNamespaceShadowScope(GetBlockScopedNames(block.Statements));
+        try
         {
-            EmitBlockComments(block);
+            EmitStatementList(block.Statements, isTopLevel: false);
+            if (block.Statements.Count == 0)
+            {
+                EmitBlockComments(block);
+            }
+        }
+        finally
+        {
+            PopNamespaceShadowScope();
         }
 
         _writer.Unindent();
@@ -981,6 +772,19 @@ public sealed partial class JavaScriptEmitter
     }
 
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
+    {
+        EnterNamespaceFunctionBody();
+        try
+        {
+            EmitFunctionBodyCore(block, allowCompact);
+        }
+        finally
+        {
+            ExitNamespaceFunctionBody();
+        }
+    }
+
+    private void EmitFunctionBodyCore(BlockSyntax block, bool allowCompact)
     {
         // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: even an
         // empty block written across source lines is printed compactly as `{ }`.
@@ -1481,9 +1285,17 @@ public sealed partial class JavaScriptEmitter
                 break;
             case BinaryExpressionSyntax binary:
                 WriteOptionalChainOperand(binary.Left);
-                _writer.Write(' ');
-                _writer.Write(binary.OperatorToken.GetText());
-                _writer.Write(' ');
+                if (binary.OperatorToken == SyntaxKind.CommaToken)
+                {
+                    _writer.Write(", ");
+                }
+                else
+                {
+                    _writer.Write(' ');
+                    _writer.Write(binary.OperatorToken.GetText());
+                    _writer.Write(' ');
+                }
+
                 WriteOptionalChainOperand(binary.Right);
                 break;
             case ConditionalExpressionSyntax conditional:
@@ -1632,13 +1444,21 @@ public sealed partial class JavaScriptEmitter
 
                 _writer.Write(' ');
                 PushCjsShadowScope(arrow.Parameters);
-                if (arrow.Body is BlockSyntax body)
+                EnterNamespaceFunctionBody();
+                try
                 {
-                    EmitFunctionBody(body, allowCompact: true);
+                    if (arrow.Body is BlockSyntax body)
+                    {
+                        EmitFunctionBody(body, allowCompact: true);
+                    }
+                    else
+                    {
+                        WriteExpression((ExpressionSyntax)arrow.Body);
+                    }
                 }
-                else
+                finally
                 {
-                    WriteExpression((ExpressionSyntax)arrow.Body);
+                    ExitNamespaceFunctionBody();
                 }
 
                 PopCjsShadowScope();
@@ -1679,13 +1499,37 @@ public sealed partial class JavaScriptEmitter
                 WriteFunctionExpression(functionExpression.Declaration);
                 break;
             case JsxElementSyntax jsxElement:
-                WriteJsxElement(jsxElement);
+                if (!_jsxTransformEnabled)
+                {
+                    WriteNamespacePreservedJsxElement(jsxElement);
+                }
+                else
+                {
+                    WriteJsxElement(jsxElement);
+                }
+
                 break;
             case JsxSelfClosingElementSyntax jsxSelfClosing:
-                WriteJsxSelfClosing(jsxSelfClosing);
+                if (!_jsxTransformEnabled)
+                {
+                    WriteNamespacePreservedJsxSelfClosing(jsxSelfClosing);
+                }
+                else
+                {
+                    WriteJsxSelfClosing(jsxSelfClosing);
+                }
+
                 break;
             case JsxFragmentSyntax jsxFragment:
-                WriteJsxFragment(jsxFragment);
+                if (!_jsxTransformEnabled)
+                {
+                    WriteNamespacePreservedJsxFragment(jsxFragment);
+                }
+                else
+                {
+                    WriteJsxFragment(jsxFragment);
+                }
+
                 break;
             case JsxExpressionSyntax jsxExpression:
                 if (jsxExpression.Expression is not null)
@@ -1752,6 +1596,14 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(": ");
                         _writer.Write(replacement);
                     }
+                    else if (TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
+                    {
+                        _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
+                        _writer.Write(": ");
+                        _writer.Write(namespacePrefix);
+                        _writer.Write('.');
+                        _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
+                    }
                     else
                     {
                         WriteIdentifier(shorthand.Name);
@@ -1789,6 +1641,14 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(shorthand.Name.Value);
                         _writer.Write(": ");
                         _writer.Write(replacement);
+                    }
+                    else if (TryGetNamespaceQualifiedReference(shorthand.Name.Value, out var namespacePrefix))
+                    {
+                        _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
+                        _writer.Write(": ");
+                        _writer.Write(namespacePrefix);
+                        _writer.Write('.');
+                        _writer.WriteUtf8(shorthand.Name.Source.Slice(shorthand.Name.Span));
                     }
                     else
                     {

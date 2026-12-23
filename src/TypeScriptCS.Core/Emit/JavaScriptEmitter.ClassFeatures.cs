@@ -1645,6 +1645,14 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteIdentifierExpression(IdentifierExpressionSyntax identifier)
     {
+        if (TryGetNamespaceQualifiedReference(identifier.Value, out var namespacePrefix))
+        {
+            _writer.Write(namespacePrefix);
+            _writer.Write('.');
+            _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+            return;
+        }
+
         if (TryWriteCjsMappedIdentifier(identifier.Value))
         {
             return;
