@@ -1401,6 +1401,23 @@ public sealed class Parser
 
         var declarations = new SyntaxListBuilder<VariableDeclarationSyntax>();
         int? trailingCommaStart = null;
+        if (!CanStartVariableDeclaration() && !IsVariableDeclarationListTerminator())
+        {
+            // Mirrors parsingContextErrors(PCVariableDeclarations): an empty declaration
+            // list followed by a non-terminator reports the expected declarator here.
+            // The semicolon recovery diagnostic is at the same position and is suppressed
+            // by DiagnosticSink, matching the pinned parser.
+            if (_current.Kind.IsKeyword())
+            {
+                var text = _source.ToString(_current.Span);
+                _diagnostics.ReportError(_source, _current.Span, 1389, DiagnosticMessages.Format(1389, text));
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
+            }
+        }
+
         while (true)
         {
             if (!CanStartVariableDeclaration())

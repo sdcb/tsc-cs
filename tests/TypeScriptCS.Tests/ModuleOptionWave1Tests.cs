@@ -192,7 +192,7 @@ public sealed class ModuleOptionWave1Tests
     public void ForwardsClassFieldDecoratorMetadataAndSourceMapRootsToEmit()
     {
         const string source =
-            "function dec(value: any): any { return value; }\n" +
+            "function dec(value: any, key?: any): any { return value; }\n" +
             "@dec\n" +
             "export class Service {\n" +
             "  @dec value: number = 1;\n" +

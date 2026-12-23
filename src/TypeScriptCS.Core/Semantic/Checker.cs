@@ -873,6 +873,7 @@ public sealed partial class Checker
                     CheckFunctionDeclaration(function);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
+                    CheckLegacyClassMemberDecorators(classDeclaration.Members);
                     CheckClassStaticBlocks(classDeclaration);
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
@@ -956,6 +957,7 @@ public sealed partial class Checker
                         CheckEnumDeclaration(enumDeclaration, enumSymbol);
                         break;
                     case ClassDeclarationSyntax classDeclaration:
+                        CheckLegacyClassMemberDecorators(classDeclaration.Members);
                         CheckClassStaticBlocks(classDeclaration);
                         break;
                     case ExpressionStatementSyntax:
@@ -1258,6 +1260,7 @@ public sealed partial class Checker
                     _flow.Assigned[classValue] = true;
                 }
 
+                CheckLegacyClassMemberDecorators(nestedClass.Members);
                 CheckClassStaticBlocks(nestedClass);
                 return FlowResult.FallThrough(_flow.Clone());
             case LabeledStatementSyntax labeledStatement:
@@ -4693,7 +4696,137 @@ public sealed partial class Checker
     private TsType CheckClassExpression(ClassExpressionSyntax expression)
     {
         CheckClassDecorators(expression.Decorators);
+        CheckLegacyClassMemberDecorators(expression.Members);
         return _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
+    }
+
+    private void CheckLegacyClassMemberDecorators(IReadOnlyList<ClassElementSyntax> members)
+    {
+        if (Options?.EffectiveExperimentalDecorators != true)
+        {
+            return;
+        }
+
+        foreach (var member in members)
+        {
+            if (member.HasDecorators && HasPrivateIdentifierName(member))
+            {
+                // Mirrors NodeCanBeDecorated for legacy decorators: private identifiers
+                // cannot be decorated. Grammar checking returns before signature checking.
+                Report(member.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
+                continue;
+            }
+
+            if (member is PropertyDeclarationSyntax property)
+            {
+                var runtimeArguments = (property.Modifiers & SyntaxModifiers.Accessor) != 0 ? 3 : 2;
+                foreach (var decorator in property.Decorators)
+                {
+                    CheckLegacyPropertyDecorator(decorator, runtimeArguments);
+                }
+            }
+        }
+    }
+
+    private static bool HasPrivateIdentifierName(ClassElementSyntax member)
+    {
+        NameSyntax? name = member switch
+        {
+            PropertyDeclarationSyntax property => property.Name,
+            MethodDeclarationSyntax method => method.Name,
+            GetAccessorDeclarationSyntax getter => getter.Name,
+            SetAccessorDeclarationSyntax setter => setter.Name,
+            _ => null,
+        };
+        return name is LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier };
+    }
+
+    private void CheckLegacyPropertyDecorator(DecoratorSyntax decorator, int runtimeArguments)
+    {
+        // Mirrors the pinned checker's legacy decorator arity resolution
+        // (getArgumentArityError / isPotentiallyUncalledDecorator).
+        var decoratorType = TypeRelations.Materialize(CheckExpression(decorator.Expression));
+        IReadOnlyList<FunctionType> signatures = decoratorType switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+        if (signatures.Count == 0 ||
+            signatures.Any(signature => DecoratorAcceptsArguments(signature, runtimeArguments)))
+        {
+            return;
+        }
+
+        if (decorator.Expression is not ParenthesizedExpressionSyntax &&
+            signatures.All(signature => IsPotentiallyUncalledDecorator(signature, runtimeArguments)))
+        {
+            Report(
+                decorator.Span,
+                1329,
+                DiagnosticMessages.Format(1329, decorator.Expression.Text));
+            return;
+        }
+
+        var arities = signatures.Select(GetDecoratorArity).ToArray();
+        var minCount = arities.Min(static arity => arity.Minimum);
+        var maxCount = arities.Max(static arity => arity.Maximum);
+        var hasRest = arities.Any(static arity => arity.HasRest);
+        if (minCount < runtimeArguments && runtimeArguments < maxCount)
+        {
+            var maxBelow = arities
+                .Where(arity => arity.Minimum < runtimeArguments)
+                .Select(static arity => arity.Minimum)
+                .DefaultIfEmpty(int.MinValue)
+                .Max();
+            var minAbove = arities
+                .Where(arity => runtimeArguments < arity.Maximum)
+                .Select(static arity => arity.Maximum)
+                .DefaultIfEmpty(int.MaxValue)
+                .Min();
+            Report(
+                decorator.Span,
+                1240,
+                DiagnosticMessages.Format(1240) + "\n  " +
+                DiagnosticMessages.Format(2575, runtimeArguments, maxBelow, minAbove));
+            return;
+        }
+
+        var expected = hasRest
+            ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : minCount == maxCount
+                ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : $"{minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}-{maxCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        var chainCode = hasRest ? 1279 : 1278;
+        var span = maxCount < runtimeArguments ? decorator.Expression.Span : decorator.Span;
+        Report(
+            span,
+            1240,
+            DiagnosticMessages.Format(1240) + "\n  " +
+            DiagnosticMessages.Format(chainCode, expected, runtimeArguments));
+    }
+
+    private static bool DecoratorAcceptsArguments(FunctionType signature, int runtimeArguments)
+    {
+        var arity = GetDecoratorArity(signature);
+        return runtimeArguments >= arity.Minimum &&
+            (arity.HasRest || runtimeArguments <= arity.Maximum);
+    }
+
+    private static bool IsPotentiallyUncalledDecorator(FunctionType signature, int runtimeArguments)
+    {
+        var arity = GetDecoratorArity(signature);
+        return arity.Minimum == 0 && !arity.HasRest && arity.Maximum < runtimeArguments;
+    }
+
+    private static (int Minimum, int Maximum, bool HasRest) GetDecoratorArity(FunctionType signature)
+    {
+        var parameters = signature.Parameters
+            .Where(static parameter => parameter.Name != "this")
+            .ToArray();
+        var hasRest = parameters.Any(static parameter => parameter.IsRest);
+        var minimum = parameters.Count(static parameter => !parameter.IsRest && !parameter.IsOptional);
+        return (minimum, parameters.Length, hasRest);
     }
 
     private TsType CheckTemplateExpression(TemplateExpressionSyntax expression)
