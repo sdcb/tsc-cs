@@ -49,6 +49,19 @@ public sealed class ContextualArrowReturnWave11Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void DefersConditionalObjectLiteralMismatchToWholeExpression()
+    {
+        const string source = """
+            declare const cond: boolean;
+            const x: { a: number } = cond ? { a: "wrong" } : { a: 1 };
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source, strict: true));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.StartsWith("Type '{ a: string; } | { a: number; }' is not assignable to type '{ a: number; }'.", diagnostic.Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source, bool strict)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

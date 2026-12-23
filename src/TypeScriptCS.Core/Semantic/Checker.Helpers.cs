@@ -460,13 +460,13 @@ public sealed partial class Checker
                 var whenTrue = CheckExpressionWithContextResult(
                     conditional.WhenTrue,
                     materializedContext,
-                    reportContextualMismatches);
+                    reportContextualMismatches: false);
                 var trueExit = _flow.Clone();
                 _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
                 var whenFalse = CheckExpressionWithContextResult(
                     conditional.WhenFalse,
                     materializedContext,
-                    reportContextualMismatches);
+                    reportContextualMismatches: false);
                 var falseExit = _flow.Clone();
                 _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
                 return new ContextCheckResult(
@@ -496,9 +496,8 @@ public sealed partial class Checker
                             if (reportContextualMismatches)
                             {
                                 ReportRelationFailure(spreadResult.Type, elementArrayContext, spread.Expression.Span, 2322);
+                                hadError = true;
                             }
-
-                            hadError = true;
                         }
                         else if (spreadResult.HadError)
                         {
@@ -518,9 +517,8 @@ public sealed partial class Checker
                         if (reportContextualMismatches)
                         {
                             ReportRelationFailure(elementResult.Type, derivedElementContext, element.Span, 2322);
+                            hadError = true;
                         }
-
-                        hadError = true;
                     }
                     else if (elementResult.HadError)
                     {
@@ -555,9 +553,8 @@ public sealed partial class Checker
                         if (reportContextualMismatches)
                         {
                             ReportRelationFailure(elementResult.Type, elementContext, element.Span, 2322);
+                            hadError = true;
                         }
-
-                        hadError = true;
                     }
                 }
 
@@ -581,9 +578,8 @@ public sealed partial class Checker
                         if (reportContextualMismatches)
                         {
                             ReportRelationFailure(elementResult.Type, arrayContext.ElementType, element.Span, 2322);
+                            hadError = true;
                         }
-
-                        hadError = true;
                     }
                     else if (elementResult.HadError)
                     {
@@ -1396,9 +1392,8 @@ public sealed partial class Checker
                     if (reportMemberErrors)
                     {
                         ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
+                        hadError = true;
                     }
-
-                    hadError = true;
                 }
             }
             else if (targetType is not null)
@@ -1412,9 +1407,8 @@ public sealed partial class Checker
                     if (reportMemberErrors)
                     {
                         ReportRelationFailure(effectiveValueType, targetType, nameSpan, 2322);
+                        hadError = true;
                     }
-
-                    hadError = true;
                 }
             }
             else if (context is not null)
@@ -1422,9 +1416,8 @@ public sealed partial class Checker
                 if (reportMemberErrors)
                 {
                     Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, context.DisplayName));
+                    hadError = true;
                 }
-
-                hadError = true;
             }
 
             SetProperty(new TsProperty(name, effectiveValueType, false, false));
@@ -1462,9 +1455,8 @@ public sealed partial class Checker
                             if (reportMemberErrors)
                             {
                                 ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
+                                hadError = true;
                             }
-
-                            hadError = true;
                         }
                     }
                     else if (targetType is not null)
@@ -1474,9 +1466,8 @@ public sealed partial class Checker
                             if (reportMemberErrors)
                             {
                                 ReportRelationFailure(effectiveShorthandType, targetType, shorthand.Name.Span, 2322);
+                                hadError = true;
                             }
-
-                            hadError = true;
                         }
                     }
                     else if (context is not null)
@@ -1484,9 +1475,8 @@ public sealed partial class Checker
                         if (reportMemberErrors)
                         {
                             Report(shorthand.Name.Span, 2353, DiagnosticMessages.Format(2353, shorthand.Name.Value, context.DisplayName));
+                            hadError = true;
                         }
-
-                        hadError = true;
                     }
 
                     SetProperty(new TsProperty(shorthand.Name.Value, effectiveShorthandType, false, false));
