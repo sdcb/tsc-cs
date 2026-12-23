@@ -3599,9 +3599,19 @@ public sealed class TypeResolver
         // A TypeScript `this` parameter only types the receiver and is erased from the
         // runtime argument list. Keeping it in FunctionType.Parameters shifts every
         // subsequent argument (for example Function.apply(thisArg, argArray)).
-        return GetRuntimeParameters(parameters)
-            .Select(parameter => ResolveParameter(parameter, environment, allowImplicitAny: true))
-            .ToArray();
+        var runtimeParameters = GetRuntimeParameters(parameters);
+        if (runtimeParameters.Count == 0)
+        {
+            return [];
+        }
+
+        var resolved = new ParameterType[runtimeParameters.Count];
+        for (var i = 0; i < runtimeParameters.Count; i++)
+        {
+            resolved[i] = ResolveParameter(runtimeParameters[i], environment, allowImplicitAny: true);
+        }
+
+        return resolved;
     }
 
     internal static IReadOnlyList<ParameterSyntax> GetRuntimeParameters(IReadOnlyList<ParameterSyntax> parameters) =>
