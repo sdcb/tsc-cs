@@ -2341,7 +2341,10 @@ public sealed partial class Checker
         var expressionType = _currentReturnType.IsAny ||
             _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual
             ? CheckExpression(statement.Expression)
-            : CheckExpressionWithContextPropagated(statement.Expression, _currentReturnType).Type;
+            : CheckExpressionWithContextPropagated(
+                statement.Expression,
+                _currentReturnType,
+                reportContextualMismatches: !_currentReturnTypeIsContextual).Type;
         if (_currentReturnTypeWasInferred && _returnTypeCollectors.Count > 0)
         {
             _returnTypeCollectors.Peek().Add(expressionType is LiteralType ? WidenType(expressionType) : expressionType);
@@ -2415,10 +2418,13 @@ public sealed partial class Checker
         };
     }
 
-    private ContextCheckResult CheckExpressionWithContextPropagated(ExpressionSyntax expression, TsType? context)
+    private ContextCheckResult CheckExpressionWithContextPropagated(
+        ExpressionSyntax expression,
+        TsType? context,
+        bool reportContextualMismatches = true)
     {
         RegisterContextualExpressionTypes(expression, context);
-        return CheckExpressionWithContextResult(expression, context);
+        return CheckExpressionWithContextResult(expression, context, reportContextualMismatches);
     }
 
     private void RegisterContextualExpressionTypes(ExpressionSyntax expression, TsType? rawContext)
@@ -8258,10 +8264,9 @@ public sealed partial class Checker
             : null;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         var collectInferredReturns = explicitReturnType is null &&
-            !isAsync &&
             arrow.Body is BlockSyntax &&
-            contextualType?.ReturnType is { } contextualReturnType &&
-            TypeRelations.Materialize(contextualReturnType) is ArrayType;
+            contextualType?.ReturnType is not null &&
+            (!isAsync || contextualType.ReturnType is not { IsAny: true });
         _currentReturnTypeWasInferred = collectInferredReturns;
         List<TsType>? collectedReturnTypes = null;
         if (collectInferredReturns)
@@ -8285,7 +8290,10 @@ public sealed partial class Checker
                 var expressionContext = declaredReturnType is null ? null : bodyReturnType;
                 var expressionType = expressionContext is null
                     ? CheckExpression(bodyExpression)
-                    : CheckExpressionWithContextPropagated(bodyExpression, expressionContext).Type;
+                    : CheckExpressionWithContextPropagated(
+                        bodyExpression,
+                        expressionContext,
+                        reportContextualMismatches: explicitReturnType is not null).Type;
                 propagationFlow = _flow.Clone();
                 if (explicitReturnType is not null)
                 {
@@ -8336,7 +8344,10 @@ public sealed partial class Checker
                         ? collectedReturnTypes[0]
                         : new UnionType(collectedReturnTypes)
                     : null;
-                returnType = explicitReturnType ?? inferredBlockReturnType ?? contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
+                returnType = explicitReturnType ??
+                    (inferredBlockReturnType is not null
+                        ? isAsync ? WrapPromiseType(WidenType(inferredBlockReturnType)) : inferredBlockReturnType
+                        : contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any));
             }
             else
             {

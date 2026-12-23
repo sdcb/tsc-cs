@@ -403,7 +403,10 @@ public sealed partial class Checker
         return CheckExpressionWithContextResult(expression, context).Type;
     }
 
-    private ContextCheckResult CheckExpressionWithContextResult(ExpressionSyntax expression, TsType? context)
+    private ContextCheckResult CheckExpressionWithContextResult(
+        ExpressionSyntax expression,
+        TsType? context,
+        bool reportContextualMismatches = true)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -416,7 +419,10 @@ public sealed partial class Checker
             if (expression is ObjectLiteralExpressionSyntax literal &&
                 TryGetContextualObjectType(materializedContext, out var objectContext))
             {
-                var result = CheckObjectLiteralWithContext(literal, objectContext);
+                var result = CheckObjectLiteralWithContext(
+                    literal,
+                    objectContext,
+                    reportMemberErrors: reportContextualMismatches);
                 return new ContextCheckResult(result.Type, result.HadError);
             }
 
@@ -451,10 +457,16 @@ public sealed partial class Checker
                 CheckExpression(conditional.Condition);
                 var afterCondition = _flow.Clone();
                 _flow = NarrowStateForCondition(afterCondition, conditional.Condition, true);
-                var whenTrue = CheckExpressionWithContextResult(conditional.WhenTrue, materializedContext);
+                var whenTrue = CheckExpressionWithContextResult(
+                    conditional.WhenTrue,
+                    materializedContext,
+                    reportContextualMismatches);
                 var trueExit = _flow.Clone();
                 _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
-                var whenFalse = CheckExpressionWithContextResult(conditional.WhenFalse, materializedContext);
+                var whenFalse = CheckExpressionWithContextResult(
+                    conditional.WhenFalse,
+                    materializedContext,
+                    reportContextualMismatches);
                 var falseExit = _flow.Clone();
                 _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
                 return new ContextCheckResult(
@@ -474,11 +486,18 @@ public sealed partial class Checker
                 {
                     if (element is SpreadElementSyntax spread)
                     {
-                        var spreadResult = CheckExpressionWithContextResult(spread.Expression, elementArrayContext);
+                        var spreadResult = CheckExpressionWithContextResult(
+                            spread.Expression,
+                            elementArrayContext,
+                            reportContextualMismatches);
                         elementTypes.Add(spreadResult.Type);
                         if (!spreadResult.HadError && !TypeRelations.IsAssignableTo(spreadResult.Type, elementArrayContext))
                         {
-                            ReportRelationFailure(spreadResult.Type, elementArrayContext, spread.Expression.Span, 2322);
+                            if (reportContextualMismatches)
+                            {
+                                ReportRelationFailure(spreadResult.Type, elementArrayContext, spread.Expression.Span, 2322);
+                            }
+
                             hadError = true;
                         }
                         else if (spreadResult.HadError)
@@ -489,11 +508,18 @@ public sealed partial class Checker
                         continue;
                     }
 
-                    var elementResult = CheckExpressionWithContextResult(element, derivedElementContext);
+                    var elementResult = CheckExpressionWithContextResult(
+                        element,
+                        derivedElementContext,
+                        reportContextualMismatches);
                     elementTypes.Add(elementResult.Type);
                     if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, derivedElementContext))
                     {
-                        ReportRelationFailure(elementResult.Type, derivedElementContext, element.Span, 2322);
+                        if (reportContextualMismatches)
+                        {
+                            ReportRelationFailure(elementResult.Type, derivedElementContext, element.Span, 2322);
+                        }
+
                         hadError = true;
                     }
                     else if (elementResult.HadError)
@@ -515,7 +541,10 @@ public sealed partial class Checker
                     TsType? elementContext = i < tupleContext.ElementTypes.Count
                         ? GetContextualTupleElementType(tupleContext, i)
                         : null;
-                    var elementResult = CheckExpressionWithContextResult(element, elementContext);
+                    var elementResult = CheckExpressionWithContextResult(
+                        element,
+                        elementContext,
+                        reportContextualMismatches);
                     elementTypes.Add(elementResult.Type);
                     if (elementResult.HadError)
                     {
@@ -523,7 +552,11 @@ public sealed partial class Checker
                     }
                     else if (elementContext is not null && !TypeRelations.IsAssignableTo(elementResult.Type, elementContext))
                     {
-                        ReportRelationFailure(elementResult.Type, elementContext, element.Span, 2322);
+                        if (reportContextualMismatches)
+                        {
+                            ReportRelationFailure(elementResult.Type, elementContext, element.Span, 2322);
+                        }
+
                         hadError = true;
                     }
                 }
@@ -538,11 +571,18 @@ public sealed partial class Checker
                 var hadError = false;
                 foreach (var element in arrayLiteral.Elements)
                 {
-                    var elementResult = CheckExpressionWithContextResult(element, arrayContext.ElementType);
+                    var elementResult = CheckExpressionWithContextResult(
+                        element,
+                        arrayContext.ElementType,
+                        reportContextualMismatches);
                     elementTypes.Add(elementResult.Type);
                     if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, arrayContext.ElementType))
                     {
-                        ReportRelationFailure(elementResult.Type, arrayContext.ElementType, element.Span, 2322);
+                        if (reportContextualMismatches)
+                        {
+                            ReportRelationFailure(elementResult.Type, arrayContext.ElementType, element.Span, 2322);
+                        }
+
                         hadError = true;
                     }
                     else if (elementResult.HadError)
@@ -1329,7 +1369,7 @@ public sealed partial class Checker
             else
             {
                 valueResult = targetType is not null && context is not null
-                    ? CheckExpressionWithContextResult(valueExpression, targetType)
+                    ? CheckExpressionWithContextResult(valueExpression, targetType, reportMemberErrors)
                     : new ContextCheckResult(CheckExpression(valueExpression), false);
             }
             var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType) &&
@@ -1513,7 +1553,10 @@ public sealed partial class Checker
                                     if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
                                     {
                                         var inferred = contextualReturnType is not null
-                                            ? CheckExpressionWithContext(returnExpression, contextualReturnType)
+                                            ? CheckExpressionWithContextResult(
+                                                returnExpression,
+                                                contextualReturnType,
+                                                reportMemberErrors).Type
                                             : CheckExpression(returnExpression);
                                         inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
                                     }
