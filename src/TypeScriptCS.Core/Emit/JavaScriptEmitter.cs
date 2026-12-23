@@ -1708,6 +1708,11 @@ public sealed partial class JavaScriptEmitter
 
                 if (multilineArray)
                 {
+                    if (arrayLiteral.HasTrailingComma)
+                    {
+                        _writer.Write(',');
+                    }
+
                     _writer.WriteLine();
                     _writer.Unindent();
                 }
@@ -2190,6 +2195,7 @@ public sealed partial class JavaScriptEmitter
     {
         _writer.WriteLine("{");
         _writer.Indent();
+        var trailingComma = HasTrailingCommaBeforeClose(literal);
         for (var i = 0; i < literal.Properties.Count; i++)
         {
             var property = literal.Properties[i];
@@ -2242,7 +2248,7 @@ public sealed partial class JavaScriptEmitter
                     break;
             }
 
-            if (i + 1 < literal.Properties.Count)
+            if (i + 1 < literal.Properties.Count || trailingComma)
             {
                 _writer.Write(',');
             }
@@ -2878,7 +2884,9 @@ public sealed partial class JavaScriptEmitter
         {
             var (commentStart, commentEnd) = comments[i];
             MapSourcePosition(commentStart);
-            _writer.Write(node.Source.ToString(commentStart, commentEnd - commentStart));
+            _writer.Write(node.Source.ToString(commentStart, commentEnd - commentStart)
+                .Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Replace('\r', '\n'));
             MapSourcePosition(commentEnd);
             _writer.WriteLine();
         }

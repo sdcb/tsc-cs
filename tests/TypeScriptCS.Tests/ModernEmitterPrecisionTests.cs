@@ -210,6 +210,58 @@ public sealed class ModernEmitterPrecisionTests
             new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
     }
 
+    [Fact]
+    public void NormalizesCrLfInsideLeadingBlockComments()
+    {
+        const string source = "/**\r\n * doc\r\n */\r\nconst x = 1;\r\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "/**\n" +
+            " * doc\n" +
+            " */\n" +
+            "const x = 1;\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
+    [Fact]
+    public void PreservesTrailingCommaInMultilineArrayLiteral()
+    {
+        const string source = "const xs = [\n  1,\n  2,\n];\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "const xs = [\n" +
+            "    1,\n" +
+            "    2,\n" +
+            "];\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
+    [Fact]
+    public void PreservesTrailingCommaAfterMultilineObjectLiteralMethod()
+    {
+        const string source = "const o = {\n  run() {\n    return 1;\n  },\n};\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "const o = {\n" +
+            "    run() {\n" +
+            "        return 1;\n" +
+            "    },\n" +
+            "};\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
     private static JavaScriptEmitResult EmitWithMap(string source, string fileName, string sourceFileNameInMap)
     {
         var diagnostics = new DiagnosticBag();

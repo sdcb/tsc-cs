@@ -147,7 +147,9 @@ public sealed partial class JavaScriptEmitter
                     if (_emittedLeadingComments.Add(start))
                     {
                         MapSourcePosition(start);
-                        _writer.Write(source.ToString(start, end - start));
+                        _writer.Write(source.ToString(start, end - start)
+                            .Replace("\r\n", "\n", StringComparison.Ordinal)
+                            .Replace('\r', '\n'));
                         MapSourcePosition(end);
                         _writer.WriteLine();
                     }
