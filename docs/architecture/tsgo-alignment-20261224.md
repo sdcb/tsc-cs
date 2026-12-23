@@ -1,0 +1,124 @@
+# TypeScript-Go alignment gap inventory (2026-12-24)
+
+This is the first-hour architecture audit for the overnight wave ending at
+09:00 Asia/Shanghai on 2026-12-24.  It records the current C# modules mapped
+to the pinned `typescript-go` oracle, the semantic invariants that are still
+missing, and the three core domains selected for staged alignment.
+
+## Pinned baseline
+
+- C# baseline commit: `65f609acc3545714a813604234bd24b57ab1db2e`
+- `typescript-go`: `89d5d5b2849a0db0957065889ca58536fa6d2e4a`
+- TypeScript submodule: `5848bc5157b22ff7f4e3369f4645a514a433b15f`
+- Oracle: `C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe`, Version 7.1.0-dev
+- .NET SDK/runtime: 11.0.101 / 11.0.1; primary target Windows x64 / Native AOT
+- Baseline gates: 757 xUnit tests; `ts-pattern` PASS, `type-fest` PASS, `zod`
+  2 vs 11 diagnostics (missing 0, extra 9), `fp-ts` 5 vs 39 diagnostics
+  (missing 0, extra 34); emit 20/20, 88/88, 123/123 byte-identical; frozen
+  held-out 49 passed / 3 failed / 12 skipped; curated gate 179 passed / 27
+  retained oracle-baseline failures / 3 skipped with zero candidate regressions.
+
+All mappings below are structural.  A file name overlap is not evidence of
+algorithmic fidelity; the **gap** column records where the current model still
+deviates from the pinned Go implementation.
+
+## Module matrix
+
+| C# module(s) | Pinned `typescript-go` module(s) | Current responsibility | Gap / alignment status |
+| --- | --- | --- | --- |
+| `Syntax\Scanner.cs`, `Scanner*` | `internal/scanner/*.go` (4,425 lines) | UTF-8 byte scanner, tokens, escapes, regex/template re-scan | Partial token model, but no upstream `NodeFlags`/parser context flags or subtree facts. Preserve behavior; not selected for this wave. |
+| `Syntax\Parser.cs`, `SyntaxNodes.cs`, `SyntaxKind.cs` | `internal/parser/*.go` (9,432), `internal/ast/ast.go`, `ast_generated.go`, `utilities.go` | Hand-authored typed AST and recovery parser | Partial coverage; AST node fields are bespoke rather than generated from upstream. Real-project diagnostics are mostly checker-driven; not selected in this wave. |
+| `Syntax\Token.cs`, `Text\*` | `internal/ast/token.go`, `positionmap.go`, `internal/core`, `stringutil` | Byte spans, raw/cooked values, lazy UTF-8/UTF-16 map | Already aligned on UTF-8 byte spans and boundary conversion. Maintain as invariant. |
+| `Semantic\ModuleBinder.cs`, `ModuleSymbols.cs`, `Symbols.cs` | `internal/binder/binder.go` (2,784), `nameresolver.go` (498), `referenceresolver.go` (262), `internal/ast/symbol.go`, `symbolflags.go`, `nodeflags.go`, `subtreefacts.go` | Per-file binding, module/namespace/import/export tables, declaration dictionaries | **Misaligned:** no unified `SymbolFlags`/`NodeFlags`, no upstream exclusion/merge masks, no reference tracking, mutable checker fields live on `ValueSymbol` (`Type`, `IsTypeResolved`, `DeferredTypeResolver`). Selected as Domain C. |
+| `Semantic\Checker.cs`, `Checker.Helpers.cs`, `Checker.Classes.cs`, `Checker.Enums.cs`, `Checker.Decorators.cs`, `Checker.Jumps.cs` | `internal/checker/checker.go` (32,296), `grammarchecks.go` (2,185), `symbolaccessibility.go` (876), `jsx.go` (1,488) | Declaration/grammar checks, symbol resolution, calls, members, classes, JSX, diagnostics | Partial and monolithic. Call/inference logic is interleaved with 9k-line `Checker.cs`; no node-check flag cache or upstream `resolveName` meaning masks. Selected through Domains A/B. |
+| `Semantic\TsType.cs`, `DeferredTypes.cs`, `TypeResolver.cs` | `internal/checker/types.go` (1,474), `mapper.go` (326), `relater.go` (5,044), conditional/mapped portions of `checker.go` | Type classes, deferred aliases/indexed/conditional/mapped types, materialization, substitution, relation checks | **Misaligned:** no `TypeFlags` bit model, no `TypeMapper` kinds/composition/backreference mapper, no relation-kind result or relation cache, no structured `CheckFlags`; dynamic `Materialize` and recursive substitute do work that upstream expresses through flags and mappers. Selected as Domain A. |
+| Inference methods in `Checker.cs` (`CheckArgumentsWithContext`, `InferTypeArgumentsCore`, `BindGenericParameters`, `TryMatchSignature`, overload scoring) | `internal/checker/inference.go` (1,684) plus call/overload sections of `checker.go`, `mapper.go` | Argument contextual checking, generic inference, overload candidate matching | **Misaligned:** inference is embedded in `Checker.cs`, with provisional mapping heuristics and syntax-based overload scores instead of upstream `InferenceContext`, priority bits, candidate phases and backreference mapping. Selected as Domain B. |
+| `Semantic\Checker.Flow.cs`, `Checker.Jumps.cs` | `internal/checker/flow.go` (2,764), `internal/ast/flow.go` | Narrowing state, assignments, condition aliases, switches, loops, jumps | **Misaligned:** dictionary-based `FlowState` (`Assigned`, `Narrowed`, `Paths`, `Conditions`) approximates a graph; no `FlowFlags`/`FlowNode` antecedents or shared/referenced labels. Existing behavior is valuable; CFG migration is deferred until Domains A-C land. |
+| `Emit\DeclarationEmitter*.cs`, `DeclarationType.cs` | `internal/transformers/declarations/*.go` (4,217), `internal/checker/emitresolver.go` (1,330), `internal/checker/nodebuilder*.go` | Declaration emit and return-type inference | Parallel custom implementation (6,000+ C# lines) with no shared AST transformer pipeline or checker emission resolver. Kept behind existing gates; not in the first three domains. |
+| `Emit\JavaScriptEmitter*.cs`, `TypePrinter.cs` | `internal/printer/*.go` (15,127), `internal/transformers/*.go` (24,779), `internal/nodebuilder` | Direct JS/CommonJS/ESNext lowering and printing | Parallel custom emitter, not a transformer pipeline. Emit byte gates are strong on covered projects; keep fixed while semantic domains align. |
+| `Emit\SourceMap\*` | `internal/sourcemap`, `internal/spanmap` | V3 sourcemap and range mapping | Partial; retain existing differential output tests. |
+| `Compilation\Compilation.cs`, `ModuleGraph.cs`, `Project\ProjectLoader*.cs`, `ModuleResolver.cs`, `PackageJsonInfo.cs` | `internal/compiler/*.go` (7,542), `internal/module/*.go` (3,217), `internal/project`, `packagejson`, `tsoptions` | Project load, module graph, config/extends, package resolution, CLI compilation | Partial single-shot compiler. Missing upstream `Program`/checker pool lifecycle, project references, content mapper, incremental reuse, include processor; module resolver is smaller than upstream. Deferred. |
+| `Diagnostics\*` | `internal/diagnostics/*.go`, `internal/diagnosticwriter` | Generated diagnostic catalog and formatting | Catalog is generated from upstream; preserve exact codes/spans and never relax expectations. |
+| — | `internal/evaluator`, `internal/api`, `internal/ls`, `internal/lsp`, `internal/fourslash`, `internal/project`, `internal/module` specifier services | Watch/build/API/LSP/fourslash/project graph | Not present. Out of scope for this overnight wave; recorded so a clean CLI pass is not mistaken for a language service. |
+
+## Highest-leverage domains selected for this wave
+
+### Domain A (first): Type representation, mapper, instantiation and relation
+
+Why first: the remaining `zod` and `fp-ts` failures are dominated by
+conditional/mapped/indexed types, generic `this` substitution, and HKT
+instantiation.  Upstream expresses these with `TypeFlags`, typed `TypeMapper`
+kinds, mapper composition and backreference maps; the C# checker instead
+re-derives structure with recursive `Materialize`/`Substitute` calls.  Aligning
+this layer improves correctness and gives Domain B the same mapping semantics
+as `inference.go`.
+
+Target C# files: `Semantic/TsType.cs`, `DeferredTypes.cs`, `TypeResolver.cs`,
+plus new `Semantic/TypeFlags.cs`, `TypeMapper.cs`, and focused tests.
+
+Stages:
+
+1. Add `TypeFlags` (subset/order matching `internal/checker/types.go` and
+   relevant TS compiler `TypeFlags`) and a derived-flags helper with
+   classification invariants for every `TsType` subclass.
+2. Port `TypeMapperKind` and simple/array/merged/composite/deferred/backreference
+   mapper composition from `internal/checker/mapper.go`; route a bounded set of
+   existing substitution call sites through it and prove behavior unchanged.
+3. Move conditional/mapped/indexed evaluation dispatch onto flags + mapper;
+   fix real-project root causes (starting with `zod` `$ZodError` conditional
+   generic and `fp-ts` HKT mapper/URI preservation) with minimal regressions.
+
+### Domain B (second): Generic inference and overload resolution
+
+Why second: `inferFromGenericFunctionReturnTypes2` remains the one real
+held-out candidate failure, and the residual `fp-ts` Record/IOEither/TaskEither
+clusters depend on call inference and overload candidate selection.  Domain A's
+mapper is a prerequisite for the upstream backreference and priority rules.
+
+Target C# files: `Semantic/Checker.cs` inference/call sections, new
+`Semantic/Checker.Inference.cs` (and, if needed, `Checker.Overloads.cs`),
+focused tests.
+
+Stages:
+
+1. Extract the inference state/priority/candidate model into a dedicated
+   partial file with provenance to `inference.go`; preserve the 757-test gate.
+2. Introduce explicit `InferencePriority`/candidate phases and mapper-backed
+   backreferences; replace provisional-return heuristics only where equivalent
+   upstream rules are ported.
+3. Align overload applicability/tie-breaking with upstream call resolution;
+   verify with held-out inference cases and four real projects.
+
+### Domain C (third): Binder/symbol flags and declaration merging
+
+Why third: this is the structural prerequisite for multi-file correctness,
+incremental reuse and later LSP work.  Current `TypeSymbol`/`ValueSymbol`
+dichotomy and ad hoc declaration dictionaries can hide merge/meaning bugs.
+Changes must be staged so the well-tested checker remains usable.
+
+Target C# files: `Semantic/Symbols.cs`, `ModuleSymbols.cs`, `ModuleBinder.cs`,
+new `Semantic/SymbolFlags.cs` (and node-fact metadata where needed), focused
+tests.
+
+Stages:
+
+1. Add upstream-shaped symbol/meaning flags and explicit merge-exclusion masks;
+   attach metadata to existing symbols without changing lookup behavior.
+2. Port declaration-merge tables and late-binding container rules from
+   `binder.go`; cover interface/class/function/enum/namespace/module merges.
+3. Separate persistent binder metadata from checker-owned memoized types so
+   linked symbols can be invalidated or reused per program.
+
+## Execution contract
+
+- Every accepted core-domain change runs: full xUnit tests, four frozen
+  real-project check, byte-exact emit for the three emit-capable projects,
+  frozen held-out manifest, and curated regression gate with zero candidate
+  regressions/new skips.
+- No oracle, baseline, expected file, manifest or skip list is modified; no
+  assignability relaxation or diagnostic suppression is accepted as a fix.
+- Performance changes are considered only after semantic and output gates pass;
+  any retained optimization is reported with full-chain AOT elapsed/CPU/RSS.
+- Provenance comments cite the pinned Go file and function/algorithm translated.
+  Files remain in the C# compiler namespace; migration is incremental, not a
+  second parallel checker.
