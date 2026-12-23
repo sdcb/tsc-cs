@@ -825,6 +825,7 @@ public sealed class TypeResolver
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
@@ -912,8 +913,68 @@ public sealed class TypeResolver
 
     private TsType ResolveIntersectionType(IntersectionTypeSyntax intersection, IReadOnlyDictionary<string, TsType> environment)
     {
-        var resolved = new IntersectionType(intersection.Types.Select(item => ResolveType(item, environment)).ToArray());
+        var resolvedParts = intersection.Types.Select(item => ResolveType(item, environment)).ToArray();
+        if (TryDistributeIntersectionUnions(resolvedParts, out var distributed))
+        {
+            return distributed;
+        }
+
+        var resolved = new IntersectionType(resolvedParts);
         return resolved.AliasDisplayName is null && resolved.Types.Count == 1 ? resolved.Types[0] : resolved;
+    }
+
+    private static bool TryDistributeIntersectionUnions(TsType[] parts, out TsType result)
+    {
+        const int maxBranches = 64;
+        if (parts.All(static part => part is not UnionType))
+        {
+            result = null!;
+            return false;
+        }
+
+        var branches = new List<TsType[]> { Array.Empty<TsType>() };
+        foreach (var part in parts)
+        {
+            IReadOnlyList<TsType> members = part is UnionType union ? union.Types : [part];
+            if (branches.Count * members.Count > maxBranches)
+            {
+                result = null!;
+                return false;
+            }
+
+            var next = new List<TsType[]>(branches.Count * members.Count);
+            foreach (var branch in branches)
+            {
+                foreach (var member in members)
+                {
+                    var expanded = new TsType[branch.Length + 1];
+                    Array.Copy(branch, expanded, branch.Length);
+                    expanded[^1] = member;
+                    next.Add(expanded);
+                }
+            }
+
+            branches = next;
+        }
+
+        var distributed = new List<TsType>(branches.Count);
+        foreach (var branch in branches)
+        {
+            var intersection = new IntersectionType(branch);
+            if (intersection.Types.Any(static type => type is PrimitiveType { IsNever: true }))
+            {
+                continue;
+            }
+
+            distributed.Add(intersection.Types.Count == 1 ? intersection.Types[0] : intersection);
+        }
+
+        result = distributed.Count == 0
+            ? PrimitiveType.Never
+            : distributed.Count == 1
+                ? distributed[0]
+                : new UnionType(distributed);
+        return true;
     }
 
     private TsType ResolveIndexedAccessType(IndexedAccessTypeSyntax indexed, IReadOnlyDictionary<string, TsType> environment)
@@ -1203,9 +1264,9 @@ public sealed class TypeResolver
                     callSignatures.AddRange(baseType.CallSignatures);
                     constructSignatures.AddRange(baseType.ConstructSignatures);
                 }
-                else if (resolvedBase is ArrayType)
+                else if (resolvedBase is ArrayType arrayBase)
                 {
-                    properties.Add(new TsProperty("length", PrimitiveType.Number, false, true));
+                    AddArrayHeritageMembers(arrayBase, properties);
                 }
                 else if (resolvedBase is TypeParameterType or UnionType)
                 {
@@ -1302,6 +1363,49 @@ public sealed class TypeResolver
         return TypeRelations.AreIdentical(left.Type, right.Type);
     }
 
+    private void AddArrayHeritageMembers(ArrayType arrayType, List<TsProperty> properties)
+    {
+        AddOrReplaceProperty(properties, "length", PrimitiveType.Number, false, arrayType.IsReadonly);
+        var arrayName = arrayType.IsReadonly ? "ReadonlyArray" : "Array";
+        TypeSymbol? arraySymbol = null;
+        if (PreferLibraryTypes && _libraries is not null && _libraries.TryGetType(arrayName, out var preferredLibraryArray))
+        {
+            arraySymbol = preferredLibraryArray;
+        }
+        else if (_types.TryGetValue(arrayName, out var localArray))
+        {
+            arraySymbol = localArray;
+        }
+        else if (_libraries is not null && _libraries.TryGetType(arrayName, out var libraryArray))
+        {
+            arraySymbol = libraryArray;
+        }
+
+        if (arraySymbol is not InterfaceSymbol arrayInterface ||
+            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.Contains(declaration.Declaration)))
+        {
+            return;
+        }
+
+        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+            ? arrayInterface.Type
+            : arrayInterface.Instantiate([arrayType.ElementType]);
+        if (instantiated is not ObjectType arrayObject)
+        {
+            return;
+        }
+
+        foreach (var property in arrayObject.Properties)
+        {
+            AddOrReplaceProperty(
+                properties,
+                property.Name,
+                property.Type,
+                property.IsOptional,
+                arrayType.IsReadonly || property.IsReadonly);
+        }
+    }
+
     internal ResolvedObjectMembers ResolveClassMembers(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
         if (!_resolvingClasses.Add(declaration))
@@ -1341,7 +1445,8 @@ public sealed class TypeResolver
 
                 foreach (var heritage in clause.Types)
                 {
-                    if (ResolveHeritageType(heritage, environment) is ObjectType baseType)
+                    var resolvedBase = ResolveHeritageType(heritage, environment);
+                    if (resolvedBase is ObjectType baseType)
                     {
                         foreach (var baseProperty in baseType.Properties)
                         {
@@ -1352,9 +1457,9 @@ public sealed class TypeResolver
                         callSignatures.AddRange(baseType.CallSignatures);
                         constructSignatures.AddRange(baseType.ConstructSignatures);
                     }
-                    else if (ResolveHeritageType(heritage, environment) is ArrayType arrayType)
+                    else if (resolvedBase is ArrayType arrayType)
                     {
-                        AddOrReplaceProperty(properties, "length", PrimitiveType.Number, false, true);
+                        AddArrayHeritageMembers(arrayType, properties);
                     }
                 }
             }
@@ -1381,16 +1486,32 @@ public sealed class TypeResolver
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
                         var parameters = method.Parameters.Select(parameter => ResolveParameter(parameter, methodEnvironment, allowImplicitAny: true)).ToArray();
-                        var returnType = method.ReturnType is null
-                            ? InferSimpleMethodReturnType(method.Body)
-                            : ResolveType(method.ReturnType, methodEnvironment);
+                        TypePredicateInfo? methodPredicate = null;
+                        TsType returnType;
+                        if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
+                        {
+                            methodPredicate = new TypePredicateInfo(
+                                methodTypePredicate.ParameterName.Value,
+                                methodTypePredicate.Type is null
+                                    ? PrimitiveType.Unknown
+                                    : ResolveType(methodTypePredicate.Type, methodEnvironment));
+                            returnType = PrimitiveType.Boolean;
+                        }
+                        else
+                        {
+                            returnType = method.ReturnType is null
+                                ? InferSimpleMethodReturnType(method.Body)
+                                : ResolveType(method.ReturnType, methodEnvironment);
+                        }
+
                         AddOrReplaceProperty(
                             properties,
                             ResolvePropertyName(method.Name),
                             new FunctionType(
                                 parameters,
                                 returnType,
-                                typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters)),
+                                typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters),
+                                typePredicate: methodPredicate),
                             method.IsOptional,
                             isReadonly: false);
                         break;
@@ -2219,7 +2340,7 @@ public sealed class TypeResolver
 
         if (reference.TypeName is QualifiedNameSyntax qualifiedName)
         {
-            return ResolveQualifiedTypeReference(qualifiedName, arguments, reference.Span);
+            return ResolveQualifiedTypeReference(qualifiedName, arguments, reference.Span, environment);
         }
 
         TypeSymbol? symbol = null;
@@ -2274,11 +2395,15 @@ public sealed class TypeResolver
 
         if (symbol is InterfaceSymbol interfaceSymbol)
         {
-            return TypeRelations.WithInstantiationIdentity(
-                interfaceSymbol.Instantiate(arguments),
+            var completedArguments = interfaceSymbol.Resolver.CompleteInterfaceTypeArguments(
                 interfaceSymbol,
                 interfaceSymbol.Declaration.TypeParameters,
                 arguments);
+            return TypeRelations.WithInstantiationIdentity(
+                interfaceSymbol.Instantiate(completedArguments),
+                interfaceSymbol,
+                interfaceSymbol.Declaration.TypeParameters,
+                completedArguments);
         }
 
         if (symbol is ClassSymbol classSymbol)
@@ -2296,6 +2421,48 @@ public sealed class TypeResolver
         }
 
         return symbol.Type;
+    }
+
+    private IReadOnlyList<TsType> CompleteInterfaceTypeArguments(
+        InterfaceSymbol symbol,
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyList<TsType> suppliedArguments)
+    {
+        if (suppliedArguments.Count >= parameters.Count ||
+            !parameters.Skip(suppliedArguments.Count).Any(static parameter => parameter.Default is not null) ||
+            !_completingInterfaceDefaults.Add(symbol))
+        {
+            return suppliedArguments;
+        }
+
+        try
+        {
+            var environment = CreateEnvironment(parameters, suppliedArguments);
+            var completed = new List<TsType>(parameters.Count);
+            for (var i = 0; i < parameters.Count; i++)
+            {
+                if (i < suppliedArguments.Count)
+                {
+                    completed.Add(suppliedArguments[i]);
+                    continue;
+                }
+
+                var parameter = parameters[i];
+                if (!environment.TryGetValue(parameter.Name.Value, out var argument) ||
+                    argument is TypeParameterType { Identity: var identity } && ReferenceEquals(identity, parameter))
+                {
+                    return suppliedArguments;
+                }
+
+                completed.Add(argument);
+            }
+
+            return completed;
+        }
+        finally
+        {
+            _completingInterfaceDefaults.Remove(symbol);
+        }
     }
 
     private TsType ResolveHeritageType(ExpressionWithTypeArgumentsSyntax heritage, IReadOnlyDictionary<string, TsType> environment)
@@ -2425,9 +2592,14 @@ public sealed class TypeResolver
         }
     }
 
-    private TsType ResolveQualifiedTypeReference(QualifiedNameSyntax qualifiedName, IReadOnlyList<TsType> arguments, TextSpan referenceSpan)
+    private TsType ResolveQualifiedTypeReference(
+        QualifiedNameSyntax qualifiedName,
+        IReadOnlyList<TsType> arguments,
+        TextSpan referenceSpan,
+        IReadOnlyDictionary<string, TsType> environment)
     {
         var segments = GetQualifiedNameSegments(qualifiedName);
+        var segmentSpans = GetQualifiedNameSegmentSpans(qualifiedName);
         var root = segments[0];
         NamespaceScope? localScope = null;
         if (_namespaces.TryGetValue(root, out var topLevelScope))
@@ -2500,6 +2672,25 @@ public sealed class TypeResolver
                     return ResolveEnumMemberReference(localEnum, segments[i + 1], qualifiedName);
                 }
 
+                if (i < segments.Count - 1 && localScope.Types.TryGetValue(segment, out var namespaceMemberType))
+                {
+                    var propertyName = segments[i + 1];
+                    if (TypeHasProperty(namespaceMemberType.Type, propertyName))
+                    {
+                        _diagnostics.ReportError(
+                            _source,
+                            segmentSpans[i + 1],
+                            2713,
+                            DiagnosticMessages.Format(2713, namespaceMemberType.Name, propertyName));
+                    }
+                    else
+                    {
+                        _diagnostics.ReportError(_source, segmentSpans[i], 2702, DiagnosticMessages.Format(2702, namespaceMemberType.Name));
+                    }
+
+                    return ErrorType.Instance;
+                }
+
                 ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
                 return ErrorType.Instance;
             }
@@ -2510,6 +2701,25 @@ public sealed class TypeResolver
             if (TryGetRootEnumSymbol(root, referenceSpan, out var rootEnum))
             {
                 return ResolveEnumMemberReference(rootEnum, segments[^1], qualifiedName);
+            }
+
+            if (TryGetTypeNamespaceRoot(root, environment, out var rootType, out var rootTypeName))
+            {
+                var propertyName = segments[1];
+                if (TypeHasProperty(rootType, propertyName))
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        TextSpan.FromBounds(segmentSpans[0].Start, segmentSpans[1].End),
+                        2713,
+                        DiagnosticMessages.Format(2713, rootTypeName, propertyName));
+                }
+                else
+                {
+                    _diagnostics.ReportError(_source, segmentSpans[0], 2702, DiagnosticMessages.Format(2702, rootTypeName));
+                }
+
+                return ErrorType.Instance;
             }
 
             if (!alreadyReported)
@@ -3615,6 +3825,110 @@ public sealed class TypeResolver
             {
                 segments.Add(name.Value);
             }
+        }
+    }
+
+    private static List<TextSpan> GetQualifiedNameSegmentSpans(QualifiedNameSyntax qualifiedName)
+    {
+        var spans = new List<TextSpan>();
+        Collect(qualifiedName);
+        return spans;
+
+        void Collect(NameSyntax name)
+        {
+            if (name is QualifiedNameSyntax nested)
+            {
+                Collect(nested.Left);
+                spans.Add(nested.Right.Span);
+            }
+            else
+            {
+                spans.Add(name.Span);
+            }
+        }
+    }
+
+    private bool TryGetTypeNamespaceRoot(
+        string name,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType type,
+        out string displayName)
+    {
+        if (environment.TryGetValue(name, out type!))
+        {
+            displayName = name;
+            return true;
+        }
+
+        foreach (var declarationScope in _namespaceScopes)
+        {
+            for (var candidate = declarationScope; candidate is not null; candidate = candidate.Parent)
+            {
+                if (candidate.Types.TryGetValue(name, out var localType))
+                {
+                    type = localType.Type;
+                    displayName = localType.Name;
+                    return true;
+                }
+            }
+        }
+
+        if (_types.TryGetValue(name, out var typeSymbol))
+        {
+            type = typeSymbol.Type;
+            displayName = typeSymbol.Name;
+            return true;
+        }
+
+        if (_libraries is not null && _libraries.TryGetType(name, out var libraryType))
+        {
+            type = libraryType.Type;
+            displayName = libraryType.Name;
+            return true;
+        }
+
+        type = null!;
+        displayName = name;
+        return false;
+    }
+
+    private static bool TypeHasProperty(TsType rawType, string propertyName)
+    {
+        return TypeHasProperty(rawType, propertyName, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+    }
+
+    private static bool TypeHasProperty(TsType rawType, string propertyName, HashSet<TsType> active, int depth)
+    {
+        if (depth > 24)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                TypeParameterType { Constraint: not null } parameter =>
+                    TypeHasProperty(parameter.Constraint, propertyName, active, depth + 1),
+                ObjectType objectType => objectType.Properties.Any(property => property.Name == propertyName),
+                IntersectionType intersection => intersection.Types.Any(member =>
+                    TypeHasProperty(member, propertyName, active, depth + 1)),
+                UnionType union => union.Types.Count > 0 && union.Types.All(member =>
+                    TypeHasProperty(member, propertyName, active, depth + 1)),
+                ArrayType or TupleType => propertyName == "length",
+                PrimitiveType { DisplayName: "string" } => propertyName == "length",
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
         }
     }
 

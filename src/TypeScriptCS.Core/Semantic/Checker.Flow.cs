@@ -1094,7 +1094,7 @@ public sealed partial class Checker
         {
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
-            foreach (var constituent in rootUnion.Types)
+            foreach (var constituent in FlattenUnionMembers(rootUnion))
             {
                 var propertyType = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var hasProperty);
                 if (!hasProperty)
@@ -1467,7 +1467,7 @@ public sealed partial class Checker
 
             if (type is UnionType union)
             {
-                var kept = union.Types.Where(member => TypeRelations.IsAssignableTo(member, assertedType)).ToArray();
+                var kept = FlattenUnionMembers(union).Where(member => TypeRelations.IsAssignableTo(member, assertedType)).ToArray();
                 return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
             }
 
@@ -1499,13 +1499,32 @@ public sealed partial class Checker
 
         if (type is UnionType union)
         {
-            var kept = union.Types
+            var kept = FlattenUnionMembers(union)
                 .Where(member => !TypeRelations.IsAssignableTo(member, excluded))
                 .ToArray();
             return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
         }
 
         return TypeRelations.IsAssignableTo(type, excluded) ? PrimitiveType.Never : type;
+    }
+
+    private static IEnumerable<TsType> FlattenUnionMembers(TsType rawType, int depth = 0)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union && depth < 32)
+        {
+            foreach (var member in union.Types)
+            {
+                foreach (var flattened in FlattenUnionMembers(member, depth + 1))
+                {
+                    yield return flattened;
+                }
+            }
+
+            yield break;
+        }
+
+        yield return type;
     }
 
     private bool TryEvalPropertyKey(ExpressionSyntax expression, out string name)

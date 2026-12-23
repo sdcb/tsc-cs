@@ -410,12 +410,14 @@ public sealed partial class Checker
             if (expression is ArrowFunctionSyntax arrow && contextualFunction is not null)
             {
                 var arrowType = CheckArrow(arrow, contextualFunction);
+                arrowType = AdoptContextualTypeParameters(arrowType, contextualFunction, arrow.TypeParameters.Count);
                 return new ContextCheckResult(arrowType, false);
             }
 
             if (expression is FunctionExpressionSyntax functionExpression && contextualFunction is not null)
             {
                 var functionType = CheckFunctionExpression(functionExpression, contextualFunction);
+                functionType = AdoptContextualTypeParameters(functionType, contextualFunction, functionExpression.Declaration.TypeParameters.Count);
                 return new ContextCheckResult(functionType, false);
             }
 
@@ -423,6 +425,65 @@ public sealed partial class Checker
             {
                 var callType = CheckCall(call, materializedContext);
                 return new ContextCheckResult(callType, false);
+            }
+
+            if (expression is ConditionalExpressionSyntax conditional)
+            {
+                CheckExpression(conditional.Condition);
+                var afterCondition = _flow.Clone();
+                _flow = NarrowStateForCondition(afterCondition, conditional.Condition, true);
+                var whenTrue = CheckExpressionWithContextResult(conditional.WhenTrue, materializedContext);
+                var trueExit = _flow.Clone();
+                _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
+                var whenFalse = CheckExpressionWithContextResult(conditional.WhenFalse, materializedContext);
+                var falseExit = _flow.Clone();
+                _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
+                return new ContextCheckResult(
+                    new UnionType([whenTrue.Type, whenFalse.Type]),
+                    whenTrue.HadError || whenFalse.HadError);
+            }
+
+            if (expression is ArrayLiteralExpressionSyntax derivedArrayLiteral &&
+                materializedContext is ObjectType arrayDerivedContext &&
+                arrayDerivedContext.ArrayElementType is { } derivedElementContext &&
+                CanContextualizeArrayLiteralForDerivedObject(derivedArrayLiteral, arrayDerivedContext))
+            {
+                var elementTypes = new List<TsType>();
+                var hadError = false;
+                var elementArrayContext = new ArrayType(derivedElementContext);
+                foreach (var element in derivedArrayLiteral.Elements)
+                {
+                    if (element is SpreadElementSyntax spread)
+                    {
+                        var spreadResult = CheckExpressionWithContextResult(spread.Expression, elementArrayContext);
+                        elementTypes.Add(spreadResult.Type);
+                        if (!spreadResult.HadError && !TypeRelations.IsAssignableTo(spreadResult.Type, elementArrayContext))
+                        {
+                            ReportRelationFailure(spreadResult.Type, elementArrayContext, spread.Expression.Span, 2322);
+                            hadError = true;
+                        }
+                        else if (spreadResult.HadError)
+                        {
+                            hadError = true;
+                        }
+
+                        continue;
+                    }
+
+                    var elementResult = CheckExpressionWithContextResult(element, derivedElementContext);
+                    elementTypes.Add(elementResult.Type);
+                    if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, derivedElementContext))
+                    {
+                        ReportRelationFailure(elementResult.Type, derivedElementContext, element.Span, 2322);
+                        hadError = true;
+                    }
+                    else if (elementResult.HadError)
+                    {
+                        hadError = true;
+                    }
+                }
+
+                return new ContextCheckResult(arrayDerivedContext, hadError);
             }
 
             if (expression is ArrayLiteralExpressionSyntax tupleLiteral && materializedContext is TupleType tupleContext)
@@ -476,6 +537,121 @@ public sealed partial class Checker
         }
 
         return new ContextCheckResult(CheckExpression(expression), false);
+    }
+
+    private static FunctionType AdoptContextualTypeParameters(
+        FunctionType result,
+        FunctionType contextual,
+        int declaredTypeParameterCount)
+    {
+        if (declaredTypeParameterCount != 0 ||
+            result.TypeParameters.Count != 0 ||
+            contextual.TypeParameters.Count == 0)
+        {
+            return result;
+        }
+
+        return new FunctionType(
+            result.Parameters,
+            result.ReturnType,
+            result.Name,
+            typeParameterNames: contextual.TypeParameters.Select(static parameter => parameter.Name).ToArray(),
+            typeParameters: contextual.TypeParameters,
+            typePredicate: result.TypePredicate);
+    }
+
+    private bool CanContextualizeArrayLiteralForDerivedObject(ArrayLiteralExpressionSyntax literal, ObjectType context)
+    {
+        if (context.ArrayElementType is not { } elementType ||
+            context.CallSignatures.Count > 0 ||
+            context.ConstructSignatures.Count > 0)
+        {
+            return false;
+        }
+
+        var fixedPrefixCount = 0;
+        var sawSpread = false;
+        foreach (var element in literal.Elements)
+        {
+            if (element is SpreadElementSyntax)
+            {
+                sawSpread = true;
+            }
+            else if (!sawSpread)
+            {
+                fixedPrefixCount++;
+            }
+        }
+
+        if (fixedPrefixCount == 0)
+        {
+            return false;
+        }
+
+        var isReadonly = context.Properties.FirstOrDefault(static property => property.Name == "length")?.IsReadonly == true;
+        foreach (var property in context.Properties)
+        {
+            if (property.IsOptional || property.Name == "length")
+            {
+                continue;
+            }
+
+            if (int.TryParse(
+                    property.Name,
+                    System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var index))
+            {
+                if (index < fixedPrefixCount)
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (!IsStandardArrayMember(isReadonly, elementType, property.Name))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool IsStandardArrayMember(bool isReadonly, TsType elementType, string propertyName)
+    {
+        var arrayName = isReadonly ? "ReadonlyArray" : "Array";
+        if (TryGetArrayInterfaceProperty(arrayName, elementType, propertyName))
+        {
+            return true;
+        }
+
+        return isReadonly && TryGetArrayInterfaceProperty("Array", elementType, propertyName);
+    }
+
+    private bool TryGetArrayInterfaceProperty(string arrayName, TsType elementType, string propertyName)
+    {
+        TypeSymbol? symbol = null;
+        if (_types.TryGetValue(arrayName, out var localArray))
+        {
+            symbol = localArray;
+        }
+        else if (_libraries is not null && _libraries.TryGetType(arrayName, out var libraryArray))
+        {
+            symbol = libraryArray;
+        }
+
+        if (symbol is not InterfaceSymbol arrayInterface)
+        {
+            return false;
+        }
+
+        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+            ? arrayInterface.Type
+            : arrayInterface.Instantiate([elementType]);
+        return instantiated is ObjectType arrayObject &&
+            arrayObject.Properties.Any(property => property.Name == propertyName);
     }
 
     private static FunctionType? FindContextualFunctionType(TsType rawContext)
