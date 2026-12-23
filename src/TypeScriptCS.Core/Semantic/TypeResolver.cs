@@ -2152,7 +2152,8 @@ public sealed class TypeResolver
                         ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, classIndexKeyType);
                         indexSignatures.Add(new IndexSignatureType(
                             classIndexKeyType,
-                            ResolveType(indexSignature.ValueType, environment)));
+                            ResolveType(indexSignature.ValueType, environment),
+                            (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
                         break;
                     case ConstructorDeclarationSyntax constructor:
                         foreach (var parameter in constructor.Parameters)
@@ -4245,7 +4246,8 @@ public sealed class TypeResolver
                     ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, indexKeyType);
                     indexSignatures.Add(new IndexSignatureType(
                         indexKeyType,
-                        ResolveType(indexSignature.ValueType, environment)));
+                        ResolveType(indexSignature.ValueType, environment),
+                        (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
                     break;
                 case CallSignatureSyntax callSignature:
                     var callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
