@@ -706,11 +706,16 @@ public sealed partial class Checker
             ? instanceEnvironment
             : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
         var parameters = ResolveClassConstructorParameters(declaration, environment, null);
-        symbol.Type = new ConstructorType(
+        var constructorSignature = new ConstructorType(
             parameters,
             instanceType,
             symbol.Name,
             TypeResolver.GetTypeParameters(environment, declaration.TypeParameters));
+        symbol.Type = new ObjectType(
+            $"typeof {symbol.Name}",
+            () => ResolveClassStaticProperties(declaration, environment),
+            environment,
+            constructSignatures: [constructorSignature]);
     }
 
     private IReadOnlyList<ParameterType> ResolveClassConstructorParameters(
@@ -1027,6 +1032,7 @@ public sealed partial class Checker
         var pushedScopes = _resolver.PushNamespaceScopes(namespacePath);
         try
         {
+            PredeclareNamespaceBlockValues(block);
             foreach (var statement in block.Statements)
             {
                 switch (statement)
@@ -1062,6 +1068,81 @@ public sealed partial class Checker
         {
             _resolver.PopNamespaceScopes(pushedScopes);
             _localScopes.Pop();
+        }
+    }
+
+    private void PredeclareNamespaceBlockValues(ModuleBlockSyntax block)
+    {
+        if (_localScopes.Count == 0)
+        {
+            return;
+        }
+
+        var scope = _localScopes.Peek();
+        var functions = new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
+        var functionOrder = new List<string>();
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (declaration.Name is not IdentifierNameSyntax name || declaration.Type is null)
+                        {
+                            continue;
+                        }
+
+                        if (!scope.TryGetValue(name.Value, out var symbol))
+                        {
+                            symbol = new ValueSymbol(name.Value, default);
+                            scope[name.Value] = symbol;
+                        }
+
+                        symbol.Type = _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
+                        symbol.IsTypeResolved = true;
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    if (!functions.TryGetValue(functionDeclaration.Name.Value, out var declarations))
+                    {
+                        declarations = [];
+                        functions[functionDeclaration.Name.Value] = declarations;
+                        functionOrder.Add(functionDeclaration.Name.Value);
+                    }
+
+                    declarations.Add(functionDeclaration);
+                    break;
+            }
+        }
+
+        foreach (var functionName in functionOrder)
+        {
+            var declarations = functions[functionName];
+            var overloads = declarations.Where(static declaration => declaration.Body is null).ToArray();
+            TsType functionType;
+            if (overloads.Length > 1 || overloads.Length == 1 && declarations.Count > 1)
+            {
+                functionType = new ObjectType(
+                    functionName,
+                    callSignatures: overloads
+                        .Select(declaration => ResolveFunctionSignature(declaration, out _))
+                        .ToArray());
+            }
+            else
+            {
+                functionType = ResolveFunctionSignature(declarations[0], out _);
+            }
+
+            if (!scope.TryGetValue(functionName, out var symbol))
+            {
+                symbol = new ValueSymbol(functionName, default);
+                scope[functionName] = symbol;
+            }
+
+            symbol.Type = functionType;
+            symbol.IsTypeResolved = true;
         }
     }
 
@@ -1185,6 +1266,7 @@ public sealed partial class Checker
         var previousInGenerator = _inGeneratorFunction;
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _flow = functionFlow;
+        SeedCapturedParameterNarrowings(previousFlow, functionFlow, functionScope, hoisted.Values);
         _currentReturnType = isConstructor ? PrimitiveType.Any : bodyReturnType;
         _currentAsyncReturnType = isConstructor ? null : asyncReturnType;
         _currentReturnTypeIsContextual = false;
@@ -2160,7 +2242,7 @@ public sealed partial class Checker
             SuperExpressionSyntax => PrimitiveType.Any,
             MetaPropertySyntax => PrimitiveType.Any,
             ObjectLiteralExpressionSyntax objectLiteral => contextualType is not null &&
-                TypeRelations.Materialize(contextualType) is ObjectType objectContext
+                TryGetContextualObjectType(contextualType, out var objectContext)
                 ? CheckObjectLiteralWithContext(objectLiteral, objectContext).Type
                 : CheckObjectLiteral(objectLiteral),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
@@ -2223,6 +2305,9 @@ public sealed partial class Checker
         }
 
         _contextualExpressionTypes[expression] = context;
+        var contextualObject = TryGetContextualObjectType(context, out var objectContext)
+            ? objectContext
+            : null;
         switch (expression)
         {
             case ConditionalExpressionSyntax conditional:
@@ -2236,12 +2321,12 @@ public sealed partial class Checker
             case SpreadElementSyntax spreadElement:
                 RegisterContextualExpressionTypes(spreadElement.Expression, context);
                 return;
-            case ObjectLiteralExpressionSyntax literal when context is ObjectType objectContext:
+            case ObjectLiteralExpressionSyntax literal when contextualObject is not null:
                 foreach (var property in literal.Properties)
                 {
                     if (property is SpreadAssignmentSyntax spreadAssignment)
                     {
-                        RegisterContextualExpressionTypes(spreadAssignment.Expression, objectContext);
+                        RegisterContextualExpressionTypes(spreadAssignment.Expression, contextualObject);
                         continue;
                     }
 
@@ -2251,10 +2336,10 @@ public sealed partial class Checker
                     }
 
                     var name = GetPropertyName(assignment.Name);
-                    var targetProperty = objectContext.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                    var targetProperty = contextualObject.Properties.FirstOrDefault(candidate => candidate.Name == name);
                     var targetType = targetProperty is not null
                         ? GetContextualPropertyType(targetProperty)
-                        : objectContext.GetIndexValueType(PrimitiveType.String) ?? objectContext.IndexValueType;
+                        : contextualObject.GetIndexValueType(PrimitiveType.String) ?? contextualObject.IndexValueType;
                     if (targetType is not null)
                     {
                         RegisterContextualExpressionTypes(assignment.Initializer, targetType);
@@ -2955,7 +3040,7 @@ public sealed partial class Checker
         var afterRight = _flow.Clone();
         var nonNullishState = NarrowToNonNullish(afterLeft, expression.Left);
         _flow = MergeStates([nonNullishState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return left.IsAny ? PrimitiveType.Any : new UnionType([nonNullishLeft, right]);
+        return left.IsAny ? PrimitiveType.Any : CreateCollapsedUnion([nonNullishLeft, right]);
     }
 
     private TsType CheckConditionalExpression(ConditionalExpressionSyntax conditional, TsType? contextualType = null)
@@ -2973,7 +3058,12 @@ public sealed partial class Checker
             : CheckExpressionWithContextPropagated(conditional.WhenFalse, contextualType).Type;
         var falseExit = _flow.Clone();
         _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
-        return new UnionType([trueType, falseType]);
+        if (ContainsAnyType(trueType) || ContainsAnyType(falseType))
+        {
+            return PrimitiveType.Any;
+        }
+
+        return CreateCollapsedUnion([trueType, falseType]);
     }
 
     private TsType CheckCall(CallExpressionSyntax call, TsType? contextualReturnType = null)
@@ -3588,10 +3678,172 @@ public sealed partial class Checker
                     return first;
                 }
 
+                if (TryMergeUnionContextualSignatures(candidates, out var merged))
+                {
+                    return merged;
+                }
+
                 return null;
             default:
                 return null;
         }
+    }
+
+    private static bool TryMergeUnionContextualSignatures(
+        IReadOnlyList<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)> candidates,
+        out (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType) merged)
+    {
+        merged = default;
+        if (candidates.Count < 2)
+        {
+            return false;
+        }
+
+        var first = candidates[0];
+        var parameters = new List<ParameterType>(first.Parameters.Count);
+        for (var i = 0; i < first.Parameters.Count; i++)
+        {
+            var parameter = first.Parameters[i];
+            var mergedType = parameter.Type;
+            for (var candidateIndex = 1; candidateIndex < candidates.Count; candidateIndex++)
+            {
+                var candidate = candidates[candidateIndex];
+                if (candidate.Parameters.Count != first.Parameters.Count)
+                {
+                    return false;
+                }
+
+                var other = candidate.Parameters[i];
+                if (other.IsOptional != parameter.IsOptional ||
+                    other.IsRest != parameter.IsRest ||
+                    !TryMergeUnionContextualType(mergedType, other.Type, out mergedType, depth: 0))
+                {
+                    return false;
+                }
+            }
+
+            parameters.Add(parameter with { Type = mergedType });
+        }
+
+        merged = (parameters, first.TypeParameters, first.ReturnType);
+        return true;
+    }
+
+    private static bool TryMergeUnionContextualType(
+        TsType rawLeft,
+        TsType rawRight,
+        out TsType merged,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            merged = PrimitiveType.Any;
+            return false;
+        }
+
+        var left = TypeRelations.Materialize(rawLeft);
+        var right = TypeRelations.Materialize(rawRight);
+        if (AreKnownIdentical(left, right))
+        {
+            merged = left;
+            return true;
+        }
+
+        if (left is PrimitiveType { IsAny: true } && right is PrimitiveType { DisplayName: "unknown" })
+        {
+            merged = right;
+            return true;
+        }
+
+        if (right is PrimitiveType { IsAny: true } && left is PrimitiveType { DisplayName: "unknown" })
+        {
+            merged = left;
+            return true;
+        }
+
+        if (left is UnionType leftUnion && right is UnionType rightUnion)
+        {
+            var leftHasNull = leftUnion.Types.Any(static member => member is PrimitiveType { DisplayName: "null" });
+            var rightHasNull = rightUnion.Types.Any(static member => member is PrimitiveType { DisplayName: "null" });
+            var leftHasUndefined = leftUnion.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" });
+            var rightHasUndefined = rightUnion.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" });
+            if (leftHasNull != rightHasNull || leftHasUndefined != rightHasUndefined)
+            {
+                merged = PrimitiveType.Any;
+                return false;
+            }
+
+            var leftMembers = leftUnion.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            var rightMembers = rightUnion.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            if (leftMembers.Length != rightMembers.Length)
+            {
+                merged = PrimitiveType.Any;
+                return false;
+            }
+
+            var mergedMembers = new List<TsType>(leftMembers.Length + 2);
+            for (var i = 0; i < leftMembers.Length; i++)
+            {
+                if (!TryMergeUnionContextualType(leftMembers[i], rightMembers[i], out var member, depth + 1))
+                {
+                    merged = PrimitiveType.Any;
+                    return false;
+                }
+
+                mergedMembers.Add(member);
+            }
+
+            if (leftHasNull)
+            {
+                mergedMembers.Add(PrimitiveType.Null);
+            }
+
+            if (leftHasUndefined)
+            {
+                mergedMembers.Add(PrimitiveType.Undefined);
+            }
+
+            merged = CreateCollapsedUnion(mergedMembers);
+            return true;
+        }
+
+        if (left is FunctionType leftFunction &&
+            right is FunctionType rightFunction &&
+            leftFunction.TypeParameters.Count == 0 &&
+            rightFunction.TypeParameters.Count == 0 &&
+            leftFunction.Parameters.Count == rightFunction.Parameters.Count)
+        {
+            var mergedParameters = new List<ParameterType>(leftFunction.Parameters.Count);
+            for (var i = 0; i < leftFunction.Parameters.Count; i++)
+            {
+                var leftParameter = leftFunction.Parameters[i];
+                var rightParameter = rightFunction.Parameters[i];
+                if (leftParameter.IsOptional != rightParameter.IsOptional ||
+                    leftParameter.IsRest != rightParameter.IsRest ||
+                    !TryMergeUnionContextualType(leftParameter.Type, rightParameter.Type, out var mergedParameterType, depth + 1))
+                {
+                    merged = PrimitiveType.Any;
+                    return false;
+                }
+
+                mergedParameters.Add(leftParameter with { Type = mergedParameterType });
+            }
+
+            merged = new FunctionType(
+                mergedParameters,
+                leftFunction.ReturnType,
+                leftFunction.Name,
+                typeParameters: leftFunction.TypeParameters,
+                typePredicate: leftFunction.TypePredicate);
+            return true;
+        }
+
+        merged = PrimitiveType.Any;
+        return false;
     }
 
     private static bool ParametersEquivalent(
@@ -3793,6 +4045,11 @@ public sealed partial class Checker
 
                 return PrimitiveType.Any;
             case UnionType union:
+                if (union.Types.Any(static member => ContainsAnyType(member)))
+                {
+                    return PrimitiveType.Any;
+                }
+
                 var callables = union.Types
                     .Where(type => type is FunctionType || type is ObjectType { CallSignatures.Count: > 0 })
                     .ToArray();
@@ -4755,6 +5012,15 @@ public sealed partial class Checker
                 }
 
                 return;
+            case ObjectType parameterObject when
+                parameterObject.CallSignatures.Count > 0 &&
+                TryGetInferentialFunctionType(argumentType, out var inferableArgumentFunction):
+                InferFunctionTypeArguments(
+                    parameterObject.CallSignatures[0],
+                    inferableArgumentFunction,
+                    state,
+                    depth);
+                return;
             case ObjectType parameterObject when argumentType is ObjectType argumentObject:
                 if (parameterObject.GenericSymbol is not null &&
                     ReferenceEquals(parameterObject.GenericSymbol, argumentObject.GenericSymbol) &&
@@ -5642,7 +5908,7 @@ public sealed partial class Checker
         string targetDisplayName)
     {
         var type = TypeRelations.Materialize(rawType);
-        if (type.IsAny ||
+        if (type.IsAny || ContainsAnyType(type) ||
             type is ErrorType or PrimitiveType { DisplayName: "unknown" } ||
             type is DeferredType and not MappedType)
         {
@@ -5690,6 +5956,11 @@ public sealed partial class Checker
         TextSpan expressionSpan,
         string targetDisplayName)
     {
+        if (union.Types.Any(static member => ContainsAnyType(member)))
+        {
+            return PrimitiveType.Any;
+        }
+
         var nullishMembers = union.Types.Where(static member => member is PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
         var nonNullishMembers = union.Types.Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
         if (nonNullishMembers.Length == 0)
@@ -5743,11 +6014,20 @@ public sealed partial class Checker
         var type = TypeRelations.Materialize(rawType);
         switch (type)
         {
+            case PrimitiveType { IsAny: true }:
+                propertyType = PrimitiveType.Any;
+                return true;
             case ObjectType objectType:
                 var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
                 if (property is not null)
                 {
                     propertyType = property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                    return true;
+                }
+
+                if (propertyName == "prototype" && objectType.ConstructSignatures.Count > 0)
+                {
+                    propertyType = objectType.ConstructSignatures[0].InstanceType;
                     return true;
                 }
 
@@ -5830,6 +6110,12 @@ public sealed partial class Checker
                 propertyType = PrimitiveType.Any;
                 return false;
             case UnionType union:
+                if (union.Types.Any(static member => ContainsAnyType(member)))
+                {
+                    propertyType = PrimitiveType.Any;
+                    return true;
+                }
+
                 var types = new List<TsType>();
                 foreach (var member in union.Types)
                 {
@@ -7000,6 +7286,7 @@ public sealed partial class Checker
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _typeEnvironments.Push(environment);
         _flow = arrowFlow;
+        SeedCapturedParameterNarrowings(previousFlow, arrowFlow, arrowScope);
         var declaredReturnType = explicitReturnType ?? contextualType?.ReturnType;
         var bodyReturnType = isAsync && declaredReturnType is not null
             ? UnwrapAwaitType(declaredReturnType)
@@ -7128,6 +7415,40 @@ public sealed partial class Checker
             {
                 outer.Narrowed.Remove(symbol);
             }
+        }
+    }
+
+    private static void SeedCapturedParameterNarrowings(
+        FlowState outer,
+        FlowState inner,
+        IReadOnlyDictionary<string, ValueSymbol> innerScope,
+        IEnumerable<ValueSymbol>? innerHoisted = null)
+    {
+        foreach (var pair in outer.Narrowed)
+        {
+            var symbol = pair.Key;
+            if (symbol.VariableDeclaration is not null ||
+                symbol.FunctionDeclaration is not null ||
+                symbol.ClassDeclaration is not null ||
+                symbol.EnumDeclaration is not null ||
+                symbol.ExportExpressionDeclaration is not null ||
+                symbol.DeclarationKind is not null)
+            {
+                continue;
+            }
+
+            if (innerScope.TryGetValue(symbol.Name, out var local) &&
+                !ReferenceEquals(local, symbol))
+            {
+                continue;
+            }
+
+            if (innerHoisted is not null && innerHoisted.Any(candidate => candidate.Name == symbol.Name))
+            {
+                continue;
+            }
+
+            inner.Narrowed[symbol] = pair.Value;
         }
     }
 

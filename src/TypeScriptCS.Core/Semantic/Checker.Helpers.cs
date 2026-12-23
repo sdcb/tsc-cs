@@ -319,7 +319,7 @@ public sealed partial class Checker
                     tuple.OptionalElements,
                     tuple.DeclaredElementTypes?.Select(WidenType).ToArray());
             case UnionType union:
-                return new UnionType(union.Types.Select(WidenType));
+                return CreateCollapsedUnion(union.Types.Select(WidenType));
             case ObjectType { Name: null, AliasDisplayName: null } obj:
                 return new ObjectType(
                     null,
@@ -347,6 +347,13 @@ public sealed partial class Checker
             return target;
         }
 
+        if (source is ArrayType sourceArray && target is ArrayType targetArray)
+        {
+            return new ArrayType(
+                WidenForAssignment(sourceArray.ElementType, targetArray.ElementType),
+                sourceArray.IsReadonly);
+        }
+
         if (source is LiteralType literal)
         {
             return ShouldPreserveLiteral(target) ? source : literal.BaseType;
@@ -354,10 +361,16 @@ public sealed partial class Checker
 
         if (source is UnionType union)
         {
-            return new UnionType(union.Types.Select(member => WidenForAssignment(member, target)));
+            return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target)));
         }
 
         return source;
+    }
+
+    private static TsType CreateCollapsedUnion(IEnumerable<TsType> members)
+    {
+        var union = new UnionType(members);
+        return union.Types.Count == 1 ? union.Types[0] : union;
     }
 
     private void ReportRelationFailure(TsType source, TsType target, TextSpan span, int fallbackCode, bool usePreferredCode = true)
@@ -400,7 +413,8 @@ public sealed partial class Checker
         if (context is not null)
         {
             var materializedContext = TypeRelations.Materialize(context);
-            if (expression is ObjectLiteralExpressionSyntax literal && materializedContext is ObjectType objectContext)
+            if (expression is ObjectLiteralExpressionSyntax literal &&
+                TryGetContextualObjectType(materializedContext, out var objectContext))
             {
                 var result = CheckObjectLiteralWithContext(literal, objectContext);
                 return new ContextCheckResult(result.Type, result.HadError);
@@ -964,6 +978,111 @@ public sealed partial class Checker
         return property.Type;
     }
 
+    private static bool TryGetContextualObjectType(TsType rawContext, out ObjectType objectContext)
+    {
+        var context = TypeRelations.Materialize(rawContext);
+        if (context is ObjectType directObject)
+        {
+            objectContext = directObject;
+            return true;
+        }
+
+        if (context is not UnionType union)
+        {
+            objectContext = null!;
+            return false;
+        }
+
+        var objectTypes = new List<ObjectType>();
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        CollectObjectTypes(union);
+        var objects = objectTypes.ToArray();
+        if (objects.Length == 0)
+        {
+            objectContext = null!;
+            return false;
+        }
+
+        if (objects.Length == 1)
+        {
+            objectContext = objects[0];
+            return true;
+        }
+
+        var propertyNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var obj in objects)
+        {
+            foreach (var property in obj.Properties)
+            {
+                propertyNames.Add(property.Name);
+            }
+        }
+
+        var properties = new List<TsProperty>(propertyNames.Count);
+        foreach (var name in propertyNames)
+        {
+            var contributions = objects
+                .Select(obj => obj.Properties.FirstOrDefault(property => property.Name == name))
+                .Where(static property => property is not null)
+                .Select(static property => property!)
+                .ToArray();
+            if (contributions.Length == 0)
+            {
+                continue;
+            }
+
+            properties.Add(new TsProperty(
+                name,
+                CreateCollapsedUnion(contributions.Select(static property => property.Type)),
+                contributions.Length < objects.Length || contributions.Any(static property => property.IsOptional),
+                contributions.All(static property => property.IsReadonly)));
+        }
+
+        var indexTypes = objects
+            .Select(static obj => obj.GetIndexValueType(PrimitiveType.String) ?? obj.IndexValueType)
+            .Where(static type => type is not null)
+            .Select(static type => type!)
+            .ToArray();
+        objectContext = new ObjectType(
+            union.AliasDisplayName,
+            () => properties,
+            indexValueType: indexTypes.Length == 0 ? null : CreateCollapsedUnion(indexTypes))
+        {
+            AliasDisplayName = union.AliasDisplayName,
+        };
+        return true;
+
+        void CollectObjectTypes(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                if (type is ObjectType obj)
+                {
+                    objectTypes.Add(obj);
+                    return;
+                }
+
+                if (type is UnionType nested)
+                {
+                    foreach (var member in nested.Types)
+                    {
+                        CollectObjectTypes(member);
+                    }
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
+    }
+
     private TsType GetAssignablePropertyType(TsProperty property)
     {
         if (property.IsOptional && !ExactOptionalPropertyTypes)
@@ -992,6 +1111,18 @@ public sealed partial class Checker
     private static bool ContainsUnresolvedTypeParameter(TsType rawType)
     {
         return ContainsUnresolvedTypeParameter(rawType, identities: null);
+    }
+
+    private static bool ContainsAnyType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type.IsAny ||
+            type is UnionType union && union.Types.Any(member => ContainsAnyType(member, depth + 1));
     }
 
     private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities)
@@ -1099,7 +1230,8 @@ public sealed partial class Checker
                     ? CheckExpressionWithContextResult(valueExpression, targetType)
                     : new ContextCheckResult(CheckExpression(valueExpression), false);
             }
-            var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType)
+            var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType) &&
+                valueExpression is not ObjectLiteralExpressionSyntax
                 ? WidenType(valueResult.Type)
                 : valueResult.Type;
             var overwritten = WillBeOverwritten(index, name);
@@ -2547,11 +2679,49 @@ public sealed partial class Checker
                         propertyType = PrimitiveType.Any;
                     }
 
-                    SetJsxAttributeProperty(properties, new TsProperty(
+                    AddOrMergeStaticProperty(properties, new TsProperty(
                         Unquote(property.Name.Value),
                         propertyType,
                         property.IsOptional,
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0));
+                    break;
+                case MethodDeclarationSyntax method:
+                    if ((method.Modifiers & SyntaxModifiers.Static) == 0)
+                    {
+                        break;
+                    }
+
+                    var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, environment);
+                    var parameters = TypeResolver.GetRuntimeParameters(method.Parameters)
+                        .Select(parameter => new ParameterType(
+                            parameter.Name.Value,
+                            parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, methodEnvironment),
+                            parameter.IsOptional || parameter.Initializer is not null,
+                            parameter.IsRest))
+                        .ToArray();
+                    TypePredicateInfo? methodPredicate = null;
+                    TsType returnType;
+                    if (method.ReturnType is TypePredicateSyntax typePredicate)
+                    {
+                        methodPredicate = new TypePredicateInfo(
+                            typePredicate.ParameterName.Value,
+                            typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                        returnType = PrimitiveType.Boolean;
+                    }
+                    else
+                    {
+                        returnType = method.ReturnType is null ? PrimitiveType.Any : _resolver.ResolveType(method.ReturnType, methodEnvironment);
+                    }
+
+                    AddOrMergeStaticProperty(properties, new TsProperty(
+                        Unquote(method.Name.Value),
+                        new FunctionType(
+                            parameters,
+                            returnType,
+                            typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters),
+                            typePredicate: methodPredicate),
+                        method.IsOptional,
+                        (method.Modifiers & SyntaxModifiers.Readonly) != 0));
                     break;
             }
         }
@@ -2560,8 +2730,92 @@ public sealed partial class Checker
         return properties;
     }
 
+    private static void AddOrMergeStaticProperty(List<TsProperty> properties, TsProperty property)
+    {
+        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        if (index < 0)
+        {
+            properties.Add(property);
+            return;
+        }
+
+        var existingType = properties[index].Type;
+        if (property.Type is not FunctionType incomingFunction)
+        {
+            properties[index] = property;
+            return;
+        }
+
+        IReadOnlyList<FunctionType> signatures = existingType switch
+        {
+            FunctionType existingFunction => [existingFunction, incomingFunction],
+            ObjectType { CallSignatures.Count: > 0 } overloads => [.. overloads.CallSignatures, incomingFunction],
+            _ => [],
+        };
+        properties[index] = signatures.Count == 0
+            ? property
+            : property with { Type = new ObjectType(property.Name, callSignatures: signatures) };
+    }
+
     private TsType InferClassStaticInitializerType(ExpressionSyntax initializer, IReadOnlyDictionary<string, TsType> environment)
     {
+        var unwrapped = UnwrapParentheses(initializer);
+        if (unwrapped is ArrowFunctionSyntax arrow)
+        {
+            var arrowEnvironment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters, environment);
+            var parameters = arrow.Parameters
+                .Select(parameter => new ParameterType(
+                    parameter.Name.Value,
+                    parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, arrowEnvironment),
+                    parameter.IsOptional || parameter.Initializer is not null,
+                    parameter.IsRest))
+                .ToArray();
+            TypePredicateInfo? predicate = null;
+            TsType returnType;
+            if (arrow.ReturnType is TypePredicateSyntax typePredicate)
+            {
+                predicate = new TypePredicateInfo(
+                    typePredicate.ParameterName.Value,
+                    typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, arrowEnvironment));
+                returnType = PrimitiveType.Boolean;
+            }
+            else
+            {
+                returnType = arrow.ReturnType is not null
+                    ? _resolver.ResolveType(arrow.ReturnType, arrowEnvironment)
+                    : arrow.Body is ExpressionSyntax bodyExpression
+                        ? _resolver.InferSimpleExpressionReturnType(bodyExpression, arrowEnvironment)
+                        : PrimitiveType.Any;
+            }
+
+            return new FunctionType(
+                parameters,
+                returnType,
+                typeParameters: TypeResolver.GetTypeParameters(arrowEnvironment, arrow.TypeParameters),
+                typePredicate: predicate);
+        }
+
+        if (unwrapped is FunctionExpressionSyntax functionExpression)
+        {
+            var declaration = functionExpression.Declaration;
+            var functionEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, environment);
+            var parameters = TypeResolver.GetRuntimeParameters(declaration.Parameters)
+                .Select(parameter => new ParameterType(
+                    parameter.Name.Value,
+                    parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, functionEnvironment),
+                    parameter.IsOptional || parameter.Initializer is not null,
+                    parameter.IsRest))
+                .ToArray();
+            var returnType = declaration.ReturnType is not null
+                ? _resolver.ResolveType(declaration.ReturnType, functionEnvironment)
+                : PrimitiveType.Any;
+            return new FunctionType(
+                parameters,
+                returnType,
+                declaration.Name.Value,
+                typeParameters: TypeResolver.GetTypeParameters(functionEnvironment, declaration.TypeParameters));
+        }
+
         var previousFlow = _flow;
         var previousThis = _currentThisType;
         _typeEnvironments.Push(environment);

@@ -1243,7 +1243,7 @@ public sealed class TypeResolver
             var inheritedPairs = new List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>();
             foreach (var extended in declaration.Extends)
             {
-                var resolvedBase = ResolveType(extended, environment);
+                var resolvedBase = TypeRelations.Materialize(ResolveType(extended, environment));
                 if (resolvedBase is ObjectType baseType)
                 {
                     foreach (var baseProperty in baseType.Properties)
@@ -1445,7 +1445,7 @@ public sealed class TypeResolver
 
                 foreach (var heritage in clause.Types)
                 {
-                    var resolvedBase = ResolveHeritageType(heritage, environment);
+                    var resolvedBase = TypeRelations.Materialize(ResolveHeritageType(heritage, environment));
                     if (resolvedBase is ObjectType baseType)
                     {
                         foreach (var baseProperty in baseType.Properties)
@@ -1516,10 +1516,13 @@ public sealed class TypeResolver
                             isReadonly: false);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
+                        var getterType = getter.ReturnType is null
+                            ? InferGetterReturnType(getter, environment, properties, indexSignatures)
+                            : ResolveType(getter.ReturnType, environment);
                         AddOrReplaceProperty(
                             properties,
                             ResolvePropertyName(getter.Name),
-                            getter.ReturnType is null ? PrimitiveType.Any : ResolveType(getter.ReturnType, environment),
+                            getterType,
                             isOptional: false,
                             isReadonly: false);
                         break;
@@ -1763,6 +1766,8 @@ public sealed class TypeResolver
                 }
 
                 return PrimitiveType.Any;
+            case ThisExpressionSyntax:
+                return environment.TryGetValue("this", out var thisType) ? thisType : PrimitiveType.Any;
             case PropertyAccessExpressionSyntax access:
                 var baseType = TypeRelations.Materialize(InferSimpleReturnExpressionType(access.Expression, environment));
                 return InferSimplePropertyType(baseType, access.Name.Value);
@@ -1795,6 +1800,11 @@ public sealed class TypeResolver
                 var nonNullType = TypeRelations.Materialize(InferSimpleReturnExpressionType(nonNull.Expression, environment));
                 return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
             case AsExpressionSyntax assertion:
+                if (assertion.Type.Text.Trim() == "const")
+                {
+                    return InferSimpleReturnExpressionType(assertion.Expression, environment);
+                }
+
                 return ResolveType(assertion.Type, environment);
             case TypeAssertionExpressionSyntax typeAssertion:
                 return ResolveType(typeAssertion.Type, environment);
@@ -1809,6 +1819,50 @@ public sealed class TypeResolver
 
     internal TsType InferSimpleExpressionReturnType(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType>? environment = null) =>
         InferSimpleReturnExpressionType(expression, environment ?? EmptyEnvironment);
+
+    private TsType InferGetterReturnType(
+        GetAccessorDeclarationSyntax getter,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<TsProperty> properties,
+        IReadOnlyList<IndexSignatureType> indexSignatures)
+    {
+        if (getter.Body is null)
+        {
+            return PrimitiveType.Any;
+        }
+
+        // A getter without an annotation is inferred from its return expressions. Expose the
+        // enclosing class through a lazy `this` type so member chains such as `this._def.values`
+        // retain the already instantiated heritage members instead of degrading to `any`.
+        var thisType = new ObjectType(
+            "this",
+            () => properties.ToArray(),
+            environment,
+            indexSignatures: indexSignatures.ToArray());
+        var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+        foreach (var pair in environment)
+        {
+            builder[pair.Key] = pair.Value;
+        }
+
+        builder["this"] = thisType;
+        var getterEnvironment = builder.ToImmutable();
+        TsType? inferred = null;
+        foreach (var returnStatement in EnumerateReturnStatements(getter.Body))
+        {
+            var returnType = returnStatement.Expression is null
+                ? PrimitiveType.Undefined
+                : InferSimpleReturnExpressionType(returnStatement.Expression, getterEnvironment);
+            if (returnType.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
+        }
+
+        return inferred ?? PrimitiveType.Any;
+    }
 
     private TsType InferSimpleObjectLiteralType(ObjectLiteralExpressionSyntax literal, IReadOnlyDictionary<string, TsType> environment)
     {
@@ -3158,11 +3212,12 @@ public sealed class TypeResolver
 
     private static TsType ResolveKeyOfType(TsType target)
     {
+        var materializedTarget = TypeRelations.Materialize(target);
         // keyof only depends on property/index names, not on whether every property value has
         // finished resolving. Materializing these keys eagerly keeps conditional types such as
         // fp-ts Kind2<URI, E, A> evaluable after URI becomes a concrete literal, even when one
         // merged interface property still carries an unresolved recursive value type.
-        if (TypeRelations.Materialize(target) is ObjectType obj &&
+        if (materializedTarget is ObjectType obj &&
             obj.TypeArguments is { Count: > 0 } arguments &&
             arguments.Values.All(static argument => argument is not TypeParameterType and not InferTypePlaceholder and not DeferredType))
         {
@@ -3171,6 +3226,25 @@ public sealed class TypeResolver
                 .Concat(obj.IndexSignatures.Select(static signature => signature.KeyType))
                 .ToArray();
             return keys.Length == 0 ? PrimitiveType.Never : new UnionType(keys);
+        }
+
+        if (materializedTarget is IntersectionType intersection)
+        {
+            var materializedMembers = intersection.Types
+                .Select(TypeRelations.Materialize)
+                .ToArray();
+            if (materializedMembers.All(static member =>
+                    member is ObjectType { IsUnresolvedMappedProxy: false } or ArrayType or TupleType))
+            {
+                var normalizedIntersection = materializedMembers.Length == 1
+                    ? materializedMembers[0]
+                    : new IntersectionType(materializedMembers);
+                if (TypeOperations.ResolveKeyOf(new KeyOfType(normalizedIntersection)) is { } keys &&
+                    keys is not DeferredType)
+                {
+                    return keys;
+                }
+            }
         }
 
         return new KeyOfType(target);
