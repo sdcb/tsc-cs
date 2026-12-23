@@ -862,15 +862,17 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
     {
+        // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: even an
+        // empty block written across source lines is printed compactly as `{ }`.
+        if (block.Statements.Count == 0 && !StatementsContainUsing(block.Statements))
+        {
+            _writer.Write("{ ");
+            WriteCloseBraceToken(block);
+            return;
+        }
+
         if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022)) && ShouldEmitFunctionBodyOnSingleLine(block))
         {
-            if (block.Statements.Count == 0)
-            {
-                _writer.Write("{ ");
-                WriteCloseBraceToken(block);
-                return;
-            }
-
             _writer.Write("{ ");
             for (var i = 0; i < block.Statements.Count; i++)
             {
@@ -1430,7 +1432,8 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case AssignmentExpressionSyntax assignment:
-                if (!TryWritePrivateFieldAssignment(assignment))
+                if (!TryWritePrivateFieldAssignment(assignment) &&
+                    !TryWriteLoweredLogicalAssignment(assignment))
                 {
                     WriteExpression(assignment.Left);
                     _writer.Write(' ');

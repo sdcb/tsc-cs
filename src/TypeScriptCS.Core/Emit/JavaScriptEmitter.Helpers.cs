@@ -45,6 +45,7 @@ public sealed partial class JavaScriptEmitter
         PrepareJsxFeatures(sourceFile);
         PrepareUsingFeatures(sourceFile);
         PrepareCommonJsModule(sourceFile);
+        PrepareLogicalAssignments(sourceFile);
     }
 
     private void EmitRequestedHelpers()

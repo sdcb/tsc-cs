@@ -56,14 +56,14 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitHoistedTempDeclarations()
     {
-        if (_hoistedTempDeclarations.Count == 0)
+        if (_hoistedTempDeclarations.Count > 0)
         {
-            return;
+            _writer.Write("var ");
+            _writer.Write(string.Join(", ", _hoistedTempDeclarations));
+            _writer.WriteLine(";");
         }
 
-        _writer.Write("var ");
-        _writer.Write(string.Join(", ", _hoistedTempDeclarations));
-        _writer.WriteLine(";");
+        EmitLogicalTempDeclarations();
     }
 
     private void CollectReservedIdentifiers(SourceFileSyntax sourceFile)
@@ -1346,12 +1346,24 @@ public sealed partial class JavaScriptEmitter
         bool isDerived,
         ClassFieldPlan? plan)
     {
+        var body = constructor.Body!;
+        var hasParameterProperties = constructor.Parameters.Any(static parameter =>
+            (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0);
+        if (body.Statements.Count == 0 && instanceInitializers.Count == 0 && !hasParameterProperties)
+        {
+            _writer.Write("constructor");
+            WriteParameterListPreservingDecorators(constructor.Parameters);
+            _writer.Write(' ');
+            EmitFunctionBody(body);
+            _writer.WriteLine();
+            return;
+        }
+
         _writer.Write("constructor");
         WriteParameterListPreservingDecorators(constructor.Parameters);
         _writer.WriteLine(" {");
         _writer.Indent();
         PushCjsShadowScope(constructor.Parameters);
-        var body = constructor.Body!;
         var firstStatement = body.Statements.FirstOrDefault();
         var hasSuperCall = isDerived && firstStatement is ExpressionStatementSyntax { Expression: CallExpressionSyntax { Expression: SuperExpressionSyntax } };
         if (hasSuperCall)
