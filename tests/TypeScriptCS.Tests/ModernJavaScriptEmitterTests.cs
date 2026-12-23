@@ -124,6 +124,14 @@ public sealed class ModernJavaScriptEmitterTests
             Emit(source));
     }
 
+    [Fact]
+    public void EmitsSpaceBetweenTagAndTemplateLiteral()
+    {
+        Assert.Equal(
+            "\"use strict\";\nconst x = tag ``;\n",
+            Emit("const x = tag``;\n"));
+    }
+
     private static string Emit(string text, JavaScriptEmitOptions? options = null)
     {
         var diagnostics = new DiagnosticBag();

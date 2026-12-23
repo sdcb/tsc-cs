@@ -1532,6 +1532,7 @@ public sealed partial class JavaScriptEmitter
                 break;
             case TaggedTemplateExpressionSyntax taggedTemplate:
                 WriteExpression(taggedTemplate.Tag);
+                _writer.Write(' ');
                 WriteExpression(taggedTemplate.Template);
                 break;
             case ArrayLiteralExpressionSyntax arrayLiteral:
