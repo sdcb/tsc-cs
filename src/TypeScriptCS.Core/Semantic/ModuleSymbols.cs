@@ -86,6 +86,17 @@ internal sealed class SourceModule(
 
     public bool ImplicitlyExportsDeclarations => IsAmbientContext && !HasExportDeclarations;
 
+    /// <summary>
+    /// Per-statement implicit-export map for synthetic nested namespace modules that combine
+    /// ambient and non-ambient blocks. A null map preserves the module-wide ambient rule.
+    /// </summary>
+    public IReadOnlySet<StatementSyntax>? ImplicitExportStatements { get; init; }
+
+    public bool IsImplicitlyExported(StatementSyntax statement) =>
+        ImplicitExportStatements is { } implicitStatements
+            ? implicitStatements.Contains(statement)
+            : ImplicitlyExportsDeclarations;
+
     public ModuleFormat ImpliedNodeFormat { get; set; }
 
     public bool IsJsonFile { get; set; }

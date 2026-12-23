@@ -601,23 +601,39 @@ internal sealed class ModuleBinder
                 case InterfaceDeclarationSyntax declaration:
                     var interfaceSymbol = new InterfaceSymbol(declaration, _resolver);
                     RegisterType(interfaceSymbol, declaration.Name.Span);
-                    AddDeclarationExport(declaration.Modifiers, interfaceSymbol, valueSymbol: null);
+                    AddDeclarationExport(
+                        declaration.Modifiers,
+                        interfaceSymbol,
+                        valueSymbol: null,
+                        implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case TypeAliasDeclarationSyntax declaration:
                     var aliasSymbol = new TypeAliasSymbol(declaration, _resolver);
                     RegisterType(aliasSymbol, declaration.Name.Span);
-                    AddDeclarationExport(declaration.Modifiers, aliasSymbol, valueSymbol: null);
+                    AddDeclarationExport(
+                        declaration.Modifiers,
+                        aliasSymbol,
+                        valueSymbol: null,
+                        implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case ClassDeclarationSyntax declaration:
                     var className = declaration.Name?.Value ?? "default";
                     var classSymbol = new ClassSymbol(className, declaration, _resolver);
                     RegisterType(classSymbol, declaration.Name?.Span ?? declaration.Span);
-                    AddDeclarationExport(declaration.Modifiers, classSymbol, valueSymbol: null);
+                    AddDeclarationExport(
+                        declaration.Modifiers,
+                        classSymbol,
+                        valueSymbol: null,
+                        implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case EnumDeclarationSyntax declaration:
                     var enumSymbol = new EnumSymbol(declaration);
                     RegisterType(enumSymbol, declaration.Name.Span);
-                    AddDeclarationExport(declaration.Modifiers, enumSymbol, valueSymbol: null);
+                    AddDeclarationExport(
+                        declaration.Modifiers,
+                        enumSymbol,
+                        valueSymbol: null,
+                        implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock } moduleDeclaration:
                     RegisterNamespaceDeclarations(
@@ -646,7 +662,7 @@ internal sealed class ModuleBinder
                             VariableDeclaration = declaration,
                         };
                         if (RegisterValue(symbol) &&
-                            (IsExported(variableStatement.Modifiers) || _module.ImplicitlyExportsDeclarations) &&
+                            (IsExported(variableStatement.Modifiers) || _module.IsImplicitlyExported(variableStatement)) &&
                             (!isDefaultVariable || index == 0))
                         {
                             var exportName = isDefaultVariable ? "default" : declaration.Name.Value;
@@ -667,7 +683,11 @@ internal sealed class ModuleBinder
                     };
                     if (RegisterValue(functionSymbol))
                     {
-                        AddDeclarationExport(functionDeclaration.Modifiers, typeSymbol: null, functionSymbol);
+                        AddDeclarationExport(
+                            functionDeclaration.Modifiers,
+                            typeSymbol: null,
+                            functionSymbol,
+                            implicitlyExported: _module.IsImplicitlyExported(functionDeclaration));
                     }
 
                     break;
@@ -681,7 +701,11 @@ internal sealed class ModuleBinder
                     };
                     if (RegisterValue(classValue))
                     {
-                        AddDeclarationExport(classDeclaration.Modifiers, typeSymbol: null, classValue);
+                        AddDeclarationExport(
+                            classDeclaration.Modifiers,
+                            typeSymbol: null,
+                            classValue,
+                            implicitlyExported: _module.IsImplicitlyExported(classDeclaration));
                     }
 
                     break;
@@ -694,7 +718,11 @@ internal sealed class ModuleBinder
                     };
                     if (RegisterValue(enumValue))
                     {
-                        AddDeclarationExport(enumDeclaration.Modifiers, typeSymbol: null, enumValue);
+                        AddDeclarationExport(
+                            enumDeclaration.Modifiers,
+                            typeSymbol: null,
+                            enumValue,
+                            implicitlyExported: _module.IsImplicitlyExported(enumDeclaration));
                     }
 
                     break;
@@ -724,7 +752,8 @@ internal sealed class ModuleBinder
                         AddDeclarationExport(
                             moduleDeclaration.Modifiers,
                             typeSymbol: null,
-                            _module.Values.GetValueOrDefault(namespaceName.Value) ?? namespaceValue);
+                            _module.Values.GetValueOrDefault(namespaceName.Value) ?? namespaceValue,
+                            implicitlyExported: _module.IsImplicitlyExported(moduleDeclaration));
                     }
 
                     break;
@@ -752,7 +781,17 @@ internal sealed class ModuleBinder
                 blocksByName[namespaceName.Value] = builder;
             }
 
-            builder.IsAmbient |= _module.IsAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            var blockIsAmbient = _module.IsAmbientContext ||
+                (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+            builder.IsAmbient |= blockIsAmbient;
+            if (blockIsAmbient && !SourceModule.HasTopLevelExportDeclarations(block.Statements))
+            {
+                foreach (var blockStatement in block.Statements)
+                {
+                    builder.ImplicitExportStatements.Add(blockStatement);
+                }
+            }
+
             builder.Statements.AddRange(block.Statements);
         }
 
@@ -773,6 +812,7 @@ internal sealed class ModuleBinder
             {
                 ImpliedNodeFormat = _module.ImpliedNodeFormat,
                 IsAmbientContext = builder.IsAmbient,
+                ImplicitExportStatements = builder.ImplicitExportStatements,
             };
             var checker = new Checker(nestedModule, Context, Context.Libraries);
             nestedModule.Checker = checker;
@@ -3202,9 +3242,13 @@ internal sealed class ModuleBinder
         }
     }
 
-    private void AddDeclarationExport(SyntaxModifiers modifiers, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol)
+    private void AddDeclarationExport(
+        SyntaxModifiers modifiers,
+        TypeSymbol? typeSymbol,
+        ValueSymbol? valueSymbol,
+        bool? implicitlyExported = null)
     {
-        if (!IsExported(modifiers) && !_module.ImplicitlyExportsDeclarations)
+        if (!IsExported(modifiers) && !(implicitlyExported ?? _module.ImplicitlyExportsDeclarations))
         {
             return;
         }
@@ -3295,5 +3339,8 @@ internal sealed class ModuleBinder
         public List<StatementSyntax> Statements { get; } = [];
 
         public bool IsAmbient { get; set; }
+
+        public HashSet<StatementSyntax> ImplicitExportStatements { get; } =
+            new(ReferenceEqualityComparer.Instance);
     }
 }

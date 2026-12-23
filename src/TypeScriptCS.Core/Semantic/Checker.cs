@@ -7442,7 +7442,8 @@ public sealed partial class Checker
 
         // Declarations in ambient external modules (`declare module "x" { class C {} }`) are
         // implicitly exported in the pinned checker even without an `export` modifier.
-        if (namespaceType.Target.Module.IsAmbientContext)
+        if (namespaceType.Target.Module.IsAmbientContext &&
+            namespaceType.Target.Module.ImplicitExportStatements is null)
         {
             var targetModule = namespaceType.Target.Module;
             if (targetModule.Values.TryGetValue(access.Name.Value, out var ambientValue))

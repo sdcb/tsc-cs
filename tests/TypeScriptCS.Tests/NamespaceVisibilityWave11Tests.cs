@@ -121,6 +121,28 @@ public sealed class NamespaceVisibilityWave11Tests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void KeepsMixedAmbientAndNonAmbientNamespaceBlocksSeparate()
+    {
+        const string source = """
+            namespace Mixed {
+                class Hidden {}
+                const inside: Hidden = new Hidden();
+            }
+            declare namespace Mixed {
+                interface AmbientType { value: number; }
+                class AmbientValue {}
+            }
+            const bad = Mixed.Hidden;
+            const typed: Mixed.AmbientType = { value: 1 };
+            const value = Mixed.AmbientValue;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2339, diagnostic.Code);
+        Assert.Equal("Property 'Hidden' does not exist on type 'typeof Mixed'.", diagnostic.Message);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-namespace-visibility-wave11", Guid.NewGuid().ToString("N"));
