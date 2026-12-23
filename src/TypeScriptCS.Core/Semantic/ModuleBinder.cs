@@ -1619,6 +1619,19 @@ internal sealed class ModuleBinder
                 _module.Types.GetValueOrDefault(identifier.Value),
                 existing);
 
+            // `export = ns` exports the namespace symbol itself; consumers see the
+            // namespace's members (including type-only declarations) as module exports.
+            // The nested namespace binder owns those members, so merge its export table
+            // for lookups through namespace imports and qualified type references.
+            if (_nestedNamespaceBindersByName.TryGetValue(identifier.Value, out var nestedNamespace))
+            {
+                AddMergedNamespaceBinder(nestedNamespace);
+            }
+            else if (existing.Type is ModuleNamespaceType exportedNamespace)
+            {
+                AddMergedNamespaceBinder(exportedNamespace.Target);
+            }
+
             var properties = CollectMergedNamespaceProperties(identifier.Value);
             if (properties.Count == 0 && existing.Type is ObjectType objectType)
             {

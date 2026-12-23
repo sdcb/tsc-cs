@@ -2314,7 +2314,17 @@ public sealed partial class DeclarationEmitter
         {
             var type = InferExpressionType(assignment.Expression, scope: null);
             _writer.Write("declare const _default: ");
-            _declaredTypePrinter.Print(type);
+            var previousDiagnosticContext = _diagnosticContext;
+            _diagnosticContext = new DeclarationDiagnosticContext("default", assignment.Span);
+            try
+            {
+                _declaredTypePrinter.Print(type);
+            }
+            finally
+            {
+                _diagnosticContext = previousDiagnosticContext;
+            }
+
             _writer.WriteLine(";");
             _writer.WriteLine("export default _default;");
             return;

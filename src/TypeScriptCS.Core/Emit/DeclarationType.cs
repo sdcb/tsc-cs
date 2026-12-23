@@ -11,7 +11,9 @@ internal sealed record NamedDeclaredType(
     ClassDeclarationSyntax? ClassDeclaration = null,
     SourceFileSyntax? SourceFile = null,
     bool IsClassReference = false,
-    TypeAliasDeclarationSyntax? TypeAlias = null) : DeclaredType;
+    TypeAliasDeclarationSyntax? TypeAlias = null,
+    InterfaceDeclarationSyntax? Interface = null,
+    IReadOnlyList<TypeSyntax>? TypeArguments = null) : DeclaredType;
 
 internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
 
@@ -24,6 +26,8 @@ internal sealed record TupleDeclaredType(IReadOnlyList<DeclaredType> Types) : De
 internal sealed record ObjectDeclaredType(IReadOnlyList<DeclaredProperty> Properties) : DeclaredType;
 
 internal sealed record UnionDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
+
+internal sealed record IntersectionDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
 
 internal sealed record FunctionDeclaredType(
     IReadOnlyList<TypeParameterSyntax> TypeParameters,
@@ -59,6 +63,22 @@ internal sealed class DeclaredTypePrinter(
                 }
 
                 writer.Write(resolveNamedType?.Invoke(named) ?? named.Name);
+                if (named.TypeArguments is { Count: > 0 } typeArguments)
+                {
+                    writer.Write('<');
+                    for (var i = 0; i < typeArguments.Count; i++)
+                    {
+                        if (i > 0)
+                        {
+                            writer.Write(", ");
+                        }
+
+                        typePrinter.Print(typeArguments[i], context);
+                    }
+
+                    writer.Write('>');
+                }
+
                 break;
             case KeywordDeclaredType keyword:
                 writer.Write(keyword.Keyword);
@@ -103,6 +123,28 @@ internal sealed class DeclaredTypePrinter(
                     }
 
                     Print(union.Types[i], context);
+                }
+
+                break;
+            case IntersectionDeclaredType intersection:
+                for (var i = 0; i < intersection.Types.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(" & ");
+                    }
+
+                    var member = intersection.Types[i];
+                    if (member is UnionDeclaredType or FunctionDeclaredType)
+                    {
+                        writer.Write('(');
+                        Print(member, context);
+                        writer.Write(')');
+                    }
+                    else
+                    {
+                        Print(member, context);
+                    }
                 }
 
                 break;

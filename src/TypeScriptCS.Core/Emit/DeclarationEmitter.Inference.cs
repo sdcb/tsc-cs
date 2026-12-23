@@ -82,14 +82,8 @@ public sealed partial class DeclarationEmitter
         {
             case ParenthesizedTypeSyntax parenthesized:
                 return ConvertExternalDeclarationType(parenthesized.Type, owner);
-            case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }:
-            {
-                var resolved = ResolveNameDeclaration(owner, identifier.Value);
-                var resolvedName = resolved?.Declaration.Name ?? identifier.Value;
-                return resolved?.Declaration.Statement is ClassDeclarationSyntax classDeclaration
-                    ? new NamedDeclaredType(resolvedName, classDeclaration, resolved.File, IsClassReference: false)
-                    : new NamedDeclaredType(resolvedName, SourceFile: resolved?.File ?? owner);
-            }
+            case TypeReferenceSyntax reference:
+                return ConvertExternalTypeReference(reference, owner);
             case FunctionTypeSyntax function:
                 return new FunctionDeclaredType(
                     function.TypeParameters,
@@ -107,9 +101,87 @@ public sealed partial class DeclarationEmitter
                 return new UnionDeclaredType(union.Types
                     .Select(type => ConvertExternalDeclarationType(type, owner))
                     .ToArray());
+            case IntersectionTypeSyntax intersection:
+                return new IntersectionDeclaredType(intersection.Types
+                    .Select(type => ConvertExternalDeclarationType(type, owner))
+                    .ToArray());
             default:
                 return new SyntaxDeclaredType(syntax, MapSource: false);
         }
+    }
+
+    private DeclaredType ConvertExternalTypeReference(TypeReferenceSyntax reference, SourceFileSyntax owner)
+    {
+        if (reference.TypeName is QualifiedNameSyntax qualifiedName)
+        {
+            if (TryResolveQualifiedTypeDeclaration(owner, qualifiedName) is { } qualifiedResolved)
+            {
+                return CreateResolvedDeclaredType(qualifiedResolved, reference.TypeArguments);
+            }
+
+            return new SyntaxDeclaredType(reference, MapSource: false);
+        }
+
+        if (reference.TypeName is not IdentifierNameSyntax identifier)
+        {
+            return new SyntaxDeclaredType(reference, MapSource: false);
+        }
+
+        var resolved = ResolveNameDeclaration(owner, identifier.Value);
+        if (resolved is null)
+        {
+            return reference.TypeArguments.Count == 0
+                ? new NamedDeclaredType(identifier.Value, SourceFile: owner)
+                : new SyntaxDeclaredType(reference, MapSource: false);
+        }
+
+        return CreateResolvedDeclaredType(resolved, reference.TypeArguments);
+    }
+
+    private static DeclaredType CreateResolvedDeclaredType(
+        ResolvedDeclaration resolved,
+        IReadOnlyList<TypeSyntax> typeArguments)
+    {
+        var name = resolved.Declaration.Name;
+        var arguments = typeArguments.Count == 0 ? null : typeArguments;
+        return resolved.Declaration.Statement switch
+        {
+            ClassDeclarationSyntax classDeclaration => new NamedDeclaredType(
+                name,
+                classDeclaration,
+                resolved.File,
+                IsClassReference: false,
+                TypeArguments: arguments),
+            InterfaceDeclarationSyntax interfaceDeclaration => new NamedDeclaredType(
+                name,
+                SourceFile: resolved.File,
+                Interface: interfaceDeclaration,
+                TypeArguments: arguments),
+            TypeAliasDeclarationSyntax typeAlias => new NamedDeclaredType(
+                name,
+                SourceFile: resolved.File,
+                TypeAlias: typeAlias,
+                TypeArguments: arguments),
+            _ => new NamedDeclaredType(name, SourceFile: resolved.File, TypeArguments: arguments),
+        };
+    }
+
+    private ResolvedDeclaration? TryResolveQualifiedTypeDeclaration(SourceFileSyntax owner, QualifiedNameSyntax qualifiedName)
+    {
+        if (qualifiedName.Left is not IdentifierNameSyntax root || qualifiedName.Right is not IdentifierNameSyntax member)
+        {
+            return null;
+        }
+
+        var index = GetFileDeclarationIndex(owner);
+        if (index.ImportsByName.TryGetValue(root.Value, out var binding) &&
+            binding.Import.NamespaceImport?.Value == root.Value)
+        {
+            var targetFile = ResolveImportedFile(owner, binding.Import.ModuleSpecifier);
+            return targetFile is null ? null : ResolveExportedDeclaration(targetFile, member.Value, []);
+        }
+
+        return ResolveNamespaceMemberDeclaration(owner, root.Value, member.Value);
     }
 
     private DeclaredType InferFunctionReturnType(FunctionDeclarationSyntax function, InferenceScope? parent = null)
@@ -398,6 +470,8 @@ public sealed partial class DeclarationEmitter
                 ]);
             case CallExpressionSyntax call:
                 return InferCallExpressionType(call, scope);
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                return InferTaggedTemplateType(taggedTemplate, scope);
             case NewExpressionSyntax newExpression:
                 return InferNewExpressionType(newExpression, scope);
             case PropertyAccessExpressionSyntax access:
@@ -649,6 +723,7 @@ public sealed partial class DeclarationEmitter
         TupleDeclaredType tuple => "t:" + string.Join(";", tuple.Types.Select(TypeFingerprint)),
         ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(property => property.Name + ":" + TypeFingerprint(property.Type))),
         UnionDeclaredType union => "u:" + string.Join("|", union.Types.Select(TypeFingerprint)),
+        IntersectionDeclaredType intersection => "i:" + string.Join("&", intersection.Types.Select(TypeFingerprint)),
         FunctionDeclaredType function => "f:" + function.Parameters.Count.ToString(CultureInfo.InvariantCulture),
         _ => type.ToString() ?? string.Empty,
     };
@@ -1071,6 +1146,11 @@ public sealed partial class DeclarationEmitter
             return InferDynamicImportType(call, scope);
         }
 
+        if (IsObjectAssignCall(call))
+        {
+            return InferObjectAssignType(call, scope);
+        }
+
         DeclaredType calleeType;
         if (call.Expression is IdentifierExpressionSyntax identifier)
         {
@@ -1122,6 +1202,73 @@ public sealed partial class DeclarationEmitter
         return bindings.Count == 0
             ? function.ReturnType
             : SubstituteDeclaredType(function.ReturnType, bindings);
+    }
+
+    private static bool IsObjectAssignCall(CallExpressionSyntax call) =>
+        call.Expression is PropertyAccessExpressionSyntax
+        {
+            Expression: IdentifierExpressionSyntax { Value: "Object" },
+            Name.Value: "assign",
+        };
+
+    private DeclaredType InferObjectAssignType(CallExpressionSyntax call, InferenceScope? scope)
+    {
+        if (call.Arguments.Count == 0)
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        var members = new List<DeclaredType>(call.Arguments.Count);
+        foreach (var argument in call.Arguments)
+        {
+            members.Add(ExpandIntersectionAliasType(InferExpressionType(argument, scope)));
+        }
+
+        return members.Count == 1 ? members[0] : new IntersectionDeclaredType(members);
+    }
+
+    private DeclaredType ExpandIntersectionAliasType(DeclaredType type)
+    {
+        if (type is NamedDeclaredType
+            {
+                TypeAlias: { Type: IntersectionTypeSyntax intersection },
+                SourceFile: { } owner,
+            })
+        {
+            var expanded = new List<DeclaredType>(intersection.Types.Count);
+            foreach (var member in intersection.Types)
+            {
+                expanded.Add(ConvertExternalDeclarationType(member, owner));
+            }
+
+            return new IntersectionDeclaredType(expanded);
+        }
+
+        return type;
+    }
+
+    private DeclaredType InferTaggedTemplateType(TaggedTemplateExpressionSyntax taggedTemplate, InferenceScope? scope)
+    {
+        var tagType = InferExpressionType(taggedTemplate.Tag, scope);
+        if (!TryGetFunctionDeclaredType(tagType, out var function))
+        {
+            return new KeywordDeclaredType("any");
+        }
+
+        return ConvertExternalReturnType(function.ReturnType);
+    }
+
+    private DeclaredType ConvertExternalReturnType(DeclaredType type)
+    {
+        if (type is SyntaxDeclaredType { Syntax: var syntax } &&
+            _sourceFile is not null &&
+            SourceFileForNode(syntax) is { } owner &&
+            !IsSameSourceFile(owner, _sourceFile))
+        {
+            return ConvertExternalDeclarationType(syntax, owner);
+        }
+
+        return type;
     }
 
     private DeclaredType InferDynamicImportType(CallExpressionSyntax call, InferenceScope? scope)
@@ -1311,6 +1458,32 @@ public sealed partial class DeclarationEmitter
 
                 return members is null ? union : new UnionDeclaredType(members);
             }
+            case IntersectionDeclaredType intersection:
+            {
+                List<DeclaredType>? members = null;
+                for (var i = 0; i < intersection.Types.Count; i++)
+                {
+                    var member = SubstituteDeclaredType(intersection.Types[i], bindings);
+                    if (ReferenceEquals(member, intersection.Types[i]))
+                    {
+                        members?.Add(member);
+                        continue;
+                    }
+
+                    if (members is null)
+                    {
+                        members = new List<DeclaredType>(intersection.Types.Count);
+                        for (var j = 0; j < i; j++)
+                        {
+                            members.Add(intersection.Types[j]);
+                        }
+                    }
+
+                    members.Add(member);
+                }
+
+                return members is null ? intersection : new IntersectionDeclaredType(members);
+            }
             case FunctionDeclaredType function:
             {
                 var activeBindings = bindings;
@@ -1453,6 +1626,8 @@ public sealed partial class DeclarationEmitter
                     out var classMember)
                     ? classMember
                     : null;
+            case NamedDeclaredType { Interface: not null } named when named.SourceFile is not null:
+                return TryGetInterfaceMemberType(named.Interface, named.SourceFile, name, []);
             case ObjectDeclaredType objectType:
                 return objectType.Properties
                     .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal))?.Type;
@@ -2008,6 +2183,69 @@ public sealed partial class DeclarationEmitter
             if (ResolveExportedDeclaration(targetFile, importedName, visited) is { } resolved)
             {
                 return resolved;
+            }
+        }
+
+        // `export = Ns` makes the members of the local namespace Ns the module's
+        // exports for declaration-level type reference resolution.
+        foreach (var statement in file.Statements)
+        {
+            if (statement is ExportAssignmentSyntax
+                {
+                    IsExportEquals: true,
+                    Expression: IdentifierExpressionSyntax exportEqualsIdentifier,
+                } &&
+                ResolveNamespaceMemberDeclaration(file, exportEqualsIdentifier.Value, exportedName) is { } namespaceMember)
+            {
+                return namespaceMember;
+            }
+        }
+
+        return null;
+    }
+
+    private static ResolvedDeclaration? ResolveNamespaceMemberDeclaration(
+        SourceFileSyntax file,
+        string namespaceName,
+        string memberName)
+    {
+        foreach (var statement in file.Statements)
+        {
+            if (statement is not ModuleDeclarationSyntax
+                {
+                    Name: IdentifierNameSyntax identifier,
+                    ModuleBlock: { } block,
+                } ||
+                identifier.Value != namespaceName)
+            {
+                continue;
+            }
+
+            foreach (var member in block.Statements)
+            {
+                switch (member)
+                {
+                    case InterfaceDeclarationSyntax interfaceDeclaration when interfaceDeclaration.Name.Value == memberName:
+                    case TypeAliasDeclarationSyntax typeAlias when typeAlias.Name.Value == memberName:
+                    case ClassDeclarationSyntax classDeclaration when classDeclaration.Name?.Value == memberName:
+                    case EnumDeclarationSyntax enumDeclaration when enumDeclaration.Name.Value == memberName:
+                    case FunctionDeclarationSyntax functionDeclaration when functionDeclaration.Name.Value == memberName:
+                    case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } when nestedName.Value == memberName:
+                        return new ResolvedDeclaration(new IndexedDeclaration(memberName, member), file);
+                    case VariableStatementSyntax variableStatement:
+                        foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                        {
+                            if (declaration.Name is IdentifierNameSyntax variableName &&
+                                variableName.Value == memberName)
+                            {
+                                return new ResolvedDeclaration(
+                                    new IndexedDeclaration(memberName, member, declaration),
+                                    file);
+                            }
+                        }
+
+                        break;
+                }
             }
         }
 

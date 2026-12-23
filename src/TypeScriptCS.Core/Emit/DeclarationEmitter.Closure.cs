@@ -359,6 +359,13 @@ public sealed partial class DeclarationEmitter
                 }
 
                 break;
+            case IntersectionDeclaredType intersection:
+                foreach (var constituent in intersection.Types)
+                {
+                    CollectDeclaredTypeReferences(constituent, references, bound, localValues);
+                }
+
+                break;
             case FunctionDeclaredType function:
                 var functionBound = new HashSet<string>(bound, StringComparer.Ordinal);
                 foreach (var typeParameter in function.TypeParameters) functionBound.Add(typeParameter.Name.Value);
