@@ -4117,7 +4117,7 @@ public sealed partial class Checker
         }
     }
 
-    private void BindParameterPattern(NameSyntax name, TsType type, Dictionary<string, ValueSymbol> scope, FlowState flow)
+    private static void BindParameterPattern(NameSyntax name, TsType type, Dictionary<string, ValueSymbol> scope, FlowState flow)
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
@@ -4145,7 +4145,9 @@ public sealed partial class Checker
                 }
                 else
                 {
-                    BindParameterValue(element.Name, elementType, scope, flow);
+                    var symbol = new ValueSymbol(element.Name.Value, element.Name.Span) { Type = elementType, IsTypeResolved = true };
+                    scope[element.Name.Value] = symbol;
+                    flow.Assigned[symbol] = true;
                 }
             }
 
@@ -4169,29 +4171,18 @@ public sealed partial class Checker
                 }
                 else
                 {
-                    BindParameterValue(element.Name, elementType, scope, flow);
+                    var symbol = new ValueSymbol(element.Name.Value, element.Name.Span) { Type = elementType, IsTypeResolved = true };
+                    scope[element.Name.Value] = symbol;
+                    flow.Assigned[symbol] = true;
                 }
             }
 
             return;
         }
 
-        BindParameterValue(name, type, scope, flow);
-    }
-
-    private void BindParameterValue(NameSyntax name, TsType type, Dictionary<string, ValueSymbol> scope, FlowState flow)
-    {
-        var valueName = name is IdentifierNameSyntax identifier ? identifier.Value : name.Text;
-        if (scope.TryGetValue(valueName, out var existing))
-        {
-            Report(existing.Span, 2300, DiagnosticMessages.Format(2300, valueName));
-            Report(name.Span, 2300, DiagnosticMessages.Format(2300, valueName));
-            return;
-        }
-
-        var symbol = new ValueSymbol(valueName, name.Span) { Type = type, IsTypeResolved = true };
-        scope[valueName] = symbol;
-        flow.Assigned[symbol] = true;
+        var simple = new ValueSymbol(name.Value, name.Span) { Type = type, IsTypeResolved = true };
+        scope[name.Value] = simple;
+        flow.Assigned[simple] = true;
     }
 
     private TsType CheckAssertion(AsExpressionSyntax assertion)
