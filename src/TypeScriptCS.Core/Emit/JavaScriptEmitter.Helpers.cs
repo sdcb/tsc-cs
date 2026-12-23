@@ -53,7 +53,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitRequestedHelpers()
     {
-        if (_requestedHelpers.Count == 0)
+        if (_options.NoEmitHelpers || _requestedHelpers.Count == 0)
         {
             return;
         }

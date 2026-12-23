@@ -18,6 +18,8 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public bool PreserveConstEnums { get; init; }
 
+    public bool NoEmitHelpers { get; init; }
+
     public bool EmitDecoratorMetadata { get; init; }
 
     public string SourceRoot { get; init; } = "";

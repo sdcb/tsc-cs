@@ -103,6 +103,7 @@ static void PrintHelp()
     Console.WriteLine("  --outDir <path>       Redirect output files to a directory.");
     Console.WriteLine("  --rootDir <path>      Set the common source directory.");
     Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");
+    Console.WriteLine("  --noEmitHelpers       Do not emit runtime helper functions.");
     Console.WriteLine("  --pretty <boolean>    Accepted for tsc compatibility.");
     Console.WriteLine("  -v, --version         Print the compiler version.");
 }
@@ -118,6 +119,8 @@ internal sealed class CommandLineOptions
     public bool? SourceMap { get; private set; }
     public bool? InlineSources { get; private set; }
     public bool? NoEmitOnError { get; private set; }
+
+    public bool? NoEmitHelpers { get; private set; }
     public bool? Strict { get; private set; }
     public string? OutDir { get; private set; }
     public string? RootDir { get; private set; }
@@ -169,6 +172,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--noEmitOnError":
                     options.NoEmitOnError = true;
+                    break;
+                case "--noEmitHelpers":
+                    options.NoEmitHelpers = true;
                     break;
                 case "--strict":
                     options.Strict = true;
@@ -309,6 +315,11 @@ internal sealed class CommandLineOptions
         if (NoEmitOnError is not null)
         {
             compilerOptions.NoEmitOnError = NoEmitOnError.Value;
+        }
+
+        if (NoEmitHelpers is not null)
+        {
+            compilerOptions.NoEmitHelpers = NoEmitHelpers.Value;
         }
 
         if (Strict is not null)

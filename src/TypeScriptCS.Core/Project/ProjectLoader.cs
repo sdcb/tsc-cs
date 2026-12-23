@@ -92,6 +92,7 @@ public static partial class ProjectLoader
         options.MapRoot = ReadOptionalString(compilerOptions, "mapRoot");
         options.NoEmit = ReadBoolean(compilerOptions, "noEmit", options.NoEmit);
         options.NoEmitOnError = ReadBoolean(compilerOptions, "noEmitOnError", options.NoEmitOnError);
+        options.NoEmitHelpers = ReadBoolean(compilerOptions, "noEmitHelpers", options.NoEmitHelpers);
         if (ReadOptionalString(compilerOptions, "jsx") is { } jsx)
         {
             options.Jsx = jsx.ToLowerInvariant();

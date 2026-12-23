@@ -323,6 +323,7 @@ public sealed class Compiler
             UseDefineForClassFields = options.UseDefineForClassFields,
             ExperimentalDecorators = options.EffectiveExperimentalDecorators,
             PreserveConstEnums = options.PreserveConstEnums == true,
+            NoEmitHelpers = options.NoEmitHelpers,
             EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
             SourceRoot = options.SourceRoot ?? string.Empty,
             MapRoot = options.MapRoot ?? string.Empty,

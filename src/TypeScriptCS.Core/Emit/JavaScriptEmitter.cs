@@ -1490,6 +1490,11 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
+    private static bool HasHighPrecedenceForAssertionParentheses(ExpressionSyntax expression) => expression is
+        IdentifierExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or LiteralExpressionSyntax or
+        PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax or NewExpressionSyntax or
+        ParenthesizedExpressionSyntax or ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax;
+
     private void WriteExpression(ExpressionSyntax expression)
     {
         EnterNode(expression);
@@ -1566,9 +1571,23 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(']');
                 break;
             case ParenthesizedExpressionSyntax parenthesized:
-                _writer.Write('(');
-                WriteExpression(parenthesized.Expression);
-                _writer.Write(')');
+                if (parenthesized.Expression is AsExpressionSyntax asAssertion &&
+                    HasHighPrecedenceForAssertionParentheses(asAssertion.Expression))
+                {
+                    WriteExpression(asAssertion.Expression);
+                }
+                else if (parenthesized.Expression is TypeAssertionExpressionSyntax angleAssertion &&
+                         HasHighPrecedenceForAssertionParentheses(angleAssertion.Expression))
+                {
+                    WriteExpression(angleAssertion.Expression);
+                }
+                else
+                {
+                    _writer.Write('(');
+                    WriteExpression(parenthesized.Expression);
+                    _writer.Write(')');
+                }
+
                 break;
             case PrefixUnaryExpressionSyntax prefix:
                 _writer.Write(prefix.OperatorToken.GetText());

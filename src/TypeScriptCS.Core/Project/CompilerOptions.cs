@@ -109,6 +109,8 @@ public sealed class CompilerOptions
 
     public bool NoEmitOnError { get; set; }
 
+    public bool NoEmitHelpers { get; set; }
+
     public string Jsx
     {
         get => _jsx;

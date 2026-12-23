@@ -652,6 +652,40 @@ public sealed class StandardDecoratorWaveTests
         Assert.Contains("@dec(\"Yadda\", /*bound*/ true)", Emit(decoratorComment, "esnext"));
     }
 
+    [Fact]
+    public void SuppressesRuntimeHelpersWhenNoEmitHelpersIsEnabled()
+    {
+        const string source = """
+            declare var dec: any;
+            @dec
+            class C {}
+            """;
+        var diagnostics = new DiagnosticBag();
+        var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        var output = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2015") { NoEmitHelpers = true })
+            .Emit(file);
+
+        Assert.DoesNotContain("var __esDecorate", output);
+        Assert.DoesNotContain("var __runInitializers", output);
+        Assert.Contains("dec", output);
+    }
+
+    [Fact]
+    public void DropsRedundantAssertionParenthesesAroundMemberBase()
+    {
+        const string source = """
+            declare var x: any;
+            function f() { return (this as any)[x]; }
+            """;
+
+        var output = Emit(source, "esnext");
+
+        Assert.Contains("return this[x];", output);
+        Assert.DoesNotContain("(this)[x]", output);
+    }
+
     private static string Emit(string text, string target, bool experimentalDecorators = false)
     {
         var diagnostics = new DiagnosticBag();
