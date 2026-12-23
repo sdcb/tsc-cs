@@ -17,8 +17,8 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v6.1.0
+      - uses: actions/setup-dotnet@v6.1.0
         with:
           dotnet-version: 11.0.101
           cache: true
@@ -28,8 +28,8 @@ jobs:
   native-aot:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v6.1.0
+      - uses: actions/setup-dotnet@v6.1.0
         with:
           dotnet-version: 11.0.101
           cache: true
