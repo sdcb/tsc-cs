@@ -1007,6 +1007,26 @@ public sealed partial class JavaScriptEmitter
         return names;
     }
 
+    private static bool IsUnusedImport(ImportDeclarationSyntax import, HashSet<string> usedNames)
+    {
+        if (import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0)
+        {
+            return false;
+        }
+
+        if (import.DefaultImport is not null && usedNames.Contains(import.DefaultImport.Value)) return false;
+        if (import.NamespaceImport is not null && usedNames.Contains(import.NamespaceImport.Value)) return false;
+        foreach (var specifier in import.NamedImports)
+        {
+            if (!specifier.IsTypeOnly && usedNames.Contains(specifier.LocalName.Value))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static void CollectValueStatement(StatementSyntax statement, HashSet<string> names)
     {
         if ((GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)

@@ -29,6 +29,7 @@ public sealed partial class JavaScriptEmitter
         PreAnalyzeSourceFile(sourceFile);
         var emittedRuntimeStatement = false;
         var startIndex = 0;
+        HashSet<string>? unusedImportIdentifiers = null;
         if (sourceFile.IsExternalModule && !_options.IsCommonJs)
         {
             while (startIndex < sourceFile.Statements.Count &&
@@ -105,7 +106,8 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
-            if (statement is ImportDeclarationSyntax import && IsTypeOnlyImport(import))
+            if (statement is ImportDeclarationSyntax import &&
+                (IsTypeOnlyImport(import) || ShouldElideUnusedValueImport(import, sourceFile, ref unusedImportIdentifiers)))
             {
                 WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
@@ -157,6 +159,20 @@ public sealed partial class JavaScriptEmitter
         }
 
         return _writer.ToString();
+    }
+
+    private bool ShouldElideUnusedValueImport(
+        ImportDeclarationSyntax import,
+        SourceFileSyntax sourceFile,
+        ref HashSet<string>? unusedImportIdentifiers)
+    {
+        if (_jsxTransformEnabled || (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata))
+        {
+            return false;
+        }
+
+        unusedImportIdentifiers ??= GetValueIdentifierNamesOutsideImports(sourceFile);
+        return IsUnusedImport(import, unusedImportIdentifiers);
     }
 
     public JavaScriptEmitResult EmitWithSourceMap(
