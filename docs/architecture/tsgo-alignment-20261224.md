@@ -285,3 +285,50 @@ frozen held-out is 50 passed / 2 oracle-baseline-only failed / 12 skipped
 (0 candidate failures); curated gate is 179 passed / 27 retained
 oracle-baseline failed / 3 skipped with 0 candidate regressions, 0 new skips,
 0 missing expected cases, and 0 runner integrity failures.
+
+### Continued alignment log and current verified state (02:10)
+
+- `0591c27` — Empty-object intersection normalization now follows pinned
+  `getIntersectionTypeEx`: unions distribute across intersections, nullish
+  constituents are removed by `T & {}`, null/undefined-only intersections
+  collapse to `never`, branded non-empty object intersections remain distinct,
+  and `NonNullable<T>` works in variables, properties, aliases, and built-in
+  library positions. Added six focused tests (928 tests at that point).
+- `b5dff9d` — Added the exact pinned `FlowFlags`, `FlowNode`, `FlowList`,
+  switch-clause, and reduce-label data model as staged CFG infrastructure.
+  `Checker.Flow.cs` still uses its bootstrap `FlowState`; migration remains
+  incomplete.
+- `7e8aa4f` — Moved `TypeAliasSymbol` declared type, instantiation cache,
+  recursive-instantiation slots, and resolution state into an upstream-shaped
+  `TypeAliasLinks` object with an explicit `ClearTypeCache` boundary.
+- `d758514` — Nested namespace type-space conflicts now report TS2300/TS2567/
+  TS2395 on original and incoming declaration spans, preserve first-in-wins
+  lookup/export identity, and retain valid class/interface and enum/interface
+  merging. Added 12 oracle-backed tests.
+- `c18575d` — `IndexSignatureType.IsReadonly` is populated from interface/class/
+  type-literal syntax and preserved through mapped, widening, and substituted
+  paths.
+- `cd8a33b` — Overload relation now enforces every target signature for object
+  and intersection sources, checks object-to-object call/construct signatures,
+  binds receiver `this`, and erases overload generics in upstream style. The
+  single-`FunctionType` branch remains deferred because an existing unit test
+  expects only a body diagnostic where the oracle also reports TS2322; the
+  rejected experiment is recorded in `docs/experiments/0014-...md`. Added
+  exact `RelationFlags`/`Ternary` models and tests.
+- `6de0c2e` — Wired `InferenceCandidateSet` into union-source inference and
+  propagated `InferencePriority.ReturnType` through contextual return,
+  constructor, call, and class inference; added class/accessor/parameter
+  `CheckFlags` accessibility metadata and hid private/protected union members
+  declared on distinct constituents. Added six inference integration tests and
+  one private-union test.
+- `536f9b0` / `349617d` — Added executable `RelationCache`/`RelationKind` and
+  exact `NodeFlags` models with numeric/composite tests. Both are staged
+  alignment layers; full relation caching and AST node-flag storage are not yet
+  wired into hot paths.
+
+Current verified state at `6de0c2e` / pre-staged layers: 952 xUnit tests pass;
+all four frozen real-project checks pass (fp-ts 5/5); emit remaining byte-exact
+20/20, 88/88, 123/123; held-out 50/2/12 with zero candidate failures; curated
+gate 179/27/3 with zero regressions. `536f9b0` and `349617d` are additive models
+whose full test suite reaches 958 passed; final AOT/performance acceptance is
+still reserved for a single clean end-of-window commit.
