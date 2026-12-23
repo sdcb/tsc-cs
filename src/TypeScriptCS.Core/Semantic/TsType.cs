@@ -1263,6 +1263,12 @@ public static class TypeRelations
 
         if (target is UnionType targetUnion)
         {
+            if (source is ObjectType discriminatedSource &&
+                IsObjectAssignableToDiscriminatedUnion(discriminatedSource, targetUnion, active))
+            {
+                return true;
+            }
+
             if (source is TypeParameterType sourceParameterWithConstraint && sourceParameterWithConstraint.Constraint is not null &&
                 IsAssignableTo(sourceParameterWithConstraint.Constraint, targetUnion, active, out _))
             {
@@ -1794,7 +1800,20 @@ public static class TypeRelations
 
             if (source is ObjectType sourceCallable && target is FunctionType && sourceCallable.CallSignatures.Count > 0)
             {
-                return IsFunctionAssignableTo(sourceCallable.CallSignatures[0], (FunctionType)target, active, out failure);
+                var targetSignatureType = (FunctionType)target;
+                RelationFailure? callableFailure = null;
+                foreach (var callSignature in sourceCallable.CallSignatures)
+                {
+                    if (IsFunctionAssignableTo(callSignature, targetSignatureType, active, out var signatureFailure))
+                    {
+                        return true;
+                    }
+
+                    callableFailure ??= signatureFailure;
+                }
+
+                failure = callableFailure ?? Mismatch(source, target);
+                return false;
             }
 
             if (ReferenceEquals(source, target) || source.GetType() == target.GetType() && source.DisplayName == target.DisplayName)
@@ -2019,6 +2038,105 @@ public static class TypeRelations
             fail.Message,
             new[] { "  " + elementFailure.Message }.Concat(elementFailure.Chain.Select(static line => "  " + line)).ToArray(),
             fail.PreferredCode);
+    }
+
+    private static bool IsObjectAssignableToDiscriminatedUnion(
+        ObjectType source,
+        UnionType targetUnion,
+        HashSet<ComparisonPair> active)
+    {
+        if (targetUnion.Types.Count < 2 || targetUnion.Types.Any(static member => member is not ObjectType))
+        {
+            return false;
+        }
+
+        var targets = targetUnion.Types.Cast<ObjectType>().ToArray();
+        foreach (var sourceProperty in source.Properties)
+        {
+            var sourcePropertyType = Materialize(sourceProperty.Type);
+            if (sourcePropertyType is not UnionType sourceLiteralUnion ||
+                sourceLiteralUnion.Types.Count < 2 ||
+                sourceLiteralUnion.Types.Any(static member => member is not LiteralType))
+            {
+                continue;
+            }
+
+            var targetProperties = new TsProperty?[targets.Length];
+            var usable = true;
+            for (var i = 0; i < targets.Length; i++)
+            {
+                targetProperties[i] = targets[i].Properties.FirstOrDefault(property => property.Name == sourceProperty.Name);
+                if (targetProperties[i] is null)
+                {
+                    usable = false;
+                    break;
+                }
+            }
+
+            if (!usable)
+            {
+                continue;
+            }
+
+            var branches = new List<(LiteralType Literal, List<ObjectType> Matches)>();
+            foreach (var literal in sourceLiteralUnion.Types.Cast<LiteralType>())
+            {
+                var matches = new List<ObjectType>();
+                for (var i = 0; i < targets.Length; i++)
+                {
+                    if (IsAssignableTo(literal, targetProperties[i]!.Type, active, out _))
+                    {
+                        matches.Add(targets[i]);
+                    }
+                }
+
+                if (matches.Count == 0)
+                {
+                    branches = null;
+                    break;
+                }
+
+                branches.Add((literal, matches));
+            }
+
+            if (branches is null)
+            {
+                continue;
+            }
+
+            var allMatched = true;
+            foreach (var (literal, matches) in branches)
+            {
+                var narrowedProperties = source.Properties
+                    .Select(property => property.Name == sourceProperty.Name
+                        ? property with { Type = literal }
+                        : property)
+                    .ToArray();
+                var narrowed = new ObjectType(
+                    source.Name,
+                    () => narrowedProperties,
+                    source.TypeArguments,
+                    source.IndexValueType,
+                    source.ConstructSignatures,
+                    source.CallSignatures,
+                    source.ArrayElementType,
+                    source.IsArrayDerived,
+                    source.AliasDisplayName,
+                    source.IndexSignatures);
+                if (!matches.Any(candidate => IsAssignableTo(narrowed, candidate, active, out _)))
+                {
+                    allMatched = false;
+                    break;
+                }
+            }
+
+            if (allMatched)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsObjectAssignableTo(ObjectType source, ObjectType target, HashSet<ComparisonPair> active, out RelationFailure? failure)

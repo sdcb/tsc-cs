@@ -29,6 +29,41 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
     }
 }
 
+/// <summary>
+/// A lazy edge back to an in-progress structural type-alias instantiation. Recursive object,
+/// union, tuple, array, and function aliases such as <c>type Node&lt;T&gt; = { next: Node&lt;T&gt; } | null</c>
+/// are legal in TypeScript; only computational aliases (mapped and conditional types) treat a
+/// self-instantiation as excessive. The slot is filled as soon as the outer instantiation finishes
+/// and materializes to that result, so recursive relations still see the real structure.
+/// </summary>
+internal sealed class RecursiveAliasInstantiation(string displayName) : DeferredType
+{
+    private TsType? _target;
+
+    public override string DisplayName => _target?.DisplayName ?? displayName;
+
+    public void Resolve(TsType target)
+    {
+        if (!ReferenceEquals(target, this))
+        {
+            _target = target;
+        }
+    }
+
+    internal override TsType Materialize() => _target ?? this;
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        if (_target is null)
+        {
+            return this;
+        }
+
+        var substituted = substituter.Apply(_target);
+        return ReferenceEquals(substituted, _target) ? this : substituted;
+    }
+}
+
 internal sealed class InferTypePlaceholder(string name, TsType? constraint = null) : TsType
 {
     public string Name { get; } = name;
@@ -691,6 +726,11 @@ internal static class TypeOperations
 
         var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
         var properties = new List<TsProperty>();
+        // `Pick<T, K>` with `K extends keyof T` and similar aliases stay homomorphic even after
+        // K is instantiated to a concrete union (for example Exclude<keyof T, "path">). The
+        // mapped syntax no longer contains keyof directly, so recover the source object from the
+        // `T[P]` value shape and preserve its property modifiers on the projected keys.
+        var projectedSource = GetProjectedMappedSource(mapped);
         foreach (var keyType in keyTypes)
         {
             if (keyType is PrimitiveType { DisplayName: "string" or "number" or "symbol" })
@@ -698,7 +738,26 @@ internal static class TypeOperations
                 return ResolveIndexMapped(mapped, keyType, null);
             }
 
-            var property = ResolveMappedProperty(mapped, keyType, isOptional: mapped.IsOptional, isReadonly: mapped.IsReadonly);
+            var isOptional = mapped.IsOptional;
+            var isReadonly = mapped.IsReadonly;
+            if (projectedSource is ObjectType sourceObject && TryGetLiteralKey(keyType, out var keyName))
+            {
+                var sourceProperty = sourceObject.Properties.FirstOrDefault(property => property.Name == keyName);
+                if (sourceProperty is not null)
+                {
+                    if (!mapped.RemoveOptional)
+                    {
+                        isOptional |= sourceProperty.IsOptional;
+                    }
+
+                    if (!mapped.RemoveReadonly)
+                    {
+                        isReadonly |= sourceProperty.IsReadonly;
+                    }
+                }
+            }
+
+            var property = ResolveMappedProperty(mapped, keyType, isOptional: isOptional, isReadonly: isReadonly);
             if (property is not null)
             {
                 properties.Add(property);
@@ -707,6 +766,28 @@ internal static class TypeOperations
 
         return new ObjectType(null, () => properties);
     }
+
+    private static TsType? GetProjectedMappedSource(MappedType mapped)
+    {
+        TsType? rawSource = mapped.ValueType switch
+        {
+            IntersectionAwareIndexedAccess intersectionIndexed when IsMappedParameter(intersectionIndexed.IndexType, mapped.Parameter) =>
+                intersectionIndexed.ObjectType,
+            IndexedAccessType indexed when IsMappedParameter(indexed.IndexType, mapped.Parameter) =>
+                indexed.ObjectType,
+            _ => null,
+        };
+        if (rawSource is null)
+        {
+            return null;
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        return source is ObjectType ? source : null;
+    }
+
+    private static bool IsMappedParameter(TsType type, TypeParameterType parameter) =>
+        type is TypeParameterType candidate && ReferenceEquals(candidate.Identity, parameter.Identity);
 
     private static TsType HandleMappedMaterializationCycle()
     {
@@ -1036,16 +1117,46 @@ internal static class TypeOperations
         return true;
     }
 
-    public static bool ContainsUnresolved(TsType type) =>
-        ContainsUnresolved(
-            type,
-            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-            boundTypeParameterIdentities: null,
-            depth: 0);
+    [ThreadStatic]
+    private static List<TsType>? t_containsUnresolvedPath;
+
+    public static bool ContainsUnresolved(TsType type)
+    {
+        // Scalar types dominate daily queries and need neither path storage nor recursion.
+        switch (type)
+        {
+            case TypeParameterType:
+                return true;
+            case InferTypePlaceholder:
+                return true;
+            case DeferredType:
+            case PrimitiveType:
+            case LiteralType:
+            case EnumType:
+            case OpaqueType:
+            case ErrorType:
+                return false;
+        }
+
+        var path = t_containsUnresolvedPath ??= new List<TsType>(32);
+        var baseIndex = path.Count;
+        try
+        {
+            return ContainsUnresolved(type, path, baseIndex, boundTypeParameterIdentities: null, depth: 0);
+        }
+        finally
+        {
+            if (path.Count > baseIndex)
+            {
+                path.RemoveRange(baseIndex, path.Count - baseIndex);
+            }
+        }
+    }
 
     private static bool ContainsUnresolved(
         TsType type,
-        HashSet<TsType> active,
+        List<TsType> active,
+        int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
         int depth)
     {
@@ -1054,63 +1165,138 @@ internal static class TypeOperations
             return false;
         }
 
-        if (type is TypeParameterType parameter)
+        switch (type)
         {
-            return boundTypeParameterIdentities is null || !boundTypeParameterIdentities.Contains(parameter.Identity);
+            case TypeParameterType parameter:
+                return boundTypeParameterIdentities is null || !boundTypeParameterIdentities.Contains(parameter.Identity);
+            case InferTypePlaceholder:
+                return true;
+            case DeferredType:
+            case PrimitiveType:
+            case LiteralType:
+            case EnumType:
+            case OpaqueType:
+            case ErrorType:
+                return false;
         }
 
-        if (type is InferTypePlaceholder or DeferredType)
+        for (var i = baseIndex; i < active.Count; i++)
         {
-            return type is InferTypePlaceholder;
+            if (ReferenceEquals(active[i], type))
+            {
+                return false;
+            }
         }
 
-        if (!active.Add(type))
-        {
-            return false;
-        }
-
+        active.Add(type);
         try
         {
-            return type switch
+            switch (type)
             {
-                ArrayType array => ContainsUnresolved(array.ElementType, active, boundTypeParameterIdentities, depth + 1),
-                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolved(element, active, boundTypeParameterIdentities, depth + 1)),
-                UnionType union => union.Types.Any(member => ContainsUnresolved(member, active, boundTypeParameterIdentities, depth + 1)),
-                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolved(member, active, boundTypeParameterIdentities, depth + 1)),
-                FunctionType function => ContainsUnresolvedFunction(function, active, boundTypeParameterIdentities, depth),
-                ConstructorType constructor => ContainsUnresolvedConstructor(constructor, active, boundTypeParameterIdentities, depth),
-                ObjectType obj => obj.Properties.Any(property => ContainsUnresolved(property.Type, active, boundTypeParameterIdentities, depth + 1)),
-                _ => false,
-            };
+                case ArrayType array:
+                    return ContainsUnresolved(array.ElementType, active, baseIndex, boundTypeParameterIdentities, depth + 1);
+                case TupleType tuple:
+                    for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                    {
+                        if (ContainsUnresolved(tuple.ElementTypes[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case UnionType union:
+                    for (var i = 0; i < union.Types.Count; i++)
+                    {
+                        if (ContainsUnresolved(union.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case IntersectionType intersection:
+                    for (var i = 0; i < intersection.Types.Count; i++)
+                    {
+                        if (ContainsUnresolved(intersection.Types[i], active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case FunctionType function:
+                    return ContainsUnresolvedFunction(function, active, baseIndex, boundTypeParameterIdentities, depth);
+                case ConstructorType constructor:
+                    return ContainsUnresolvedConstructor(constructor, active, baseIndex, boundTypeParameterIdentities, depth);
+                case ObjectType obj:
+                    var properties = obj.Properties;
+                    for (var i = 0; i < properties.Count; i++)
+                    {
+                        if (ContainsUnresolved(properties[i].Type, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                default:
+                    return false;
+            }
         }
         finally
         {
-            active.Remove(type);
+            active.RemoveAt(active.Count - 1);
         }
     }
 
     private static bool ContainsUnresolvedFunction(
         FunctionType function,
-        HashSet<TsType> active,
+        List<TsType> active,
+        int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
         int depth)
     {
         var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, function.TypeParameters);
-        return ContainsUnresolved(function.ReturnType, active, innerBound, depth + 1) ||
-            function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1)) ||
-            (function.TypePredicate is { } predicate &&
-                ContainsUnresolved(predicate.AssertedType, active, innerBound, depth + 1));
+        if (ContainsUnresolved(function.ReturnType, active, baseIndex, innerBound, depth + 1))
+        {
+            return true;
+        }
+
+        for (var i = 0; i < function.Parameters.Count; i++)
+        {
+            if (ContainsUnresolved(function.Parameters[i].Type, active, baseIndex, innerBound, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return function.TypePredicate is { } predicate &&
+            ContainsUnresolved(predicate.AssertedType, active, baseIndex, innerBound, depth + 1);
     }
 
     private static bool ContainsUnresolvedConstructor(
         ConstructorType constructor,
-        HashSet<TsType> active,
+        List<TsType> active,
+        int baseIndex,
         HashSet<object>? boundTypeParameterIdentities,
         int depth)
     {
         var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, constructor.TypeParameters);
-        return ContainsUnresolved(constructor.InstanceType, active, innerBound, depth + 1) ||
-            constructor.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1));
+        if (ContainsUnresolved(constructor.InstanceType, active, baseIndex, innerBound, depth + 1))
+        {
+            return true;
+        }
+
+        for (var i = 0; i < constructor.Parameters.Count; i++)
+        {
+            if (ContainsUnresolved(constructor.Parameters[i].Type, active, baseIndex, innerBound, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static HashSet<object>? AddBoundTypeParameters(

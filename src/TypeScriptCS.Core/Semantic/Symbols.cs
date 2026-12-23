@@ -312,6 +312,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private int _instantiationDepth;
     private Dictionary<string, TsType>? _instantiationCache;
 
+    private Dictionary<string, RecursiveAliasInstantiation>? _activeRecursiveInstantiations;
+
     [ThreadStatic]
     private static HashSet<string>? t_activeInstantiations;
 
@@ -422,6 +424,12 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
         if (active.Contains(key))
         {
+            if (_activeRecursiveInstantiations is not null &&
+                _activeRecursiveInstantiations.TryGetValue(key, out var recursive))
+            {
+                return recursive;
+            }
+
             if (!_resolver.TryReportCircularMappedProperty())
             {
                 _resolver.ReportExcessiveInstantiation();
@@ -437,6 +445,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
         active.Add(key);
         _instantiationDepth++;
+        RecursiveAliasInstantiation? recursiveSlot = null;
+        if (IsStructuralRecursiveAlias(_declaration.Type))
+        {
+            var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
+            recursiveSlot = new RecursiveAliasInstantiation(displayName);
+            (_activeRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[key] = recursiveSlot;
+        }
+
         var stack = t_resolutionStack ??= [];
         stack.Add(this);
         try
@@ -492,34 +508,62 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 string GetAliasDisplayName() => aliasDisplayName ??=
                     $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
 
-                if (result is ObjectType { Name: null, AliasDisplayName: null } objectType)
+                if (result is ObjectType { Name: null, AliasDisplayName: null } objectType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     objectType.AliasDisplayName = GetAliasDisplayName();
                 }
-                else if (result is MappedType { AliasDisplayName: null } mappedType)
+                else if (result is MappedType { AliasDisplayName: null } mappedType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     mappedType.AliasDisplayName = GetAliasDisplayName();
                 }
-                else if (result is UnionType { AliasDisplayName: null } unionType)
+                else if (result is UnionType { AliasDisplayName: null } unionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     unionType.AliasDisplayName = GetAliasDisplayName();
                 }
-                else if (result is IntersectionType { AliasDisplayName: null } intersectionType)
+                else if (result is IntersectionType { AliasDisplayName: null } intersectionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     intersectionType.AliasDisplayName = GetAliasDisplayName();
                 }
             }
 
+            recursiveSlot?.Resolve(result);
             _instantiationCache ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
             _instantiationCache[argumentsKey] = result;
             return result;
         }
         finally
         {
+            if (recursiveSlot is not null)
+            {
+                _activeRecursiveInstantiations?.Remove(key);
+            }
+
             stack.RemoveAt(stack.Count - 1);
             _instantiationDepth--;
             active.Remove(key);
         }
+    }
+
+    private static bool KeepsAliasDisplayName(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type is not KeyOfTypeSyntax &&
+            !(type is TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword });
+    }
+
+    private static bool IsStructuralRecursiveAlias(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type is ObjectTypeSyntax or UnionTypeSyntax or IntersectionTypeSyntax or
+            TupleTypeSyntax or ArrayTypeSyntax or FunctionTypeSyntax;
     }
 
     private static string? GetNakedTypeParameterName(TypeSyntax type)
