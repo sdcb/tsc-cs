@@ -1992,8 +1992,70 @@ public sealed class Parser
             return new LabeledStatementSyntax(_source, SpanFrom(start), label, ParseEmbeddedStatement());
         }
 
-        MatchSemicolon();
+        if (!TryParseSemicolon())
+        {
+            ReportErrorForMissingSemicolonAfter(expression);
+        }
+
         return new ExpressionStatementSyntax(_source, SpanFrom(start), expression);
+    }
+
+    private void ReportErrorForMissingSemicolonAfter(ExpressionSyntax expression)
+    {
+        if (expression is IdentifierExpressionSyntax identifier)
+        {
+            switch (identifier.Value)
+            {
+                case "const":
+                case "let":
+                case "var":
+                    _diagnostics.ReportError(_source, identifier.Span, 1440, DiagnosticMessages.Format(1440));
+                    return;
+                case "declare":
+                    return;
+                case "interface":
+                    ReportErrorForInvalidDeclarationName(2427, 1438, SyntaxKind.OpenBraceToken);
+                    return;
+                case "is":
+                    _diagnostics.ReportError(
+                        _source,
+                        TextSpan.FromBounds(identifier.Span.Start, _current.Start),
+                        1228,
+                        DiagnosticMessages.Format(1228));
+                    return;
+                case "module":
+                case "namespace":
+                    ReportErrorForInvalidDeclarationName(2819, 1437, SyntaxKind.OpenBraceToken);
+                    return;
+                case "type":
+                    ReportErrorForInvalidDeclarationName(2457, 1439, SyntaxKind.EqualsToken);
+                    return;
+                default:
+                    _diagnostics.ReportError(_source, identifier.Span, 1434, DiagnosticMessages.Format(1434));
+                    return;
+            }
+        }
+
+        _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
+    }
+
+    private void ReportErrorForInvalidDeclarationName(
+        int nameCode,
+        int blankCode,
+        SyntaxKind tokenIfBlankName)
+    {
+        if (At(tokenIfBlankName))
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), blankCode, DiagnosticMessages.Format(blankCode));
+        }
+        else
+        {
+            _diagnostics.ReportError(
+                _source,
+                new TextSpan(_current.Start, _current.Span.Length),
+                nameCode,
+                DiagnosticMessages.Format(nameCode, _source.ToString(_current.Span)));
+        }
     }
 
     private StatementSyntax ParseImportDeclarationOrEquals(int start, SyntaxModifiers modifiers)
@@ -3481,7 +3543,7 @@ public sealed class Parser
             return new TypeAssertionExpressionSyntax(_source, SpanFrom(start), type, assertedExpression);
         }
 
-        if (At(SyntaxKind.YieldKeyword) && _inGenerator)
+        if (At(SyntaxKind.YieldKeyword) && IsYieldExpression())
         {
             NextToken();
             var isStar = Take(SyntaxKind.AsteriskToken);
@@ -3545,6 +3607,24 @@ public sealed class Parser
     private bool CanStartYieldArgument() => _current.Kind is not (
         SyntaxKind.SemicolonToken or SyntaxKind.CommaToken or SyntaxKind.CloseParenToken or SyntaxKind.CloseBracketToken or
         SyntaxKind.CloseBraceToken or SyntaxKind.ColonToken or SyntaxKind.EndOfFileToken or SyntaxKind.ElseKeyword);
+
+    private bool IsYieldExpression()
+    {
+        if (!At(SyntaxKind.YieldKeyword))
+        {
+            return false;
+        }
+
+        if (_inGenerator)
+        {
+            return true;
+        }
+
+        var next = PeekToken(1);
+        return !next.PrecedingLineBreak &&
+            (next.Kind.IsIdentifierOrKeyword() ||
+             next.Kind is SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.StringLiteral);
+    }
 
     private ExpressionSyntax ParsePostfixExpression(ExpressionSyntax expression, bool allowCalls)
     {
@@ -4141,6 +4221,13 @@ public sealed class Parser
         if (LooksLikeDeclarationStart())
         {
             return true;
+        }
+
+        if (_current.Kind is SyntaxKind.AccessorKeyword or SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or
+            SyntaxKind.ProtectedKeyword or SyntaxKind.StaticKeyword or SyntaxKind.ReadonlyKeyword)
+        {
+            var next = PeekToken(1);
+            return next.PrecedingLineBreak || !next.Kind.IsIdentifierOrKeyword();
         }
 
         if (_current.Kind is SyntaxKind.ReturnKeyword or SyntaxKind.IfKeyword or SyntaxKind.WhileKeyword or SyntaxKind.ForKeyword or

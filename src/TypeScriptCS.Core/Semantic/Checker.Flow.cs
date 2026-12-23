@@ -1,3 +1,4 @@
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -273,9 +274,94 @@ public sealed partial class Checker
 
     private FlowState NarrowState(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
+        if (whenTrue)
+        {
+            ReportSyntacticTruthiness(condition);
+        }
+
         var narrowed = state.Clone();
         ApplyNarrowing(narrowed, condition, whenTrue);
         return narrowed;
+    }
+
+    [Flags]
+    private enum SyntacticTruthiness
+    {
+        Sometimes = 0,
+        Always = 1 << 0,
+        Never = 1 << 1,
+    }
+
+    private void ReportSyntacticTruthiness(ExpressionSyntax expression)
+    {
+        var semantics = GetSyntacticTruthiness(expression);
+        if (semantics == SyntacticTruthiness.Always)
+        {
+            Report(expression.Span, 2872, DiagnosticMessages.Format(2872));
+        }
+        else if (semantics == SyntacticTruthiness.Never)
+        {
+            Report(expression.Span, 2873, DiagnosticMessages.Format(2873));
+        }
+    }
+
+    private SyntacticTruthiness GetSyntacticTruthiness(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    expression = parenthesized.Expression;
+                    continue;
+                case AsExpressionSyntax assertion:
+                    expression = assertion.Expression;
+                    continue;
+                case TypeAssertionExpressionSyntax assertion:
+                    expression = assertion.Expression;
+                    continue;
+                case NonNullExpressionSyntax nonNull:
+                    expression = nonNull.Expression;
+                    continue;
+                case InstantiationExpressionSyntax instantiation:
+                    expression = instantiation.Expression;
+                    continue;
+            }
+
+            break;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                switch (literal.Kind)
+                {
+                    case SyntaxKind.NumericLiteralExpression:
+                        return literal.Text is "0" or "1" ? SyntacticTruthiness.Sometimes : SyntacticTruthiness.Always;
+                    case SyntaxKind.BigIntLiteralExpression:
+                        return SyntacticTruthiness.Always;
+                    case SyntaxKind.StringLiteralExpression:
+                    case SyntaxKind.NoSubstitutionTemplateLiteral:
+                        return literal.CookedValue.Length == 0 ? SyntacticTruthiness.Never : SyntacticTruthiness.Always;
+                    case SyntaxKind.NullLiteralExpression:
+                        return SyntacticTruthiness.Never;
+                    default:
+                        return SyntacticTruthiness.Sometimes;
+                }
+            case ArrayLiteralExpressionSyntax or ArrowFunctionSyntax or ClassExpressionSyntax or FunctionExpressionSyntax:
+            case ObjectLiteralExpressionSyntax or RegularExpressionLiteralSyntax or JsxElementSyntax or JsxSelfClosingElementSyntax:
+                return SyntacticTruthiness.Always;
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.VoidKeyword }:
+                return SyntacticTruthiness.Never;
+            case ConditionalExpressionSyntax conditional:
+                return GetSyntacticTruthiness(conditional.WhenTrue) | GetSyntacticTruthiness(conditional.WhenFalse);
+            case IdentifierExpressionSyntax identifier when identifier.Value == "undefined" &&
+                TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                TypeRelations.Materialize(symbol.Type) is PrimitiveType { DisplayName: "undefined" }:
+                return SyntacticTruthiness.Never;
+            default:
+                return SyntacticTruthiness.Sometimes;
+        }
     }
 
     private FlowState NarrowToNullish(FlowState state, ExpressionSyntax expression)
@@ -985,6 +1071,14 @@ public sealed partial class Checker
         if (path.Property is null)
         {
             var current = GetFlowType(state, path.Root);
+            if (StrictNullChecks &&
+                state.Assigned.TryGetValue(path.Root, out var assigned) &&
+                !assigned &&
+                !ContainsUndefined(narrow(AddOptionalUndefined(current))))
+            {
+                state.Assigned[path.Root] = true;
+            }
+
             SetFlowType(state, path.Root, narrow(current));
             return;
         }

@@ -7,6 +7,8 @@ public sealed partial class Checker
 {
     private void CheckClassDeclarations()
     {
+        CheckInterfaceMethodImplicitAnyReturnTypes(_sourceFile.Statements);
+
         if (_module?.IsDeclarationFile == true ||
             _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
         {
@@ -16,6 +18,39 @@ public sealed partial class Checker
         foreach (var statement in _sourceFile.Statements)
         {
             CheckClassDeclarationStatement(statement, []);
+        }
+    }
+
+    private void CheckInterfaceMethodImplicitAnyReturnTypes(IReadOnlyList<StatementSyntax> statements)
+    {
+        if (!Strict)
+        {
+            return;
+        }
+
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax interfaceDeclaration:
+                    foreach (var method in interfaceDeclaration.Members.OfType<MethodSignatureSyntax>())
+                    {
+                        if (method.ReturnType is not null || method.AccessorKind == AccessorKind.Set)
+                        {
+                            continue;
+                        }
+
+                        Report(
+                            method.Name.Span,
+                            7010,
+                            DiagnosticMessages.Format(7010, method.Name.Value, "any"));
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+                    CheckInterfaceMethodImplicitAnyReturnTypes(moduleBlock.Statements);
+                    break;
+            }
         }
     }
 
