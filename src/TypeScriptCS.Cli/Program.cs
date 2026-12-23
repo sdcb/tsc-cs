@@ -104,6 +104,11 @@ static void PrintHelp()
     Console.WriteLine("  --rootDir <path>      Set the common source directory.");
     Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");
     Console.WriteLine("  --noEmitHelpers       Do not emit runtime helper functions.");
+    Console.WriteLine("  --moduleResolution <kind> Module resolution strategy (node16, nodenext, bundler).");
+    Console.WriteLine("  --resolveJsonModule   Allow importing JSON modules.");
+    Console.WriteLine("  --skipLibCheck        Skip type checking of declaration files.");
+    Console.WriteLine("  --experimentalDecorators Emit legacy decorators.");
+    Console.WriteLine("  --useDefineForClassFields Use define semantics for class fields.");
     Console.WriteLine("  --pretty <boolean>    Accepted for tsc compatibility.");
     Console.WriteLine("  -v, --version         Print the compiler version.");
 }
@@ -122,6 +127,19 @@ internal sealed class CommandLineOptions
 
     public bool? NoEmitHelpers { get; private set; }
     public bool? Strict { get; private set; }
+    public string? ModuleResolution { get; private set; }
+    public bool? Composite { get; private set; }
+    public bool? SkipLibCheck { get; private set; }
+    public bool? ResolveJsonModule { get; private set; }
+    public bool? IsolatedModules { get; private set; }
+    public bool? VerbatimModuleSyntax { get; private set; }
+    public bool? ExperimentalDecorators { get; private set; }
+    public bool? EmitDecoratorMetadata { get; private set; }
+    public bool? UseDefineForClassFields { get; private set; }
+    public bool? PreserveConstEnums { get; private set; }
+    public bool? NoLib { get; private set; }
+    public bool? StrictNullChecks { get; private set; }
+    public bool? ExactOptionalPropertyTypes { get; private set; }
     public string? OutDir { get; private set; }
     public string? RootDir { get; private set; }
     public string? Target { get; private set; }
@@ -178,6 +196,42 @@ internal sealed class CommandLineOptions
                     break;
                 case "--strict":
                     options.Strict = true;
+                    break;
+                case "--strictNullChecks":
+                    options.StrictNullChecks = true;
+                    break;
+                case "--exactOptionalPropertyTypes":
+                    options.ExactOptionalPropertyTypes = true;
+                    break;
+                case "--composite":
+                    options.Composite = true;
+                    break;
+                case "--skipLibCheck":
+                    options.SkipLibCheck = true;
+                    break;
+                case "--resolveJsonModule":
+                    options.ResolveJsonModule = true;
+                    break;
+                case "--isolatedModules":
+                    options.IsolatedModules = true;
+                    break;
+                case "--verbatimModuleSyntax":
+                    options.VerbatimModuleSyntax = true;
+                    break;
+                case "--experimentalDecorators":
+                    options.ExperimentalDecorators = true;
+                    break;
+                case "--emitDecoratorMetadata":
+                    options.EmitDecoratorMetadata = true;
+                    break;
+                case "--useDefineForClassFields":
+                    options.UseDefineForClassFields = true;
+                    break;
+                case "--preserveConstEnums":
+                    options.PreserveConstEnums = true;
+                    break;
+                case "--noLib":
+                    options.NoLib = true;
                     break;
                 case "--outDir":
                     if (!TryTakeValue(args, ref i, argument, out var outDir, out error))
@@ -265,6 +319,14 @@ internal sealed class CommandLineOptions
 
                     options.Module = module.ToLowerInvariant();
                     break;
+                case "--moduleResolution":
+                    if (!TryTakeValue(args, ref i, argument, out var moduleResolution, out error))
+                    {
+                        return false;
+                    }
+
+                    options.ModuleResolution = moduleResolution.ToLowerInvariant();
+                    break;
                 default:
                     if (argument.StartsWith('-', StringComparison.Ordinal))
                     {
@@ -327,6 +389,66 @@ internal sealed class CommandLineOptions
             compilerOptions.Strict = Strict.Value;
         }
 
+        if (StrictNullChecks is not null)
+        {
+            compilerOptions.StrictNullChecks = StrictNullChecks.Value;
+        }
+
+        if (ExactOptionalPropertyTypes is not null)
+        {
+            compilerOptions.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes.Value;
+        }
+
+        if (Composite is not null)
+        {
+            compilerOptions.Composite = Composite.Value;
+        }
+
+        if (SkipLibCheck is not null)
+        {
+            compilerOptions.SkipLibCheck = SkipLibCheck.Value;
+        }
+
+        if (ResolveJsonModule is not null)
+        {
+            compilerOptions.ResolveJsonModule = ResolveJsonModule.Value;
+        }
+
+        if (IsolatedModules is not null)
+        {
+            compilerOptions.IsolatedModules = IsolatedModules.Value;
+        }
+
+        if (VerbatimModuleSyntax is not null)
+        {
+            compilerOptions.VerbatimModuleSyntax = VerbatimModuleSyntax.Value;
+        }
+
+        if (ExperimentalDecorators is not null)
+        {
+            compilerOptions.ExperimentalDecorators = ExperimentalDecorators.Value;
+        }
+
+        if (EmitDecoratorMetadata is not null)
+        {
+            compilerOptions.EmitDecoratorMetadata = EmitDecoratorMetadata.Value;
+        }
+
+        if (UseDefineForClassFields is not null)
+        {
+            compilerOptions.UseDefineForClassFields = UseDefineForClassFields.Value;
+        }
+
+        if (PreserveConstEnums is not null)
+        {
+            compilerOptions.PreserveConstEnums = PreserveConstEnums.Value;
+        }
+
+        if (NoLib is not null)
+        {
+            compilerOptions.NoLib = NoLib.Value;
+        }
+
         if (OutDir is not null)
         {
             compilerOptions.OutDir = Path.GetFullPath(OutDir);
@@ -345,6 +467,11 @@ internal sealed class CommandLineOptions
         if (Module is not null)
         {
             compilerOptions.Module = Module;
+        }
+
+        if (ModuleResolution is not null)
+        {
+            compilerOptions.ModuleResolution = ModuleResolution;
         }
 
         if (Jsx is not null)
