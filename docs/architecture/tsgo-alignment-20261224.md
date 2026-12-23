@@ -332,3 +332,36 @@ all four frozen real-project checks pass (fp-ts 5/5); emit remaining byte-exact
 gate 179/27/3 with zero regressions. `536f9b0` and `349617d` are additive models
 whose full test suite reaches 958 passed; final AOT/performance acceptance is
 still reserved for a single clean end-of-window commit.
+
+### Pre-freeze alignment additions (07:47)
+
+- `8768aab` — Dotted namespace declarations (`namespace A.B`, `A.B.C`) are now
+  normalized from the parser's nested ModuleDeclaration chain into direct
+  ModuleBlock layers for both ModuleBinder and single-file Checker paths.
+  Handles exported/local visibility, ambient implicit exports, merging with
+  separate outer/inner declarations, conflicts/ordering, cross-module
+  import/export, recursive namespace scope object types, and two-level runtime
+  property emission. Semantic lookup/properties/diagnostics work at three
+  levels; `JavaScriptEmitter.Namespace.cs` still needs recursion for three-level
+  JS output. Added eight oracle-backed tests.
+- `aa7d1e1` — Added upstream-shaped `TemplateLiteralType` (texts = types + 1)
+  and Stage 1 `TemplateLiteralTypes` normalization/matching: cooked span text,
+  union/never/boolean/literal expansion with 100,000-branch cap, string
+  literal folding, preserved number/bigint/string pattern placeholders,
+  `${string}`-only collapse to `string`, nested flattening, TS2590 overflow,
+  `TypeFlags.TemplateLiteral` classification, structural/identity hooks,
+  placeholder substitution, and literal/template relation matching
+  (including signed/radix/exponent number strings and bigint strings). Added
+  seven focused tests. Remaining Stage 2 gaps: `inferToTemplateLiteralType`,
+  `StringMapping`/intrinsic case mappings, global union reduction, template
+  comparable-overlap relation, and spelling suggestions (TS2820).
+
+Pre-acceptance verified state at `aa7d1e1`: **973 xUnit tests pass**; four frozen
+real-project checks all PASS (fp-ts 5/5, 0 missing/extra); emit is byte-exact
+20/20 (`ts-pattern`), 88/88 (`zod`), 123/123 (`fp-ts`); frozen held-out is
+50 passed / 2 oracle-baseline-only failed / 12 skipped (0 candidate failures);
+curated gate is 179 passed / 27 retained oracle-baseline failed / 3 skipped
+with 0 regressions, 0 new skips, 0 missing expected cases, and 0 runner
+integrity failures. Final Native AOT, binary/resource measurements, repeated
+full-chain performance sampling, and final report remain in the 08:00–09:00
+acceptance window.
