@@ -3428,21 +3428,42 @@ public sealed partial class Checker
     {
         var callee = TypeRelations.Materialize(rawCallee);
         var signature = FindContextualSignature(callee, isNew);
-        if (signature is null && !isNew && callee is ObjectType { CallSignatures.Count: > 1 } overloadedCallee)
+        if (signature is null && callee is ObjectType overloadedCallee)
         {
             FunctionType? selectedCandidate = null;
+            ConstructorType? selectedConstructor = null;
             var bestScore = int.MinValue;
-            foreach (var candidate in overloadedCallee.CallSignatures)
+            if (!isNew && overloadedCallee.CallSignatures.Count > 1)
             {
-                var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
-                var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
-                if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
+                foreach (var candidate in overloadedCallee.CallSignatures)
                 {
-                    var score = ScoreOverloadCandidate(candidate, arguments);
-                    if (score > bestScore)
+                    var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+                    var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
+                    if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
                     {
-                        selectedCandidate = candidate;
-                        bestScore = score;
+                        var score = ScoreOverloadCandidate(candidate.Parameters, arguments);
+                        if (score > bestScore)
+                        {
+                            selectedCandidate = candidate;
+                            bestScore = score;
+                        }
+                    }
+                }
+            }
+            else if (isNew && overloadedCallee.ConstructSignatures.Count > 1)
+            {
+                foreach (var candidate in overloadedCallee.ConstructSignatures)
+                {
+                    var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+                    var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
+                    if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
+                    {
+                        var score = ScoreOverloadCandidate(candidate.Parameters, arguments);
+                        if (score > bestScore)
+                        {
+                            selectedConstructor = candidate;
+                            bestScore = score;
+                        }
                     }
                 }
             }
@@ -3450,6 +3471,10 @@ public sealed partial class Checker
             if (selectedCandidate is not null)
             {
                 signature = (selectedCandidate.Parameters, selectedCandidate.TypeParameters, selectedCandidate.ReturnType);
+            }
+            else if (selectedConstructor is not null)
+            {
+                signature = (selectedConstructor.Parameters, selectedConstructor.TypeParameters, selectedConstructor.InstanceType);
             }
         }
 
@@ -3626,6 +3651,58 @@ public sealed partial class Checker
 
                     RegisterContextualExpressionTypes(aggregateArgument, aggregateContext);
                     _contextualExpressionTypes.Remove(aggregateArgument);
+                    if (isNew && aggregateArgument is ArrayLiteralExpressionSyntax)
+                    {
+                        var contextualArray = aggregateContext;
+                        if (!TryGetContextualArrayType(contextualArray, out _))
+                        {
+                            var candidates = TypeRelations.Materialize(contextualArray) is UnionType contextualUnion
+                                ? contextualUnion.Types
+                                : [contextualArray];
+                            var iterableElements = new List<TsType>();
+                            foreach (var candidate in candidates)
+                            {
+                                if (TryGetIterableElementType(candidate, out var iterableElement))
+                                {
+                                    iterableElements.Add(iterableElement);
+                                }
+                            }
+
+                            contextualArray = iterableElements.Count switch
+                            {
+                                0 => contextualArray,
+                                1 => new ArrayType(iterableElements[0]),
+                                _ => contextualArray,
+                            };
+                        }
+
+                        if (TryGetContextualArrayType(contextualArray, out _))
+                        {
+                            var contextualMapping = new Dictionary<object, TsType>(
+                                mapping,
+                                ReferenceEqualityComparer.Instance);
+                            foreach (var typeParameter in typeParameters)
+                            {
+                                if (!contextualMapping.ContainsKey(typeParameter.Identity))
+                                {
+                                    contextualMapping[typeParameter.Identity] = PrimitiveType.Unknown;
+                                }
+                            }
+
+                            var checkingContext = TypeRelations.Substitute(contextualArray, contextualMapping);
+                            argumentTypes[i] = CheckExpressionWithContextResult(aggregateArgument, checkingContext).Type;
+                            if (parameter is not null && typeParameters.Count > 0)
+                            {
+                                var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
+                                    ? restArray.ElementType
+                                    : parameter.Type;
+                                InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
+                            }
+
+                            continue;
+                        }
+                    }
+
                     parameterType = null;
                 }
                 else
@@ -3651,11 +3728,11 @@ public sealed partial class Checker
     }
 
     private static int ScoreOverloadCandidate(
-        FunctionType candidate,
+        IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<ExpressionSyntax> arguments)
     {
         var score = 0;
-        var hasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
+        var hasRest = parameters.LastOrDefault()?.IsRest == true;
         for (var i = 0; i < arguments.Count; i++)
         {
             var argument = UnwrapParentheses(arguments[i]);
@@ -3664,9 +3741,9 @@ public sealed partial class Checker
                 continue;
             }
 
-            var parameter = i < candidate.Parameters.Count
-                ? candidate.Parameters[i]
-                : hasRest ? candidate.Parameters[^1] : null;
+            var parameter = i < parameters.Count
+                ? parameters[i]
+                : hasRest ? parameters[^1] : null;
             if (parameter is null)
             {
                 continue;
@@ -5153,6 +5230,12 @@ public sealed partial class Checker
         }
 
         argumentType = TypeRelations.Materialize(argumentType);
+        if (argumentType is IntersectionType intersectionArgument && parameterType is not IntersectionType)
+        {
+            InferFromIntersectionArgument(parameterType, intersectionArgument, state, depth);
+            return;
+        }
+
         if (!state.Visited.Add((parameterType, argumentType)))
         {
             return;
@@ -5585,6 +5668,44 @@ public sealed partial class Checker
 
                 InferFunctionTypeArguments(parameterFunction, argumentFunction, state, depth);
                 return;
+        }
+    }
+
+    private static void InferFromIntersectionArgument(
+        TsType parameterType,
+        IntersectionType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        if (TypeRelations.Materialize(parameterType) is ObjectType { Name: { } parameterName })
+        {
+            var parameterBaseName = BaseGenericName(parameterName);
+            var matchingMembers = argumentType.Types
+                .Where(member => TypeRelations.Materialize(member) is ObjectType { Name: { } memberName } &&
+                    BaseGenericName(memberName) == parameterBaseName)
+                .ToArray();
+            if (matchingMembers.Length > 0)
+            {
+                foreach (var member in matchingMembers)
+                {
+                    InferTypeArgumentsCore(parameterType, member, state, depth + 1);
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        return;
+                    }
+                }
+
+                return;
+            }
+        }
+
+        foreach (var member in argumentType.Types)
+        {
+            InferTypeArgumentsCore(parameterType, member, state, depth + 1);
+            if (state.IsComplete || state.RemainingSteps <= 0)
+            {
+                break;
+            }
         }
     }
 
@@ -7272,6 +7393,8 @@ public sealed partial class Checker
     {
         var explicitTypeArguments = expression.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var hasContextualCallbackArgument = expression.Arguments.Any(ContainsFunctionLikeExpression);
+        var hasContextualLiteralArgument = expression.Arguments.Any(static argument =>
+            UnwrapParentheses(argument) is ArrayLiteralExpressionSyntax);
         if (TryResolveClassSymbol(expression.Expression, out var classSymbol))
         {
             var declaration = classSymbol.Declaration;
@@ -7340,7 +7463,7 @@ public sealed partial class Checker
         }
 
         TsType[] checkedArgumentTypes;
-        if (hasContextualCallbackArgument &&
+        if ((hasContextualCallbackArgument || hasContextualLiteralArgument) &&
             callee is ObjectType { ConstructSignatures.Count: > 0 } or ConstructorType)
         {
             (checkedArgumentTypes, _) = CheckArgumentsWithContext(
