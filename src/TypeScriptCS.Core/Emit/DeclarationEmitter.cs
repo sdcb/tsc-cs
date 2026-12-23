@@ -239,7 +239,8 @@ public sealed partial class DeclarationEmitter
 
         foreach (var selected in _selectedStatements.ToArray())
         {
-            if (selected is ExportAssignmentSyntax assignment)
+            if (selected is ExportAssignmentSyntax assignment &&
+                !ShouldExpandDefaultExport(assignment.Expression, out _))
             {
                 SelectNames(CollectExpressionReferences(assignment.Expression));
             }
@@ -2410,15 +2411,14 @@ public sealed partial class DeclarationEmitter
     private void EmitExportAssignment(ExportAssignmentSyntax assignment)
     {
         if (!assignment.IsExportEquals &&
-            assignment.Expression is not (IdentifierExpressionSyntax or PropertyAccessExpressionSyntax))
+            ShouldExpandDefaultExport(assignment.Expression, out var inferredDefaultType))
         {
-            var type = InferExpressionType(assignment.Expression, scope: null);
             _writer.Write("declare const _default: ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext("default", assignment.Span);
             try
             {
-                _declaredTypePrinter.Print(type);
+                _declaredTypePrinter.Print(inferredDefaultType);
             }
             finally
             {
