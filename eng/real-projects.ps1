@@ -35,6 +35,10 @@ function Get-StringSha256([string]$Text) {
     return [Convert]::ToHexString($hash)
 }
 
+function Write-Utf8Lf([string]$Path, [string]$Text) {
+    [IO.File]::WriteAllText($Path, $Text.Replace("`r`n", "`n"), $utf8NoBom)
+}
+
 function Get-TreeDigest([object[]]$Entries) {
     $builder = New-Object System.Text.StringBuilder
     foreach ($entry in ($Entries | Sort-Object { $_.path })) {
@@ -193,10 +197,9 @@ function Write-FreezeManifest {
             treeDigest = Get-TreeDigest $fileEntries.ToArray()
             files = $fileEntries.ToArray()
         }
-        [IO.File]::WriteAllText(
-            $sourceManifestPath,
-            ($sourceManifest | ConvertTo-Json -Depth 10),
-            $utf8NoBom)
+        Write-Utf8Lf `
+            -Path $sourceManifestPath `
+            -Text ($sourceManifest | ConvertTo-Json -Depth 10)
 
         $configs = [ordered]@{}
         foreach ($configName in $spec.configs.Keys) {
@@ -253,10 +256,9 @@ function Write-FreezeManifest {
         projects = $projects.ToArray()
     }
 
-    [IO.File]::WriteAllText(
-        $manifestPath,
-        ($manifest | ConvertTo-Json -Depth 12),
-        $utf8NoBom)
+    Write-Utf8Lf `
+        -Path $manifestPath `
+        -Text ($manifest | ConvertTo-Json -Depth 12)
     Write-Output "Frozen manifest written: $manifestPath"
 }
 
@@ -686,10 +688,9 @@ function Run-FrozenProjects {
             rawOutputs = $projectOutput
         }
 
-        [IO.File]::WriteAllText(
-            (Join-Path $projectOutput 'result.json'),
-            ($result | ConvertTo-Json -Depth 14),
-            $utf8NoBom)
+        Write-Utf8Lf `
+            -Path (Join-Path $projectOutput 'result.json') `
+            -Text ($result | ConvertTo-Json -Depth 14)
         $results.Add($result)
 
         $marker = if ($pass) { 'PASS' } else { 'FAIL' }
@@ -717,10 +718,9 @@ function Run-FrozenProjects {
         variant = $Variant
         projects = $results.ToArray()
     }
-    [IO.File]::WriteAllText(
-        (Join-Path $outputRoot 'summary.json'),
-        ($summary | ConvertTo-Json -Depth 14),
-        $utf8NoBom)
+    Write-Utf8Lf `
+        -Path (Join-Path $outputRoot 'summary.json') `
+        -Text ($summary | ConvertTo-Json -Depth 14)
     Write-Output "Summary: $(Join-Path $outputRoot 'summary.json')"
 
     if ($FailOnDifference -and @($results | Where-Object { $_.status -eq 'fail' }).Count -gt 0) {
