@@ -1475,19 +1475,6 @@ public static class TypeRelations
                 return true;
             }
 
-            // Generic call inference can leave the callee's declaration parameter on one side
-            // of a contextual callback check and the caller's declaration parameter on the
-            // other. Both are still the same naked parameter when their names agree and neither
-            // carries a narrower constraint; without this, diagnostics such as ``A -> A`` are
-            // emitted for a contextually instantiated callback.
-            if (target is TypeParameterType sameNameTarget &&
-                sourceParameter.Name == sameNameTarget.Name &&
-                sourceParameter.Constraint is null &&
-                sameNameTarget.Constraint is null)
-            {
-                return true;
-            }
-
             if (target is UnionType unionTarget && unionTarget.Types.Any(item => item is TypeParameterType p && ReferenceEquals(p.Identity, sourceParameter.Identity)))
             {
                 return true;

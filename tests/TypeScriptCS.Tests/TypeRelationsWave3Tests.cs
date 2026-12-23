@@ -128,6 +128,25 @@ public sealed class TypeRelationsWave3Tests
     }
 
     [Fact]
+    public void KeepsShadowedUnconstrainedTypeParametersIncompatible()
+    {
+        const string source = """
+            export function outer<T>(x: T) {
+                function inner<T>(y: T) {
+                    const z: T = x;
+                    return z;
+                }
+                return inner;
+            }
+            """;
+
+        var diagnostics = CompileCheck(source);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Contains(diagnostic.Code, new[] { 2322, 2719 });
+        Assert.Contains("T", diagnostic.Message);
+    }
+
+    [Fact]
     public void AcceptsObjectForOpenRecordButRejectsConcreteMappedTarget()
     {
         const string source = """
