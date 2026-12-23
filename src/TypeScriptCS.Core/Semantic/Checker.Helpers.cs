@@ -440,7 +440,14 @@ public sealed partial class Checker
                 return new ContextCheckResult(result.Type, result.HadError);
             }
 
-            var contextualFunction = FindContextualFunctionType(materializedContext);
+            var contextualFunction = expression is ArrowFunctionSyntax arrowExpression
+                ? FindContextualFunctionType(materializedContext, arrowExpression.Parameters, arrowExpression.TypeParameters.Count)
+                : expression is FunctionExpressionSyntax functionExpressionContext
+                    ? FindContextualFunctionType(
+                        materializedContext,
+                        functionExpressionContext.Declaration.Parameters,
+                        functionExpressionContext.Declaration.TypeParameters.Count)
+                    : FindContextualFunctionType(materializedContext);
             if (expression is ArrowFunctionSyntax arrow && contextualFunction is not null)
             {
                 var arrowType = CheckArrow(arrow, WithoutLeadingThisParameter(contextualFunction));
@@ -792,6 +799,88 @@ public sealed partial class Checker
             : null;
     }
 
+    private FunctionType? FindContextualFunctionType(
+        TsType rawContext,
+        IReadOnlyList<ParameterSyntax> parameters,
+        int declaredTypeParameterCount)
+    {
+        var materializedContext = TypeRelations.Materialize(rawContext);
+        if (materializedContext is TypeParameterType { Constraint: { } constraint })
+        {
+            materializedContext = TypeRelations.Materialize(constraint);
+        }
+
+        if (declaredTypeParameterCount == 0 ||
+            materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }))
+        {
+            return FindContextualFunctionType(materializedContext);
+        }
+
+        var candidates = new List<(FunctionType Signature, ObjectType? Owner)>();
+        CollectContextualCallSignatures(
+            materializedContext,
+            candidates,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        if (candidates.Count == 0)
+        {
+            return FindContextualFunctionType(materializedContext);
+        }
+
+        var applicable = candidates
+            .Where(candidate => !IsAritySmaller(candidate.Signature, parameters))
+            .ToArray();
+        if (applicable.Length == 0)
+        {
+            return null;
+        }
+
+        if (declaredTypeParameterCount > 0)
+        {
+            var matchingTypeParameters = applicable
+                .Where(candidate => candidate.Signature.TypeParameters.Count == declaredTypeParameterCount)
+                .ToArray();
+            if (matchingTypeParameters.Length == 1)
+            {
+                return WithContextualObjectParameters(matchingTypeParameters[0]);
+            }
+
+            if (matchingTypeParameters.Length > 1)
+            {
+                applicable = matchingTypeParameters;
+            }
+        }
+
+        if (applicable.Length == 1)
+        {
+            return WithContextualObjectParameters(applicable[0]);
+        }
+
+        if (!Strict)
+        {
+            return null;
+        }
+
+        FunctionType? combined = null;
+        foreach (var candidate in applicable)
+        {
+            if (combined is null)
+            {
+                combined = candidate.Signature;
+                continue;
+            }
+
+            if (!CompareTypeParametersIdentical(combined.TypeParameters, candidate.Signature.TypeParameters))
+            {
+                return null;
+            }
+
+            combined = CombineUnionOrIntersectionMemberSignatures(combined, candidate.Signature, isUnion: false);
+        }
+
+        return combined;
+    }
+
     // Provenance: ported from internal/checker/checker.go at the pinned typescript-go
     // commit 89d5d5b2849a0db0957065889ca58536fa6d2e4a. Object-literal methods historically
     // only consulted the single-signature FindContextualSignature path; overloaded callable
@@ -938,11 +1027,14 @@ public sealed partial class Checker
     }
 
     private static bool IsAritySmaller(FunctionType signature, MethodDeclarationSyntax method)
+        => IsAritySmaller(signature, method.Parameters);
+
+    private static bool IsAritySmaller(FunctionType signature, IReadOnlyList<ParameterSyntax> parameters)
     {
         var targetParameterCount = 0;
-        while (targetParameterCount < method.Parameters.Count)
+        while (targetParameterCount < parameters.Count)
         {
-            var parameter = method.Parameters[targetParameterCount];
+            var parameter = parameters[targetParameterCount];
             if (parameter.Initializer is not null || parameter.IsOptional || parameter.IsRest)
             {
                 break;
@@ -951,8 +1043,8 @@ public sealed partial class Checker
             targetParameterCount++;
         }
 
-        if (method.Parameters.Count > 0 &&
-            method.Parameters[0].Name is IdentifierNameSyntax { Value: "this" })
+        if (parameters.Count > 0 &&
+            parameters[0].Name is IdentifierNameSyntax { Value: "this" })
         {
             targetParameterCount--;
         }
