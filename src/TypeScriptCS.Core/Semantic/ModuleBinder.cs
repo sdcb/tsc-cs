@@ -529,7 +529,7 @@ internal sealed class ModuleBinder
     private readonly HashSet<ValueSymbol> _namespaceValueSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, ModuleBinder> _nestedNamespaceBindersByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _namespaceSymbolsByName = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ValueSymbol> _registeredNamespaceValues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, NestedNamespaceOrderingState> _nestedNamespaceOrdering = new(StringComparer.Ordinal);
     private readonly List<EntityImportValidation> _entityImportValidations = [];
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
     private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
@@ -2818,17 +2818,11 @@ internal sealed class ModuleBinder
                         ClassDeclaration = classDeclaration,
                         DeclarationTypeSymbol = classSymbol,
                     };
-                    var classKey = GetNamespaceValueKey(namespacePath, className);
-                    if (_registeredNamespaceValues.TryGetValue(classKey, out var previousClassValue) &&
-                        !ReferenceEquals(previousClassValue, classValue) &&
-                        previousClassValue.ClassDeclaration is null &&
-                        previousClassValue.IsFunction)
-                    {
-                        classValue.MergeFunctionDeclarationsFrom(previousClassValue);
-                        classValue.AddMergedValueDeclaration(previousClassValue);
-                    }
-
-                    _registeredNamespaceValues[classKey] = classValue;
+                    TrackNamespaceOrderingForClassOrFunction(
+                        GetNamespaceValueKey(namespacePath, className),
+                        classValue.Span,
+                        classDeclaration.Modifiers,
+                        isAmbientNamespace);
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         classSymbol,
@@ -2849,17 +2843,19 @@ internal sealed class ModuleBinder
                         implicitlyExports || IsExported(enumDeclaration.Modifiers));
                     break;
                 case VariableStatementSyntax variableStatement:
+                    var isConst = variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword;
                     foreach (var declaration in variableStatement.DeclarationList.Declarations)
                     {
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
-                            _registeredNamespaceValues.Remove(GetNamespaceValueKey(namespacePath, variableName.Value));
                             _resolver.RegisterNamespaceMember(
                                 namespacePath,
                                 null,
                                 new ValueSymbol(variableName.Value, variableName.Span)
                                 {
                                     Modifiers = variableStatement.Modifiers,
+                                    IsConst = isConst,
+                                    DeclarationKind = variableStatement.DeclarationList.DeclarationKind,
                                     VariableDeclaration = declaration,
                                     Type = PrimitiveType.Any,
                                     IsTypeResolved = true,
@@ -2879,22 +2875,11 @@ internal sealed class ModuleBinder
                         Type = PrimitiveType.Any,
                         IsTypeResolved = true,
                     };
-                    var functionKey = GetNamespaceValueKey(namespacePath, functionName);
-                    if (_registeredNamespaceValues.TryGetValue(functionKey, out var previousFunctionValue) &&
-                        !ReferenceEquals(previousFunctionValue, functionValue) &&
-                        (previousFunctionValue.ClassDeclaration is not null || previousFunctionValue.IsFunction))
-                    {
-                        previousFunctionValue.MergeFunctionDeclarationsFrom(functionValue);
-                        previousFunctionValue.AddMergedValueDeclaration(functionValue, functionDeclaration.Name.Span);
-                        _resolver.RegisterNamespaceMember(
-                            namespacePath,
-                            null,
-                            previousFunctionValue,
-                            implicitlyExports || IsExported(functionDeclaration.Modifiers));
-                        break;
-                    }
-
-                    _registeredNamespaceValues[functionKey] = functionValue;
+                    TrackNamespaceOrderingForClassOrFunction(
+                        GetNamespaceValueKey(namespacePath, functionName),
+                        functionValue.Span,
+                        functionDeclaration.Modifiers,
+                        isAmbientNamespace);
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         null,
@@ -2905,13 +2890,39 @@ internal sealed class ModuleBinder
                     var nestedPath = new List<string>(namespacePath.Count + 1);
                     nestedPath.AddRange(namespacePath);
                     nestedPath.Add(nestedName.Value);
-                    _resolver.RegisterNestedNamespace(
-                        nestedPath,
-                        implicitlyExports || IsExported(nestedDeclaration.Modifiers));
+                    var nestedExported = implicitlyExports || IsExported(nestedDeclaration.Modifiers);
+                    var nestedAmbient = isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+                    var nestedInstantiated = SymbolFlagsAdapter.IsInstantiatedNamespace(nestedBlock.Statements);
+                    _resolver.RegisterNestedNamespace(nestedPath, nestedExported);
+                    TrackNamespaceOrderingForNamespace(
+                        GetNamespaceValueKey(namespacePath, nestedName.Value),
+                        nestedName.Span,
+                        nestedInstantiated,
+                        nestedAmbient);
+                    if (nestedInstantiated)
+                    {
+                        // Provenance: pinned typescript-go internal/binder/binder.go
+                        // declareModuleSymbol binds instantiated module declarations with
+                        // SymbolFlagsValueModule and ValueModuleExcludes; uninstantiated modules
+                        // use SymbolFlagsNamespaceModule (not a value) and do not conflict with
+                        // value declarations. Route the block through RegisterNamespaceMember so
+                        // namespace/class/function/enum/var merging shares one binder table.
+                        _resolver.RegisterNamespaceMember(
+                            namespacePath,
+                            null,
+                            new ValueSymbol(nestedName.Value, nestedName.Span)
+                            {
+                                Modifiers = nestedDeclaration.Modifiers,
+                                Type = new ObjectType(nestedName.Value),
+                                IsTypeResolved = true,
+                            },
+                            nestedExported);
+                    }
+
                     RegisterNamespaceDeclarations(
                         nestedPath,
                         nestedBlock,
-                        isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0);
+                        nestedAmbient);
                     break;
             }
         }
@@ -2919,6 +2930,61 @@ internal sealed class ModuleBinder
 
     private static string GetNamespaceValueKey(IReadOnlyList<string> namespacePath, string name) =>
         string.Join('\0', namespacePath) + "\0" + name;
+
+    private void TrackNamespaceOrderingForClassOrFunction(
+        string key,
+        TextSpan span,
+        SyntaxModifiers modifiers,
+        bool isAmbientNamespace)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkModuleDeclaration requires SymbolFlagsValueModule and compares the namespace
+        // declaration position against getFirstNonAmbientClassOrFunctionDeclaration.
+        if (isAmbientNamespace || _module.IsAmbientContext || (modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        if (!_nestedNamespaceOrdering.TryGetValue(key, out var ordering))
+        {
+            ordering = new NestedNamespaceOrderingState();
+            _nestedNamespaceOrdering[key] = ordering;
+        }
+
+        foreach (var namespaceSpan in ordering.InstantiatedNamespaceSpans)
+        {
+            if (namespaceSpan.Start < span.Start)
+            {
+                ReportNamespaceOrdering(namespaceSpan);
+            }
+        }
+
+        ordering.InstantiatedNamespaceSpans.Clear();
+        ordering.SawNonAmbientClassOrFunction = true;
+    }
+
+    private void TrackNamespaceOrderingForNamespace(
+        string key,
+        TextSpan span,
+        bool isInstantiatedNamespace,
+        bool isAmbientNamespace)
+    {
+        if (!isInstantiatedNamespace || isAmbientNamespace || _module.IsAmbientContext)
+        {
+            return;
+        }
+
+        if (!_nestedNamespaceOrdering.TryGetValue(key, out var ordering))
+        {
+            ordering = new NestedNamespaceOrderingState();
+            _nestedNamespaceOrdering[key] = ordering;
+        }
+
+        if (!ordering.SawNonAmbientClassOrFunction && !ordering.InstantiatedNamespaceSpans.Contains(span))
+        {
+            ordering.InstantiatedNamespaceSpans.Add(span);
+        }
+    }
 
     private bool RegisterValue(
         ValueSymbol symbol,
@@ -2976,138 +3042,38 @@ internal sealed class ModuleBinder
                 isInstantiatedNamespace,
                 isAmbientNamespace);
 
-            var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
-            var incomingFlags = SymbolFlagsAdapter.GetFlags(symbol);
-            if (!SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
+            // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx and
+            // internal/checker/checker.go checkFunctionOrConstructorSymbolWorker. The shared
+            // helper preserves the existing top-level branch order while RegisterNamespaceMember
+            // applies the same rules to nested namespace scopes.
+            var merge = NamespaceValueMerger.Merge(
+                existing,
+                symbol,
+                span,
+                existingIsNamespace,
+                incomingIsNamespace);
+            if (merge.IsConflict)
             {
-                ReportValueConflict(existing, symbol, span, existingFlags, incomingFlags);
+                NamespaceValueMerger.ReportConflict(
+                    _module.Diagnostics,
+                    _module.Source,
+                    existing,
+                    symbol,
+                    span,
+                    merge.ConflictCode);
+            }
+
+            if (merge.ReplaceExisting)
+            {
                 _module.Values[symbol.Name] = symbol;
                 UpdateDirectExportValue(existing, symbol);
-                return true;
             }
 
-            if (ReferenceEquals(existing, symbol))
-            {
-                existing.AddDeclarationSpan(span);
-                return true;
-            }
-
-            if (existingFlags.IsEnum() && incomingFlags.IsEnum())
-            {
-                existing.AddEnumDeclaration(symbol.EnumDeclaration!);
-                existing.AddMergedValueDeclaration(symbol, span);
-                return true;
-            }
-
-            if (existing.IsFunction && existing.FunctionDeclaration is not null &&
-                symbol.IsFunction && symbol.FunctionDeclaration is not null)
-            {
-                existing.AddFunctionDeclaration(symbol.FunctionDeclaration);
-                existing.AddMergedValueDeclaration(symbol, span);
-                if (existing.FunctionDeclaration.Body is null && symbol.FunctionDeclaration.Body is not null)
-                {
-                    existing.FunctionDeclaration = symbol.FunctionDeclaration;
-                }
-
-                return true;
-            }
-
-            if (existingFlags.IsFunctionScopedVariable() && incomingFlags.IsFunctionScopedVariable())
-            {
-                existing.AddMergedValueDeclaration(symbol, span);
-                return true;
-            }
-
-            // Provenance: internal/binder/binder.go declareSymbolEx and
-            // internal/checker/checker.go checkFunctionOrConstructorSymbolWorker.
-            // Class and function declarations share one value symbol; non-ambient class/function
-            // compatibility is diagnosed by the checker while ambient merges are valid.
-            if (existingFlags.IsClass() && incomingFlags.IsFunction())
-            {
-                existing.MergeFunctionDeclarationsFrom(symbol);
-                existing.AddMergedValueDeclaration(symbol, span);
-                return true;
-            }
-
-            if (existingFlags.IsFunction() && incomingFlags.IsClass())
-            {
-                symbol.MergeFunctionDeclarationsFrom(existing);
-                symbol.AbsorbMergedNamespacesFrom(existing);
-                symbol.AddMergedValueDeclaration(existing);
-                _module.Values[symbol.Name] = symbol;
-                UpdateDirectExportValue(existing, symbol);
-                return true;
-            }
-
-            if (existingIsNamespace && !incomingIsNamespace)
-            {
-                symbol.AddMergedValueDeclaration(existing);
-                symbol.AddMergedNamespaceValue(existing);
-                _module.Values[symbol.Name] = symbol;
-                if (_directExports.TryGetValue(symbol.Name, out var exportBinding) &&
-                    ReferenceEquals(exportBinding.ValueSymbol, existing))
-                {
-                    _directExports[symbol.Name] = new ExportBinding(
-                        exportBinding.Owner,
-                        exportBinding.TypeSymbol,
-                        symbol,
-                        exportBinding.IsTypeOnly);
-                }
-
-                return true;
-            }
-
-            if (incomingIsNamespace && !existingIsNamespace)
-            {
-                existing.AddMergedNamespaceValue(symbol);
-                existing.AddMergedValueDeclaration(symbol, span);
-                return true;
-            }
-
-            if (existingIsNamespace && incomingIsNamespace)
-            {
-                existing.AddMergedNamespaceValue(symbol);
-                existing.AddMergedValueDeclaration(symbol, span);
-                return true;
-            }
-
-            // The flag masks permit this pair (for example class/function), but the current
-            // split value model has no representation for the merged declaration. Preserve
-            // the previous duplicate diagnostic until that representation is aligned.
-            ReportValueConflict(existing, symbol, span, existingFlags, incomingFlags);
-            _module.Values[symbol.Name] = symbol;
-            UpdateDirectExportValue(existing, symbol);
             return true;
         }
 
         _module.Values[symbol.Name] = symbol;
         return true;
-    }
-
-    private void ReportValueConflict(
-        ValueSymbol existing,
-        ValueSymbol incoming,
-        TextSpan incomingSpan,
-        SymbolFlags existingFlags,
-        SymbolFlags incomingFlags)
-    {
-        var code = existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum)
-            ? 2567
-            : existingFlags.IsBlockScopedVariable()
-                ? 2451
-                : 2300;
-        var message = code switch
-        {
-            2567 => DiagnosticMessages.Format(2567),
-            2451 => DiagnosticMessages.Format(2451, incoming.Name),
-            _ => DiagnosticMessages.Format(2300, incoming.Name),
-        };
-        foreach (var span in existing.DeclarationSpans.Distinct().OrderBy(static span => span.Start))
-        {
-            Report(span, code, message);
-        }
-
-        Report(incomingSpan, code, message);
     }
 
     private void UpdateDirectExportValue(ValueSymbol existing, ValueSymbol replacement)
@@ -3331,6 +3297,13 @@ internal sealed class ModuleBinder
     private sealed record StarExportDirective(ModuleBinder Target, string RawSpecifier, TextSpan StatementSpan, bool IsTypeOnly);
 
     private sealed record StarExportOrigin(StarExportDirective Star, ExportBinding Binding);
+
+    private sealed class NestedNamespaceOrderingState
+    {
+        public List<TextSpan> InstantiatedNamespaceSpans { get; } = [];
+
+        public bool SawNonAmbientClassOrFunction { get; set; }
+    }
 
     private sealed class NamespaceBlockBuilder(string name)
     {

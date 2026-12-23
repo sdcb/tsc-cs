@@ -29,6 +29,153 @@ internal sealed class NamespaceScope(string name)
     public Dictionary<string, ValueSymbol> ExportedValues { get; } = new(StringComparer.Ordinal);
 
     public HashSet<string> ExportedNamespaces { get; } = new(StringComparer.Ordinal);
+
+    // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx creates a
+    // new symbol for a conflicting declaration and replaces the symbol table entry. Pure
+    // instantiated namespace declarations stay outside Values until they merge with a value
+    // declaration, preserving the checker's nested-namespace local placeholder behavior.
+    public Dictionary<string, ValueSymbol> NamespaceValueDeclarations { get; } = new(StringComparer.Ordinal);
+}
+
+internal readonly record struct NamespaceValueMergeResult(
+    bool IsConflict,
+    bool ReplaceExisting,
+    int ConflictCode);
+
+/// <summary>
+/// Shared value-space merge used by top-level module binding and namespace member binding.
+/// The C# model splits declarations into separate type and value symbols, while the pinned
+/// binder keeps both meanings on one symbol table entry. These branches preserve the
+/// observable symbol/declaration lists and duplicate diagnostics for the value portion.
+/// </summary>
+internal static class NamespaceValueMerger
+{
+    // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx and
+    // addDeclarationToSymbol, internal/ast/symbolflags.go FunctionScopedVariableExcludes /
+    // BlockScopedVariableExcludes / FunctionExcludes / ClassExcludes / RegularEnumExcludes /
+    // ConstEnumExcludes / ValueModuleExcludes, and internal/checker/checker.go
+    // checkFunctionOrConstructorSymbolWorker. Mirrors ModuleBinder.RegisterValue.
+    internal static NamespaceValueMergeResult Merge(
+        ValueSymbol existing,
+        ValueSymbol incoming,
+        TextSpan incomingSpan,
+        bool existingIsNamespace,
+        bool incomingIsNamespace)
+    {
+        var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
+        var incomingFlags = SymbolFlagsAdapter.GetFlags(incoming);
+        if (!SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
+        {
+            return new NamespaceValueMergeResult(
+                IsConflict: true,
+                ReplaceExisting: true,
+                ConflictCode: GetConflictCode(existingFlags, incomingFlags));
+        }
+
+        if (ReferenceEquals(existing, incoming))
+        {
+            existing.AddDeclarationSpan(incomingSpan);
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        if (existingFlags.IsEnum() && incomingFlags.IsEnum())
+        {
+            if (incoming.EnumDeclaration is not null)
+            {
+                existing.AddEnumDeclaration(incoming.EnumDeclaration);
+            }
+
+            existing.AddMergedValueDeclaration(incoming, incomingSpan);
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        if (existing.IsFunction && existing.FunctionDeclaration is not null &&
+            incoming.IsFunction && incoming.FunctionDeclaration is not null)
+        {
+            existing.AddFunctionDeclaration(incoming.FunctionDeclaration);
+            existing.AddMergedValueDeclaration(incoming, incomingSpan);
+            if (existing.FunctionDeclaration.Body is null && incoming.FunctionDeclaration.Body is not null)
+            {
+                existing.FunctionDeclaration = incoming.FunctionDeclaration;
+            }
+
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        if (existingFlags.IsFunctionScopedVariable() && incomingFlags.IsFunctionScopedVariable())
+        {
+            existing.AddMergedValueDeclaration(incoming, incomingSpan);
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        if (existingFlags.IsClass() && incomingFlags.IsFunction())
+        {
+            existing.MergeFunctionDeclarationsFrom(incoming);
+            existing.AddMergedValueDeclaration(incoming, incomingSpan);
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        if (existingFlags.IsFunction() && incomingFlags.IsClass())
+        {
+            incoming.MergeFunctionDeclarationsFrom(existing);
+            incoming.AbsorbMergedNamespacesFrom(existing);
+            incoming.AddMergedValueDeclaration(existing);
+            return new NamespaceValueMergeResult(false, true, 0);
+        }
+
+        if (existingIsNamespace && !incomingIsNamespace)
+        {
+            incoming.AddMergedValueDeclaration(existing);
+            incoming.AddMergedNamespaceValue(existing);
+            return new NamespaceValueMergeResult(false, true, 0);
+        }
+
+        if (incomingIsNamespace)
+        {
+            existing.AddMergedNamespaceValue(incoming);
+            existing.AddMergedValueDeclaration(incoming, incomingSpan);
+            return new NamespaceValueMergeResult(false, false, 0);
+        }
+
+        // The exclusion masks permit the pair but the split value model has no representation
+        // for it; preserve the duplicate diagnostic, matching ModuleBinder.RegisterValue.
+        return new NamespaceValueMergeResult(
+            IsConflict: true,
+            ReplaceExisting: true,
+            ConflictCode: GetConflictCode(existingFlags, incomingFlags));
+    }
+
+    internal static int GetConflictCode(SymbolFlags existingFlags, SymbolFlags incomingFlags)
+    {
+        if (existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum))
+        {
+            return 2567;
+        }
+
+        return existingFlags.IsBlockScopedVariable() ? 2451 : 2300;
+    }
+
+    internal static void ReportConflict(
+        DiagnosticBag diagnostics,
+        SourceText source,
+        ValueSymbol existing,
+        ValueSymbol incoming,
+        TextSpan incomingSpan,
+        int code)
+    {
+        var message = code switch
+        {
+            2567 => DiagnosticMessages.Format(2567),
+            2451 => DiagnosticMessages.Format(2451, incoming.Name),
+            _ => DiagnosticMessages.Format(2300, incoming.Name),
+        };
+        foreach (var span in existing.DeclarationSpans.Distinct().OrderBy(static span => span.Start))
+        {
+            diagnostics.ReportError(source, span, code, message);
+        }
+
+        diagnostics.ReportError(source, incomingSpan, code, message);
+    }
 }
 
 internal sealed record ResolvedObjectMembers(
@@ -1357,20 +1504,67 @@ public sealed class TypeResolver
 
         if (valueSymbol is not null)
         {
-            var registeredValue = valueSymbol;
-            if (scope.Values.TryGetValue(valueSymbol.Name, out var existingValue) &&
-                existingValue.EnumDeclaration is not null &&
-                valueSymbol.EnumDeclaration is not null)
+            var span = valueSymbol.Span;
+            var incomingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(valueSymbol);
+            var hadExportedValue = scope.ExportedValues.TryGetValue(valueSymbol.Name, out var existingExport);
+            ValueSymbol registeredValue;
+            if (!scope.Values.TryGetValue(valueSymbol.Name, out var existingValue) &&
+                !scope.NamespaceValueDeclarations.TryGetValue(valueSymbol.Name, out existingValue))
             {
-                existingValue.AddEnumDeclaration(valueSymbol.EnumDeclaration);
-                registeredValue = existingValue;
+                registeredValue = valueSymbol;
+                if (incomingIsNamespace)
+                {
+                    scope.NamespaceValueDeclarations[valueSymbol.Name] = valueSymbol;
+                }
+                else
+                {
+                    scope.Values[valueSymbol.Name] = valueSymbol;
+                }
             }
             else
             {
-                scope.Values[valueSymbol.Name] = valueSymbol;
+                // Provenance: pinned typescript-go internal/binder/binder.go declareSymbolEx
+                // reports incompatible declarations against every existing declaration span
+                // and binds the incoming declaration to a fresh symbol.
+                var existingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(existingValue);
+                var merge = NamespaceValueMerger.Merge(
+                    existingValue,
+                    valueSymbol,
+                    span,
+                    existingIsNamespace,
+                    incomingIsNamespace);
+                if (merge.IsConflict)
+                {
+                    NamespaceValueMerger.ReportConflict(
+                        _diagnostics,
+                        _source,
+                        existingValue,
+                        valueSymbol,
+                        span,
+                        merge.ConflictCode);
+                }
+
+                if (merge.ReplaceExisting)
+                {
+                    registeredValue = valueSymbol;
+                    if (incomingIsNamespace)
+                    {
+                        scope.Values.Remove(valueSymbol.Name);
+                        scope.NamespaceValueDeclarations[valueSymbol.Name] = valueSymbol;
+                    }
+                    else
+                    {
+                        scope.NamespaceValueDeclarations.Remove(valueSymbol.Name);
+                        scope.Values[valueSymbol.Name] = valueSymbol;
+                    }
+                }
+                else
+                {
+                    registeredValue = existingValue;
+                }
             }
 
-            if (exported)
+            if (exported || (hadExportedValue && !ReferenceEquals(existingExport, registeredValue)))
             {
                 scope.ExportedValues[registeredValue.Name] = registeredValue;
             }
