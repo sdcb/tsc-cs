@@ -32,39 +32,47 @@ upstream-tracking commitment.
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 253 passing xUnit tests, six smoke output files byte-identical to the pinned oracle, and
-  all four synthetic benchmark workloads passing the output gate
+- 442 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
+  oracle, and all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
-- manifest-driven conformance runner over pinned official compiler cases. Wave 4 on clean
-  commit `d0b59ca` matches the pinned oracle on **83/83 executed configurations** in the
-  83-source-case / 87-configuration manifest: 74 runner passes, 9 retained
-  `oracle-diagnostics-match-baseline` discrepancies, 4 skips, zero candidate regressions;
-  the regression gate passes against the pinned wave-3 baseline
-- expanded wave-5 manifest: 159 source cases / 209 configurations with 206 executed (85
-  pass, 121 fail, 3 skip; 41.3% pass), candidate-oracle parity 95/206, and 27
-  oracle-vs-historical-baseline discrepancies retained. The regression gate against the
-  original 87-configuration cohort passes with zero regressions and 122 added cases
+- manifest-driven conformance runner over pinned official compiler cases. The latest
+  159-source / 209-configuration curated run has 206 executed configurations:
+  **179 passed / 27 failed / 3 skipped (86.9% executed pass rate)**. All 27 failures are
+  retained oracle-vs-historical-baseline discrepancies; candidate-vs-pinned-oracle
+  checks have **zero failures**, and the wave-6 regression gate passes with **zero
+  candidate regressions**. Detailed results: `artifacts/conformance/final-15494a6-aot/`
+  and subsequent targeted runs after `8299667`.
+- extra probe manifests beyond the curated slice: JSX is candidate-clean (10 pass / 5
+  retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums has zero candidate
+  diagnostic mismatches (18 pass / 14 emit-or-baseline fail / 1 skip), standard decorators
+  reached 20/25 with all emissions matching, and declaration portability is 4/5 with the
+  remaining failure limited to legacy CommonJS async/await + dynamic-import lowering.
+- measured .NET hot paths: Text/StringUtil experiment `0011` gives 30-91% codec time
+  reductions and removes ~9 MB allocations on the 16K-literal fixture; Scanner experiment
+  `0012` gives 9-20% per-token scan gains (61.7% on JSX text) with identical allocations,
+  a 1,428-case differential corpus match, and an unchanged Native AOT output gate.
 - GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
 
 ## Known limitations
 
-The curated wave-4 slice matches the pinned oracle, but it is only 83 cases. Remaining work
-includes expanding into TSX/JSX, source maps, multi-file layouts, library declarations, more
-syntax/recovery, real projects, the full upstream corpus, ambient/global library merging,
-incremental/watch/build, LSP, and API. Confirmed benchmark speedups are therefore not
-full-compiler claims.
+The curated 209-configuration slice is candidate-clean against the pinned oracle, but it is
+still a curated subset of the 12,444 official compiler/conformance cases. Remaining work
+includes expanding coverage across the full corpus, completing edge-case lowering (class
+static blocks, standard-decorator target variants, async/await + dynamic import), full
+mapped/conditional type semantics, real-project fixtures, incremental/watch/build, LSP,
+and API. Synthetic speed summaries are not full-compiler claims.
 
 ## Next work queue
 
-1. Expand conformance beyond 83 cases with TSX, source maps, multi-file, library, and option
-   cases; retain skips and oracle discrepancies explicitly.
-2. Add real-project and performance workloads now that candidate-oracle parity holds on the
-   curated slice.
-3. Finish cooked escapes, full error recovery parity, and comment-preserving printing.
-4. Complete ambient/global library merging and package/import edge cases.
-5. Scale to the full official compiler/conformance corpus and real projects.
-6. Profile equal-coverage paths; then test layout, GC, PGO, parallelism, and runtime modes.
+1. Close the remaining extra-probe emission gaps (class static blocks, legacy CommonJS
+   async/await + dynamic-import lowering, standard-decorator semantic diagnostics).
+2. Expand the conformance corpus beyond the curated 159 sources and add held-out real
+   projects; retain skips and oracle discrepancies explicitly.
+3. Finish full error recovery, comment-preserving printer formatting, mapped/conditional
+   type inference, and declaration portability edge cases.
+4. Continue profiling equal-output paths after acceptance; test layout, GC, PGO,
+   parallelism, and runtime modes separately.
 
 ## Recovery commands
 

@@ -24,23 +24,22 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
 - the complete 108-file standard-library declaration set embedded from the pinned oracle
 - generated catalog of all 2,130 pinned upstream diagnostic templates
 - manifest-driven official conformance runner, plus Windows/Linux tests and Native AOT CI
-- current curated milestone: **83/83 executed configurations match the pinned oracle**;
-  runner passes are 74 because nine historical baseline diagnostics intentionally differ
-  from the pinned oracle and remain visible
-- expanded 159-source-case / 209-configuration stress set adds TSX, source maps, module
-  edges, libraries and option variations; the `9754bd6` checkpoint passes **85/206 executed**
-  while the regression gate confirms zero regressions in the original curated cohort
+- current curated milestone: **206/206 executed configurations are clean against the
+  pinned oracle** on the 159-source / 209-configuration set; runner pass count is 179
+  because 27 oracle-vs-historical-baseline discrepancies are intentionally retained and
+  remain visible. The wave-6 regression gate passes with zero regressions
 - differential benchmark harness comparing exit code, stdout/stderr, and emitted bytes
   against a pinned Go executable before accepting every timing sample
 
-On the four committed smoke/benchmark workloads, the candidate and the pinned Go `main`
-build currently produce byte-identical JavaScript, declarations, and diagnostics. In a
-quiet local 3-warmup/5-sample run on 2026-12-22 the candidate was ahead on all four
-synthetic workloads. **That is a baseline for the covered slice, not evidence of full
-TypeScript compiler parity or a general C# versus Go result.** The Go oracle still performs
-library loading and full compiler checking that this slice does not yet implement. See
-[`docs/experiments/0001-first-slice.md`](docs/experiments/0001-first-slice.md) for the exact
-numbers and limitations.
+On the four committed smoke/benchmark workloads, the candidate and pinned Go `main` build
+produce byte-identical JavaScript, declarations, diagnostics, and exit codes. In the clean
+output-gated experiment `0011`, Native AOT `huge-file` measured 320.20 ms vs Go 426.84 ms
+(ratio 0.750), while `declarations` measured 90.15 ms vs 66.18 ms (ratio 1.362); the
+noise controls were poor, so those wall deltas are directional. **These synthetic results
+are not evidence of full TypeScript compiler parity or a general C# versus Go result.** See
+[`docs/experiments/0011-text-stringutil-hotpaths.md`](docs/experiments/0011-text-stringutil-hotpaths.md)
+and [`docs/experiments/0012-scanner-hotpaths.md`](docs/experiments/0012-scanner-hotpaths.md)
+for raw measurements and limitations.
 
 ## Build and test
 
