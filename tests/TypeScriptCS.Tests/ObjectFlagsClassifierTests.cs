@@ -70,8 +70,8 @@ public sealed class ObjectFlagsClassifierTests
         ]);
         Assert.True(ObjectFlagsClassifier.GetObjectFlags(nullishEmpty).HasAny(ObjectFlags.IsUnknownLikeUnion));
 
-        var neverIntersection = new IntersectionType([PrimitiveType.String, PrimitiveType.Number]);
-        Assert.Equal(ObjectFlags.None, ObjectFlagsClassifier.GetObjectFlags(neverIntersection));
+        var neverIntersection = new IntersectionType([PrimitiveType.Never, PrimitiveType.String]);
+        Assert.True(ObjectFlagsClassifier.GetObjectFlags(neverIntersection).HasAny(ObjectFlags.IsNeverIntersection));
 
         var parameter = new TypeParameterType("T");
         var constrainedIntersection = new IntersectionType([parameter, PrimitiveType.String]);
