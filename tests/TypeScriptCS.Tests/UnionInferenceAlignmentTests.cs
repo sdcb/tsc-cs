@@ -43,6 +43,34 @@ public sealed class UnionInferenceAlignmentTests
         Assert.Contains("string[]", diagnostic.Message);
     }
 
+    [Fact]
+    public void StructuralUnionMemberMatchesBeforeNakedTypeVariableAcrossSourceUnion()
+    {
+        const string source = """
+            declare function choose<U>(value: U | readonly U[]): U;
+            declare const input: string | string[];
+            const inferred = choose(input);
+            const chosen: string = inferred;
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
+    [Fact]
+    public void NakedUnionVariableReceivesOnlyUnmatchedSourceConstituents()
+    {
+        const string source = """
+            declare function choose<U>(value: U | readonly U[]): U;
+            declare const input: string | string[];
+            const inferred = choose(input);
+            const wrong: number = inferred;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Contains("Type 'string' is not assignable to type 'number'.", diagnostic.Message);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var config = """

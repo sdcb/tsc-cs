@@ -5464,20 +5464,74 @@ public sealed partial class Checker
                         return;
                     }
 
-                    if (directUnionParameters.Length == 1 &&
-                        !state.Mapping.ContainsKey(directUnionParameters[0].Identity) &&
-                        parameterUnion.Types.Count > 1)
+                    var structuralParameters = parameterUnion.Types
+                        .Where(static member => member is not TypeParameterType)
+                        .ToArray();
+                    if (directUnionParameters.Length > 0 && structuralParameters.Length > 0)
                     {
-                        var nakedUnionParameter = directUnionParameters[0];
-                        var otherParametersMatch = parameterUnion.Types
-                            .Where(member => !ReferenceEquals(member, nakedUnionParameter))
-                            .Any(member => argumentUnion.Types.Any(argumentMember =>
-                                UnionMemberIdentity(member) == UnionMemberIdentity(argumentMember)));
-                        if (!otherParametersMatch)
+                        // Provenance: upstream `inferToMultipleTypes`
+                        // (internal/checker/inference.go) explores structural union
+                        // members first and records which source constituents they
+                        // matched.  The naked type variable only receives the union of
+                        // unmatched sources, rather than the entire source union.
+                        var sources = argumentUnion.Types.ToArray();
+                        var matchedSources = new bool[sources.Length];
+                        foreach (var parameterMember in structuralParameters)
                         {
-                            state.TryBind(nakedUnionParameter.Identity, argumentType);
-                            return;
+                            if (state.IsComplete || state.RemainingSteps <= 0)
+                            {
+                                break;
+                            }
+
+                            for (var sourceIndex = 0; sourceIndex < sources.Length; sourceIndex++)
+                            {
+                                if (state.IsComplete || state.RemainingSteps <= 0)
+                                {
+                                    break;
+                                }
+
+                                var mappingCount = state.Mapping.Count;
+                                InferTypeArgumentsCore(parameterMember, sources[sourceIndex], state, depth + 1);
+                                if (state.Mapping.Count > mappingCount)
+                                {
+                                    matchedSources[sourceIndex] = true;
+                                }
+                            }
                         }
+
+                        foreach (var nakedMember in directUnionParameters)
+                        {
+                            if (state.IsComplete || state.RemainingSteps <= 0)
+                            {
+                                break;
+                            }
+
+                            if (state.Mapping.ContainsKey(nakedMember.Identity))
+                            {
+                                continue;
+                            }
+
+                            var unmatched = new List<TsType>();
+                            for (var sourceIndex = 0; sourceIndex < sources.Length; sourceIndex++)
+                            {
+                                if (!matchedSources[sourceIndex])
+                                {
+                                    unmatched.Add(sources[sourceIndex]);
+                                }
+                            }
+
+                            if (unmatched.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            var unmatchedSource = unmatched.Count == 1
+                                ? unmatched[0]
+                                : new UnionType(unmatched);
+                            InferTypeArgumentsCore(nakedMember, unmatchedSource, state, depth + 1);
+                        }
+
+                        return;
                     }
 
                     var remainingArguments = argumentUnion.Types.ToList();
