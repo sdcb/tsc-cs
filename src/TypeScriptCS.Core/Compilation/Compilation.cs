@@ -254,9 +254,21 @@ public sealed class Compiler
 
             if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
             {
+                var declarationOutputDirectory = outputDirectory;
+                if (project.Options.DeclarationDir is not null)
+                {
+                    declarationOutputDirectory = project.Options.DeclarationDir;
+                    if (!string.IsNullOrEmpty(relativeOutputDirectory))
+                    {
+                        declarationOutputDirectory = Path.Combine(declarationOutputDirectory, relativeOutputDirectory);
+                    }
+                }
+
+                Directory.CreateDirectory(declarationOutputDirectory);
                 var declarationDiagnosticCount = file.Diagnostics.Count;
                 var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
-                var declarationPath = Path.Combine(outputDirectory, declarationFileName);
+                var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
+                var declarationSourcePathInMap = Path.GetRelativePath(declarationOutputDirectory, file.Source.FilePath).Replace('\\', '/');
                 var strictNullChecks = project.Options.EffectiveStrictNullChecks;
                 if (project.Options.DeclarationMap)
                 {
@@ -271,7 +283,7 @@ public sealed class Compiler
                         file.Diagnostics).EmitWithSourceMap(
                         file.Syntax,
                         declarationFileName,
-                        sourcePathInMap);
+                        declarationSourcePathInMap);
                     if (file.Diagnostics.Count > declarationDiagnosticCount)
                     {
                         file.Diagnostics.SortAndDeduplicate();
@@ -288,7 +300,7 @@ public sealed class Compiler
                         emitResult.SourceMap,
                         project.Options.SourceRoot);
                     File.WriteAllText(declarationPath, declaration, utf8);
-                    var declarationMapPath = Path.Combine(outputDirectory, emitResult.SourceMapFileName);
+                    var declarationMapPath = Path.Combine(declarationOutputDirectory, emitResult.SourceMapFileName);
                     File.WriteAllText(declarationMapPath, declarationSourceMap, utf8);
                     emitted.Add(declarationPath);
                     emitted.Add(declarationMapPath);

@@ -101,6 +101,7 @@ static void PrintHelp()
     Console.WriteLine("  --jsxFragmentFactory <name> Classic JSX fragment expression.");
     Console.WriteLine("  --jsxImportSource <name> Automatic JSX runtime package.");
     Console.WriteLine("  --outDir <path>       Redirect output files to a directory.");
+    Console.WriteLine("  --declarationDir <path> Redirect declaration files to a directory.");
     Console.WriteLine("  --rootDir <path>      Set the common source directory.");
     Console.WriteLine("  --noEmitOnError       Skip emit when any diagnostic is an error.");
     Console.WriteLine("  --noEmitHelpers       Do not emit runtime helper functions.");
@@ -141,6 +142,7 @@ internal sealed class CommandLineOptions
     public bool? StrictNullChecks { get; private set; }
     public bool? ExactOptionalPropertyTypes { get; private set; }
     public string? OutDir { get; private set; }
+    public string? DeclarationDir { get; private set; }
     public string? RootDir { get; private set; }
     public string? Target { get; private set; }
     public string? Module { get; private set; }
@@ -240,6 +242,14 @@ internal sealed class CommandLineOptions
                     }
 
                     options.OutDir = outDir;
+                    break;
+                case "--declarationDir":
+                    if (!TryTakeValue(args, ref i, argument, out var declarationDir, out error))
+                    {
+                        return false;
+                    }
+
+                    options.DeclarationDir = declarationDir;
                     break;
                 case "--rootDir":
                     if (!TryTakeValue(args, ref i, argument, out var rootDir, out error))
@@ -452,6 +462,11 @@ internal sealed class CommandLineOptions
         if (OutDir is not null)
         {
             compilerOptions.OutDir = Path.GetFullPath(OutDir);
+        }
+
+        if (DeclarationDir is not null)
+        {
+            compilerOptions.DeclarationDir = Path.GetFullPath(DeclarationDir);
         }
 
         if (RootDir is not null)

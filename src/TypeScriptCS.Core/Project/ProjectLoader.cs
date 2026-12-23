@@ -185,9 +185,11 @@ public static partial class ProjectLoader
         {
             patterns = exclude;
         }
-        else if (options.OutDir is not null)
+        else if (options.OutDir is not null || options.DeclarationDir is not null)
         {
-            patterns = [options.OutDir];
+            patterns = new[] { options.OutDir, options.DeclarationDir }
+                .Where(static value => value is not null)
+                .Select(static value => value!);
         }
         else
         {

@@ -353,6 +353,7 @@ public static partial class ProjectLoader
         ApplyStringArray(compilerOptions, "customConditions", value => options.CustomConditions = value);
         ApplyPathString(compilerOptions, "rootDir", directory, projectDirectory, value => options.RootDir = value);
         ApplyPathString(compilerOptions, "outDir", directory, projectDirectory, value => options.OutDir = value);
+        ApplyPathString(compilerOptions, "declarationDir", directory, projectDirectory, value => options.DeclarationDir = value);
         ApplyPathString(compilerOptions, "baseUrl", directory, projectDirectory, value => options.BaseUrl = value);
 
         if (compilerOptions.TryGetProperty("paths", out var paths) && paths.ValueKind == JsonValueKind.Object)

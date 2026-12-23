@@ -137,6 +137,11 @@ public static class CompilerOptionValidator
             ReportOption(5069, "declarationMap", "declarationMap", "declaration", "composite");
         }
 
+        if (options.DeclarationDir is not null && !options.HasCompositeOrDeclaration)
+        {
+            ReportOption(5069, "declarationDir", "declarationDir", "declaration", "composite");
+        }
+
         if (options.EmitDeclarationOnly && !options.HasCompositeOrDeclaration)
         {
             ReportOption(5069, "emitDeclarationOnly", "emitDeclarationOnly", "declaration", "composite");

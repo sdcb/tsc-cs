@@ -140,6 +140,8 @@ public sealed class CompilerOptions
 
     public string? OutDir { get; set; }
 
+    public string? DeclarationDir { get; set; }
+
     public string? BaseUrl { get; set; }
 
     // The directory of the config file that supplied `paths`. Relative path mappings
