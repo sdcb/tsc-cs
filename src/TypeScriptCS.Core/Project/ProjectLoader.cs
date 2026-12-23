@@ -77,9 +77,23 @@ public static partial class ProjectLoader
         var excludeRegexes = excludePatterns.Select(static pattern => GlobToRegex(pattern, isExclude: true)).ToArray();
 
         var searchRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pattern in includePatterns)
         {
             var firstWildcard = pattern.IndexOfAny('*', '?');
+            if (firstWildcard < 0)
+            {
+                var exactPath = Path.GetFullPath(ReplaceConfigDirTemplate(pattern.Replace('/', Path.DirectorySeparatorChar), projectDirectory));
+                if (File.Exists(exactPath) &&
+                    includeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))) &&
+                    !excludeRegexes.Any(regex => regex.IsMatch(NormalizeAbsolutePattern(exactPath))))
+                {
+                    files.Add(exactPath);
+                }
+
+                continue;
+            }
+
             var prefix = firstWildcard >= 0 ? pattern[..firstWildcard] : pattern;
             var slash = prefix.LastIndexOf('/');
             var root = slash > 0
@@ -93,10 +107,9 @@ public static partial class ProjectLoader
             }
         }
 
-        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in searchRoots)
         {
-            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            foreach (var file in EnumerateFilesPruned(root, includePatterns, excludeRegexes))
             {
                 if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) &&
                      !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) &&
@@ -119,6 +132,47 @@ public static partial class ProjectLoader
         }
 
         return files.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static IEnumerable<string> EnumerateFilesPruned(
+        string root,
+        IReadOnlyList<string> includePatterns,
+        IReadOnlyList<Regex> excludeRegexes)
+    {
+        var directories = new Stack<string>();
+        directories.Push(root);
+        while (directories.Count > 0)
+        {
+            var directory = directories.Pop();
+            foreach (var file in Directory.EnumerateFiles(directory))
+            {
+                yield return file;
+            }
+
+            foreach (var child in Directory.EnumerateDirectories(directory))
+            {
+                var name = Path.GetFileName(child);
+                var absolute = NormalizeAbsolutePattern(Path.GetFullPath(child));
+                if (excludeRegexes.Any(regex => regex.IsMatch(absolute)))
+                {
+                    continue;
+                }
+
+                if (name.StartsWith('.') || name is "node_modules" or "bower_components" or "jspm_packages")
+                {
+                    var marker = "/" + name;
+                    var explicitlyIncluded = includePatterns.Any(pattern =>
+                        pattern.Contains(marker + "/", StringComparison.OrdinalIgnoreCase) ||
+                        pattern.EndsWith(marker, StringComparison.OrdinalIgnoreCase));
+                    if (!explicitlyIncluded)
+                    {
+                        continue;
+                    }
+                }
+
+                directories.Push(child);
+            }
+        }
     }
 
     private static IReadOnlyList<string> BuildExcludePatterns(
