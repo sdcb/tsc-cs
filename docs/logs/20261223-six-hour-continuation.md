@@ -148,3 +148,56 @@ artifacts for any reported conformance/performance claim.
 
 All accepted commits are pushed to `origin/main`; unrelated agent work is kept
 out of these commits until reviewed and verified together.
+
+## Hour-four checkpoint — through 11:55
+
+- The standard-decorator and semantic-gap waves were integrated and pushed
+  (`15494a6`, `9118c09`, `6f4eed2`, `d5ed6b0`, `86fb69f`, `2428508`, `09eb1bd`).
+  `15494a6` clean AOT run reached **178 passed / 28 failed / 3 skipped** and caught
+  one declaration-extension regression (`emit/multifile-typeof-import-type-only`).
+  Commit `8299667` preserved CommonJS local import extensions while retaining
+  extensionless unsafe `node_modules` fallback specifiers; the corrected run is
+  **179 passed / 27 failed / 3 skipped (206 executed, 86.9%)**, with **zero
+  candidate-vs-pinned-oracle failures**, **zero candidate regressions**, and a
+  passing wave-6 regression gate. All 27 failures are retained oracle-vs-historical-
+  baseline discrepancies.
+- Additional semantic and emitter waves landed:
+  - `37cd26e` and `2485333`: external function return / tuple inference, shortest
+    portable module specifiers, and `import type` alias expansion for declaration
+    portability diagnostics. `declarationEmitUnsafeImportSymbolName`,
+    `declarationEmitCommonJsModuleReferencedType`, and
+    `declarationEmitUsingTypeAlias1` now match the oracle fully.
+  - `c470ac5` and `04f2f3c`: block-scoped enums use `let`, and exported namespace
+    enums use the namespace container assignment shape. Combined with `6f4eed2`,
+    dotted namespace prefixes emit as merged blocks; `probe/enumMerging` now passes
+    byte-for-byte.
+  - `9118c09` and `d5ed6b0`: enum constant evaluation diagnostics TS2477/TS2478/
+    TS18033/TS2432, merged enum symbols without spurious TS2300, enum await/yield
+    diagnostics, arithmetic operand TS2362/TS2363, and destructuring binding checks.
+    `probe-enums-more` is **6/6 passed**.
+  - `86fb69f`: parser `[Await]`/`[Yield]` context tracking, TS1359 deferral, and
+    static-block/JSX recovery. `probe-classes-enums` and `probe-jsx` now have zero
+    candidate-diagnostic mismatches; `classStaticBlock22/26` and
+    `jsxAndTypeAssertion` exact oracle stdout matches.
+  - `7538652`: scanner hot-path optimization with experiment `0012-scanner-hotpaths.md`:
+    paired median token-scan gains of 9-20% on ASCII/Unicode/TSX/TS workloads and
+    61.7% on JSX text, with identical allocations, 1,428-case differential corpus
+    parity, four-workload Native AOT output gate, and curated regression gate PASS.
+  - `09eb1bd`: `noEmitHelpers` plumbed through tsconfig/CLI/emit options and redundant
+    assertion parentheses around high-precedence expressions dropped. Standard
+    decorator probe moved to **20 passed / 5 failed**, with all emissions matching
+    the oracle; remaining failures are three semantic-diagnostic source cases.
+- Extra probe status at this checkpoint: JSX **10 pass / 5 retained baseline-only /
+  1 skip** (candidate-clean), classes/enums **18 pass / 14 fail / 1 skip** (all
+  remaining candidate failures are emit/printer edge cases), enum-extra **6/6 pass**,
+  declaration portability **4 pass / 1 fail / 4 skip** after `f497790` and `65ff713`
+  (the remaining failure is the legacy CommonJS async/await + dynamic-import
+  lowering case). Integrated tests reached **438/438** at `7538652`, **441/441**
+  after `09eb1bd`, and **442/442** after `65ff713` in the shared tree.
+- Active agents at this checkpoint:
+  - **Newton:** class-static-block lowering/printer emit mismatches (13 probe configs).
+  - **Goodall:** standard-decorator semantic diagnostics (TS1238 class-decorator arity,
+    static-private TS18013, and contextual-types TS2304/TS7006).
+
+All accepted commits are pushed; the shared worktree is kept clean between waves and
+any remaining uncommitted files belong to an active agent.
