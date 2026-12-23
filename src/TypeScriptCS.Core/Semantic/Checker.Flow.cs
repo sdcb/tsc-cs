@@ -785,15 +785,14 @@ public sealed partial class Checker
             return;
         }
 
-        if (whenTrue &&
-            condition is IdentifierExpressionSyntax identifier &&
+        if (condition is IdentifierExpressionSyntax identifier &&
             TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
             _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition) &&
             _activeNarrowingConditionAliases.Add(aliasSymbol))
         {
             try
             {
-                ApplyNarrowing(state, aliasedCondition, true);
+                ApplyNarrowing(state, aliasedCondition, whenTrue);
             }
             finally
             {
@@ -1734,6 +1733,10 @@ public sealed partial class Checker
                 SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken =>
                 IsNarrowingConditionAliasExpression(binary.Left) &&
                 IsNarrowingConditionAliasExpression(binary.Right),
+            BinaryExpressionSyntax binary when binary.OperatorToken is
+                SyntaxKind.InstanceOfKeyword or SyntaxKind.InKeyword or
+                SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
+                SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken => true,
             _ => false,
         };
     }
