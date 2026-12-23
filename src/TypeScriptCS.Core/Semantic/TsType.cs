@@ -278,6 +278,27 @@ public sealed class IntersectionType : TsType
 {
     public IntersectionType(IReadOnlyList<TsType> types)
     {
+        var normalized = Normalize(types);
+        Types = normalized is IntersectionType { AliasDisplayName: null } intersection
+            ? intersection.Types
+            : [normalized];
+    }
+
+    private IntersectionType(IReadOnlyList<TsType> types, bool normalized)
+    {
+        _ = normalized;
+        Types = types.DistinctBy(DistinctKey).ToArray();
+    }
+
+    /// <summary>
+    /// Constructs the normalized result as its actual runtime type. Substitution callers that
+    /// return <see cref="TsType"/> must use this entry point because an intersection with
+    /// <c>{}</c> can collapse to a union, a single constituent, or <c>never</c>.
+    /// </summary>
+    internal static TsType CreateNormalized(IReadOnlyList<TsType> types) => Normalize(types);
+
+    private static TsType Normalize(IReadOnlyList<TsType> types)
+    {
         var flattened = new List<TsType>();
         foreach (var type in types)
         {
@@ -291,19 +312,249 @@ public sealed class IntersectionType : TsType
             }
         }
 
-        // `{}` is the empty object supertype; intersecting it with other constituents does not
-        // change the result, matching removeRedundantSupertypes in the pinned checker.
-        if (flattened.Count > 1)
+        if (flattened.Count == 0)
         {
-            var nonEmpty = flattened.Where(static type => !IsEmptyObjectType(type)).ToArray();
-            if (nonEmpty.Length > 0)
+            return PrimitiveType.Unknown;
+        }
+
+        if (flattened.Any(static type => IsNeverType(type)))
+        {
+            return PrimitiveType.Never;
+        }
+
+        var dominant = flattened.FirstOrDefault(static type => type is ErrorType) ??
+            (flattened.Any(static type => type.IsAny) ? PrimitiveType.Any : null);
+        if (dominant is not null)
+        {
+            return dominant;
+        }
+
+        // Unknown is the identity element for intersection. Removing it here also matches the
+        // pinned checker's observable normalization (`unknown & {}` is `{}` and `unknown & T` is T).
+        var constituents = flattened.Where(static type => !IsUnknownType(type)).ToList();
+        if (constituents.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        if (constituents.Count == 1)
+        {
+            return constituents[0];
+        }
+
+        return constituents.Any(static type => type is UnionType)
+            ? Distribute(constituents)
+            : NormalizeConstituents(constituents);
+    }
+
+    private const int MaxDistributedBranches = 1024;
+
+    private static TsType Distribute(IReadOnlyList<TsType> types)
+    {
+        // Provenance: internal/checker/checker.go getCrossProductIntersections. An intersection
+        // with a union is normalized into a union of intersections so union types remain at the
+        // top level. This is the substitution-time counterpart to TypeResolver's syntactic
+        // distribution pass.
+        var branches = new List<TsType[]> { Array.Empty<TsType>() };
+        foreach (var type in types)
+        {
+            IReadOnlyList<TsType> members = type is UnionType union ? union.Types : [type];
+            if (members.Count == 0)
             {
-                flattened = nonEmpty.ToList();
+                return PrimitiveType.Never;
+            }
+
+            if ((long)branches.Count * members.Count > MaxDistributedBranches)
+            {
+                return new IntersectionType(types, normalized: true);
+            }
+
+            var next = new List<TsType[]>(branches.Count * members.Count);
+            foreach (var branch in branches)
+            {
+                foreach (var member in members)
+                {
+                    var expanded = new TsType[branch.Length + 1];
+                    Array.Copy(branch, expanded, branch.Length);
+                    expanded[^1] = member;
+                    next.Add(expanded);
+                }
+            }
+
+            branches = next;
+        }
+
+        var distributed = new List<TsType>(branches.Count);
+        foreach (var branch in branches)
+        {
+            var normalized = Normalize(branch);
+            if (IsNeverType(normalized))
+            {
+                continue;
+            }
+
+            if (normalized is UnionType normalizedUnion)
+            {
+                distributed.AddRange(normalizedUnion.Types);
+            }
+            else
+            {
+                distributed.Add(normalized);
             }
         }
 
-        Types = flattened.DistinctBy(DistinctKey).ToArray();
+        if (distributed.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (distributed.Count == 1)
+        {
+            return distributed[0];
+        }
+
+        var result = new UnionType(distributed);
+        return result.Types.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => result.Types[0],
+            _ => result,
+        };
     }
+
+    private static TsType NormalizeConstituents(IReadOnlyList<TsType> rawTypes)
+    {
+        var types = rawTypes.DistinctBy(DistinctKey).ToList();
+        if (types.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        if (types.Count == 1)
+        {
+            return types[0];
+        }
+
+        if (types.Any(static type => IsNeverType(type)))
+        {
+            return PrimitiveType.Never;
+        }
+
+        var includes = TypeFlags.None;
+        var includesEmptyObject = false;
+        var distinctUnitCount = 0;
+        foreach (var type in types)
+        {
+            if (IsEmptyObjectType(type))
+            {
+                includesEmptyObject = true;
+                continue;
+            }
+
+            var flags = TypeFlagsClassifier.GetFlags(type) & TypeFlags.IncludesMask;
+            includes |= flags;
+            if ((flags & TypeFlags.Unit) != TypeFlags.None)
+            {
+                distinctUnitCount++;
+            }
+        }
+
+        if (distinctUnitCount > 1)
+        {
+            // Distinct unit types cannot overlap (for example `"a" & "b"` or `null & undefined`).
+            return PrimitiveType.Never;
+        }
+
+        var includesNullable = includes & TypeFlags.Nullable;
+        var includesDefinitelyNonNullable = includes & TypeFlags.DefinitelyNonNullable;
+        if (includesEmptyObject && includesNullable != TypeFlags.None ||
+            TypeRelations.StrictNullChecks &&
+            includesNullable != TypeFlags.None &&
+            includesDefinitelyNonNullable != TypeFlags.None)
+        {
+            // Provenance: internal/checker/checker.go getIntersectionTypeEx observable empty-set
+            // check. Under strict null checks, null/undefined cannot intersect an object, empty
+            // object, or another definitely non-nullable domain.
+            return PrimitiveType.Never;
+        }
+
+        if (includesNullable != TypeFlags.None &&
+            TypeRelations.StrictNullChecks &&
+            (includes & (TypeFlags.Object | TypeFlags.NonPrimitive)) != TypeFlags.None)
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (TypeRelations.StrictNullChecks &&
+            (includes & TypeFlags.VoidLike) != TypeFlags.None &&
+            (includes & TypeFlags.Null) != TypeFlags.None)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var removeString = (includes & TypeFlags.String) != TypeFlags.None &&
+            (includes & (TypeFlags.StringLiteral | TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) != TypeFlags.None;
+        var removeNumber = (includes & TypeFlags.Number) != TypeFlags.None &&
+            (includes & TypeFlags.NumberLiteral) != TypeFlags.None;
+        var removeBigInt = (includes & TypeFlags.BigInt) != TypeFlags.None &&
+            (includes & TypeFlags.BigIntLiteral) != TypeFlags.None;
+        var removeSymbol = (includes & TypeFlags.ESSymbol) != TypeFlags.None &&
+            (includes & TypeFlags.UniqueESSymbol) != TypeFlags.None;
+        var removeVoid = (includes & TypeFlags.Void) != TypeFlags.None &&
+            (includes & TypeFlags.Undefined) != TypeFlags.None;
+        var removeEmptyObject = includesEmptyObject && includesDefinitelyNonNullable != TypeFlags.None;
+
+        var kept = new List<TsType>(types.Count);
+        var keptEmptyObject = false;
+        foreach (var type in types)
+        {
+            if (IsEmptyObjectType(type))
+            {
+                if (removeEmptyObject)
+                {
+                    continue;
+                }
+
+                if (keptEmptyObject)
+                {
+                    continue;
+                }
+
+                keptEmptyObject = true;
+            }
+            else
+            {
+                var flags = TypeFlagsClassifier.GetFlags(type);
+                if (removeString && flags == TypeFlags.String ||
+                    removeNumber && flags == TypeFlags.Number ||
+                    removeBigInt && flags == TypeFlags.BigInt ||
+                    removeSymbol && flags == TypeFlags.ESSymbol ||
+                    removeVoid && flags == TypeFlags.Void)
+                {
+                    continue;
+                }
+            }
+
+            kept.Add(type);
+        }
+
+        if (kept.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        return kept.Count == 1
+            ? kept[0]
+            : new IntersectionType(kept, normalized: true);
+    }
+
+    private static bool IsNeverType(TsType type) =>
+        type.IsNever ||
+        type is UnionType { Types.Count: 0 } ||
+        type is IntersectionType intersection && intersection.Types.Count > 0 && intersection.Types.All(IsNeverType);
+
+    private static bool IsUnknownType(TsType type) =>
+        type is PrimitiveType { DisplayName: "unknown" };
 
     public IReadOnlyList<TsType> Types { get; }
 
@@ -311,10 +562,14 @@ public sealed class IntersectionType : TsType
 
     public override string DisplayName => AliasDisplayName ?? string.Join(" & ", Types.Select(static type => type.DisplayName));
 
+    public override bool IsAny => Types.Count == 1 && Types[0].IsAny;
+
+    public override bool IsNever => Types.Count == 1 && Types[0].IsNever;
+
     public override bool IsObjectLike => Types.Any(static type => type.IsObjectLike);
 
     private static bool IsEmptyObjectType(TsType type) =>
-        type is ObjectType { Name: null, AliasDisplayName: null, IndexValueType: null, ArrayElementType: null, IsArrayDerived: false } obj &&
+        type is ObjectType { Name: null, IndexValueType: null, ArrayElementType: null, IsArrayDerived: false } obj &&
         obj.Properties.Count == 0 && obj.IndexSignatures.Count == 0 && obj.CallSignatures.Count == 0 && obj.ConstructSignatures.Count == 0;
 }
 
@@ -1246,6 +1501,18 @@ public static class TypeRelations
         if (ReferenceEquals(source, target))
         {
             return true;
+        }
+
+        if (source is IntersectionType { Types.Count: 1 } sourceSingletonIntersection &&
+            !ReferenceEquals(sourceSingletonIntersection.Types[0], sourceSingletonIntersection))
+        {
+            return IsAssignableTo(sourceSingletonIntersection.Types[0], target, active, out failure);
+        }
+
+        if (target is IntersectionType { Types.Count: 1 } targetSingletonIntersection &&
+            !ReferenceEquals(targetSingletonIntersection.Types[0], targetSingletonIntersection))
+        {
+            return IsAssignableTo(source, targetSingletonIntersection.Types[0], active, out failure);
         }
 
         if (source.IsAny || target.IsAny || source.IsNever || target is PrimitiveType { DisplayName: "unknown" })
@@ -3995,6 +4262,18 @@ public static class TypeRelations
             return true;
         }
 
+        if (left is IntersectionType { Types.Count: 1 } leftSingletonIntersection &&
+            !ReferenceEquals(leftSingletonIntersection.Types[0], leftSingletonIntersection))
+        {
+            return AreStructurallyEquivalent(leftSingletonIntersection.Types[0], right, active, depth, ref steps);
+        }
+
+        if (right is IntersectionType { Types.Count: 1 } rightSingletonIntersection &&
+            !ReferenceEquals(rightSingletonIntersection.Types[0], rightSingletonIntersection))
+        {
+            return AreStructurallyEquivalent(left, rightSingletonIntersection.Types[0], active, depth, ref steps);
+        }
+
         if (depth > 24 || steps-- <= 0)
         {
             return false;
@@ -5333,8 +5612,20 @@ public static class TypeRelations
                         return intersection;
                     }
 
-                    var substitutedIntersection = new IntersectionType(substitutedIntersectionTypes);
-                    substitutedIntersection.AliasDisplayName = intersection.AliasDisplayName;
+                    var substitutedIntersection = IntersectionType.CreateNormalized(substitutedIntersectionTypes);
+                    if (intersection.AliasDisplayName is not null)
+                    {
+                        switch (substitutedIntersection)
+                        {
+                            case IntersectionType normalizedIntersection:
+                                normalizedIntersection.AliasDisplayName = intersection.AliasDisplayName;
+                                break;
+                            case UnionType normalizedUnion:
+                                normalizedUnion.AliasDisplayName = intersection.AliasDisplayName;
+                                break;
+                        }
+                    }
+
                     return substitutedIntersection;
                 case DeferredType deferred:
                     if (_deferred.TryGetValue(deferred, out var substitutedDeferred))
@@ -5976,6 +6267,18 @@ public static class TypeRelations
         if (ReferenceEquals(left, right))
         {
             return true;
+        }
+
+        if (left is IntersectionType { Types.Count: 1 } leftSingletonIntersection &&
+            !ReferenceEquals(leftSingletonIntersection.Types[0], leftSingletonIntersection))
+        {
+            return AreIdenticalCore(leftSingletonIntersection.Types[0], right, context, depth);
+        }
+
+        if (right is IntersectionType { Types.Count: 1 } rightSingletonIntersection &&
+            !ReferenceEquals(rightSingletonIntersection.Types[0], rightSingletonIntersection))
+        {
+            return AreIdenticalCore(left, rightSingletonIntersection.Types[0], context, depth);
         }
 
         if (depth > IdentityComparisonContext.MaxDepth || context.Steps >= IdentityComparisonContext.MaxSteps)
