@@ -671,6 +671,9 @@ internal sealed class InferenceConditionalType(
 
 public sealed class TypeResolver
 {
+    internal static readonly object ThisTypeIdentity = new();
+    internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
+
     private static readonly IReadOnlyDictionary<string, TsType> EmptyEnvironment = ImmutableDictionary<string, TsType>.Empty;
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
@@ -748,7 +751,7 @@ public sealed class TypeResolver
             TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword } => PrimitiveType.Symbol,
             TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword, Type: var operand } => new KeyOfType(ResolveType(operand, environment)),
             TypeQuerySyntax query => ResolveTypeQuery(query, environment),
-            ThisTypeSyntax => environment.TryGetValue("this", out var thisType) ? thisType : new OpaqueType("this"),
+            ThisTypeSyntax => environment.TryGetValue("this", out var thisType) ? thisType : ThisType,
             RestTypeSyntax rest => ResolveType(rest.Type, environment),
             OptionalTypeSyntax optional => new UnionType([ResolveType(optional.Type, environment), PrimitiveType.Undefined]),
             TypePredicateSyntax => PrimitiveType.Boolean,

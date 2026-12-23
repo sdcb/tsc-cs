@@ -1945,6 +1945,15 @@ public static class TypeRelations
         return substituter.Apply(type);
     }
 
+    internal static TsType SubstituteThis(TsType type, TsType receiver)
+    {
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+        {
+            [TypeResolver.ThisTypeIdentity] = receiver,
+        };
+        return TypeSubstitutionHelpers.SubstituteIfAffected(type, mapping);
+    }
+
     internal sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
     {
         private readonly Dictionary<ObjectType, ObjectType> _objects = new(ReferenceEqualityComparer.Instance);

@@ -247,6 +247,32 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void ResolvesPolymorphicThisAndConstructSignatureInference()
+    {
+        const string source = """
+            type Out<T> = T extends { _zod: { output: any } } ? Required<T['_zod']>['output'] : unknown
+            interface Base {
+              readonly _zod: { output: string }
+              clone(): this
+              check(value: Out<this>): this
+            }
+            interface Derived extends Base { extra: number }
+            declare const derived: Derived
+            const clone: Derived = derived.clone()
+            clone.extra
+            derived.check('ok')
+
+            interface SchemaClass<T> { new(): T }
+            interface Ctor<T> { new(): T }
+            declare function make<T extends { x: number }>(schema: SchemaClass<T>): T
+            declare const derivedCtor: Ctor<{ x: number; y: string }>
+            const made: { x: number; y: string } = make(derivedCtor)
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>

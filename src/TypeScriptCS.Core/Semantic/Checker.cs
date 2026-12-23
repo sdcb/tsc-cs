@@ -3183,6 +3183,28 @@ public sealed partial class Checker
                     return;
                 }
 
+                for (var i = 0; i < parameterObject.ConstructSignatures.Count && i < argumentObject.ConstructSignatures.Count; i++)
+                {
+                    var parameterConstructor = parameterObject.ConstructSignatures[i];
+                    var argumentConstructor = argumentObject.ConstructSignatures[i];
+                    InferTypeArguments(parameterConstructor.InstanceType, argumentConstructor.InstanceType, mapping, visited, depth + 1);
+                    for (var j = 0; j < parameterConstructor.Parameters.Count && j < argumentConstructor.Parameters.Count; j++)
+                    {
+                        InferTypeArguments(parameterConstructor.Parameters[j].Type, argumentConstructor.Parameters[j].Type, mapping, visited, depth + 1);
+                    }
+                }
+
+                for (var i = 0; i < parameterObject.CallSignatures.Count && i < argumentObject.CallSignatures.Count; i++)
+                {
+                    var parameterCall = parameterObject.CallSignatures[i];
+                    var argumentCall = argumentObject.CallSignatures[i];
+                    InferTypeArguments(parameterCall.ReturnType, argumentCall.ReturnType, mapping, visited, depth + 1);
+                    for (var j = 0; j < parameterCall.Parameters.Count && j < argumentCall.Parameters.Count; j++)
+                    {
+                        InferTypeArguments(parameterCall.Parameters[j].Type, argumentCall.Parameters[j].Type, mapping, visited, depth + 1);
+                    }
+                }
+
                 foreach (var parameterProperty in parameterObject.Properties)
                 {
                     var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Name == parameterProperty.Name);
@@ -3190,6 +3212,14 @@ public sealed partial class Checker
                     {
                         InferTypeArguments(parameterProperty.Type, argumentProperty.Type, mapping, visited, depth + 1);
                     }
+                }
+
+                return;
+            case ConstructorType parameterConstructor when argumentType is ConstructorType argumentConstructor:
+                InferTypeArguments(parameterConstructor.InstanceType, argumentConstructor.InstanceType, mapping, visited, depth + 1);
+                for (var i = 0; i < parameterConstructor.Parameters.Count && i < argumentConstructor.Parameters.Count; i++)
+                {
+                    InferTypeArguments(parameterConstructor.Parameters[i].Type, argumentConstructor.Parameters[i].Type, mapping, visited, depth + 1);
                 }
 
                 return;
@@ -3462,7 +3492,7 @@ public sealed partial class Checker
 
         if (TryGetPropertyType(type, propertyName, out var propertyType))
         {
-            return propertyType;
+            return TypeRelations.SubstituteThis(propertyType, type);
         }
 
         ReportMissingProperty(nameSpan, propertyName, type);
@@ -3499,7 +3529,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            propertyTypes.Add(memberPropertyType);
+            propertyTypes.Add(TypeRelations.SubstituteThis(memberPropertyType, member));
         }
 
         if (missingMembers.Count == 0 && StrictNullChecks && nullishMembers.Length > 0)
