@@ -151,6 +151,14 @@ public sealed partial class JavaScriptEmitter
                 break;
             }
 
+            if (_cjsPlan?.IsActive == true &&
+                statement is ImportEqualsDeclarationSyntax importEquals &&
+                _cjsPlan.SkipStatements.Contains(importEquals))
+            {
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
+                continue;
+            }
+
             if (_cjsPlan?.IsActive == true)
             {
                 if (statement is not ExportDeclarationSyntax { ModuleSpecifier: null, NamedExports.Count: 0, NamespaceExport: null })
@@ -1129,6 +1137,7 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine();
         _writer.Indent();
         PushNamespaceShadowScope(GetBlockScopedNames(block.Statements));
+        PushCjsShadowScope(GetBlockScopedNames(block.Statements));
         _blockScopedStatementDepth++;
         try
         {
@@ -1145,6 +1154,7 @@ public sealed partial class JavaScriptEmitter
         finally
         {
             _blockScopedStatementDepth--;
+            PopCjsShadowScope();
             PopNamespaceShadowScope();
         }
 
@@ -1159,12 +1169,14 @@ public sealed partial class JavaScriptEmitter
         EnterNamespaceFunctionBody();
         _blockScopedStatementDepth++;
         PushNamespaceShadowScope(GetFunctionScopedNames(block.Statements));
+        PushCjsShadowScope(GetFunctionScopedNames(block.Statements));
         try
         {
             EmitFunctionBodyCore(block, allowCompact);
         }
         finally
         {
+            PopCjsShadowScope();
             PopNamespaceShadowScope();
             _blockScopedStatementDepth--;
             ExitNamespaceFunctionBody();
@@ -2347,7 +2359,8 @@ public sealed partial class JavaScriptEmitter
         }
 
         var comment = expression.Source.ToString(start, position - start);
-        if (!comment.Contains("@__PURE__", StringComparison.Ordinal))
+        if (!comment.Contains("@__PURE__", StringComparison.Ordinal) &&
+            !comment.Contains("#__PURE__", StringComparison.Ordinal))
         {
             return false;
         }

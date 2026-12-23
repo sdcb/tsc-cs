@@ -240,15 +240,26 @@ public sealed partial class JavaScriptEmitter
             switch (statement)
             {
                 case ImportEqualsDeclarationSyntax importEquals:
+                    var exported = (importEquals.Modifiers & SyntaxModifiers.Export) != 0;
                     if (importEquals.ModuleReference is ExternalModuleReferenceSyntax)
                     {
-                        var exported = (importEquals.Modifiers & SyntaxModifiers.Export) != 0;
                         plan.ExportImportEquals[importEquals] = exported;
-                        if (exported)
+                        if (importEquals.IsTypeOnly && !exported)
+                        {
+                            plan.SkipStatements.Add(importEquals);
+                        }
+                        else if (exported)
                         {
                             AddExportedName(plan, new CjsExportName(importEquals.Name.Value, false));
                             plan.IdentifierReplacements[importEquals.Name.Value] = "exports." + importEquals.Name.Value;
                         }
+                    }
+                    else if (!exported &&
+                             (importEquals.IsTypeOnly || !usedImportNames.Contains(importEquals.Name.Value)))
+                    {
+                        // `import Alias = Namespace.Export` only creates a runtime binding when the
+                        // alias is referenced in a value position (or explicitly exported).
+                        plan.SkipStatements.Add(importEquals);
                     }
 
                     break;
@@ -477,6 +488,49 @@ public sealed partial class JavaScriptEmitter
         : new CjsExportName(name.Value, false);
 
     private static bool IsDefaultModuleExportName(NameSyntax name) => GetModuleExportNameText(name) == "default";
+
+    private static void AddQualifiedImportEqualsValueDependencies(
+        SourceFileSyntax sourceFile,
+        HashSet<string> usedNames)
+    {
+        var aliases = sourceFile.Statements
+            .OfType<ImportEqualsDeclarationSyntax>()
+            .Where(static alias =>
+                !alias.IsTypeOnly &&
+                alias.ModuleReference is not ExternalModuleReferenceSyntax)
+            .ToArray();
+        if (aliases.Length == 0)
+        {
+            return;
+        }
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var alias in aliases)
+            {
+                var isExported = (alias.Modifiers & SyntaxModifiers.Export) != 0;
+                if (!isExported && !usedNames.Contains(alias.Name.Value))
+                {
+                    continue;
+                }
+
+                var root = GetEntityNameRoot(alias.ModuleReference);
+                if (root is not null && usedNames.Add(root))
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    private static string? GetEntityNameRoot(SyntaxNode reference) => reference switch
+    {
+        IdentifierNameSyntax identifier => identifier.Value,
+        QualifiedNameSyntax qualified => GetEntityNameRoot(qualified.Left),
+        _ => null,
+    };
 
     private static string GetModuleExportNameText(NameSyntax name) => name is LiteralNameSyntax
         ? UnquoteString(name.Value)
@@ -791,11 +845,39 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        _writer.Write("const ");
+        _writer.Write("var ");
         WriteIdentifier(importEquals.Name);
         _writer.Write(" = ");
-        _writer.WriteUtf8(importEquals.ModuleReference.Source.Slice(importEquals.ModuleReference.Span));
+        WriteCjsModuleReference(importEquals.ModuleReference);
         _writer.WriteLine(";");
+    }
+
+    private void WriteCjsModuleReference(SyntaxNode reference)
+    {
+        switch (reference)
+        {
+            case IdentifierNameSyntax identifier:
+                if (_cjsPlan?.IsActive == true &&
+                    !IsCjsShadowed(identifier.Value) &&
+                    _cjsPlan.IdentifierReplacements.TryGetValue(identifier.Value, out var replacement))
+                {
+                    _writer.Write(replacement);
+                }
+                else
+                {
+                    WriteIdentifier(identifier);
+                }
+
+                break;
+            case QualifiedNameSyntax qualified:
+                WriteCjsModuleReference(qualified.Left);
+                _writer.Write('.');
+                WriteIdentifier(qualified.Right);
+                break;
+            default:
+                _writer.WriteUtf8(reference.Source.Slice(reference.Span));
+                break;
+        }
     }
 
     private void EmitCommonJsReexport(ExportDeclarationSyntax exportDeclaration, CjsModulePlan plan)
@@ -878,12 +960,85 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write("exports.");
                 _writer.Write(name);
                 _writer.Write(" = ");
+                EmitCjsExportedInitializerComments(declaration);
                 WriteExpression(declaration.Initializer);
                 _writer.WriteLine(";");
             }
         }
 
         EmitAttachedExports(plan, variable);
+    }
+
+    private void EmitCjsExportedInitializerComments(VariableDeclarationSyntax declaration)
+    {
+        var initializer = declaration.Initializer;
+        if (initializer is null)
+        {
+            return;
+        }
+
+        var source = declaration.Source;
+        var bytes = source.Bytes;
+        var start = Math.Clamp(declaration.Name.Span.End, 0, bytes.Length);
+        var end = Math.Clamp(initializer.Span.Start, start, bytes.Length);
+        if (end <= start)
+        {
+            return;
+        }
+
+        var comments = ScanCommentsInRange(source, start, end);
+        var equals = end - 1;
+        while (equals >= start)
+        {
+            if (bytes[equals] == (byte)'=' && !IsInsideComment(comments, equals))
+            {
+                var previous = equals > start ? bytes[equals - 1] : (byte)0;
+                var next = equals + 1 < end ? bytes[equals + 1] : (byte)0;
+                if (previous is not (byte)'=' and not (byte)'!' and not (byte)'<' and not (byte)'>' &&
+                    next is not (byte)'=' and not (byte)'>')
+                {
+                    break;
+                }
+            }
+
+            equals--;
+        }
+
+        if (equals < start)
+        {
+            return;
+        }
+
+        var leadingCommentStart = -1;
+        foreach (var comment in comments)
+        {
+            if (comment.Start <= equals || _emittedLeadingComments.Contains(comment.Start))
+            {
+                continue;
+            }
+
+            if (HasLineBreakBetween(source, equals + 1, comment.Start))
+            {
+                if (leadingCommentStart < 0)
+                {
+                    leadingCommentStart = comment.Start;
+                }
+            }
+            else if (leadingCommentStart < 0)
+            {
+                // The CommonJS transform replaces the variable declaration with an export
+                // assignment, so a comment on the `=` line is not retained by the oracle.
+                _emittedLeadingComments.Add(comment.Start);
+            }
+        }
+
+        if (leadingCommentStart < 0)
+        {
+            return;
+        }
+
+        _writer.WriteLine();
+        EmitCommentsInRange(source, leadingCommentStart, end);
     }
 
     private void EmitAttachedExports(CjsModulePlan plan, SyntaxNode statement)
@@ -926,13 +1081,18 @@ public sealed partial class JavaScriptEmitter
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
-            if (parameter.Name is IdentifierNameSyntax identifier)
+            foreach (var name in EnumerateBindingNames(parameter.Name))
             {
-                names.Add(identifier.Value);
+                names.Add(name);
             }
         }
 
         _cjsShadowScopes.Push(names);
+    }
+
+    private void PushCjsShadowScope(IEnumerable<string> names)
+    {
+        _cjsShadowScopes.Push(new HashSet<string>(names, StringComparer.Ordinal));
     }
 
     private void PopCjsShadowScope()
@@ -1030,6 +1190,7 @@ public sealed partial class JavaScriptEmitter
             CollectValueStatement(statement, names);
         }
 
+        AddQualifiedImportEqualsValueDependencies(sourceFile, names);
         return names;
     }
 
