@@ -60,6 +60,21 @@ public sealed class NamespaceMemberMergeWave11Tests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void DoesNotExposeNonExportedNamespaceMembersAsAmbientExports()
+    {
+        const string source = """
+            namespace N {
+                class Hidden {}
+            }
+            const value = N.Hidden;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2339, diagnostic.Code);
+        Assert.Contains("Property 'Hidden' does not exist", diagnostic.Message);
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source)
     {
         var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-namespace-merge-wave11", Guid.NewGuid().ToString("N"));
