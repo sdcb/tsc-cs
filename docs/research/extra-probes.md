@@ -85,6 +85,9 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   and property-key-type checks (TS2304/TS2464 in `declComputedEnum2/3`); and declaration
   type inference still needs to serialize unique-symbol/literal-keyed class members and
   related static/member types (`declComputedMember`, computed-name family).
+  An initial paired-TS2300 implementation was tried in `c16d98b` and reverted in
+  `38c2fcd` because it over-reported `declDestructuring5`; the next implementation needs
+  the declaration-merging/overload scope distinctions rather than a simple scope lookup.
 
 ## Method notes
 

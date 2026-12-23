@@ -305,6 +305,11 @@ uncommitted until full review and differential verification.
   and allocated `_default_1` when `_default` already exists. Exploratory
   `probe-declarations-more2` improved from 4/15/2 to **6 passed / 13 failed / 2 skipped**;
   full tests reached **481/481** and curated gate remained **179/27/3, 0 regressions**.
+- **Rejected duplicate-binding experiment**: `c16d98b` added paired TS2300 diagnostics for
+  nested parameter bindings, fixing `declDestructuring2` diagnostics, but over-reported
+  TS2300 for `declDestructuring5`. It was reverted in `38c2fcd`; the net code tree is
+  identical to the clean verified `8f88079` state and the next-wave scope distinction is
+  documented in `docs/research/extra-probes.md`.
 - **Authoritative clean Native AOT verification**: a detached worktree at `8f88079`
   (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final3`) was published with
   `PublishAot=true` and run against the pinned oracle over all 159 sources / 209 curated
