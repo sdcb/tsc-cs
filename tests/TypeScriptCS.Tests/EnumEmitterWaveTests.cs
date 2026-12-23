@@ -117,6 +117,31 @@ public sealed class EnumEmitterWaveTests
         Assert.DoesNotContain(diagnostics.Diagnostics, diagnostic => diagnostic.Code == 1005 && diagnostic.Message == "',' expected.");
     }
 
+    [Fact]
+    public void EmitsMergedEnumsWithOneVariableDeclarationAndSharedConstants()
+    {
+        const string source = """
+            export enum Animals { Cat = 1 }
+            export enum Animals { Dog = 2 }
+            export enum Animals { CatDog = Cat | Dog }
+            """ + "\n";
+
+        Assert.Equal(
+            """
+            export var Animals;
+            (function (Animals) {
+                Animals[Animals["Cat"] = 1] = "Cat";
+            })(Animals || (Animals = {}));
+            (function (Animals) {
+                Animals[Animals["Dog"] = 2] = "Dog";
+            })(Animals || (Animals = {}));
+            (function (Animals) {
+                Animals[Animals["CatDog"] = 3] = "CatDog";
+            })(Animals || (Animals = {}));
+            """ + "\n",
+            EmitJavaScript(source));
+    }
+
     private static string EmitJavaScript(string source)
     {
         var diagnostics = new DiagnosticBag();

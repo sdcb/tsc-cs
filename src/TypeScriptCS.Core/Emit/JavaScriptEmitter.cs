@@ -14,6 +14,15 @@ public sealed partial class JavaScriptEmitter
     private int _sourceIndex;
     private readonly HashSet<int> _emittedLeadingComments = [];
     private readonly HashSet<string> _emittedNamespaceDeclarations = new(StringComparer.Ordinal);
+    private readonly Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan> _enumDeclarationPlans =
+        new(ReferenceEqualityComparer.Instance);
+
+    private sealed record EnumDeclarationPlan(
+        bool EmitVariable,
+        bool HasPreviousDeclaration,
+        EnumConstantValue PreviousValue,
+        Dictionary<string, EnumConstantValue> InitialValues,
+        IReadOnlySet<string> AllMemberNames);
 
     public JavaScriptEmitter()
         : this(new JavaScriptEmitOptions())
@@ -29,6 +38,7 @@ public sealed partial class JavaScriptEmitter
     {
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         PreAnalyzeSourceFile(sourceFile);
+        PrepareEnumDeclarationFeatures(sourceFile.Statements);
         var emittedRuntimeStatement = false;
         var startIndex = 0;
         HashSet<string>? unusedImportIdentifiers = null;
@@ -563,26 +573,38 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!suppressExport)
+        _enumDeclarationPlans.TryGetValue(declaration, out var plan);
+        if (plan?.EmitVariable != false)
         {
-            EmitExportPrefix(declaration.Modifiers, declaration);
+            if (!suppressExport)
+            {
+                EmitExportPrefix(declaration.Modifiers, declaration);
+            }
+
+            _writer.Write("var ");
+            WriteIdentifier(declaration.Name);
+            _writer.WriteLine(";");
         }
-        _writer.Write("var ");
-        WriteIdentifier(declaration.Name);
-        _writer.WriteLine(";");
         _writer.Write("(function (");
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(") {");
         _writer.Indent();
-        var values = new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
-        var memberNames = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var member in declaration.Members)
+        var values = plan is null
+            ? new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal)
+            : new Dictionary<string, EnumConstantValue>(plan.InitialValues, StringComparer.Ordinal);
+        var memberNames = plan is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(plan.AllMemberNames, StringComparer.Ordinal);
+        if (plan is null)
         {
-            memberNames.Add(GetEnumMemberName(member.Name));
+            foreach (var member in declaration.Members)
+            {
+                memberNames.Add(GetEnumMemberName(member.Name));
+            }
         }
 
-        var previousValue = EnumConstantValue.Unknown;
-        var hasPrevious = false;
+        var previousValue = plan?.PreviousValue ?? EnumConstantValue.Unknown;
+        var hasPrevious = plan?.HasPreviousDeclaration ?? false;
         foreach (var member in declaration.Members)
         {
             var memberName = GetEnumMemberName(member.Name);
@@ -674,6 +696,87 @@ public sealed partial class JavaScriptEmitter
         name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral
             ? UnquoteEnumName(name.Text)
             : name.Text;
+
+    private void PrepareEnumDeclarationFeatures(IReadOnlyList<StatementSyntax> statements)
+    {
+        var allMemberNames = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var statement in statements)
+        {
+            if (statement is EnumDeclarationSyntax enumDeclaration)
+            {
+                var name = enumDeclaration.Name.Value;
+                if (!allMemberNames.TryGetValue(name, out var members))
+                {
+                    members = new HashSet<string>(StringComparer.Ordinal);
+                    allMemberNames[name] = members;
+                }
+
+                foreach (var member in enumDeclaration.Members)
+                {
+                    members.Add(GetEnumMemberName(member.Name));
+                }
+            }
+        }
+
+        var state = new Dictionary<string, (Dictionary<string, EnumConstantValue> Values, EnumConstantValue Previous, bool HasPrevious)>(StringComparer.Ordinal);
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case EnumDeclarationSyntax enumDeclaration:
+                {
+                    var name = enumDeclaration.Name.Value;
+                    var hasPrevious = state.TryGetValue(name, out var previous);
+                    var initialValues = hasPrevious
+                        ? new Dictionary<string, EnumConstantValue>(previous.Values, StringComparer.Ordinal)
+                        : new Dictionary<string, EnumConstantValue>(StringComparer.Ordinal);
+                    var values = new Dictionary<string, EnumConstantValue>(initialValues, StringComparer.Ordinal);
+                    var previousValue = hasPrevious ? previous.Previous : EnumConstantValue.Unknown;
+                    var memberHasPrevious = hasPrevious;
+                    foreach (var member in enumDeclaration.Members)
+                    {
+                        EnumConstantValue value;
+                        if (member.Initializer is not null)
+                        {
+                            EnumConstantEvaluator.TryEvaluate(member.Initializer, values, out value);
+                        }
+                        else if (!memberHasPrevious)
+                        {
+                            value = EnumConstantValue.FromNumber(0);
+                        }
+                        else if (previousValue.Kind == EnumConstantValueKind.Number)
+                        {
+                            value = EnumConstantValue.FromNumber(previousValue.Number + 1);
+                        }
+                        else
+                        {
+                            value = EnumConstantValue.Unknown;
+                        }
+
+                        var memberName = GetEnumMemberName(member.Name);
+                        values[memberName] = value;
+                        previousValue = value;
+                        memberHasPrevious = true;
+                    }
+
+                    _enumDeclarationPlans[enumDeclaration] = new EnumDeclarationPlan(
+                        EmitVariable: !hasPrevious,
+                        HasPreviousDeclaration: hasPrevious,
+                        PreviousValue: hasPrevious ? previous.Previous : EnumConstantValue.Unknown,
+                        InitialValues: initialValues,
+                        AllMemberNames: allMemberNames[name]);
+                    state[name] = (values, previousValue, true);
+                    break;
+                }
+                case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+                    PrepareEnumDeclarationFeatures(moduleBlock.Statements);
+                    break;
+                case BlockSyntax block:
+                    PrepareEnumDeclarationFeatures(block.Statements);
+                    break;
+            }
+        }
+    }
 
     private void WriteEnumInitializerExpression(
         EnumDeclarationSyntax declaration,
