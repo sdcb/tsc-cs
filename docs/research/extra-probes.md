@@ -27,6 +27,7 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
 | Declaration portability | 6 / 9 | TS2883 portability warnings and declaration blocking for nested `node_modules`, re-exported type aliases, CommonJS modules, default-export object `Object.assign` |
 | Standard ES decorators | 12 / 25 | target-lowered and native decorators, fields/accessors/methods/private members, class expressions, `extends`, contextual types |
 | Declarations more | 12 / 12 | declaration widening, binding/array destructuring, computed class members, indirect aliases, arrow generics, heritage `any` |
+| Declarations more 2 | 19 / 21 | default export follow-ups, destructuring variants, computed enum/name declarations, class private/conflict cases |
 | Module resolution | 12 / 15 | `extends`/node import mode, JSON modules, path/package resolution; many official units are deliberately skipped by harness safety limits |
 
 ## Findings and follow-up status
@@ -71,6 +72,12 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   with speculative type-grammar validation; parsing all 77 files in parse-only mode now
   completes in about **621 ms** on CoreCLR, and `checker.ts` parses cleanly in **150 ms**
   with zero diagnostics. Full semantic checking of that project remains future work.
+- A second exploratory declaration manifest (`probe-declarations-more2`) recorded **4
+  passed / 15 failed / 2 skipped** configurations on the first run. It seeds the next
+  wave with three diagnostic gaps (TS2300 destructuring, TS2304/TS2464 computed-enum cases)
+  and twelve declaration-emit mismatches across default-export, destructuring, computed-name,
+  and private/conflicting class-member cases; `declAliasInlining` also carries one retained
+  oracle-vs-official-baseline discrepancy.
 
 ## Method notes
 

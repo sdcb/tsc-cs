@@ -326,3 +326,6 @@ uncommitted until full review and differential verification.
   concurrent test run; immediate and subsequent full runs passed cleanly and it did not
   reproduce. All accepted code/test/doc changes are pushed; `origin/main` matches the
   clean verified code head `2c0e8e3` (this log/status update commits documentation only).
+  A subsequent exploratory manifest (`probe-declarations-more2`, 19 sources / 21
+  configurations) was kept out of the curated gate and recorded **4 passed / 15 failed /
+  2 skipped** as next-wave seed data.
