@@ -882,7 +882,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public SyntaxKind? DeclarationKind { get; init; }
 
-    public bool IsFunction { get; init; }
+    public bool IsFunction { get; set; }
 
     public VariableDeclarationSyntax? VariableDeclaration { get; init; }
 
@@ -909,7 +909,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public ExpressionSyntax? ExportExpressionDeclaration { get; init; }
 
-    public ClassDeclarationSyntax? ClassDeclaration { get; init; }
+    public ClassDeclarationSyntax? ClassDeclaration { get; set; }
 
     public EnumDeclarationSyntax? EnumDeclaration { get; init; }
 
@@ -935,7 +935,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
         }
     }
 
-    public TypeSymbol? DeclarationTypeSymbol { get; init; }
+    public TypeSymbol? DeclarationTypeSymbol { get; set; }
 
     public bool IsTypeResolved { get; set; }
 
@@ -992,6 +992,37 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
         foreach (var span in incoming.DeclarationSpans)
         {
             AddDeclarationSpan(span);
+        }
+    }
+
+    internal void AbsorbMergedNamespacesFrom(ValueSymbol incoming)
+    {
+        foreach (var namespaceSymbol in incoming.MergedNamespaceValues)
+        {
+            AddMergedNamespaceValue(namespaceSymbol);
+        }
+    }
+
+    internal void MergeFunctionDeclarationsFrom(ValueSymbol incoming)
+    {
+        if (!incoming.IsFunction && incoming.FunctionDeclarations.Count == 0)
+        {
+            return;
+        }
+
+        IsFunction = true;
+        foreach (var declaration in incoming.FunctionDeclarations)
+        {
+            if (FunctionDeclaration is null)
+            {
+                FunctionDeclaration = declaration;
+                continue;
+            }
+
+            if (!FunctionDeclarations.Any(existing => ReferenceEquals(existing, declaration)))
+            {
+                AddFunctionDeclaration(declaration);
+            }
         }
     }
 

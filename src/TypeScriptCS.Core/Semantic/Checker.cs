@@ -716,11 +716,26 @@ public sealed partial class Checker
             instanceType,
             symbol.Name,
             TypeResolver.GetTypeParameters(environment, declaration.TypeParameters));
+        IReadOnlyList<FunctionType>? callSignatures = null;
+        if (symbol.IsFunction && symbol.FunctionDeclarations.Count > 0)
+        {
+            var functionType = ResolveValueFunctionType(
+                symbol,
+                symbol.FunctionDeclaration ?? symbol.FunctionDeclarations[0]);
+            callSignatures = functionType switch
+            {
+                FunctionType function => [function],
+                ObjectType callable => callable.CallSignatures,
+                _ => null,
+            };
+        }
+
         symbol.Type = new ObjectType(
             $"typeof {symbol.Name}",
             () => ResolveClassStaticProperties(declaration, environment),
             environment,
-            constructSignatures: [constructorSignature]);
+            constructSignatures: [constructorSignature],
+            callSignatures: callSignatures);
     }
 
     private IReadOnlyList<ParameterType> ResolveClassConstructorParameters(

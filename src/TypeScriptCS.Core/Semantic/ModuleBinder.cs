@@ -529,6 +529,7 @@ internal sealed class ModuleBinder
     private readonly HashSet<ValueSymbol> _namespaceValueSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, ModuleBinder> _nestedNamespaceBindersByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _namespaceSymbolsByName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ValueSymbol> _registeredNamespaceValues = new(StringComparer.Ordinal);
     private readonly List<EntityImportValidation> _entityImportValidations = [];
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
     private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
@@ -2750,12 +2751,24 @@ internal sealed class ModuleBinder
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
                     var classSymbol = new ClassSymbol(className, classDeclaration, _resolver);
-                    _resolver.RegisterNamespaceMember(namespacePath, classSymbol, new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
+                    var classValue = new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,
                         ClassDeclaration = classDeclaration,
                         DeclarationTypeSymbol = classSymbol,
-                    });
+                    };
+                    var classKey = GetNamespaceValueKey(namespacePath, className);
+                    if (_registeredNamespaceValues.TryGetValue(classKey, out var previousClassValue) &&
+                        !ReferenceEquals(previousClassValue, classValue) &&
+                        previousClassValue.ClassDeclaration is null &&
+                        previousClassValue.IsFunction)
+                    {
+                        classValue.MergeFunctionDeclarationsFrom(previousClassValue);
+                        classValue.AddMergedValueDeclaration(previousClassValue);
+                    }
+
+                    _registeredNamespaceValues[classKey] = classValue;
+                    _resolver.RegisterNamespaceMember(namespacePath, classSymbol, classValue);
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumSymbol = new EnumSymbol(enumDeclaration);
@@ -2771,6 +2784,7 @@ internal sealed class ModuleBinder
                     {
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
+                            _registeredNamespaceValues.Remove(GetNamespaceValueKey(namespacePath, variableName.Value));
                             _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(variableName.Value, variableName.Span)
                             {
                                 Modifiers = variableStatement.Modifiers,
@@ -2783,14 +2797,28 @@ internal sealed class ModuleBinder
 
                     break;
                 case FunctionDeclarationSyntax functionDeclaration:
-                    _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(functionDeclaration.Name.Value, functionDeclaration.Name.Span)
+                    var functionName = functionDeclaration.Name.Value;
+                    var functionValue = new ValueSymbol(functionName, functionDeclaration.Name.Span)
                     {
                         Modifiers = functionDeclaration.Modifiers,
                         FunctionDeclaration = functionDeclaration,
                         IsFunction = true,
                         Type = PrimitiveType.Any,
                         IsTypeResolved = true,
-                    });
+                    };
+                    var functionKey = GetNamespaceValueKey(namespacePath, functionName);
+                    if (_registeredNamespaceValues.TryGetValue(functionKey, out var previousFunctionValue) &&
+                        !ReferenceEquals(previousFunctionValue, functionValue) &&
+                        (previousFunctionValue.ClassDeclaration is not null || previousFunctionValue.IsFunction))
+                    {
+                        previousFunctionValue.MergeFunctionDeclarationsFrom(functionValue);
+                        previousFunctionValue.AddMergedValueDeclaration(functionValue, functionDeclaration.Name.Span);
+                        _resolver.RegisterNamespaceMember(namespacePath, null, previousFunctionValue);
+                        break;
+                    }
+
+                    _registeredNamespaceValues[functionKey] = functionValue;
+                    _resolver.RegisterNamespaceMember(namespacePath, null, functionValue);
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
                     RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
@@ -2798,6 +2826,9 @@ internal sealed class ModuleBinder
             }
         }
     }
+
+    private static string GetNamespaceValueKey(IReadOnlyList<string> namespacePath, string name) =>
+        string.Join('\0', namespacePath) + "\0" + name;
 
     private bool RegisterValue(
         ValueSymbol symbol,
@@ -2894,6 +2925,27 @@ internal sealed class ModuleBinder
             if (existingFlags.IsFunctionScopedVariable() && incomingFlags.IsFunctionScopedVariable())
             {
                 existing.AddMergedValueDeclaration(symbol, span);
+                return true;
+            }
+
+            // Provenance: internal/binder/binder.go declareSymbolEx and
+            // internal/checker/checker.go checkFunctionOrConstructorSymbolWorker.
+            // Class and function declarations share one value symbol; non-ambient class/function
+            // compatibility is diagnosed by the checker while ambient merges are valid.
+            if (existingFlags.IsClass() && incomingFlags.IsFunction())
+            {
+                existing.MergeFunctionDeclarationsFrom(symbol);
+                existing.AddMergedValueDeclaration(symbol, span);
+                return true;
+            }
+
+            if (existingFlags.IsFunction() && incomingFlags.IsClass())
+            {
+                symbol.MergeFunctionDeclarationsFrom(existing);
+                symbol.AbsorbMergedNamespacesFrom(existing);
+                symbol.AddMergedValueDeclaration(existing);
+                _module.Values[symbol.Name] = symbol;
+                UpdateDirectExportValue(existing, symbol);
                 return true;
             }
 

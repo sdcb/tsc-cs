@@ -377,27 +377,34 @@ public static class SymbolFlagsAdapter
 
     private static SymbolFlags GetDirectValueFlags(ValueSymbol symbol)
     {
-        SymbolFlags flags;
-
+        var flags = SymbolFlags.None;
         if (symbol.ClassDeclaration is not null || symbol.DeclarationTypeSymbol is ClassSymbol)
         {
-            flags = SymbolFlags.Class;
+            flags |= SymbolFlags.Class;
         }
-        else if (symbol.EnumDeclaration is not null ||
-                 symbol.DeclarationTypeSymbol is EnumSymbol ||
-                 symbol.EnumDeclarations.Count > 0)
+
+        if (symbol.EnumDeclaration is not null ||
+            symbol.DeclarationTypeSymbol is EnumSymbol ||
+            symbol.EnumDeclarations.Count > 0)
         {
-            flags = symbol.DeclarationTypeSymbol is EnumSymbol enumTypeSymbol
+            flags |= symbol.DeclarationTypeSymbol is EnumSymbol enumTypeSymbol
                 ? ClassifyEnumDeclarations(enumTypeSymbol.AllDeclarations)
                 : ClassifyEnumDeclarations(symbol.EnumDeclarations);
         }
-        else if (symbol.IsFunction ||
-                 symbol.FunctionDeclaration is not null ||
-                 symbol.FunctionDeclarations.Count > 0)
+
+        if (symbol.IsFunction ||
+            symbol.FunctionDeclaration is not null ||
+            symbol.FunctionDeclarations.Count > 0)
         {
-            flags = SymbolFlags.Function;
+            flags |= SymbolFlags.Function;
         }
-        else if (symbol.Type is ModuleNamespaceType namespaceType)
+
+        if (flags != SymbolFlags.None)
+        {
+            return flags;
+        }
+
+        if (symbol.Type is ModuleNamespaceType namespaceType)
         {
             flags = IsInstantiatedNamespace(namespaceType.Target.Module.Syntax.Statements)
                 ? SymbolFlags.ValueModule

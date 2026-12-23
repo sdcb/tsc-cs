@@ -17,7 +17,7 @@ public sealed partial class Checker
 
         foreach (var statement in _sourceFile.Statements)
         {
-            CheckClassDeclarationStatement(statement, []);
+            CheckClassDeclarationStatement(statement, [], inAmbientContext: false);
         }
     }
 
@@ -185,11 +185,15 @@ public sealed partial class Checker
             DiagnosticMessages.Format(18013, access.Name.Value, objectType.Name));
     }
 
-    private void CheckClassDeclarationStatement(StatementSyntax statement, IReadOnlyList<string> namespacePath)
+    private void CheckClassDeclarationStatement(
+        StatementSyntax statement,
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext)
     {
         switch (statement)
         {
             case ClassDeclarationSyntax classDeclaration:
+                CheckClassFunctionDeclarationMerge(classDeclaration, namespacePath, inAmbientContext);
                 var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
                 var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
                 try
@@ -206,7 +210,7 @@ public sealed partial class Checker
 
                 break;
             case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
-                var ambient = (module.Modifiers & SyntaxModifiers.Declare) != 0;
+                var ambient = inAmbientContext || (module.Modifiers & SyntaxModifiers.Declare) != 0;
                 var nestedPath = module.Name is IdentifierNameSyntax moduleName
                     ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
                     : namespacePath;
@@ -226,11 +230,66 @@ public sealed partial class Checker
                         }
                     }
 
-                    CheckClassDeclarationStatement(nested, nestedPath);
+                    CheckClassDeclarationStatement(nested, nestedPath, ambient);
                 }
 
                 break;
         }
+    }
+
+    private void CheckClassFunctionDeclarationMerge(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext)
+    {
+        // Provenance: internal/checker/checker.go checkFunctionOrConstructorSymbolWorker.
+        // A non-ambient class merged with a function is a grammar error, while an ambient
+        // class and function share a value symbol with both construct and call signatures.
+        if (declaration.Name is not { } name ||
+            !TryResolveClassValueSymbol(namespacePath, name.Value, out var value) ||
+            !ReferenceEquals(value.ClassDeclaration, declaration) ||
+            value.FunctionDeclarations.Count == 0)
+        {
+            return;
+        }
+
+        if (inAmbientContext || (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        Report(
+            name.Span,
+            2813,
+            DiagnosticMessages.Format(2813, name.Value));
+        foreach (var function in value.FunctionDeclarations.OrderBy(static item => item.Span.Start))
+        {
+            Report(
+                function.Name.Span,
+                2814,
+                DiagnosticMessages.Format(2814));
+        }
+    }
+
+    private bool TryResolveClassValueSymbol(
+        IReadOnlyList<string> namespacePath,
+        string name,
+        out ValueSymbol value)
+    {
+        if (namespacePath.Count == 0)
+        {
+            return _values.TryGetValue(name, out value!);
+        }
+
+        var scope = _resolver.FindNamespaceScope(namespacePath);
+        if (scope is not null && scope.Values.TryGetValue(name, out var scopedValue))
+        {
+            value = scopedValue;
+            return true;
+        }
+
+        value = null!;
+        return false;
     }
 
     private ClassSymbol? ResolveClassSymbol(IReadOnlyList<string> namespacePath, ClassDeclarationSyntax declaration)
