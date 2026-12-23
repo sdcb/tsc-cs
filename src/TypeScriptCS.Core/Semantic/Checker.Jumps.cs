@@ -32,6 +32,11 @@ public sealed partial class Checker
             if (result.Breaks.Count > 0)
             {
                 // A break targeting this label resumes after the labeled statement.
+                foreach (var breakState in result.Breaks)
+                {
+                    breakState.JumpKind = FlowJumpKind.None;
+                }
+
                 result.Normals.AddRange(result.Breaks);
                 result.Breaks.Clear();
             }
@@ -101,6 +106,11 @@ public sealed partial class Checker
                 fallthrough = MergeStates(clauseNormals);
             }
 
+            foreach (var breakState in result.Breaks)
+            {
+                breakState.JumpKind = FlowJumpKind.None;
+            }
+
             result.Normals.AddRange(result.Breaks);
             result.Breaks.Clear();
             if (!hasDefault)
@@ -147,6 +157,7 @@ public sealed partial class Checker
 
     private void ValidateJumpStatement(StatementSyntax statement, IdentifierNameSyntax? label, bool isContinue)
     {
+        _flow.JumpKind = isContinue ? FlowJumpKind.Continue : FlowJumpKind.Break;
         // Mirrors checkGrammarBreakOrContinueStatement in the pinned typescript-go checker:
         // walk outward from the jump until a matching target is found or a function-like
         // boundary is crossed.

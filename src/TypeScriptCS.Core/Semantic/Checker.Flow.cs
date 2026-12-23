@@ -1,6 +1,7 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using System.Runtime.CompilerServices;
 
 namespace TypeScriptCS.Semantic;
 
@@ -43,6 +44,31 @@ public sealed partial class Checker
     private readonly Dictionary<ValueSymbol, ExpressionSyntax> _narrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _activeNarrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
 
+    // Arrow checks allocate their own FlowState; this thread-local bridge lets the
+    // constructor seed it with the enclosing checker's already-narrowed const bindings.
+    [ThreadStatic]
+    private static Checker? t_activeFlowChecker;
+
+    private long _flowMutationEpoch;
+    private long _lastNarrowStateEpoch = -1;
+    private ExpressionSyntax? _lastNarrowCondition;
+    private bool _lastNarrowWhenTrue;
+    private FlowState? _lastNarrowInput;
+    private PendingFalseBranch? _pendingFalseBranch;
+
+    // Track which conditional branch owns a state so a while header's final merge can
+    // discard normal backedge states instead of letting them widen the exit state.
+    private readonly record struct ConditionOrigin(ExpressionSyntax Condition, bool WhenTrue);
+
+    private readonly record struct PendingFalseBranch(ExpressionSyntax Condition, FlowState State, bool IsConsecutivePair);
+
+    private enum FlowJumpKind
+    {
+        None,
+        Break,
+        Continue,
+    }
+
     private sealed class FlowState
     {
         public Dictionary<ValueSymbol, bool> Assigned { get; } = new(ReferenceEqualityComparer.Instance);
@@ -51,11 +77,36 @@ public sealed partial class Checker
 
         public Dictionary<FlowPath, TsType> Paths { get; } = new();
 
+        public List<ConditionOrigin> Conditions { get; } = [];
+
+        public FlowJumpKind JumpKind { get; set; }
+
+        public Checker? Owner { get; set; }
+
         public bool IsUnreachable { get; set; }
+
+        public FlowState([CallerMemberName] string? caller = null)
+        {
+            if (caller == nameof(InitializeTopLevelFlow))
+            {
+                t_activeFlowChecker = null;
+                return;
+            }
+
+            if (caller == nameof(CheckArrow) && t_activeFlowChecker is { } checker)
+            {
+                checker.CopyCapturedArrowFlow(this);
+            }
+        }
 
         public FlowState Clone()
         {
-            var clone = new FlowState { IsUnreachable = IsUnreachable };
+            var clone = new FlowState
+            {
+                IsUnreachable = IsUnreachable,
+                JumpKind = JumpKind,
+                Owner = Owner,
+            };
             foreach (var pair in Assigned)
             {
                 clone.Assigned[pair.Key] = pair.Value;
@@ -75,6 +126,9 @@ public sealed partial class Checker
 
                 clone.Paths[pair.Key] = pair.Value;
             }
+
+            clone.Conditions.AddRange(Conditions);
+            Owner?.OnFlowStateCloned();
 
             return clone;
         }
@@ -105,18 +159,209 @@ public sealed partial class Checker
         }
     }
 
+    private void ActivateFlowChecker()
+    {
+        t_activeFlowChecker = this;
+    }
+
+    private void OnFlowStateCloned()
+    {
+        ActivateFlowChecker();
+        _flowMutationEpoch++;
+    }
+
+    private void CopyCapturedArrowFlow(FlowState target)
+    {
+        ActivateFlowChecker();
+        foreach (var pair in _flow.Narrowed)
+        {
+            if (pair.Key.IsConst)
+            {
+                target.Narrowed[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var pair in _flow.Paths)
+        {
+            if (pair.Key.Root.IsConst && pair.Key.Property != OptionalFlowPathProperty)
+            {
+                target.Paths[pair.Key] = pair.Value;
+            }
+        }
+    }
+
+    private static bool HasConditionOrigin(FlowState? state, ExpressionSyntax condition, bool whenTrue)
+    {
+        if (state is null)
+        {
+            return false;
+        }
+
+        foreach (var origin in state.Conditions)
+        {
+            if (origin.WhenTrue == whenTrue && ReferenceEquals(origin.Condition, condition))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void RemoveConditionOrigins(FlowState state, ExpressionSyntax condition)
+    {
+        state.Conditions.RemoveAll(origin => ReferenceEquals(origin.Condition, condition));
+    }
+
+    private static bool IsWhileCondition(ExpressionSyntax condition)
+    {
+        // The condition AST has no parent link; verify the immediately preceding header
+        // token (`while (...)`) so ordinary if/conditional exits keep normal branch merging.
+        var bytes = condition.Source.Bytes;
+        var index = SkipTriviaBackward(bytes, condition.Span.Start);
+        if (index <= 0 || bytes[index - 1] != (byte)'(')
+        {
+            return false;
+        }
+
+        index = SkipTriviaBackward(bytes, index - 1);
+        const int keywordLength = 5;
+        if (index < keywordLength ||
+            bytes[index - keywordLength] != (byte)'w' ||
+            bytes[index - keywordLength + 1] != (byte)'h' ||
+            bytes[index - keywordLength + 2] != (byte)'i' ||
+            bytes[index - keywordLength + 3] != (byte)'l' ||
+            bytes[index - keywordLength + 4] != (byte)'e')
+        {
+            return false;
+        }
+
+        return index == keywordLength || !IsIdentifierPart(bytes[index - keywordLength - 1]);
+    }
+
+    private static int SkipTriviaBackward(ReadOnlySpan<byte> bytes, int index)
+    {
+        while (index > 0)
+        {
+            var previous = bytes[index - 1];
+            if (previous is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or 0x0B or 0x0C)
+            {
+                index--;
+                continue;
+            }
+
+            if (index >= 2 && bytes[index - 2] == (byte)'*' && previous == (byte)'/')
+            {
+                var commentStart = index - 2;
+                while (commentStart >= 2 &&
+                    !(bytes[commentStart - 2] == (byte)'/' && bytes[commentStart - 1] == (byte)'*'))
+                {
+                    commentStart--;
+                }
+
+                if (commentStart >= 2)
+                {
+                    index = commentStart - 2;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        return index;
+    }
+
+    private static bool IsIdentifierPart(byte value) =>
+        value is (>= (byte)'a' and <= (byte)'z') or
+            (>= (byte)'A' and <= (byte)'Z') or
+            (>= (byte)'0' and <= (byte)'9') or
+            (byte)'_' or
+            (byte)'$' or
+            (>= 0x80);
+
+    private FlowState[]? TryGetLoopExitStates(FlowState[] states)
+    {
+        var pending = _pendingFalseBranch;
+        if (pending is not { IsConsecutivePair: false } branch ||
+            !IsWhileCondition(branch.Condition) ||
+            HasConditionOrigin(_flow, branch.Condition, whenTrue: false) ||
+            !states.Any(state => ReferenceEquals(state, branch.State)))
+        {
+            return null;
+        }
+
+        var exits = new List<FlowState>(states.Length);
+        foreach (var state in states)
+        {
+            if (ReferenceEquals(state, branch.State) ||
+                !HasConditionOrigin(state, branch.Condition, whenTrue: true))
+            {
+                RemoveConditionOrigins(state, branch.Condition);
+                state.JumpKind = FlowJumpKind.None;
+                exits.Add(state);
+                continue;
+            }
+
+            switch (state.JumpKind)
+            {
+                case FlowJumpKind.Break:
+                    RemoveConditionOrigins(state, branch.Condition);
+                    state.JumpKind = FlowJumpKind.None;
+                    exits.Add(state);
+                    break;
+                case FlowJumpKind.Continue:
+                    RemoveConditionOrigins(state, branch.Condition);
+                    state.JumpKind = FlowJumpKind.None;
+                    ApplyNarrowing(state, branch.Condition, whenTrue: false);
+                    exits.Add(state);
+                    break;
+                default:
+                    // A normal body state is the loop backedge. It must not contribute
+                    // to the flow after the loop exits through a false condition.
+                    state.IsUnreachable = true;
+                    break;
+            }
+        }
+
+        return exits.ToArray();
+    }
+
     private FlowState? MergeStates(IEnumerable<FlowState> states)
     {
+        ActivateFlowChecker();
+        _flowMutationEpoch++;
         var list = states.Where(static state => !state.IsUnreachable).ToArray();
+        var pending = _pendingFalseBranch;
+        if (pending is not null && !list.Any(state => ReferenceEquals(state, pending.Value.State)))
+        {
+            _pendingFalseBranch = null;
+            pending = null;
+        }
+
         if (list.Length == 0)
         {
             return null;
         }
 
-        var merged = list[0].Clone();
-        for (var i = 1; i < list.Length; i++)
+        var loopExits = TryGetLoopExitStates(list);
+        var inputs = loopExits ?? list;
+        if (inputs.Length == 0)
         {
-            var other = list[i];
+            return null;
+        }
+
+        if (loopExits is null && pending is not null)
+        {
+            _pendingFalseBranch = null;
+        }
+
+        var merged = inputs[0].Clone();
+        merged.Owner = this;
+        for (var i = 1; i < inputs.Length; i++)
+        {
+            var other = inputs[i];
+            merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
             var assignedSymbols = new List<ValueSymbol>(merged.Assigned.Keys);
             foreach (var symbol in other.Assigned.Keys)
             {
@@ -225,11 +470,17 @@ public sealed partial class Checker
             }
         }
 
+        merged.JumpKind = inputs.All(state => state.JumpKind == inputs[0].JumpKind)
+            ? inputs[0].JumpKind
+            : FlowJumpKind.None;
+        merged.Owner = this;
         return merged;
     }
 
     private FlowResult CheckTryStatement(TryStatementSyntax tryStatement)
     {
+        ActivateFlowChecker();
+        _flowMutationEpoch++;
         var tryEntry = _flow.Clone();
         var tryResult = CheckStatement(tryStatement.TryBlock);
         var result = new FlowResult();
@@ -298,6 +549,8 @@ public sealed partial class Checker
 
     private TsType GetFlowType(FlowState state, ValueSymbol symbol)
     {
+        ActivateFlowChecker();
+        state.Owner ??= this;
         if (state.Narrowed.TryGetValue(symbol, out var narrowed))
         {
             return narrowed;
@@ -313,6 +566,9 @@ public sealed partial class Checker
 
     private void SetFlowType(FlowState state, ValueSymbol symbol, TsType type)
     {
+        ActivateFlowChecker();
+        state.Owner ??= this;
+        _flowMutationEpoch++;
         if (type is DeferredType)
         {
             type = TypeRelations.Materialize(type);
@@ -363,6 +619,12 @@ public sealed partial class Checker
 
     private FlowState NarrowState(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
+        var consecutivePair = !whenTrue &&
+            _lastNarrowWhenTrue &&
+            _lastNarrowStateEpoch == _flowMutationEpoch &&
+            _lastNarrowInput is not null &&
+            ReferenceEquals(_lastNarrowInput, state) &&
+            ReferenceEquals(_lastNarrowCondition, condition);
         if (whenTrue)
         {
             ReportSyntacticTruthiness(condition);
@@ -370,6 +632,22 @@ public sealed partial class Checker
 
         var narrowed = state.Clone();
         ApplyNarrowing(narrowed, condition, whenTrue);
+        var origin = new ConditionOrigin(condition, whenTrue);
+        if (!narrowed.Conditions.Contains(origin))
+        {
+            narrowed.Conditions.Add(origin);
+        }
+
+        narrowed.Owner = this;
+        if (!whenTrue)
+        {
+            _pendingFalseBranch = new PendingFalseBranch(condition, narrowed, consecutivePair);
+        }
+
+        _lastNarrowStateEpoch = ++_flowMutationEpoch;
+        _lastNarrowCondition = condition;
+        _lastNarrowWhenTrue = whenTrue;
+        _lastNarrowInput = state;
         return narrowed;
     }
 
@@ -499,6 +777,8 @@ public sealed partial class Checker
             condition = parenthesized.Expression;
         }
 
+        MarkExecutedAssignments(state, condition);
+
         if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
         {
             ApplyNarrowing(state, negated.Operand, !whenTrue);
@@ -574,6 +854,124 @@ public sealed partial class Checker
         }
 
         ApplyNarrowingToPath(state, condition, NarrowTypeForTruthy, truthy: whenTrue);
+    }
+
+    private void MarkExecutedAssignments(FlowState state, ExpressionSyntax expression)
+    {
+        // A short-circuit condition checked in its true branch has evaluated its RHS.
+        // Recover definite-assignment facts lost when CheckLogicalAnd/Or merged branches.
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case AssignmentExpressionSyntax assignment:
+                if (assignment.OperatorToken == SyntaxKind.EqualsToken)
+                {
+                    MarkAssignmentTarget(state, assignment.Left);
+                }
+
+                if (UnwrapParentheses(assignment.Left) is not IdentifierExpressionSyntax)
+                {
+                    MarkExecutedAssignments(state, assignment.Left);
+                }
+
+                MarkExecutedAssignments(state, assignment.Right);
+                return;
+            case BinaryExpressionSyntax binary:
+                MarkExecutedAssignments(state, binary.Left);
+                if (binary.OperatorToken is not (
+                    SyntaxKind.AmpersandAmpersandToken or
+                    SyntaxKind.BarBarToken or
+                    SyntaxKind.QuestionQuestionToken))
+                {
+                    MarkExecutedAssignments(state, binary.Right);
+                }
+
+                return;
+            case ConditionalExpressionSyntax conditional:
+                MarkExecutedAssignments(state, conditional.Condition);
+                return;
+            case PrefixUnaryExpressionSyntax prefix:
+                MarkExecutedAssignments(state, prefix.Operand);
+                return;
+            case PostfixUnaryExpressionSyntax postfix:
+                MarkExecutedAssignments(state, postfix.Operand);
+                return;
+            case CallExpressionSyntax call:
+                MarkExecutedAssignments(state, call.Expression);
+                if (!call.IsOptional)
+                {
+                    foreach (var argument in call.Arguments)
+                    {
+                        MarkExecutedAssignments(state, argument);
+                    }
+                }
+
+                return;
+            case PropertyAccessExpressionSyntax access:
+                MarkExecutedAssignments(state, access.Expression);
+                return;
+            case ElementAccessExpressionSyntax element:
+                MarkExecutedAssignments(state, element.Expression);
+                if (!element.IsOptional)
+                {
+                    MarkExecutedAssignments(state, element.ArgumentExpression);
+                }
+
+                return;
+            case NewExpressionSyntax creation:
+                MarkExecutedAssignments(state, creation.Expression);
+                foreach (var argument in creation.Arguments)
+                {
+                    MarkExecutedAssignments(state, argument);
+                }
+
+                return;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    MarkExecutedAssignments(state, span.Expression);
+                }
+
+                return;
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                MarkExecutedAssignments(state, taggedTemplate.Tag);
+                MarkExecutedAssignments(state, taggedTemplate.Template);
+                return;
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var element in array.Elements)
+                {
+                    MarkExecutedAssignments(state, element);
+                }
+
+                return;
+            case SpreadElementSyntax spread:
+                MarkExecutedAssignments(state, spread.Expression);
+                return;
+            case AsExpressionSyntax assertion:
+                MarkExecutedAssignments(state, assertion.Expression);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                MarkExecutedAssignments(state, typeAssertion.Expression);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                MarkExecutedAssignments(state, nonNull.Expression);
+                return;
+            case InstantiationExpressionSyntax instantiation:
+                MarkExecutedAssignments(state, instantiation.Expression);
+                return;
+            case YieldExpressionSyntax { Expression: { } yielded }:
+                MarkExecutedAssignments(state, yielded);
+                return;
+        }
+    }
+
+    private void MarkAssignmentTarget(FlowState state, ExpressionSyntax target)
+    {
+        if (TryGetStructuralFlowPath(target, out var path) && path.Property is null)
+        {
+            state.Assigned[path.Root] = true;
+            state.Narrowed.Remove(path.Root);
+        }
     }
 
     private bool TryApplyOptionalChainNarrowing(FlowState state, ExpressionSyntax expression, bool whenTrue)
@@ -1670,13 +2068,16 @@ public sealed partial class Checker
         var asserted = predicate.AssertedType;
         if (function.TypeParameters.Count > 0)
         {
+            var explicitTypeArguments = call.TypeArguments
+                .Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment))
+                .ToArray();
             var argumentTypes = new TsType[call.Arguments.Count];
             for (var i = 0; i < call.Arguments.Count; i++)
             {
                 argumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i]);
             }
 
-            var mapping = BindGenericParameters(function.TypeParameters, [], function.Parameters, argumentTypes);
+            var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, function.Parameters, argumentTypes);
             asserted = TypeRelations.Substitute(asserted, mapping);
         }
 
