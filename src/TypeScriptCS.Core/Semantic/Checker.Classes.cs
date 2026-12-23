@@ -310,6 +310,11 @@ public sealed partial class Checker
                     continue;
                 }
 
+                if (ContainsUndefinedType(propertyType))
+                {
+                    continue;
+                }
+
                 var propertyName = Unquote(property.Name.Value);
                 if (assignedInConstructor.Contains(propertyName))
                 {
@@ -396,6 +401,10 @@ public sealed partial class Checker
             }
         }
     }
+
+    private static bool ContainsUndefinedType(TsType type) =>
+        type is PrimitiveType { DisplayName: "undefined" } ||
+        type is UnionType union && union.Types.Any(ContainsUndefinedType);
 
     private bool EmitStandardClassFields =>
         (_libraries?.Options.EffectiveUseDefineForClassFields ?? false) &&
