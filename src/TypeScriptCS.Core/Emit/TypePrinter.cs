@@ -333,6 +333,12 @@ public sealed class TypePrinter(
             writer.Write(": ");
             Print(parameter.Type, context);
         }
+        else
+        {
+            // Declaration emit makes implicit parameter types explicit (for example, call
+            // signatures inside interfaces print `(value: any)`).
+            writer.Write(": any");
+        }
     }
 
     public void PrintTypeArguments(IReadOnlyList<TypeSyntax> typeArguments, TypePrintContext? context = null)
@@ -362,6 +368,12 @@ public sealed class TypePrinter(
 
     private void PrintObjectType(IReadOnlyList<TypeElementSyntax> members, TypePrintContext? context)
     {
+        if (members.Count == 0)
+        {
+            writer.Write("{}");
+            return;
+        }
+
         writer.Write('{');
         writer.WriteLine();
         writer.Indent();

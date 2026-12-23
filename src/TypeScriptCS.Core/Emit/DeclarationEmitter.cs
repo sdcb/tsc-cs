@@ -9,6 +9,7 @@ public sealed partial class DeclarationEmitter
     private readonly CodeWriter _writer = new();
     private readonly TypePrinter _typePrinter;
     private readonly DeclaredTypePrinter _declaredTypePrinter;
+    private readonly bool _strictNullChecks;
     private SourceFileSyntax _sourceFile = null!;
     private SourceMapBuilder? _sourceMap;
     private int _sourceIndex;
@@ -44,8 +45,9 @@ public sealed partial class DeclarationEmitter
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
-    public DeclarationEmitter()
+    public DeclarationEmitter(bool strictNullChecks = true)
     {
+        _strictNullChecks = strictNullChecks;
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
         _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter);
     }
@@ -124,6 +126,7 @@ public sealed partial class DeclarationEmitter
                     break;
                 case ExportAssignmentSyntax:
                     _selectedStatements.Add(statement);
+                    _hasExplicitModuleMarker = true;
                     break;
                 case NamespaceExportDeclarationSyntax:
                     _selectedStatements.Add(statement);
@@ -913,7 +916,13 @@ public sealed partial class DeclarationEmitter
                 _writer.Write(", ");
             }
 
-            PrintParameterSignature(declaration.Parameters[i], functionContext, includeParameterProperties: false, stripParameterProperties: false, functionScope);
+            PrintParameterSignature(
+                declaration.Parameters[i],
+                functionContext,
+                includeParameterProperties: false,
+                stripParameterProperties: false,
+                functionScope,
+                IsOptionalDeclarationParameter(declaration.Parameters, i));
         }
 
         _writer.Write(')');
@@ -933,7 +942,8 @@ public sealed partial class DeclarationEmitter
         TypePrintContext? context,
         bool includeParameterProperties,
         bool stripParameterProperties,
-        InferenceScope? scope)
+        InferenceScope? scope,
+        bool optionalInDeclaration)
     {
         EnterNode(parameter);
         if (includeParameterProperties && !stripParameterProperties)
@@ -950,7 +960,7 @@ public sealed partial class DeclarationEmitter
         }
 
         WriteBindingName(parameter.Name);
-        if (parameter.IsOptional || (parameter.Initializer is not null && !parameter.IsRest))
+        if (optionalInDeclaration)
         {
             var questionPosition = FindOptionalTokenPosition(parameter.Name);
             _writer.Write('?');
@@ -982,10 +992,59 @@ public sealed partial class DeclarationEmitter
             type = new KeywordDeclaredType("any");
         }
 
+        if (parameter.Initializer is not null && !parameter.IsRest && !optionalInDeclaration && _strictNullChecks)
+        {
+            type = AddUndefinedToDeclaredType(type);
+        }
+        else if (optionalInDeclaration && includeParameterProperties && parameter.IsOptional && parameter.Type is not null && _strictNullChecks)
+        {
+            type = AddUndefinedToDeclaredType(type);
+        }
+
         _writer.Write(": ");
         _declaredTypePrinter.Print(type, context);
         ExitNode(parameter);
     }
+
+    private static bool IsOptionalDeclarationParameter(IReadOnlyList<ParameterSyntax> parameters, int index)
+    {
+        var parameter = parameters[index];
+        if (parameter.IsOptional || parameter.IsRest)
+        {
+            return parameter.IsOptional;
+        }
+
+        if (parameter.Initializer is null)
+        {
+            return false;
+        }
+
+        for (var i = index + 1; i < parameters.Count; i++)
+        {
+            if (!IsOptionalDeclarationParameter(parameters, i))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static DeclaredType AddUndefinedToDeclaredType(DeclaredType type) => type switch
+    {
+        KeywordDeclaredType { Keyword: "any" or "undefined" } => type,
+        SyntaxDeclaredType syntax when TypeSyntaxContainsUndefined(syntax.Syntax) => type,
+        UnionDeclaredType union when union.Types.Any(static item => item is KeywordDeclaredType { Keyword: "undefined" }) => type,
+        _ => new UnionDeclaredType([type, new KeywordDeclaredType("undefined")]),
+    };
+
+    private static bool TypeSyntaxContainsUndefined(TypeSyntax syntax) => syntax switch
+    {
+        KeywordTypeSyntax { Kind: SyntaxKind.UndefinedType } => true,
+        UnionTypeSyntax union => union.Types.Any(TypeSyntaxContainsUndefined),
+        ParenthesizedTypeSyntax parenthesized => TypeSyntaxContainsUndefined(parenthesized.Type),
+        _ => false,
+    };
 
     private static int FindOptionalTokenPosition(NameSyntax name)
     {
@@ -1043,7 +1102,7 @@ public sealed partial class DeclarationEmitter
         _writer.WriteLine(" {");
         _writer.Indent();
 
-        var expandParameterProperties = inNamespace;
+        var expandParameterProperties = true;
         if (expandParameterProperties)
         {
             var constructor = declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
@@ -1064,7 +1123,7 @@ public sealed partial class DeclarationEmitter
         var classScope = new InferenceScope { ClassDeclaration = declaration };
         foreach (var member in declaration.Members)
         {
-            EmitClassMember(member, classContext, classScope, expandParameterProperties);
+            EmitClassMember(declaration, member, classContext, classScope, expandParameterProperties);
         }
 
         _writer.Unindent();
@@ -1079,7 +1138,7 @@ public sealed partial class DeclarationEmitter
         if ((parameter.Modifiers & SyntaxModifiers.Protected) != 0) _writer.Write("protected ");
         if ((parameter.Modifiers & SyntaxModifiers.Readonly) != 0) _writer.Write("readonly ");
         WriteBindingName(parameter.Name);
-        if (parameter.IsOptional || parameter.Initializer is not null)
+        if (parameter.IsOptional)
         {
             _writer.Write('?');
         }
@@ -1089,6 +1148,10 @@ public sealed partial class DeclarationEmitter
             var type = parameter.Type is not null
                 ? new SyntaxDeclaredType(parameter.Type)
                 : InferVariableDeclarationType(new VariableDeclarationSyntax(parameter.Source, parameter.Span, parameter.Name, false, null, parameter.Initializer), scope: null);
+            if (parameter.IsOptional && parameter.Type is not null && _strictNullChecks)
+            {
+                type = AddUndefinedToDeclaredType(type);
+            }
             _writer.Write(": ");
             _declaredTypePrinter.Print(type, context);
         }
@@ -1133,7 +1196,12 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void EmitClassMember(ClassElementSyntax member, TypePrintContext? classContext, InferenceScope classScope, bool stripParameterPropertyModifiers)
+    private void EmitClassMember(
+        ClassDeclarationSyntax declaration,
+        ClassElementSyntax member,
+        TypePrintContext? classContext,
+        InferenceScope classScope,
+        bool stripParameterPropertyModifiers)
     {
         switch (member)
         {
@@ -1149,6 +1217,14 @@ public sealed partial class DeclarationEmitter
                     {
                         MapSourcePosition(questionPosition + 1);
                     }
+                }
+
+                if ((property.Modifiers & SyntaxModifiers.Private) != 0)
+                {
+                    _writer.Write(';');
+                    ExitNode(property);
+                    _writer.WriteLine();
+                    break;
                 }
 
                 var propertyType = property.Type is not null
@@ -1173,7 +1249,13 @@ public sealed partial class DeclarationEmitter
                         _writer.Write(", ");
                     }
 
-                    PrintParameterSignature(constructor.Parameters[i], classContext, includeParameterProperties: true, stripParameterPropertyModifiers, classScope);
+                    PrintParameterSignature(
+                        constructor.Parameters[i],
+                        classContext,
+                        includeParameterProperties: true,
+                        stripParameterPropertyModifiers,
+                        classScope,
+                        IsOptionalDeclarationParameter(constructor.Parameters, i));
                 }
 
                 _writer.Write(");");
@@ -1203,7 +1285,13 @@ public sealed partial class DeclarationEmitter
                         _writer.Write(", ");
                     }
 
-                    PrintParameterSignature(method.Parameters[i], methodContext, includeParameterProperties: false, stripParameterProperties: false, scope: null);
+                    PrintParameterSignature(
+                        method.Parameters[i],
+                        methodContext,
+                        includeParameterProperties: false,
+                        stripParameterProperties: false,
+                        scope: null,
+                        IsOptionalDeclarationParameter(method.Parameters, i));
                 }
 
                 _writer.Write(')');
@@ -1243,7 +1331,20 @@ public sealed partial class DeclarationEmitter
                 _writer.Write("set ");
                 PrintName(setter.Name);
                 _writer.Write('(');
-                PrintParameterList(setter.Parameters, classContext, classScope);
+                var setterScope = new InferenceScope { Parent = classScope, ClassDeclaration = classScope.ClassDeclaration };
+                var matchingGetter = declaration.Members
+                    .OfType<GetAccessorDeclarationSyntax>()
+                    .FirstOrDefault(candidate => candidate.Name.Value == setter.Name.Value);
+                if (matchingGetter is not null && setter.Parameters.Count == 1 && setter.Parameters[0].Name is IdentifierNameSyntax setterParameter)
+                {
+                    setterScope.Locals[setterParameter.Value] = matchingGetter.ReturnType is not null
+                        ? new SyntaxDeclaredType(matchingGetter.ReturnType)
+                        : matchingGetter.Body is not null
+                            ? InferAccessorReturnType(matchingGetter.Body, classScope)
+                            : new KeywordDeclaredType("any");
+                }
+
+                PrintParameterList(setter.Parameters, classContext, setterScope);
                 _writer.Write(");");
                 ExitNode(setter);
                 _writer.WriteLine();
@@ -1273,7 +1374,13 @@ public sealed partial class DeclarationEmitter
                 _writer.Write(", ");
             }
 
-            PrintParameterSignature(parameters[i], context, includeParameterProperties: false, stripParameterProperties: false, scope);
+            PrintParameterSignature(
+                parameters[i],
+                context,
+                includeParameterProperties: false,
+                stripParameterProperties: false,
+                scope,
+                IsOptionalDeclarationParameter(parameters, i));
         }
     }
 
@@ -1977,6 +2084,17 @@ public sealed partial class DeclarationEmitter
 
     private void EmitExportAssignment(ExportAssignmentSyntax assignment)
     {
+        if (!assignment.IsExportEquals &&
+            assignment.Expression is not (IdentifierExpressionSyntax or PropertyAccessExpressionSyntax))
+        {
+            var type = InferExpressionType(assignment.Expression, scope: null);
+            _writer.Write("declare const _default: ");
+            _declaredTypePrinter.Print(type);
+            _writer.WriteLine(";");
+            _writer.WriteLine("export default _default;");
+            return;
+        }
+
         _writer.Write(assignment.IsExportEquals ? "export = " : "export default ");
         EnterNode(assignment.Expression);
         _writer.WriteUtf8(assignment.Expression.Source.Slice(assignment.Expression.Span));

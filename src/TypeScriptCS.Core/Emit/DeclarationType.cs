@@ -108,6 +108,12 @@ internal sealed class DeclaredTypePrinter(CodeWriter writer, TypePrinter typePri
 
     private void PrintObject(ObjectDeclaredType objectType, TypePrintContext? context)
     {
+        if (objectType.Properties.Count == 0)
+        {
+            writer.Write("{}");
+            return;
+        }
+
         writer.Write('{');
         writer.WriteLine();
         writer.Indent();

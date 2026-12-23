@@ -21,9 +21,11 @@ public sealed class DeclarationEmitterAdvancedTests
 
         Assert.Equal(
             "export declare class Account {\n" +
-            "    private balance: number;\n" +
+            "    name: string;\n" +
+            "    private id?;\n" +
+            "    private balance;\n" +
             "    readonly owner?: string;\n" +
-            "    constructor(public name: string, private id?: number);\n" +
+            "    constructor(name: string, id?: number | undefined);\n" +
             "    deposit<T>(amount: T): void;\n" +
             "    get value(): number;\n" +
             "}\n",
