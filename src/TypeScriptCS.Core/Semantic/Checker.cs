@@ -2599,7 +2599,7 @@ public sealed partial class Checker
                 }
 
                 if (UnwrapParentheses(arguments[i]) is ArrowFunctionSyntax or FunctionExpressionSyntax &&
-                    TypeRelations.Materialize(parameterType) is FunctionType functionContext)
+                    FindContextualFunctionType(TypeRelations.Materialize(parameterType)) is { } functionContext)
                 {
                     // Generic callbacks such as Array<T>.map<U>((value: T) => U) can leave the
                     // return type parameter unspecified at this point; the parameter types
