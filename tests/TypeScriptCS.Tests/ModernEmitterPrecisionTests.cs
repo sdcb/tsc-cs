@@ -351,6 +351,19 @@ public sealed class ModernEmitterPrecisionTests
             new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
     }
 
+    [Fact]
+    public void ElidesParenthesesAroundChainedAssertionsBeforePropertyAccess()
+    {
+        const string source = "const x = (value as unknown as { value: number }).value;\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\nconst x = value.value;\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
     private static JavaScriptEmitResult EmitWithMap(string source, string fileName, string sourceFileNameInMap)
     {
         var diagnostics = new DiagnosticBag();

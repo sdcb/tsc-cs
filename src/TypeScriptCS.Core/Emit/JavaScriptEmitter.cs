@@ -1746,15 +1746,21 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(']');
                 break;
             case ParenthesizedExpressionSyntax parenthesized:
-                if (parenthesized.Expression is AsExpressionSyntax asAssertion &&
-                    HasHighPrecedenceForAssertionParentheses(asAssertion.Expression))
+                var assertionBase = parenthesized.Expression;
+                while (assertionBase is AsExpressionSyntax asAssertion)
                 {
-                    WriteExpression(asAssertion.Expression);
+                    assertionBase = asAssertion.Expression;
                 }
-                else if (parenthesized.Expression is TypeAssertionExpressionSyntax angleAssertion &&
-                         HasHighPrecedenceForAssertionParentheses(angleAssertion.Expression))
+
+                while (assertionBase is TypeAssertionExpressionSyntax angleAssertion)
                 {
-                    WriteExpression(angleAssertion.Expression);
+                    assertionBase = angleAssertion.Expression;
+                }
+
+                if (!ReferenceEquals(assertionBase, parenthesized.Expression) &&
+                    HasHighPrecedenceForAssertionParentheses(assertionBase))
+                {
+                    WriteExpression(assertionBase);
                 }
                 else
                 {

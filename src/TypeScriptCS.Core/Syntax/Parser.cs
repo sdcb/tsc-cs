@@ -3497,16 +3497,15 @@ public sealed class Parser
 
             if (At(SyntaxKind.PlusPlusToken) || At(SyntaxKind.MinusMinusToken))
             {
-                var operatorToken = _current.Kind;
-                NextToken();
+                var operatorToken = ConsumeToken().Kind;
                 expression = new PostfixUnaryExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, operatorToken);
                 continue;
             }
 
             if (At(SyntaxKind.ExclamationToken) && !_current.PrecedingLineBreak)
             {
-                NextToken();
-                expression = new NonNullExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression);
+                var exclamation = ConsumeToken();
+                expression = new NonNullExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, exclamation.End), expression);
                 continue;
             }
 
