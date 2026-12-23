@@ -58,6 +58,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        EmitDetachedLeadingFileComments();
+
         var ordered = _requestedHelpers
             .Select((helper, index) => (helper, index, priority: GetHelperPriority(helper)))
             .OrderBy(static item => item.priority)
@@ -65,6 +67,98 @@ public sealed partial class JavaScriptEmitter
         foreach (var (helper, _, _) in ordered)
         {
             _writer.WriteLine(EmitHelperTexts.Get(helper));
+        }
+    }
+
+    // TypeScript prints a detached comment group at the top of a file before
+    // the synthesized helper prologue. Comments directly adjacent to the first
+    // statement belong to that statement (and are emitted with it, or dropped
+    // with an erased declaration), so only groups separated by a blank line are
+    // printed here.
+    private void EmitDetachedLeadingFileComments()
+    {
+        if (_sourceFile is null || _sourceFile.Statements.Count == 0)
+        {
+            return;
+        }
+
+        var source = _sourceFile.Source;
+        var bytes = source.Bytes;
+        var statementStart = Math.Clamp(_sourceFile.Statements[0].Span.Start, 0, bytes.Length);
+        var comments = new List<(int Start, int End)>();
+        var position = 0;
+        while (position < statementStart)
+        {
+            while (position < statementStart && bytes[position] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                position++;
+            }
+
+            if (position + 1 >= statementStart || bytes[position] != (byte)'/' || bytes[position + 1] is not ((byte)'/' or (byte)'*'))
+            {
+                return;
+            }
+
+            var commentStart = position;
+            if (bytes[position + 1] == (byte)'/')
+            {
+                position += 2;
+                while (position < statementStart && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                {
+                    position++;
+                }
+            }
+            else
+            {
+                position += 2;
+                while (position + 1 < statementStart && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+                {
+                    position++;
+                }
+
+                position = Math.Min(statementStart, position + 2);
+            }
+
+            var commentEnd = position;
+            comments.Add((commentStart, commentEnd));
+
+            // Count line breaks between this comment and the next content.
+            var probe = position;
+            var lineBreaks = 0;
+            while (probe < statementStart && bytes[probe] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                if (bytes[probe] == (byte)'\n')
+                {
+                    lineBreaks++;
+                }
+                else if (bytes[probe] == (byte)'\r' && (probe + 1 >= statementStart || bytes[probe + 1] != (byte)'\n'))
+                {
+                    lineBreaks++;
+                }
+
+                probe++;
+            }
+
+            if (lineBreaks >= 2)
+            {
+                foreach (var (start, end) in comments)
+                {
+                    if (_emittedLeadingComments.Add(start))
+                    {
+                        MapSourcePosition(start);
+                        _writer.Write(source.ToString(start, end - start));
+                        MapSourcePosition(end);
+                        _writer.WriteLine();
+                    }
+                }
+
+                return;
+            }
+
+            if (probe == position)
+            {
+                return;
+            }
         }
     }
 

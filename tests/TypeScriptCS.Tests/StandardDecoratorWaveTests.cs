@@ -451,6 +451,207 @@ public sealed class StandardDecoratorWaveTests
         Assert.Contains("static { __setFunctionName(_classThis, \"X\"); }", classExpressionOutput);
     }
 
+    [Fact]
+    public void PreservesDecoratorParenthesesSuperBindingsAndDetachedComments()
+    {
+        const string source = """
+            // https://github.com/microsoft/TypeScript/issues/53752
+
+            declare class DecoratorProvider {
+                decorate<T>(this: DecoratorProvider, v: T, ctx: DecoratorContext): T;
+            }
+
+            declare const instance: DecoratorProvider;
+
+            class C {
+                @instance.decorate
+                method1() {}
+
+                @(instance["decorate"])
+                method2() {}
+
+                // even in parens
+                @((instance.decorate))
+                method3() {}
+            }
+
+            class D extends DecoratorProvider {
+                m() {
+                    class C {
+                        @(super.decorate)
+                        method1() {}
+                    }
+                }
+            }
+            """;
+
+        var output = Emit(source, "es2022");
+        Assert.StartsWith("\"use strict\";\n// https://github.com/microsoft/TypeScript/issues/53752\nvar __runInitializers =", output);
+        Assert.Contains("_method2_decorators = [((_b = instance)[\"decorate\"].bind(_b))];", output);
+        Assert.Contains("_method3_decorators = [(((_c = instance).decorate.bind(_c)))];", output);
+        Assert.Contains("// even in parens", output);
+        Assert.Contains("let _outerThis = this;", output);
+        Assert.Contains("_method1_decorators = [(super.decorate.bind(_outerThis))];", output);
+    }
+
+    [Fact]
+    public void EvaluatesMemberDecoratorsWithOuterThisAndComputedFieldsInOrder()
+    {
+        const string source = """
+            declare var dec: any;
+            declare var f: any;
+
+            @dec(this)
+            class B {
+                // @ts-ignore
+                [f(this)] = 1;
+
+                @dec(this)
+                b = 2;
+
+                // @ts-ignore
+                [f(this)] = 3;
+            }
+
+            @dec(this)
+            class C {
+                #a = 1;
+
+                @dec(this, (x: C) => x.#a)
+                b = 2;
+            }
+            """;
+
+        var es2022 = Emit(source, "es2022");
+        Assert.Contains("[(_b_decorators = [dec(this)], f(this))] = (__runInitializers(this, _b_extraInitializers), 3);", es2022);
+        Assert.Contains("_b_decorators = [dec(_outerThis, (x) => x.#a)];", es2022);
+        var thisParameterOutput = Emit("function f(this: any, ...args: any[]) { return args; }", "es2022");
+        Assert.Contains("function f(...args) {", thisParameterOutput);
+        Assert.DoesNotContain("function f(this", thisParameterOutput);
+
+        var es2015 = Emit(source, "es2015");
+        Assert.Contains("_b = (_b_decorators = [dec(this)], f(this));", es2015);
+        Assert.Contains("this[_b] = (__runInitializers(this, _b_extraInitializers), 3);", es2015);
+        Assert.Contains("_b_decorators = [dec(_outerThis, (x) => __classPrivateFieldGet(x, _C_a, \"f\"))];", es2015);
+    }
+
+    [Fact]
+    public void LowersDecoratedStaticPrivateFieldsAndStaticBlocks()
+    {
+        const string source = """
+            declare let dec: any;
+
+            class C {
+                @dec static #field1 = 0;
+            }
+
+            @dec
+            class D {
+                static #field1 = 0;
+                static {
+                    this.#field1;
+                    this.#field1 = 1;
+                }
+            }
+            """;
+
+        var es2022 = Emit(source, "es2022");
+        Assert.Contains("static #field1 = __runInitializers(this, _static_private_field1_initializers, 0);", es2022);
+        Assert.Contains("access: { has: obj => #field1 in obj, get: obj => obj.#field1, set: (obj, value) => { obj.#field1 = value; } }", es2022);
+        Assert.DoesNotContain("var _C_field1", es2022);
+        Assert.Contains("_D_field1 = { value: 0 };", es2022);
+        Assert.Contains("__classPrivateFieldGet(_classThis, _classThis, \"f\", _D_field1);", es2022);
+        Assert.Contains("__classPrivateFieldSet(_classThis, _classThis, 1, \"f\", _D_field1);", es2022);
+
+        var es2015 = Emit(source, "es2015");
+        Assert.Contains("_C_field1 = { value: __runInitializers(_a, _static_private_field1_initializers, 0) },", es2015);
+        Assert.Contains("__classPrivateFieldGet(_classThis, _classThis, \"f\", _D_field1);", es2015);
+        Assert.Contains("__classPrivateFieldSet(_classThis, _classThis, 1, \"f\", _D_field1);", es2015);
+    }
+
+    [Fact]
+    public void RewritesStaticBlockSuperCallsForDecoratedDerivedClasses()
+    {
+        const string source = """
+            declare var dec: any;
+
+            declare class Base {
+                static method(...args: any[]): void;
+            }
+
+            const method = "method";
+
+            @dec
+            class C extends Base {
+                static {
+                    super.method();
+                    super["method"]();
+                    super[method]();
+
+                    super.method``;
+                    super["method"]``;
+                    super[method]``;
+                }
+            }
+            """;
+
+        var es2022 = Emit(source, "es2022");
+        Assert.Contains("Reflect.get(_classSuper, \"method\", _classThis).call(_classThis);", es2022);
+        Assert.Contains("Reflect.get(_classSuper, method, _classThis).call(_classThis);", es2022);
+        Assert.Contains("Reflect.get(_classSuper, \"method\", _classThis).bind(_classThis) ``;", es2022);
+        Assert.DoesNotContain("super.method();", es2022);
+    }
+
+    [Fact]
+    public void PreservesClassExpressionAndDecoratorComments()
+    {
+        const string source = """
+            declare var dec: any;
+
+            /*1*/
+            (
+            /*2*/
+            @dec
+            /*3*/
+            @dec
+            /*4*/
+            class C {
+                /*5*/
+                @dec
+                /*6*/
+                method() {}
+            }
+            );
+            """;
+
+        Assert.Equal("""
+            "use strict";
+            /*1*/
+            (
+            /*2*/
+            @dec
+            /*3*/
+            @dec
+            /*4*/
+            class C {
+                /*5*/
+                @dec
+                /*6*/
+                method() { }
+            });
+
+            """, Emit(source, "esnext"));
+
+        const string decoratorComment = """
+            declare var dec: any;
+            class C {
+                @dec("Yadda", /*bound*/ true)
+                m() {}
+            }
+            """;
+        Assert.Contains("@dec(\"Yadda\", /*bound*/ true)", Emit(decoratorComment, "esnext"));
+    }
+
     private static string Emit(string text, string target, bool experimentalDecorators = false)
     {
         var diagnostics = new DiagnosticBag();

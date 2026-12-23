@@ -17,6 +17,7 @@ public sealed partial class JavaScriptEmitter
             !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields);
         _preserveDecorators = !_legacyDecorators && !_standardDecoratorsTransform;
         _legacyDefaultCounter = 0;
+        _standardOuterThisIndex = 0;
         if (!ContainsDecorators(sourceFile))
         {
             return;
@@ -228,15 +229,34 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteParameterListPreservingDecorators(IReadOnlyList<ParameterSyntax> parameters)
     {
+        // A TypeScript `this` parameter is type-only and must never be emitted as a
+        // JavaScript parameter. Filter it out before deciding on layout so a
+        // leading `this` parameter does not leave a stray comma or break the
+        // single-line parameter format.
+        IReadOnlyList<ParameterSyntax> emittedParameters = parameters;
+        if (parameters.Any(static parameter => IsTypeScriptThisParameter(parameter)))
+        {
+            var filtered = new List<ParameterSyntax>(parameters.Count);
+            foreach (var parameter in parameters)
+            {
+                if (!IsTypeScriptThisParameter(parameter))
+                {
+                    filtered.Add(parameter);
+                }
+            }
+
+            emittedParameters = filtered;
+        }
+
         _writer.Write('(');
-        if (HasDecoratedParameters(parameters))
+        if (HasDecoratedParameters(emittedParameters))
         {
             _writer.WriteLine();
-            for (var i = 0; i < parameters.Count; i++)
+            for (var i = 0; i < emittedParameters.Count; i++)
             {
                 if (i > 0)
                 {
-                    if (parameters[i].HasDecorators)
+                    if (emittedParameters[i].HasDecorators)
                     {
                         _writer.Write(',');
                         _writer.WriteLine();
@@ -247,25 +267,28 @@ public sealed partial class JavaScriptEmitter
                     }
                 }
 
-                EmitParameterDecoratorLines(parameters, i);
-                EmitParameter(parameters[i]);
+                EmitParameterDecoratorLines(emittedParameters, i);
+                EmitParameter(emittedParameters[i]);
             }
         }
         else
         {
-            for (var i = 0; i < parameters.Count; i++)
+            for (var i = 0; i < emittedParameters.Count; i++)
             {
                 if (i > 0)
                 {
                     _writer.Write(", ");
                 }
 
-                EmitParameter(parameters[i]);
+                EmitParameter(emittedParameters[i]);
             }
         }
 
         _writer.Write(')');
     }
+
+    private static bool IsTypeScriptThisParameter(ParameterSyntax parameter) =>
+        parameter.Name is IdentifierNameSyntax { IsKeyword: true, Value: "this" };
 
     private void EmitLegacyMemberDecorators(ClassElementSyntax member, string localName)
     {

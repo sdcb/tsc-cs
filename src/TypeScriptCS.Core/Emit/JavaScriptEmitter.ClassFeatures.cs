@@ -466,45 +466,65 @@ public sealed partial class JavaScriptEmitter
         if (hasPrivateMember)
         {
             var privateWriteNodes = new HashSet<PropertyAccessExpressionSyntax>();
-            foreach (var member in members)
+            void ScanWriteNodes(SyntaxNode node)
             {
-                foreach (var expression in EnumerateMemberExpressions(member))
+                Walk(node, current =>
                 {
-                    Walk(expression, current =>
+                    if (current is AssignmentExpressionSyntax assignment &&
+                        assignment.Left is PropertyAccessExpressionSyntax left &&
+                        IsPrivateName(left.Name))
                     {
-                        if (current is AssignmentExpressionSyntax assignment &&
-                            assignment.Left is PropertyAccessExpressionSyntax left &&
-                            IsPrivateName(left.Name))
-                        {
-                            privateWriteNodes.Add(left);
-                        }
+                        privateWriteNodes.Add(left);
+                    }
 
-                        return true;
-                    });
-                }
+                    return true;
+                });
             }
 
             foreach (var member in members)
             {
                 foreach (var expression in EnumerateMemberExpressions(member))
                 {
-                    Walk(expression, current =>
-                    {
-                        if (current is PropertyAccessExpressionSyntax access &&
-                            IsPrivateName(access.Name) &&
-                            !privateWriteNodes.Contains(access))
-                        {
-                            hasPrivateBodyRead = true;
-                        }
-                        else if (current is AssignmentExpressionSyntax assignment &&
-                                 assignment.Left is PropertyAccessExpressionSyntax left &&
-                                 IsPrivateName(left.Name))
-                        {
-                            hasPrivateBodyWrite = true;
-                        }
+                    ScanWriteNodes(expression);
+                }
 
-                        return true;
-                    });
+                foreach (var decorator in member.Decorators)
+                {
+                    ScanWriteNodes(decorator.Expression);
+                }
+            }
+
+            void ScanReadWriteNodes(SyntaxNode node)
+            {
+                Walk(node, current =>
+                {
+                    if (current is PropertyAccessExpressionSyntax access &&
+                        IsPrivateName(access.Name) &&
+                        !privateWriteNodes.Contains(access))
+                    {
+                        hasPrivateBodyRead = true;
+                    }
+                    else if (current is AssignmentExpressionSyntax assignment &&
+                             assignment.Left is PropertyAccessExpressionSyntax left &&
+                             IsPrivateName(left.Name))
+                    {
+                        hasPrivateBodyWrite = true;
+                    }
+
+                    return true;
+                });
+            }
+
+            foreach (var member in members)
+            {
+                foreach (var expression in EnumerateMemberExpressions(member))
+                {
+                    ScanReadWriteNodes(expression);
+                }
+
+                foreach (var decorator in member.Decorators)
+                {
+                    ScanReadWriteNodes(decorator.Expression);
                 }
             }
         }

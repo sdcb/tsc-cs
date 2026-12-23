@@ -1,10 +1,13 @@
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Emit;
 
 public sealed partial class JavaScriptEmitter
 {
+    private int _standardOuterThisIndex;
+
     private enum StandardDecoratorMemberKind
     {
         Method,
@@ -34,6 +37,11 @@ public sealed partial class JavaScriptEmitter
         public string? BackingPrivateName { get; set; }
         public string? BackingStorageVarName { get; set; }
 
+        // True when the member's decorator array assignment is inlined into the
+        // evaluation of a computed property name (or its downlevel cache) instead
+        // of being emitted at the top of the decoration block.
+        public bool DecoratorAssignmentConsumedInline { get; set; }
+
         public bool IsField => Kind == StandardDecoratorMemberKind.Field;
         public bool IsAccessor => Kind == StandardDecoratorMemberKind.Accessor;
         public bool IsFieldOrAccessor => Kind is StandardDecoratorMemberKind.Field or StandardDecoratorMemberKind.Accessor;
@@ -52,7 +60,19 @@ public sealed partial class JavaScriptEmitter
         public PropertyAccessExpressionSyntax? PropertyAccess { get; init; }
         public ElementAccessExpressionSyntax? ElementAccess { get; init; }
         public string? TempName { get; init; }
+        public bool IsSuperAccess { get; init; }
+        public int OuterParentheses { get; init; }
     }
+
+    private sealed class StandardComputedNamePlan
+    {
+        public required ClassElementSyntax Member { get; init; }
+        public required ExpressionSyntax Expression { get; init; }
+        public List<StandardMemberPlan> PendingDecorators { get; } = [];
+        public string? TempName { get; set; }
+    }
+
+    private readonly record struct StandardComment(int Start, int End, bool IsLine);
 
     private sealed class StandardClassPlan
     {
@@ -88,6 +108,9 @@ public sealed partial class JavaScriptEmitter
         public List<StandardPendingInitializer> PendingStaticInitializers { get; } = [];
         public List<StandardPendingInitializer> PendingInstanceInitializers { get; } = [];
         public Dictionary<DecoratorSyntax, StandardDecoratorBinding> DecoratorBindings { get; } = [];
+        public List<StandardComputedNamePlan> ComputedNamePlans { get; } = [];
+        public Dictionary<ClassElementSyntax, StandardComputedNamePlan> ComputedNamePlanByMember { get; } = [];
+        public string? OuterThisName { get; set; }
         public HashSet<string> GeneratedNames { get; } = new(StringComparer.Ordinal);
         public int NextTempIndex { get; set; }
         public ClassFieldPlan? PrivateRewritePlan { get; set; }
@@ -215,6 +238,21 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private string AllocateStandardOuterThisName()
+    {
+        while (true)
+        {
+            var suffix = _standardOuterThisIndex++;
+            var name = suffix == 0
+                ? "_outerThis"
+                : "_outerThis_" + suffix.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (_reservedIdentifiers.Add(name))
+            {
+                return name;
+            }
+        }
+    }
+
     private static string AllocateGeneratedBackingPrivateName(
         string className,
         NameSyntax name,
@@ -276,7 +314,8 @@ public sealed partial class JavaScriptEmitter
                 needsSetFunctionName = true;
             }
 
-            if (plan.HasPrivateMember && (!native2022 || plan.HasStaticPrivateElement))
+            if (plan.HasPrivateMember &&
+                (!native2022 || (plan.HasClassDecorators && plan.HasStaticPrivateElement)))
             {
                 needsPrivateIn = true;
                 needsPrivateGet = true;
@@ -613,7 +652,7 @@ public sealed partial class JavaScriptEmitter
             {
                 if (node.HasDecorators)
                 {
-                    EmitDecoratorSyntaxLines(node.Decorators);
+                    EmitStandardPreservedDecorators(node, node.Decorators, leadingTriviaStart: null, classExpression: false);
                 }
 
                 if (!suppressExport)
@@ -642,13 +681,8 @@ public sealed partial class JavaScriptEmitter
             {
                 if (node.HasDecorators)
                 {
-                    foreach (var decorator in node.Decorators)
-                    {
-                        MapSourcePosition(SourceMapRanges.GetStart(decorator));
-                        _writer.Write('@');
-                        WriteExpression(decorator.Expression);
-                        _writer.Write(' ');
-                    }
+                    var leadingTriviaStart = FindStandardLeadingTriviaStart(node.Source, node.Decorators[0].Span.Start);
+                    EmitStandardPreservedDecorators(node, node.Decorators, leadingTriviaStart, classExpression: true);
                 }
 
                 _writer.Write("class");
@@ -703,7 +737,7 @@ public sealed partial class JavaScriptEmitter
             MapSourcePosition(SourceMapRanges.GetStart(member));
             if (member.HasDecorators && WillEmitClassMember(member, plan))
             {
-                EmitDecoratorSyntaxLines(member.Decorators);
+                EmitStandardPreservedDecorators(member, member.Decorators, leadingTriviaStart: null, classExpression: false);
             }
 
             switch (member)
@@ -1007,29 +1041,42 @@ public sealed partial class JavaScriptEmitter
             if (memberPlan.IsStatic)
             {
                 var privateBase = GetStandardPrivateBaseName(plan.ClassName, memberPlan.Name.Value);
+                var requiresStaticPrivateTransform = !native2022 || plan.HasClassDecorators;
                 switch (memberPlan.Kind)
                 {
                     case StandardDecoratorMemberKind.Method:
                     case StandardDecoratorMemberKind.Getter:
-                        memberPlan.PrivateGetterName = AllocateStandardName(plan, privateBase + "_get");
-                        plan.HoistedVarNames.Add(memberPlan.PrivateGetterName);
+                        if (requiresStaticPrivateTransform)
+                        {
+                            memberPlan.PrivateGetterName = AllocateStandardName(plan, privateBase + "_get");
+                            plan.HoistedVarNames.Add(memberPlan.PrivateGetterName);
+                        }
                         break;
                     case StandardDecoratorMemberKind.Setter:
-                        memberPlan.PrivateSetterName = AllocateStandardName(plan, privateBase + "_set");
-                        plan.HoistedVarNames.Add(memberPlan.PrivateSetterName);
+                        if (requiresStaticPrivateTransform)
+                        {
+                            memberPlan.PrivateSetterName = AllocateStandardName(plan, privateBase + "_set");
+                            plan.HoistedVarNames.Add(memberPlan.PrivateSetterName);
+                        }
                         break;
                     case StandardDecoratorMemberKind.Field:
-                        memberPlan.PrivateVarName = AllocateStandardName(plan, privateBase);
-                        plan.HoistedVarNames.Add(memberPlan.PrivateVarName);
+                        if (!native2022 || plan.HasClassDecorators)
+                        {
+                            memberPlan.PrivateVarName = AllocateStandardName(plan, privateBase);
+                            plan.HoistedVarNames.Add(memberPlan.PrivateVarName);
+                        }
                         break;
                     case StandardDecoratorMemberKind.Accessor:
                         memberPlan.BackingPrivateName = AllocateGeneratedBackingPrivateName(plan.ClassName, memberPlan.Name, usedPrivateNames);
-                        memberPlan.BackingStorageVarName = AllocateStandardName(plan, GetStandardPrivateBaseName(plan.ClassName, memberPlan.BackingPrivateName[1..]));
-                        plan.HoistedVarNames.Add(memberPlan.BackingStorageVarName);
-                        memberPlan.PrivateGetterName = AllocateStandardName(plan, privateBase + "_get");
-                        plan.HoistedVarNames.Add(memberPlan.PrivateGetterName);
-                        memberPlan.PrivateSetterName = AllocateStandardName(plan, privateBase + "_set");
-                        plan.HoistedVarNames.Add(memberPlan.PrivateSetterName);
+                        if (requiresStaticPrivateTransform)
+                        {
+                            memberPlan.BackingStorageVarName = AllocateStandardName(plan, GetStandardPrivateBaseName(plan.ClassName, memberPlan.BackingPrivateName[1..]));
+                            plan.HoistedVarNames.Add(memberPlan.BackingStorageVarName);
+                            memberPlan.PrivateGetterName = AllocateStandardName(plan, privateBase + "_get");
+                            plan.HoistedVarNames.Add(memberPlan.PrivateGetterName);
+                            memberPlan.PrivateSetterName = AllocateStandardName(plan, privateBase + "_set");
+                            plan.HoistedVarNames.Add(memberPlan.PrivateSetterName);
+                        }
                         break;
                 }
             }
@@ -1081,7 +1128,7 @@ public sealed partial class JavaScriptEmitter
                 memberPlan.BackingPrivateName = AllocateGeneratedBackingPrivateName(plan.ClassName, memberPlan.Name, usedPrivateNames);
             }
 
-            var needsStorageVar = !native2022 || (memberPlan.IsStatic && (memberPlan.IsPrivate || hasClassDecorators));
+            var needsStorageVar = !native2022 || (memberPlan.IsStatic && plan.HasClassDecorators);
             if (needsStorageVar && memberPlan.BackingStorageVarName is null)
             {
                 memberPlan.BackingStorageVarName = AllocateStandardName(plan, GetStandardPrivateBaseName(plan.ClassName, memberPlan.BackingPrivateName[1..]));
@@ -1119,28 +1166,96 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        if (!native2022)
+        var hasPrivateFields = plan.MemberPlans.Any(static member =>
+            member.IsPrivate && member.Kind == StandardDecoratorMemberKind.Field && member.PrivateVarName is not null);
+        if (hasPrivateFields &&
+            (!native2022 || (plan.HasClassDecorators && plan.MemberPlans.Any(static member =>
+                member.IsPrivate && member.IsStatic && member.Kind == StandardDecoratorMemberKind.Field && member.PrivateVarName is not null))))
         {
-            var hasPrivateFields = plan.MemberPlans.Any(static member =>
-                member.IsPrivate && member.Kind == StandardDecoratorMemberKind.Field && member.PrivateVarName is not null);
-            if (hasPrivateFields)
+            var rewritePlan = new ClassFieldPlan
             {
-                var rewritePlan = new ClassFieldPlan
+                ClassName = plan.ClassName,
+                ConstructorTempName = plan.StaticReceiverName,
+                TransformPrivate = true,
+            };
+            foreach (var memberPlan in plan.MemberPlans)
+            {
+                if (memberPlan.IsPrivate &&
+                    memberPlan.Kind == StandardDecoratorMemberKind.Field &&
+                    memberPlan.PrivateVarName is not null &&
+                    (!native2022 || memberPlan.IsStatic))
                 {
-                    ClassName = plan.ClassName,
-                    ConstructorTempName = plan.StaticReceiverName,
-                    TransformPrivate = true,
-                };
-                foreach (var memberPlan in plan.MemberPlans)
-                {
-                    if (memberPlan.IsPrivate && memberPlan.Kind == StandardDecoratorMemberKind.Field && memberPlan.PrivateVarName is not null)
-                    {
-                        rewritePlan.PrivateFields[memberPlan.Name.Value] = new PrivateFieldPlan(memberPlan.Name.Value, memberPlan.IsStatic, memberPlan.PrivateVarName);
-                    }
+                    rewritePlan.PrivateFields[memberPlan.Name.Value] = new PrivateFieldPlan(memberPlan.Name.Value, memberPlan.IsStatic, memberPlan.PrivateVarName);
                 }
+            }
 
+            if (rewritePlan.PrivateFields.Count > 0)
+            {
                 plan.PrivateRewritePlan = rewritePlan;
             }
+        }
+
+        // Member decorator arrays and computed property names are evaluated in
+        // source order. Pending decorator evaluations are therefore either folded
+        // into the next non-trivial computed name (or its downlevel cache) or
+        // flushed at the top of the decoration block.
+        StandardComputedNamePlan GetOrCreateComputedNamePlan(StandardMemberPlan memberPlan, ComputedPropertyNameSyntax computed)
+        {
+            if (!plan.ComputedNamePlanByMember.TryGetValue(memberPlan.Member, out var existing))
+            {
+                existing = new StandardComputedNamePlan
+                {
+                    Member = memberPlan.Member,
+                    Expression = computed.Expression,
+                };
+                plan.ComputedNamePlans.Add(existing);
+                plan.ComputedNamePlanByMember[memberPlan.Member] = existing;
+            }
+
+            return existing;
+        }
+
+        var pendingDecoratorMembers = new List<StandardMemberPlan>();
+        foreach (var memberPlan in plan.MemberPlans)
+        {
+            if (memberPlan.HasDecorators)
+            {
+                pendingDecoratorMembers.Add(memberPlan);
+            }
+
+            if (memberPlan.Name is not ComputedPropertyNameSyntax computed)
+            {
+                continue;
+            }
+
+            StandardComputedNamePlan? computedPlan = null;
+            if (pendingDecoratorMembers.Count > 0 && !IsSimpleInlineableStandardExpression(computed.Expression))
+            {
+                computedPlan = GetOrCreateComputedNamePlan(memberPlan, computed);
+                foreach (var pendingMember in pendingDecoratorMembers)
+                {
+                    computedPlan.PendingDecorators.Add(pendingMember);
+                    pendingMember.DecoratorAssignmentConsumedInline = true;
+                }
+
+                pendingDecoratorMembers.Clear();
+            }
+
+            if (!native2022 && memberPlan.Kind == StandardDecoratorMemberKind.Field)
+            {
+                computedPlan ??= GetOrCreateComputedNamePlan(memberPlan, computed);
+                if (computedPlan.TempName is null)
+                {
+                    computedPlan.TempName = AllocateStandardTempName(plan);
+                    plan.HoistedVarNames.Add(computedPlan.TempName);
+                }
+            }
+        }
+
+        if (pendingDecoratorMembers.Count > 0 &&
+            pendingDecoratorMembers.Any(static member => member.Decorators.Any(StandardDecoratorNeedsOuterThis)))
+        {
+            plan.OuterThisName = AllocateStandardOuterThisName();
         }
 
         plan.HasStaticInitializers = members.Any(static member => member switch
@@ -1186,6 +1301,11 @@ public sealed partial class JavaScriptEmitter
             plan.MemberCtorName = plan.TempClassName;
             plan.StaticReceiverName = plan.TempClassName;
             plan.MetadataTargetName = plan.TempClassName;
+        }
+
+        if (plan.PrivateRewritePlan is not null)
+        {
+            plan.PrivateRewritePlan.ConstructorTempName = plan.StaticReceiverName;
         }
 
         if (isAnonymousClassExpression && plan.AssignedName is not null)
@@ -1333,7 +1453,33 @@ public sealed partial class JavaScriptEmitter
                 {
                     MapSourcePosition(SourceMapRanges.GetStart(staticBlock));
                     _writer.Write("static ");
-                    EmitStandardFunctionBody(staticBlock.Body, allowCompact: true);
+                    var previousReplaceThis = _replaceThisWith;
+                    var previousClassPlan = _currentClassPlan;
+                    _replaceThisWith = plan.StaticReceiverName;
+                    if (plan.PrivateRewritePlan is not null)
+                    {
+                        _currentClassPlan = plan.PrivateRewritePlan;
+                    }
+
+                    try
+                    {
+                        if (plan.ClassSuperName is not null &&
+                            plan.ClassThisName is not null &&
+                            StandardStaticBlockNeedsSuperRewrite(staticBlock.Body))
+                        {
+                            EmitStandardStaticBlockBodyWithSuper(staticBlock.Body, plan);
+                        }
+                        else
+                        {
+                            EmitStandardFunctionBody(staticBlock.Body, allowCompact: true);
+                        }
+                    }
+                    finally
+                    {
+                        _replaceThisWith = previousReplaceThis;
+                        _currentClassPlan = previousClassPlan;
+                    }
+
                     _writer.WriteLine();
                 }
                 else if (member is ClassStaticBlockDeclarationSyntax staticBlockToLower)
@@ -1460,6 +1606,7 @@ public sealed partial class JavaScriptEmitter
         RunClassMembersAndConstructor();
         _writer.Unindent();
         _writer.WriteLine("},");
+        WriteStandardComputedNameAssignments(plan, commaExpression: true);
         foreach (var weakMapPlan in plan.WeakMapInitializerPlans)
         {
             _writer.Write((weakMapPlan.BackingStorageVarName ?? weakMapPlan.PrivateVarName)!);
@@ -1488,6 +1635,73 @@ public sealed partial class JavaScriptEmitter
                 WriteStandardTrailingInitializerStatements(plan);
             }
 
+            _writer.Unindent();
+            _writer.WriteLine("})(),");
+        }
+
+        foreach (var element in plan.StaticPostClassElements)
+        {
+            if (element is ClassStaticBlockDeclarationSyntax staticBlock)
+            {
+                MapSourcePosition(SourceMapRanges.GetStart(staticBlock));
+                _writer.WriteLine("(() => {");
+                _writer.Indent();
+                var previousReplaceThis = _replaceThisWith;
+                var previousClassPlan = _currentClassPlan;
+                _replaceThisWith = plan.StaticReceiverName;
+                if (plan.PrivateRewritePlan is not null)
+                {
+                    _currentClassPlan = plan.PrivateRewritePlan;
+                }
+
+                try
+                {
+                    if (plan.ClassSuperName is not null &&
+                        plan.ClassThisName is not null &&
+                        StandardStaticBlockNeedsSuperRewrite(staticBlock.Body))
+                    {
+                        EmitStandardStaticBlockStatements(staticBlock.Body, plan);
+                    }
+                    else
+                    {
+                        EmitStatementList(staticBlock.Body.Statements, isTopLevel: false);
+                    }
+                }
+                finally
+                {
+                    _replaceThisWith = previousReplaceThis;
+                    _currentClassPlan = previousClassPlan;
+                }
+
+                _writer.Unindent();
+                _writer.WriteLine("})(),");
+                continue;
+            }
+
+            if (!plan.MemberPlanBySyntax.TryGetValue(element, out var memberPlan))
+            {
+                continue;
+            }
+
+            if (memberPlan.IsPrivate)
+            {
+                WriteStandardStaticFieldAssignment(plan, memberPlan, commaExpression: true);
+            }
+            else if (memberPlan.IsField)
+            {
+                WriteStandardPublicStaticFieldAssignment(plan, memberPlan, commaExpression: true);
+            }
+            else if (memberPlan.IsAccessor)
+            {
+                WriteStandardStaticFieldAssignment(plan, memberPlan, commaExpression: true);
+            }
+        }
+
+        if (plan.HasStaticInitializers && HasStandardTrailingInitializerStatements(plan))
+        {
+            _writer.WriteLine("(() => {");
+            _writer.Indent();
+            WriteStandardTrailingInitializerStatements(plan);
             _writer.Unindent();
             _writer.WriteLine("})(),");
         }
@@ -1558,6 +1772,13 @@ public sealed partial class JavaScriptEmitter
             _writer.WriteLine(";");
         }
 
+        if (plan.OuterThisName is not null)
+        {
+            _writer.Write("let ");
+            _writer.Write(plan.OuterThisName);
+            _writer.WriteLine(" = this;");
+        }
+
         if (plan.HasClassDecorators)
         {
             _writer.Write("let ");
@@ -1575,7 +1796,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("let ");
             _writer.Write(plan.ClassSuperName);
             _writer.Write(" = ");
-            WriteExpression(plan.ClassSuperExpression.Expression);
+            WriteStandardClassSuperExpression(plan.ClassSuperExpression.Expression);
             _writer.WriteLine(";");
         }
 
@@ -1618,6 +1839,38 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void WriteStandardClassSuperExpression(ExpressionSyntax expression)
+    {
+        var unwrapped = SkipStandardOuterExpressions(expression);
+        var needsGuard = unwrapped switch
+        {
+            ClassExpressionSyntax { Name: null } => true,
+            FunctionExpressionSyntax function when string.IsNullOrEmpty(function.Declaration.Name.Value) => true,
+            ArrowFunctionSyntax => true,
+            _ => false,
+        };
+
+        if (!needsGuard)
+        {
+            WriteExpression(expression);
+            return;
+        }
+
+        _writer.Write("(0, ");
+        if (unwrapped is ArrowFunctionSyntax)
+        {
+            _writer.Write('(');
+            WriteExpression(unwrapped);
+            _writer.Write(')');
+        }
+        else
+        {
+            WriteExpression(unwrapped);
+        }
+
+        _writer.Write(')');
+    }
+
     private static ExpressionSyntax SkipStandardOuterExpressions(ExpressionSyntax expression)
     {
         while (true)
@@ -1640,6 +1893,295 @@ public sealed partial class JavaScriptEmitter
                     return expression;
             }
         }
+    }
+
+    private static bool IsSimpleInlineableStandardExpression(ExpressionSyntax expression) =>
+        expression is LiteralExpressionSyntax literal &&
+        literal.Kind is SyntaxKind.StringLiteralExpression
+            or SyntaxKind.NumericLiteralExpression
+            or SyntaxKind.NoSubstitutionTemplateLiteral
+            or SyntaxKind.TrueLiteralExpression
+            or SyntaxKind.FalseLiteralExpression
+            or SyntaxKind.NullLiteralExpression;
+
+    private static bool StandardExpressionContainsLexicalThis(ExpressionSyntax expression)
+    {
+        var found = false;
+        Walk(expression, current =>
+        {
+            if (current is ThisExpressionSyntax)
+            {
+                found = true;
+                return false;
+            }
+
+            // Non-arrow functions and nested classes establish their own `this`.
+            if (current is FunctionExpressionSyntax or FunctionDeclarationSyntax or ClassExpressionSyntax or ClassDeclarationSyntax)
+            {
+                return false;
+            }
+
+            return true;
+        });
+        return found;
+    }
+
+    private static bool StandardExpressionContainsLexicalSuper(ExpressionSyntax expression)
+    {
+        if (expression is TaggedTemplateExpressionSyntax taggedTemplate)
+        {
+            return StandardExpressionContainsLexicalSuper(taggedTemplate.Tag) ||
+                StandardExpressionContainsLexicalSuper(taggedTemplate.Template);
+        }
+
+        var found = false;
+        Walk(expression, current =>
+        {
+            if (current is SuperExpressionSyntax)
+            {
+                found = true;
+                return false;
+            }
+
+            if (current is FunctionExpressionSyntax or FunctionDeclarationSyntax or ClassExpressionSyntax or ClassDeclarationSyntax)
+            {
+                return false;
+            }
+
+            return true;
+        });
+        return found;
+    }
+
+    private bool StandardStaticBlockNeedsSuperRewrite(BlockSyntax block) =>
+        block.Statements.Any(statement =>
+            statement is ExpressionStatementSyntax expression &&
+            StandardExpressionContainsLexicalSuper(expression.Expression));
+
+    private void EmitStandardStaticBlockStatements(BlockSyntax block, StandardClassPlan plan)
+    {
+        foreach (var statement in block.Statements)
+        {
+            WriteLeadingLineComments(statement);
+            if (statement is ExpressionStatementSyntax expressionStatement &&
+                plan.ClassSuperName is not null &&
+                plan.ClassThisName is not null &&
+                StandardExpressionContainsLexicalSuper(expressionStatement.Expression))
+            {
+                EnterNode(statement);
+                _writer.Write(string.Empty);
+                WriteStandardStaticSuperExpression(expressionStatement.Expression, plan);
+                _writer.Write(';');
+                ExitNode(statement);
+                _writer.WriteLine();
+            }
+            else
+            {
+                EmitStatement(statement);
+            }
+
+            WriteTrailingLineComment(statement);
+        }
+    }
+
+    private void EmitStandardStaticBlockBodyWithSuper(BlockSyntax block, StandardClassPlan plan)
+    {
+        EnterNamespaceFunctionBody();
+        try
+        {
+            _writer.WriteLine("{");
+            _writer.Indent();
+            EmitStandardStaticBlockStatements(block, plan);
+            _writer.Unindent();
+            WriteCloseBraceToken(block);
+        }
+        finally
+        {
+            ExitNamespaceFunctionBody();
+        }
+    }
+
+    private static bool IsStandardSuperProperty(ExpressionSyntax expression) =>
+        expression is PropertyAccessExpressionSyntax { Expression: SuperExpressionSyntax } or
+            ElementAccessExpressionSyntax { Expression: SuperExpressionSyntax };
+
+    private void WriteStandardReflectGet(StandardClassPlan plan, ExpressionSyntax expression, ExpressionSyntax? propertyName, string? nameText)
+    {
+        _writer.Write("Reflect.get(");
+        _writer.Write(plan.ClassSuperName!);
+        _writer.Write(", ");
+        if (nameText is not null)
+        {
+            _writer.Write(QuoteJavaScriptString(nameText));
+        }
+        else
+        {
+            WriteExpression(propertyName!);
+        }
+
+        _writer.Write(", ");
+        _writer.Write(plan.ClassThisName!);
+        _writer.Write(')');
+    }
+
+    private void WriteStandardStaticSuperExpression(ExpressionSyntax expression, StandardClassPlan plan)
+    {
+        if (!StandardExpressionContainsLexicalSuper(expression))
+        {
+            WriteExpression(expression);
+            return;
+        }
+
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax parenthesized:
+                _writer.Write('(');
+                WriteStandardStaticSuperExpression(parenthesized.Expression, plan);
+                _writer.Write(')');
+                return;
+            case AsExpressionSyntax asExpression:
+                WriteStandardStaticSuperExpression(asExpression.Expression, plan);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                WriteStandardStaticSuperExpression(typeAssertion.Expression, plan);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                WriteStandardStaticSuperExpression(nonNull.Expression, plan);
+                return;
+            case PropertyAccessExpressionSyntax { Expression: SuperExpressionSyntax } propertyAccess:
+                WriteStandardReflectGet(plan, expression, null, propertyAccess.Name.Value);
+                return;
+            case ElementAccessExpressionSyntax { Expression: SuperExpressionSyntax } elementAccess:
+                WriteStandardReflectGet(plan, expression, elementAccess.ArgumentExpression, null);
+                return;
+            case CallExpressionSyntax { Expression: PropertyAccessExpressionSyntax { Expression: SuperExpressionSyntax } propertyAccess } call:
+                WriteStandardReflectGet(plan, call.Expression, null, propertyAccess.Name.Value);
+                _writer.Write(".call(");
+                _writer.Write(plan.ClassThisName!);
+                if (call.Arguments.Count > 0)
+                {
+                    _writer.Write(", ");
+                    WriteStandardStaticSuperExpressionList(call.Arguments, plan);
+                }
+
+                _writer.Write(')');
+                return;
+            case CallExpressionSyntax { Expression: ElementAccessExpressionSyntax { Expression: SuperExpressionSyntax } elementAccess } call:
+                WriteStandardReflectGet(plan, call.Expression, elementAccess.ArgumentExpression, null);
+                _writer.Write(".call(");
+                _writer.Write(plan.ClassThisName!);
+                if (call.Arguments.Count > 0)
+                {
+                    _writer.Write(", ");
+                    WriteStandardStaticSuperExpressionList(call.Arguments, plan);
+                }
+
+                _writer.Write(')');
+                return;
+            case TaggedTemplateExpressionSyntax tagged:
+                if (tagged.Tag is PropertyAccessExpressionSyntax { Expression: SuperExpressionSyntax } tagProperty)
+                {
+                    WriteStandardReflectGet(plan, tagged.Tag, null, tagProperty.Name.Value);
+                    _writer.Write(".bind(");
+                    _writer.Write(plan.ClassThisName!);
+                    _writer.Write(") ");
+                    WriteExpression(tagged.Template);
+                    return;
+                }
+
+                if (tagged.Tag is ElementAccessExpressionSyntax { Expression: SuperExpressionSyntax } tagElement)
+                {
+                    WriteStandardReflectGet(plan, tagged.Tag, tagElement.ArgumentExpression, null);
+                    _writer.Write(".bind(");
+                    _writer.Write(plan.ClassThisName!);
+                    _writer.Write(") ");
+                    WriteExpression(tagged.Template);
+                    return;
+                }
+
+                break;
+            case CallExpressionSyntax call:
+                WriteStandardStaticSuperExpression(call.Expression, plan);
+                _writer.Write(call.IsOptional ? "?.(" : "(");
+                WriteStandardStaticSuperExpressionList(call.Arguments, plan);
+                _writer.Write(')');
+                return;
+            case PropertyAccessExpressionSyntax access:
+                WriteStandardStaticSuperExpression(access.Expression, plan);
+                _writer.Write('.');
+                WriteIdentifier(access.Name);
+                return;
+            case ElementAccessExpressionSyntax element:
+                WriteStandardStaticSuperExpression(element.Expression, plan);
+                _writer.Write('[');
+                WriteStandardStaticSuperExpression(element.ArgumentExpression, plan);
+                _writer.Write(']');
+                return;
+            case BinaryExpressionSyntax binary:
+                WriteStandardStaticSuperExpression(binary.Left, plan);
+                _writer.Write(' ');
+                _writer.Write(binary.OperatorToken.GetText());
+                _writer.Write(' ');
+                WriteStandardStaticSuperExpression(binary.Right, plan);
+                return;
+            case PrefixUnaryExpressionSyntax prefix:
+                _writer.Write(prefix.OperatorToken.GetText());
+                WriteStandardStaticSuperExpression(prefix.Operand, plan);
+                return;
+            case PostfixUnaryExpressionSyntax postfix:
+                WriteStandardStaticSuperExpression(postfix.Operand, plan);
+                _writer.Write(postfix.OperatorToken.GetText());
+                return;
+            case ConditionalExpressionSyntax conditional:
+                WriteStandardStaticSuperExpression(conditional.Condition, plan);
+                _writer.Write(" ? ");
+                WriteStandardStaticSuperExpression(conditional.WhenTrue, plan);
+                _writer.Write(" : ");
+                WriteStandardStaticSuperExpression(conditional.WhenFalse, plan);
+                return;
+            case SpreadElementSyntax spread:
+                _writer.Write("...");
+                WriteStandardStaticSuperExpression(spread.Expression, plan);
+                return;
+            case ArrayLiteralExpressionSyntax array:
+                _writer.Write('[');
+                for (var i = 0; i < array.Elements.Count; i++)
+                {
+                    if (i > 0) _writer.Write(", ");
+                    WriteStandardStaticSuperExpression(array.Elements[i], plan);
+                }
+
+                _writer.Write(']');
+                return;
+        }
+
+        WriteExpression(expression);
+    }
+
+    private void WriteStandardStaticSuperExpressionList(IReadOnlyList<ExpressionSyntax> expressions, StandardClassPlan plan)
+    {
+        for (var i = 0; i < expressions.Count; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            WriteStandardStaticSuperExpression(expressions[i], plan);
+        }
+    }
+
+    private static bool StandardDecoratorNeedsOuterThis(DecoratorSyntax decorator)
+    {
+        var inner = SkipStandardOuterExpressions(decorator.Expression);
+        if (inner is PropertyAccessExpressionSyntax { Expression: SuperExpressionSyntax } or
+            ElementAccessExpressionSyntax { Expression: SuperExpressionSyntax })
+        {
+            // createCallBinding binds a super property access to the lexical `this`.
+            return true;
+        }
+
+        return StandardExpressionContainsLexicalThis(decorator.Expression);
     }
 
     private static bool NeedsStandardTempCapture(ExpressionSyntax expression)
@@ -1707,6 +2249,7 @@ public sealed partial class JavaScriptEmitter
         {
             foreach (var decorator in decorators)
             {
+                var outerParentheses = CountStandardOuterParentheses(decorator.Expression);
                 var inner = SkipStandardOuterExpressions(decorator.Expression);
                 if (inner is PropertyAccessExpressionSyntax propertyAccess)
                 {
@@ -1721,6 +2264,8 @@ public sealed partial class JavaScriptEmitter
                     {
                         PropertyAccess = propertyAccess,
                         TempName = tempName,
+                        IsSuperAccess = SkipStandardOuterExpressions(propertyAccess.Expression) is SuperExpressionSyntax,
+                        OuterParentheses = outerParentheses,
                     };
                 }
                 else if (inner is ElementAccessExpressionSyntax elementAccess)
@@ -1736,6 +2281,8 @@ public sealed partial class JavaScriptEmitter
                     {
                         ElementAccess = elementAccess,
                         TempName = tempName,
+                        IsSuperAccess = SkipStandardOuterExpressions(elementAccess.Expression) is SuperExpressionSyntax,
+                        OuterParentheses = outerParentheses,
                     };
                 }
             }
@@ -1761,12 +2308,41 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void WriteStandardDecoratorAssignment(StandardClassPlan plan, StandardMemberPlan memberPlan, bool applyOuterThis)
+    {
+        var previousReplaceThis = _replaceThisWith;
+        var previousClassPlan = _currentClassPlan;
+        _replaceThisWith = applyOuterThis ? plan.OuterThisName : null;
+        if (plan.PrivateRewritePlan is not null)
+        {
+            _currentClassPlan = plan.PrivateRewritePlan;
+        }
+
+        try
+        {
+            _writer.Write(memberPlan.DecoratorsName!);
+            _writer.Write(" = [");
+            WriteStandardDecoratorExpressionList(plan, memberPlan.Decorators);
+            _writer.Write(']');
+        }
+        finally
+        {
+            _replaceThisWith = previousReplaceThis;
+            _currentClassPlan = previousClassPlan;
+        }
+    }
+
     private void WriteStandardDecoratorExpression(StandardClassPlan plan, DecoratorSyntax decorator)
     {
         if (!plan.DecoratorBindings.TryGetValue(decorator, out var binding))
         {
             WriteExpression(decorator.Expression);
             return;
+        }
+
+        for (var i = 0; i < binding.OuterParentheses; i++)
+        {
+            _writer.Write('(');
         }
 
         if (binding.PropertyAccess is { } propertyAccess)
@@ -1791,7 +2367,20 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write('.');
                 WriteStandardDecoratorAccessName(propertyAccess.Name);
                 _writer.Write(".bind(");
-                WriteExpression(propertyAccess.Expression);
+                if (binding.IsSuperAccess)
+                {
+                    WriteThisExpression();
+                }
+                else
+                {
+                    WriteExpression(propertyAccess.Expression);
+                }
+
+                _writer.Write(')');
+            }
+
+            for (var i = 0; i < binding.OuterParentheses; i++)
+            {
                 _writer.Write(')');
             }
 
@@ -1820,14 +2409,58 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write('[');
                 WriteExpression(elementAccess.ArgumentExpression);
                 _writer.Write("].bind(");
-                WriteExpression(elementAccess.Expression);
+                if (binding.IsSuperAccess)
+                {
+                    WriteThisExpression();
+                }
+                else
+                {
+                    WriteExpression(elementAccess.Expression);
+                }
+
+                _writer.Write(')');
+            }
+
+            for (var i = 0; i < binding.OuterParentheses; i++)
+            {
                 _writer.Write(')');
             }
 
             return;
         }
 
+        for (var i = 0; i < binding.OuterParentheses; i++)
+        {
+            _writer.Write(')');
+        }
+
         WriteExpression(decorator.Expression);
+    }
+
+    private static int CountStandardOuterParentheses(ExpressionSyntax expression)
+    {
+        var count = 0;
+        while (true)
+        {
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    count++;
+                    expression = parenthesized.Expression;
+                    continue;
+                case AsExpressionSyntax asExpression:
+                    expression = asExpression.Expression;
+                    continue;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    expression = typeAssertion.Expression;
+                    continue;
+                case NonNullExpressionSyntax nonNull:
+                    expression = nonNull.Expression;
+                    continue;
+                default:
+                    return count;
+            }
+        }
     }
 
     private void WriteStandardDecoratorAccessName(NameSyntax name)
@@ -1835,6 +2468,341 @@ public sealed partial class JavaScriptEmitter
         MapSourcePosition(SourceMapRanges.GetStart(name));
         _writer.WriteUtf8(name.Source.Slice(name.Span));
         MapSourcePosition(SourceMapRanges.GetEnd(name));
+    }
+
+    private static List<StandardComment> ScanStandardComments(SourceText source, int start, int end)
+    {
+        var bytes = source.Bytes;
+        var lower = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(end, lower, bytes.Length);
+        var comments = new List<StandardComment>();
+        var position = lower;
+        while (position + 1 < upper)
+        {
+            if (bytes[position] != (byte)'/' || bytes[position + 1] is not ((byte)'/' or (byte)'*'))
+            {
+                position++;
+                continue;
+            }
+
+            var commentStart = position;
+            if (bytes[position + 1] == (byte)'/')
+            {
+                position += 2;
+                while (position < upper && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                {
+                    position++;
+                }
+
+                comments.Add(new StandardComment(commentStart, position, IsLine: true));
+                continue;
+            }
+
+            position += 2;
+            while (position + 1 < upper && !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+            {
+                position++;
+            }
+
+            position = Math.Min(upper, position + 2);
+            comments.Add(new StandardComment(commentStart, position, IsLine: false));
+        }
+
+        return comments;
+    }
+
+    private static bool HasStandardNewline(SourceText source, int start, int end)
+    {
+        var bytes = source.Bytes;
+        var lower = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(end, lower, bytes.Length);
+        for (var position = lower; position < upper; position++)
+        {
+            if (bytes[position] is (byte)'\r' or (byte)'\n')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int FindStandardLeadingTriviaStart(SourceText source, int position)
+    {
+        var bytes = source.Bytes;
+        var cursor = Math.Clamp(position, 0, bytes.Length);
+        while (cursor > 0)
+        {
+            var value = bytes[cursor - 1];
+            if (value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                cursor--;
+                continue;
+            }
+
+            if (cursor >= 2 && bytes[cursor - 2] == (byte)'*' && bytes[cursor - 1] == (byte)'/')
+            {
+                var search = cursor - 2;
+                while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
+                {
+                    search--;
+                }
+
+                if (search >= 2)
+                {
+                    cursor = search - 2;
+                    continue;
+                }
+            }
+
+            var lineStart = cursor;
+            while (lineStart > 0 && bytes[lineStart - 1] is not ((byte)'\n') and not ((byte)'\r'))
+            {
+                lineStart--;
+            }
+
+            var contentStart = lineStart;
+            while (contentStart < cursor && bytes[contentStart] is (byte)' ' or (byte)'\t')
+            {
+                contentStart++;
+            }
+
+            if (contentStart + 1 < cursor && bytes[contentStart] == (byte)'/' && bytes[contentStart + 1] == (byte)'/')
+            {
+                cursor = lineStart;
+                continue;
+            }
+
+            break;
+        }
+
+        return cursor;
+    }
+
+    private void WriteStandardComment(StandardComment comment, SyntaxNode owner)
+    {
+        if (!_emittedLeadingComments.Add(comment.Start))
+        {
+            return;
+        }
+
+        MapSourcePosition(comment.Start);
+        _writer.Write(owner.Source.ToString(comment.Start, comment.End - comment.Start));
+        MapSourcePosition(comment.End);
+    }
+
+    private void EmitStandardPreservedDecorators(
+        SyntaxNode node,
+        IReadOnlyList<DecoratorSyntax> decorators,
+        int? leadingTriviaStart,
+        bool classExpression)
+    {
+        if (decorators.Count == 0)
+        {
+            return;
+        }
+
+        var source = node.Source;
+        var atLineStart = false;
+        if (classExpression)
+        {
+            var leadingComments = leadingTriviaStart is int start
+                ? ScanStandardComments(source, start, decorators[0].Span.Start)
+                : [];
+            if (leadingComments.Count == 0)
+            {
+                _writer.WriteLine();
+                atLineStart = true;
+            }
+            else
+            {
+                var previousEnd = leadingTriviaStart!.Value;
+                foreach (var comment in leadingComments)
+                {
+                    if (HasStandardNewline(source, previousEnd, comment.Start))
+                    {
+                        if (!atLineStart)
+                        {
+                            _writer.WriteLine();
+                        }
+
+                        WriteStandardComment(comment, node);
+                    }
+                    else
+                    {
+                        _writer.Write(' ');
+                        WriteStandardComment(comment, node);
+                    }
+
+                    previousEnd = comment.End;
+                    _writer.WriteLine();
+                    atLineStart = true;
+                }
+            }
+        }
+
+        for (var i = 0; i < decorators.Count; i++)
+        {
+            var decorator = decorators[i];
+            MapSourcePosition(SourceMapRanges.GetStart(decorator));
+            _writer.Write('@');
+            WriteStandardPreservedDecoratorExpression(decorator.Expression);
+            atLineStart = false;
+
+            var gapEnd = i + 1 < decorators.Count
+                ? decorators[i + 1].Span.Start
+                : GetStartPastDecorators(node);
+            var comments = ScanStandardComments(source, decorator.Span.End, gapEnd);
+            if (comments.Count == 0)
+            {
+                _writer.WriteLine();
+                atLineStart = true;
+                continue;
+            }
+
+            var previousEnd = decorator.Span.End;
+            for (var j = 0; j < comments.Count; j++)
+            {
+                var comment = comments[j];
+                if (HasStandardNewline(source, previousEnd, comment.Start))
+                {
+                    if (!atLineStart)
+                    {
+                        _writer.WriteLine();
+                    }
+
+                    WriteStandardComment(comment, node);
+                }
+                else
+                {
+                    _writer.Write(' ');
+                    WriteStandardComment(comment, node);
+                }
+
+                atLineStart = false;
+                previousEnd = comment.End;
+                var nextStart = j + 1 < comments.Count ? comments[j + 1].Start : gapEnd;
+                if (comment.IsLine || HasStandardNewline(source, comment.End, nextStart))
+                {
+                    _writer.WriteLine();
+                    atLineStart = true;
+                }
+            }
+
+            if (!atLineStart)
+            {
+                _writer.WriteLine();
+                atLineStart = true;
+            }
+        }
+    }
+
+    private void WriteStandardPreservedDecoratorExpression(ExpressionSyntax expression)
+    {
+        switch (expression)
+        {
+            case CallExpressionSyntax call:
+            {
+                WriteStandardPreservedDecoratorExpression(call.Expression);
+                _writer.Write(call.IsOptional ? "?.(" : "(");
+                var previousEnd = SourceMapRanges.GetEnd(call.Expression);
+                var openParen = SourceMapRanges.FindByteForward(call.Source, previousEnd, call.Span.End, (byte)'(');
+                if (openParen >= 0)
+                {
+                    previousEnd = openParen + 1;
+                }
+
+                for (var i = 0; i < call.Arguments.Count; i++)
+                {
+                    var argument = call.Arguments[i];
+                    if (i > 0)
+                    {
+                        _writer.Write(',');
+                    }
+
+                    WriteStandardInlineComments(call.Source, previousEnd, argument.Span.Start, expectLeadingSpace: i > 0);
+                    WriteStandardPreservedDecoratorExpression(argument);
+                    previousEnd = SourceMapRanges.GetEnd(argument);
+                    if (i + 1 < call.Arguments.Count)
+                    {
+                        var comma = SourceMapRanges.FindByteForward(call.Source, previousEnd, call.Arguments[i + 1].Span.Start, (byte)',');
+                        if (comma >= 0)
+                        {
+                            previousEnd = comma + 1;
+                        }
+                    }
+                }
+
+                WriteStandardInlineComments(call.Source, previousEnd, call.Span.End, expectLeadingSpace: false);
+                _writer.Write(')');
+                return;
+            }
+            case ParenthesizedExpressionSyntax parenthesized:
+                _writer.Write('(');
+                WriteStandardPreservedDecoratorExpression(parenthesized.Expression);
+                _writer.Write(')');
+                return;
+            case AsExpressionSyntax asExpression:
+                WriteStandardPreservedDecoratorExpression(asExpression.Expression);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                WriteStandardPreservedDecoratorExpression(typeAssertion.Expression);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                WriteStandardPreservedDecoratorExpression(nonNull.Expression);
+                return;
+            case PropertyAccessExpressionSyntax access:
+                WriteStandardPreservedDecoratorExpression(access.Expression);
+                _writer.Write(access.IsOptional ? "?." : ".");
+                WriteIdentifier(access.Name);
+                return;
+            case ElementAccessExpressionSyntax element:
+                WriteStandardPreservedDecoratorExpression(element.Expression);
+                _writer.Write(element.IsOptional ? "?.[" : "[");
+                WriteStandardPreservedDecoratorExpression(element.ArgumentExpression);
+                _writer.Write(']');
+                return;
+        }
+
+        WriteExpression(expression);
+    }
+
+    private void WriteStandardInlineComments(SourceText source, int start, int end, bool expectLeadingSpace)
+    {
+        var comments = ScanStandardComments(source, start, end);
+        if (comments.Count == 0)
+        {
+            if (expectLeadingSpace)
+            {
+                _writer.Write(' ');
+            }
+
+            return;
+        }
+
+        var previousEnd = start;
+        for (var i = 0; i < comments.Count; i++)
+        {
+            var comment = comments[i];
+            if (HasStandardNewline(source, previousEnd, comment.Start))
+            {
+                _writer.WriteLine();
+            }
+            else if (i > 0 || expectLeadingSpace)
+            {
+                _writer.Write(' ');
+            }
+
+            MapSourcePosition(comment.Start);
+            _writer.Write(source.ToString(comment.Start, comment.End - comment.Start));
+            MapSourcePosition(comment.End);
+            previousEnd = comment.End;
+        }
+
+        if (previousEnd < end && !HasStandardNewline(source, previousEnd, end))
+        {
+            _writer.Write(' ');
+        }
     }
 
     private void WriteStandardLeadingDecorationContent(StandardClassPlan plan)
@@ -1859,15 +2827,13 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine(") : void 0;");
         foreach (var memberPlan in plan.MemberPlans)
         {
-            if (!memberPlan.HasDecorators)
+            if (!memberPlan.HasDecorators || memberPlan.DecoratorAssignmentConsumedInline)
             {
                 continue;
             }
 
-            _writer.Write(memberPlan.DecoratorsName!);
-            _writer.Write(" = [");
-            WriteStandardDecoratorExpressionList(plan, memberPlan.Decorators);
-            _writer.WriteLine("];");
+            WriteStandardDecoratorAssignment(plan, memberPlan, applyOuterThis: true);
+            _writer.WriteLine(";");
         }
 
         foreach (var memberPlan in plan.MemberPlans)
@@ -2040,14 +3006,14 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(" }");
                 break;
             case StandardDecoratorMemberKind.Accessor:
-                var isInstanceNativePrivate = plan.Native2022 && !memberPlan.IsStatic;
+                var useNativeBackingField = plan.Native2022 && (!memberPlan.IsStatic || !plan.HasClassDecorators);
                 var isInstanceDownlevelPrivate = !plan.Native2022 && !memberPlan.IsStatic;
                 var receiver = plan.Native2022 || !memberPlan.IsStatic ? "this" : plan.MemberCtorName;
                 var state = plan.ClassThisName ?? plan.MemberCtorName;
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 _writer.Write("get: __setFunctionName(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                if (isInstanceNativePrivate)
+                if (useNativeBackingField)
                 {
                     _writer.Write("function () { return this.");
                     _writer.Write(memberPlan.BackingPrivateName!);
@@ -2082,7 +3048,7 @@ public sealed partial class JavaScriptEmitter
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 _writer.Write("set: __setFunctionName(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                if (isInstanceNativePrivate)
+                if (useNativeBackingField)
                 {
                     _writer.Write("function (value) { this.");
                     _writer.Write(memberPlan.BackingPrivateName!);
@@ -2160,7 +3126,9 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(memberPlan.IsPrivate ? "true" : "false");
         _writer.Write(", access: { ");
         var isInstancePrivate = memberPlan.IsPrivate && !memberPlan.IsStatic;
-        var useNativePrivateAccess = isInstancePrivate && plan.Native2022;
+        var useNativePrivateAccess = memberPlan.IsPrivate &&
+            plan.Native2022 &&
+            (!memberPlan.IsStatic || !plan.HasClassDecorators);
         var state = isInstancePrivate
             ? (memberPlan.IsField ? memberPlan.PrivateVarName : plan.InstanceWeakSetName) ?? (plan.ClassThisName ?? plan.MemberCtorName)
             : (plan.ClassThisName ?? plan.MemberCtorName);
@@ -2321,18 +3289,32 @@ public sealed partial class JavaScriptEmitter
         bool isStatic,
         string receiver)
     {
+        void WriteInitializer()
+        {
+            if (memberPlan.Initializer is null)
+            {
+                _writer.Write("void 0");
+                return;
+            }
+
+            if (isStatic &&
+                plan.ClassSuperName is not null &&
+                plan.ClassThisName is not null &&
+                StandardExpressionContainsLexicalSuper(memberPlan.Initializer))
+            {
+                WriteStandardStaticSuperExpression(memberPlan.Initializer, plan);
+            }
+            else
+            {
+                WriteExpression(memberPlan.Initializer);
+            }
+        }
+
         var pending = isStatic ? plan.PendingStaticInitializers : plan.PendingInstanceInitializers;
         var hasPending = pending.Count > 0;
         if (memberPlan.InitializersName is null && !hasPending)
         {
-            if (memberPlan.Initializer is not null)
-            {
-                WriteExpression(memberPlan.Initializer);
-            }
-            else
-            {
-                _writer.Write("void 0");
-            }
+            WriteInitializer();
         }
         else
         {
@@ -2354,24 +3336,13 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(", ");
                 _writer.Write(memberPlan.InitializersName);
                 _writer.Write(", ");
-                if (memberPlan.Initializer is not null)
-                {
-                    WriteExpression(memberPlan.Initializer);
-                }
-                else
-                {
-                    _writer.Write("void 0");
-                }
+                WriteInitializer();
 
                 _writer.Write(')');
             }
-            else if (memberPlan.Initializer is not null)
-            {
-                WriteExpression(memberPlan.Initializer);
-            }
             else
             {
-                _writer.Write("void 0");
+                WriteInitializer();
             }
 
             if (hasPending)
@@ -2396,7 +3367,12 @@ public sealed partial class JavaScriptEmitter
             case StandardDecoratorMemberKind.Setter:
                 if (memberPlan.IsPrivate)
                 {
-                    if (memberPlan.IsStatic || !plan.Native2022)
+                    if (!plan.Native2022)
+                    {
+                        return;
+                    }
+
+                    if (memberPlan.IsStatic && plan.HasClassDecorators)
                     {
                         return;
                     }
@@ -2408,14 +3384,14 @@ public sealed partial class JavaScriptEmitter
                     }
                 }
 
-                WriteStandardInlineMember(memberPlan);
+                WriteStandardInlineMember(plan, memberPlan);
                 break;
             case StandardDecoratorMemberKind.Field:
                 if (memberPlan.IsStatic)
                 {
                     if (plan.Native2022)
                     {
-                        if (memberPlan.IsPrivate)
+                        if (memberPlan.IsPrivate && plan.HasClassDecorators)
                         {
                             EmitStandardStaticPrivateFieldBlock(plan, memberPlan);
                         }
@@ -2445,9 +3421,10 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void WriteStandardInlineMember(StandardMemberPlan memberPlan)
+    private void WriteStandardInlineMember(StandardClassPlan plan, StandardMemberPlan memberPlan)
     {
         var member = memberPlan.Member;
+        WriteLeadingLineComments(member);
         MapSourcePosition(GetStartPastDecorators(member));
         var modifiers = member switch
         {
@@ -2477,7 +3454,7 @@ public sealed partial class JavaScriptEmitter
                     }
                 }
 
-                WritePropertyName(method.Name);
+                WriteStandardMemberPropertyName(plan, memberPlan);
                 WriteParameterListPreservingDecorators(method.Parameters);
                 _writer.Write(' ');
                 PushCjsShadowScope(method.Parameters);
@@ -2486,7 +3463,7 @@ public sealed partial class JavaScriptEmitter
                 break;
             case GetAccessorDeclarationSyntax getter when getter.Body is not null:
                 _writer.Write("get ");
-                WritePropertyName(getter.Name);
+                WriteStandardMemberPropertyName(plan, memberPlan);
                 WriteParameterListPreservingDecorators(getter.Parameters);
                 _writer.Write(' ');
                 PushCjsShadowScope(getter.Parameters);
@@ -2495,7 +3472,7 @@ public sealed partial class JavaScriptEmitter
                 break;
             case SetAccessorDeclarationSyntax setter when setter.Body is not null:
                 _writer.Write("set ");
-                WritePropertyName(setter.Name);
+                WriteStandardMemberPropertyName(plan, memberPlan);
                 WriteParameterListPreservingDecorators(setter.Parameters);
                 _writer.Write(' ');
                 PushCjsShadowScope(setter.Parameters);
@@ -2510,7 +3487,13 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteStandardPrivateDescriptorForwarder(StandardClassPlan plan, StandardMemberPlan memberPlan)
     {
+        WriteLeadingLineComments(memberPlan.Member);
         MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
+        if (memberPlan.IsStatic)
+        {
+            _writer.Write("static ");
+        }
+
         _writer.Write(memberPlan.Kind == StandardDecoratorMemberKind.Setter ? "set " : "get ");
         WritePropertyName(memberPlan.Name);
         switch (memberPlan.Kind)
@@ -2539,10 +3522,11 @@ public sealed partial class JavaScriptEmitter
     private void WriteStandardNativeFieldMember(StandardClassPlan plan, StandardMemberPlan memberPlan, bool isStatic)
     {
         var member = memberPlan.Member;
+        WriteLeadingLineComments(member);
         MapSourcePosition(GetStartPastDecorators(member));
         var modifiers = member is PropertyDeclarationSyntax property ? property.Modifiers : SyntaxModifiers.None;
         WriteStandardMappedModifiers(member, modifiers, GetDecoratorSearchStart(member), memberPlan.Name.Span.Start, includeAccessor: false);
-        WritePropertyName(memberPlan.Name);
+        WriteStandardMemberPropertyName(plan, memberPlan);
         var pending = isStatic ? plan.PendingStaticInitializers : plan.PendingInstanceInitializers;
         if (memberPlan.Initializer is not null || memberPlan.InitializersName is not null || pending.Count > 0)
         {
@@ -2553,6 +3537,51 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(';');
         MapSourcePosition(SourceMapRanges.GetEnd(member));
         _writer.WriteLine();
+    }
+
+    private void WriteStandardMemberPropertyName(StandardClassPlan plan, StandardMemberPlan memberPlan)
+    {
+        if (memberPlan.Name is ComputedPropertyNameSyntax computed)
+        {
+            if (plan.ComputedNamePlanByMember.TryGetValue(memberPlan.Member, out var computedPlan))
+            {
+                if (!plan.Native2022 && computedPlan.TempName is not null)
+                {
+                    _writer.Write('[');
+                    _writer.Write(computedPlan.TempName);
+                    _writer.Write(']');
+                    return;
+                }
+
+                _writer.Write('[');
+                if (computedPlan.PendingDecorators.Count > 0)
+                {
+                    _writer.Write('(');
+                    foreach (var pendingMember in computedPlan.PendingDecorators)
+                    {
+                        WriteStandardDecoratorAssignment(plan, pendingMember, applyOuterThis: false);
+                        _writer.Write(", ");
+                    }
+
+                    WriteExpression(computedPlan.Expression);
+                    _writer.Write(')');
+                }
+                else
+                {
+                    WriteExpression(computedPlan.Expression);
+                }
+
+                _writer.Write(']');
+                return;
+            }
+
+            _writer.Write('[');
+            WriteExpression(computed.Expression);
+            _writer.Write(']');
+            return;
+        }
+
+        WritePropertyName(memberPlan.Name);
     }
 
     private void EmitStandardStaticPrivateFieldBlock(StandardClassPlan plan, StandardMemberPlan memberPlan)
@@ -2579,8 +3608,13 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine("}");
     }
 
-    private void WriteStandardStaticFieldAssignment(StandardClassPlan plan, StandardMemberPlan memberPlan)
+    private void WriteStandardStaticFieldAssignment(StandardClassPlan plan, StandardMemberPlan memberPlan, bool commaExpression = false)
     {
+        if (memberPlan.Kind == StandardDecoratorMemberKind.Field)
+        {
+            WriteLeadingLineComments(memberPlan.Member);
+        }
+
         var varName = memberPlan.IsAccessor ? memberPlan.BackingStorageVarName : memberPlan.PrivateVarName;
         MapSourcePosition(SourceMapRanges.GetStart(memberPlan.Name));
         _writer.Write(varName!);
@@ -2588,13 +3622,14 @@ public sealed partial class JavaScriptEmitter
         WriteStandardWrappedFieldInitializer(plan, memberPlan, isStatic: true, plan.StaticReceiverName);
         _writer.Write(" }");
         MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Name));
-        _writer.Write(';');
+        _writer.Write(commaExpression ? ',' : ';');
         MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Member));
         _writer.WriteLine();
     }
 
-    private void WriteStandardPublicStaticFieldAssignment(StandardClassPlan plan, StandardMemberPlan memberPlan)
+    private void WriteStandardPublicStaticFieldAssignment(StandardClassPlan plan, StandardMemberPlan memberPlan, bool commaExpression = false)
     {
+        WriteLeadingLineComments(memberPlan.Member);
         MapSourcePosition(SourceMapRanges.GetStart(memberPlan.Name));
         _writer.Write(plan.StaticReceiverName);
         _writer.Write('.');
@@ -2603,7 +3638,7 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(" = ");
         WriteStandardWrappedFieldInitializer(plan, memberPlan, isStatic: true, plan.StaticReceiverName);
         MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Name));
-        _writer.Write(';');
+        _writer.Write(commaExpression ? ',' : ';');
         MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Member));
         _writer.WriteLine();
     }
@@ -2614,7 +3649,20 @@ public sealed partial class JavaScriptEmitter
         {
             if (memberPlan.IsStatic && memberPlan.IsPrivate)
             {
-                EmitStandardStaticPrivateFieldBlock(plan, memberPlan);
+                if (plan.HasClassDecorators)
+                {
+                    EmitStandardStaticPrivateFieldBlock(plan, memberPlan);
+                }
+                else
+                {
+                    WriteStandardNativePrivateAccessorStorage(plan, memberPlan);
+                    if (memberPlan.HasDecorators && memberPlan.DescriptorName is not null)
+                    {
+                        WriteStandardPrivateAccessorDescriptorForwarder(memberPlan, isGetter: true);
+                        WriteStandardPrivateAccessorDescriptorForwarder(memberPlan, isGetter: false);
+                    }
+                }
+
                 return;
             }
 
@@ -2696,7 +3744,17 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteStandardPrivateAccessorDescriptorForwarder(StandardMemberPlan memberPlan, bool isGetter)
     {
+        if (isGetter)
+        {
+            WriteLeadingLineComments(memberPlan.Member);
+        }
+
         MapSourcePosition(SourceMapRanges.GetStart(memberPlan.Member));
+        if (memberPlan.IsStatic)
+        {
+            _writer.Write("static ");
+        }
+
         _writer.Write(isGetter ? "get " : "set ");
         WritePropertyName(memberPlan.Name);
         if (isGetter)
@@ -2716,8 +3774,25 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine();
     }
 
+    private void WriteStandardNativePrivateAccessorStorage(StandardClassPlan plan, StandardMemberPlan memberPlan)
+    {
+        MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
+        _writer.Write("static ");
+        _writer.Write(memberPlan.BackingPrivateName!);
+        _writer.Write(" = ");
+        WriteStandardWrappedFieldInitializer(plan, memberPlan, isStatic: true, plan.StaticReceiverName);
+        _writer.Write(';');
+        MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Member));
+        _writer.WriteLine();
+    }
+
     private void WriteStandardAccessorForwarder(StandardClassPlan plan, StandardMemberPlan memberPlan, bool isGetter, bool staticMember = false)
     {
+        if (isGetter)
+        {
+            WriteLeadingLineComments(memberPlan.Member);
+        }
+
         MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
         if (staticMember)
         {
@@ -2883,6 +3958,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteStandardInstanceFieldInitializer(StandardClassPlan plan, StandardMemberPlan memberPlan)
     {
+        if (!memberPlan.IsAccessor)
+        {
+            WriteLeadingLineComments(memberPlan.Member);
+        }
+
         if (memberPlan.IsAccessor)
         {
             if (!memberPlan.IsPrivate)
@@ -2912,8 +3992,26 @@ public sealed partial class JavaScriptEmitter
         }
 
         MapSourcePosition(SourceMapRanges.GetStart(memberPlan.Name));
-        _writer.Write("this.");
-        _writer.WriteUtf8(memberPlan.Name.Source.Slice(memberPlan.Name.Span));
+        if (memberPlan.Name is ComputedPropertyNameSyntax computed)
+        {
+            _writer.Write("this[");
+            if (plan.ComputedNamePlanByMember.TryGetValue(memberPlan.Member, out var computedPlan) && computedPlan.TempName is not null)
+            {
+                _writer.Write(computedPlan.TempName);
+            }
+            else
+            {
+                WriteExpression(computed.Expression);
+            }
+
+            _writer.Write(']');
+        }
+        else
+        {
+            _writer.Write("this.");
+            _writer.WriteUtf8(memberPlan.Name.Source.Slice(memberPlan.Name.Span));
+        }
+
         MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Name));
         _writer.Write(" = ");
         WriteStandardWrappedFieldInitializer(plan, memberPlan, isStatic: false, "this");
@@ -2940,6 +4038,8 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.WriteLine(assignment);
         }
+
+        WriteStandardComputedNameAssignments(plan, commaExpression: false);
 
         if (plan.RequiresNamedEvaluation)
         {
@@ -2971,7 +4071,33 @@ public sealed partial class JavaScriptEmitter
                 MapSourcePosition(SourceMapRanges.GetStart(staticBlock));
                 _writer.WriteLine("(() => {");
                 _writer.Indent();
-                EmitStatementList(staticBlock.Body.Statements, isTopLevel: false);
+                var previousReplaceThis = _replaceThisWith;
+                var previousClassPlan = _currentClassPlan;
+                _replaceThisWith = plan.HasClassDecorators ? plan.StaticReceiverName : null;
+                if (plan.PrivateRewritePlan is not null)
+                {
+                    _currentClassPlan = plan.PrivateRewritePlan;
+                }
+
+                try
+                {
+                    if (plan.ClassSuperName is not null &&
+                        plan.ClassThisName is not null &&
+                        StandardStaticBlockNeedsSuperRewrite(staticBlock.Body))
+                    {
+                        EmitStandardStaticBlockStatements(staticBlock.Body, plan);
+                    }
+                    else
+                    {
+                        EmitStatementList(staticBlock.Body.Statements, isTopLevel: false);
+                    }
+                }
+                finally
+                {
+                    _replaceThisWith = previousReplaceThis;
+                    _currentClassPlan = previousClassPlan;
+                }
+
                 _writer.Unindent();
                 var closeBrace = SourceMapRanges.FindLastByte(
                     staticBlock.Body.Source,
@@ -3023,6 +4149,39 @@ public sealed partial class JavaScriptEmitter
             WriteStandardTrailingInitializerStatements(plan);
             _writer.Unindent();
             _writer.WriteLine("})();");
+        }
+    }
+
+    private void WriteStandardComputedNameAssignments(StandardClassPlan plan, bool commaExpression)
+    {
+        foreach (var computedPlan in plan.ComputedNamePlans)
+        {
+            if (computedPlan.TempName is null)
+            {
+                continue;
+            }
+
+            MapSourcePosition(SourceMapRanges.GetStart(computedPlan.Expression));
+            _writer.Write(computedPlan.TempName);
+            _writer.Write(" = ");
+            if (computedPlan.PendingDecorators.Count > 0)
+            {
+                _writer.Write('(');
+                foreach (var pendingMember in computedPlan.PendingDecorators)
+                {
+                    WriteStandardDecoratorAssignment(plan, pendingMember, applyOuterThis: false);
+                    _writer.Write(", ");
+                }
+
+                WriteExpression(computedPlan.Expression);
+                _writer.Write(')');
+            }
+            else
+            {
+                WriteExpression(computedPlan.Expression);
+            }
+
+            _writer.WriteLine(commaExpression ? "," : ";");
         }
     }
 
