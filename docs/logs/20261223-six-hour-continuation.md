@@ -262,7 +262,7 @@ any remaining uncommitted files belong to an active agent.
 All accepted mainline commits are pushed to `origin/main`; in-progress agent changes stay
 uncommitted until full review and differential verification.
 
-## Final clean verification — code head `8f88079`
+## Final clean verification — code head `8f88079`, final repository head `015fb78`
 
 - **Declaration and legacy emitter waves** (`d5d8277`, `45e9ab0`):
   - `d5d8277` fixed heritage-value `any`/error handling (TS2304 cascade), nested arrow
@@ -318,7 +318,7 @@ uncommitted until full review and differential verification.
   - **0 candidate-vs-pinned-oracle failures** (all 27 failures are retained
     oracle-vs-historical-baseline discrepancies where candidate matches oracle);
   - wave-6 regression gate **PASS**, **0 candidate regressions**, 0 new skips, 0 missing
-    tests; reports in `artifacts/conformance/final-8f88079-aot/`.
+    tests; reports in `artifacts/conformance/final-015fb78-aot/`.
 - **Clean AOT extra probes** (`final-8f88079-*` artifacts): JSX **10 pass / 5 retained
   baseline-only / 1 skip**, classes/enums **28 pass / 4 retained baseline-only / 1 skip**,
   standard decorators **25/25**, declaration portability **5 pass / 0 fail / 4 skipped**,
