@@ -155,7 +155,20 @@ public sealed partial class Checker
         switch (statement)
         {
             case ClassDeclarationSyntax classDeclaration:
-                CheckClassDeclaration(classDeclaration, ResolveClassSymbol(namespacePath, classDeclaration));
+                var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
+                var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
+                try
+                {
+                    CheckClassDeclaration(classDeclaration, classSymbol);
+                }
+                finally
+                {
+                    if (pushedScopes > 0)
+                    {
+                        _resolver.PopNamespaceScopes(pushedScopes);
+                    }
+                }
+
                 break;
             case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
                 var ambient = (module.Modifiers & SyntaxModifiers.Declare) != 0;
