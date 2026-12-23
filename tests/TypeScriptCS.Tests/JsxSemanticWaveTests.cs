@@ -332,4 +332,3 @@ public sealed class JsxSemanticWaveTests
         }
     }
 }
-
