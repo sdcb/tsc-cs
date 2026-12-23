@@ -5,6 +5,17 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private const char FlowPathSeparator = '\u001F';
+    private const string OptionalFlowPathProperty = "$optional";
+
+    private readonly Dictionary<TsType, ValueSymbol> _flowThisSymbols = new(ReferenceEqualityComparer.Instance);
+
+    private readonly ValueSymbol _optionalFlowSymbol = new("$optional", default)
+    {
+        Type = PrimitiveType.Any,
+        IsTypeResolved = true,
+    };
+
     private sealed class FlowState
     {
         public Dictionary<ValueSymbol, bool> Assigned { get; } = new(ReferenceEqualityComparer.Instance);
@@ -30,6 +41,11 @@ public sealed partial class Checker
 
             foreach (var pair in Paths)
             {
+                if (pair.Key.Property == OptionalFlowPathProperty)
+                {
+                    continue;
+                }
+
                 clone.Paths[pair.Key] = pair.Value;
             }
 
@@ -62,7 +78,7 @@ public sealed partial class Checker
         }
     }
 
-    private static FlowState? MergeStates(IEnumerable<FlowState> states)
+    private FlowState? MergeStates(IEnumerable<FlowState> states)
     {
         var list = states.Where(static state => !state.IsUnreachable).ToArray();
         if (list.Length == 0)
@@ -154,10 +170,30 @@ public sealed partial class Checker
 
             foreach (var path in merged.Paths.Keys.ToArray())
             {
-                if (!other.Paths.TryGetValue(path, out var rightPathType) ||
-                    merged.Paths[path].DisplayName != rightPathType.DisplayName)
+                if (!other.Paths.TryGetValue(path, out var rightPathType))
                 {
                     merged.Paths.Remove(path);
+                    continue;
+                }
+
+                var leftPathType = merged.Paths[path];
+                if (FlowTypesMatch(leftPathType, rightPathType))
+                {
+                    continue;
+                }
+
+                var combinedPathType = new UnionType([leftPathType, rightPathType]);
+                var rootType = GetFlowType(merged, path.Root);
+                var originalPathType = path.Property is null
+                    ? rootType
+                    : GetPropertyPathTypeForNarrowing(rootType, path.Property, out _);
+                if (FlowTypesMatch(combinedPathType, originalPathType))
+                {
+                    merged.Paths.Remove(path);
+                }
+                else
+                {
+                    merged.Paths[path] = combinedPathType;
                 }
             }
         }
@@ -245,7 +281,7 @@ public sealed partial class Checker
     private FlowState NarrowToNullish(FlowState state, ExpressionSyntax expression)
     {
         var narrowed = state.Clone();
-        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        if (TryGetStructuralFlowPath(expression, out var path) && path.Root is not null)
         {
             NarrowFlowPath(narrowed, path, KeepNullish);
         }
@@ -256,7 +292,7 @@ public sealed partial class Checker
     private FlowState NarrowToNonNullish(FlowState state, ExpressionSyntax expression)
     {
         var narrowed = state.Clone();
-        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        if (TryGetStructuralFlowPath(expression, out var path) && path.Root is not null)
         {
             NarrowFlowPath(narrowed, path, RemoveNullish);
         }
@@ -292,7 +328,7 @@ public sealed partial class Checker
         if (condition is CallExpressionSyntax predicateCall &&
             TryGetTypePredicateCall(state, predicateCall, out var predicateArgument, out var assertedType))
         {
-            if (TryGetFlowPath(predicateArgument, out var predicatePath) && predicatePath.Root is not null)
+            if (TryGetStructuralFlowPath(predicateArgument, out var predicatePath) && predicatePath.Root is not null)
             {
                 NarrowFlowPath(state, predicatePath, type => NarrowTypeForTypePredicate(type, assertedType, whenTrue));
             }
@@ -336,7 +372,118 @@ public sealed partial class Checker
             }
         }
 
+        if (TryApplyOptionalChainNarrowing(state, condition, whenTrue))
+        {
+            return;
+        }
+
         ApplyNarrowingToPath(state, condition, NarrowTypeForTruthy, truthy: whenTrue);
+    }
+
+    private bool TryApplyOptionalChainNarrowing(FlowState state, ExpressionSyntax expression, bool whenTrue)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax) ||
+            !TryFindFirstOptionalAccess(expression, out var receiver))
+        {
+            return false;
+        }
+
+        if (!whenTrue)
+        {
+            if (!TryGetFlowExpressionType(state, receiver, out var receiverType) || ContainsNullish(receiverType))
+            {
+                return true;
+            }
+
+            if (TryGetStructuralFlowPath(expression, out var falsyPath) && falsyPath.Root is not null)
+            {
+                NarrowFlowPath(state, falsyPath, type => NarrowTypeForTruthy(type, truthy: false));
+            }
+
+            return true;
+        }
+
+        NarrowOptionalChainReceivers(state, expression);
+        if (TryGetStructuralFlowPath(expression, out var truthyPath) && truthyPath.Root is not null)
+        {
+            NarrowFlowPath(state, truthyPath, type => NarrowTypeForTruthy(type, truthy: true));
+        }
+
+        return true;
+    }
+
+    private void NarrowOptionalChainReceivers(FlowState state, ExpressionSyntax expression)
+    {
+        while (TryFindFirstOptionalAccess(expression, out var receiver))
+        {
+            if (TryGetStructuralFlowPath(receiver, out var receiverPath) && receiverPath.Root is not null)
+            {
+                NarrowFlowPath(state, receiverPath, RemoveNullish);
+            }
+
+            expression = receiver;
+        }
+    }
+
+    private static bool TryFindFirstOptionalAccess(
+        ExpressionSyntax expression,
+        out ExpressionSyntax receiver)
+    {
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case PropertyAccessExpressionSyntax access:
+                if (access.IsOptional)
+                {
+                    receiver = access.Expression;
+                    return true;
+                }
+
+                return TryFindFirstOptionalAccess(access.Expression, out receiver);
+            case ElementAccessExpressionSyntax element:
+                if (element.IsOptional)
+                {
+                    receiver = element.Expression;
+                    return true;
+                }
+
+                return TryFindFirstOptionalAccess(element.Expression, out receiver);
+            default:
+                receiver = null!;
+                return false;
+        }
+    }
+
+    private bool TryGetFlowExpressionType(FlowState state, ExpressionSyntax expression, out TsType type)
+    {
+        if (TryGetStructuralFlowPath(expression, out var path) && path.Root is not null)
+        {
+            var rootType = GetFlowType(state, path.Root);
+            if (path.Property is null)
+            {
+                type = rootType;
+                return true;
+            }
+
+            type = GetPropertyPathTypeForNarrowing(rootType, path.Property, out var exists);
+            return exists;
+        }
+
+        type = null!;
+        return false;
+    }
+
+    private static bool ContainsNullish(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" } => true,
+            UnionType union => union.Types.Any(ContainsNullish),
+            TypeParameterType { Constraint: not null } parameter => ContainsNullish(parameter.Constraint),
+            _ => false,
+        };
     }
 
     private void ApplyEqualityNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
@@ -369,12 +516,21 @@ public sealed partial class Checker
         if (leftIsValue && !rightIsValue)
         {
             ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
+            if (!equal && IsNullishType(leftValue))
+            {
+                NarrowOptionalChainReceivers(state, binary.Right);
+            }
+
             return;
         }
 
         if (rightIsValue && !leftIsValue)
         {
             ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
+            if (!equal && IsNullishType(rightValue))
+            {
+                NarrowOptionalChainReceivers(state, binary.Left);
+            }
         }
     }
 
@@ -812,7 +968,7 @@ public sealed partial class Checker
         Func<TsType, bool, TsType> narrow,
         bool truthy)
     {
-        if (TryGetFlowPath(expression, out var path) && path is { Root: not null } targetPath)
+        if (TryGetStructuralFlowPath(expression, out var path) && path is { Root: not null } targetPath)
         {
             NarrowFlowPath(state, targetPath, type => narrow(type, truthy));
             return;
@@ -846,9 +1002,14 @@ public sealed partial class Checker
             var narrowedPaths = new List<TsType>();
             foreach (var constituent in rootUnion.Types)
             {
-                var propertyType = GetPropertyTypeForNarrowing(constituent, path.Property, out var hasProperty);
+                var propertyType = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var hasProperty);
                 if (!hasProperty)
                 {
+                    if (path.Property.Contains(FlowPathSeparator))
+                    {
+                        return;
+                    }
+
                     var missingNarrowed = narrow(PrimitiveType.Undefined);
                     if (missingNarrowed is not PrimitiveType { IsNever: true })
                     {
@@ -897,7 +1058,7 @@ public sealed partial class Checker
         }
         else
         {
-            currentPathType = GetPropertyTypeForNarrowing(rootType, path.Property, out exists);
+            currentPathType = GetPropertyPathTypeForNarrowing(rootType, path.Property, out exists);
         }
         if (!exists && rootType is not UnionType)
         {
@@ -972,6 +1133,41 @@ public sealed partial class Checker
             case PrimitiveType { DisplayName: "null" or "undefined" }:
                 exists = false;
                 return PrimitiveType.Undefined;
+            case IntersectionType intersection:
+                var intersectionParts = new List<TsType>();
+                foreach (var member in intersection.Types)
+                {
+                    var memberType = GetPropertyTypeForNarrowing(member, propertyName, out var memberHasProperty);
+                    if (memberHasProperty)
+                    {
+                        intersectionParts.Add(memberType);
+                    }
+                }
+
+                exists = intersectionParts.Count > 0;
+                if (!exists)
+                {
+                    return PrimitiveType.Undefined;
+                }
+
+                var meaningfulParts = intersectionParts
+                    .Where(static member => TypeRelations.Materialize(member) is not PrimitiveType { DisplayName: "unknown" })
+                    .ToArray();
+                if (meaningfulParts.Length == 0)
+                {
+                    return PrimitiveType.Unknown;
+                }
+
+                if (meaningfulParts.Any(static member => TypeRelations.Materialize(member).IsAny))
+                {
+                    return PrimitiveType.Any;
+                }
+
+                return meaningfulParts.Length == 1
+                    ? meaningfulParts[0]
+                    : meaningfulParts.All(member => FlowTypesMatch(member, meaningfulParts[0]))
+                        ? meaningfulParts[0]
+                        : new IntersectionType(meaningfulParts);
             case UnionType union:
                 var parts = new List<TsType>();
                 var sawProperty = false;
@@ -998,10 +1194,32 @@ public sealed partial class Checker
         }
     }
 
+    private TsType GetPropertyPathTypeForNarrowing(TsType type, string propertyPath, out bool exists)
+    {
+        if (!propertyPath.Contains(FlowPathSeparator))
+        {
+            return GetPropertyTypeForNarrowing(type, propertyPath, out exists);
+        }
+
+        var current = type;
+        foreach (var segment in propertyPath.Split(FlowPathSeparator))
+        {
+            current = GetPropertyTypeForNarrowing(current, segment, out var segmentExists);
+            if (!segmentExists)
+            {
+                exists = false;
+                return PrimitiveType.Undefined;
+            }
+        }
+
+        exists = true;
+        return current;
+    }
+
     private void ApplyInNarrowing(FlowState state, BinaryExpressionSyntax binary, bool whenTrue)
     {
         if (!TryEvalPropertyKey(binary.Left, out var propertyName) ||
-            !TryGetFlowPath(binary.Right, out var path) ||
+            !TryGetStructuralFlowPath(binary.Right, out var path) ||
             path.Root is null)
         {
             return;
@@ -1127,7 +1345,7 @@ public sealed partial class Checker
             expression = parenthesized.Expression;
         }
 
-        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        if (TryGetStructuralFlowPath(expression, out var path) && path.Root is not null)
         {
             var type = GetFlowType(state, path.Root);
             if (path.Property is null)
@@ -1135,7 +1353,7 @@ public sealed partial class Checker
                 return type;
             }
 
-            var propertyType = GetPropertyTypeForNarrowing(type, path.Property, out var exists);
+            var propertyType = GetPropertyPathTypeForNarrowing(type, path.Property, out var exists);
             return exists ? propertyType : PrimitiveType.Any;
         }
 
@@ -1446,6 +1664,21 @@ public sealed partial class Checker
             expression = parenthesized.Expression;
         }
 
+        if (TryGetOptionalAccessFlowPath(expression, out path))
+        {
+            return true;
+        }
+
+        return TryGetStructuralFlowPath(expression, out path);
+    }
+
+    private bool TryGetStructuralFlowPath(ExpressionSyntax expression, out FlowPath path)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
         if (expression is IdentifierExpressionSyntax identifier && TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
             path = new FlowPath(symbol, null);
@@ -1459,51 +1692,283 @@ public sealed partial class Checker
             return true;
         }
 
-        if (expression is PropertyAccessExpressionSyntax access)
+        if (expression is ThisExpressionSyntax && TryGetThisFlowSymbol() is { } thisSymbol)
         {
-            var inner = UnwrapParentheses(access.Expression);
-            ValueSymbol? root = null;
-            if (inner is IdentifierExpressionSyntax rootIdentifier && TryLookupValueIncludingGlobals(rootIdentifier.Value, out var rootSymbol))
-            {
-                root = rootSymbol;
-            }
-            else if (inner is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedLeft } &&
-                TryLookupValueIncludingGlobals(assignedLeft.Value, out var assignedRoot))
-            {
-                root = assignedRoot;
-            }
-
-            if (root is not null)
-            {
-                path = new FlowPath(root, access.Name.Value);
-                return true;
-            }
+            path = new FlowPath(thisSymbol, null);
+            return true;
         }
 
-        if (expression is ElementAccessExpressionSyntax element && TryEvalPropertyKey(element.ArgumentExpression, out var propertyName))
+        if (expression is PropertyAccessExpressionSyntax access &&
+            TryGetStructuralFlowPath(access.Expression, out var accessRoot) &&
+            accessRoot.Root is not null)
         {
-            var inner = UnwrapParentheses(element.Expression);
-            ValueSymbol? root = null;
-            if (inner is IdentifierExpressionSyntax rootIdentifier && TryLookupValueIncludingGlobals(rootIdentifier.Value, out var rootSymbol))
-            {
-                root = rootSymbol;
-            }
-            else if (inner is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedLeft } &&
-                TryLookupValueIncludingGlobals(assignedLeft.Value, out var assignedRoot))
-            {
-                root = assignedRoot;
-            }
+            path = new FlowPath(accessRoot.Root, AppendFlowPathProperty(accessRoot.Property, access.Name.Value));
+            return true;
+        }
 
-            if (root is not null)
-            {
-                path = new FlowPath(root, propertyName);
-                return true;
-            }
+        if (expression is ElementAccessExpressionSyntax element &&
+            TryEvalPropertyKey(element.ArgumentExpression, out var propertyName) &&
+            TryGetStructuralFlowPath(element.Expression, out var elementRoot) &&
+            elementRoot.Root is not null)
+        {
+            path = new FlowPath(elementRoot.Root, AppendFlowPathProperty(elementRoot.Property, propertyName));
+            return true;
         }
 
         path = default;
         return false;
     }
+
+    private bool TryGetOptionalAccessFlowPath(ExpressionSyntax expression, out FlowPath path)
+    {
+        if (!StrictNullChecks ||
+            expression is not (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax) ||
+            !IsOptionalChainParticipant(expression))
+        {
+            path = default;
+            return false;
+        }
+
+        TsType? memberType;
+        if (expression is PropertyAccessExpressionSyntax access)
+        {
+            var receiverType = GetOptionalAccessReceiverType(access.Expression);
+            if (!TryResolveOptionalPropertyType(receiverType, access.Name.Value, out memberType))
+            {
+                path = default;
+                return false;
+            }
+        }
+        else
+        {
+            var element = (ElementAccessExpressionSyntax)expression;
+            var receiverType = GetOptionalAccessReceiverType(element.Expression);
+            var indexType = GetOptionalAccessReceiverType(element.ArgumentExpression);
+            if (!TryResolveOptionalElementType(receiverType, indexType, out memberType))
+            {
+                path = default;
+                return false;
+            }
+        }
+
+        // Checker.CheckPropertyAccess consults FlowState.Paths before resolving a member on
+        // a nullish union. Publish the short-circuited result under a private path so the
+        // normal lookup path continues to be used for every non-optional access.
+        path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
+        _flow.Paths[path] = memberType!;
+        return true;
+    }
+
+    private static bool IsOptionalChainParticipant(ExpressionSyntax expression) => expression switch
+    {
+        PropertyAccessExpressionSyntax access => access.IsOptional || IsOptionalChainParticipant(access.Expression),
+        ElementAccessExpressionSyntax element => element.IsOptional || IsOptionalChainParticipant(element.Expression),
+        CallExpressionSyntax call => call.IsOptional || IsOptionalChainParticipant(call.Expression),
+        InstantiationExpressionSyntax instantiation => IsOptionalChainParticipant(instantiation.Expression),
+        _ => false,
+    };
+
+    private TsType GetOptionalAccessReceiverType(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            return GetFlowType(symbol);
+        }
+
+        if (expression is ThisExpressionSyntax)
+        {
+            return _currentThisType ?? PrimitiveType.Any;
+        }
+
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private bool TryResolveOptionalPropertyType(TsType receiverType, string propertyName, out TsType result)
+    {
+        if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out var shortCircuits, out var immediateResult))
+        {
+            result = null!;
+            return false;
+        }
+
+        if (immediateResult is not null)
+        {
+            result = immediateResult;
+            return true;
+        }
+
+        if (shortCircuits && members.Count == 0)
+        {
+            result = PrimitiveType.Undefined;
+            return true;
+        }
+
+        if (!shortCircuits)
+        {
+            result = null!;
+            return false;
+        }
+
+        var propertyTypes = new List<TsType>(members.Count);
+        foreach (var member in members)
+        {
+            if (!TryGetPropertyType(member, propertyName, out var propertyType))
+            {
+                result = null!;
+                return false;
+            }
+
+            propertyTypes.Add(propertyType);
+        }
+
+        result = AddOptionalUndefined(CombineFlowTypes(propertyTypes));
+        return true;
+    }
+
+    private bool TryResolveOptionalElementType(TsType receiverType, TsType indexType, out TsType result)
+    {
+        if (!TryCollectOptionalReceiverMembers(receiverType, out var members, out var shortCircuits, out var immediateResult))
+        {
+            result = null!;
+            return false;
+        }
+
+        if (immediateResult is not null)
+        {
+            result = immediateResult;
+            return true;
+        }
+
+        if (shortCircuits && members.Count == 0)
+        {
+            result = PrimitiveType.Undefined;
+            return true;
+        }
+
+        if (!shortCircuits)
+        {
+            result = null!;
+            return false;
+        }
+
+        var elementTypes = members.Select(member => ResolveElementAccessType(member, indexType)).ToArray();
+        result = AddOptionalUndefined(CombineFlowTypes(elementTypes));
+        return true;
+    }
+
+    private static bool TryCollectOptionalReceiverMembers(
+        TsType rawType,
+        out List<TsType> members,
+        out bool canShortCircuit,
+        out TsType? immediateResult)
+    {
+        members = [];
+        canShortCircuit = false;
+        immediateResult = null;
+        return CollectOptionalReceiverMembers(rawType, members, ref canShortCircuit, ref immediateResult);
+    }
+
+    private static bool CollectOptionalReceiverMembers(
+        TsType rawType,
+        List<TsType> members,
+        ref bool canShortCircuit,
+        ref TsType? immediateResult)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case PrimitiveType { DisplayName: "null" or "undefined" }:
+                canShortCircuit = true;
+                return true;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    if (!CollectOptionalReceiverMembers(member, members, ref canShortCircuit, ref immediateResult))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            case TypeParameterType { Constraint: not null } parameter:
+                return CollectOptionalReceiverMembers(parameter.Constraint, members, ref canShortCircuit, ref immediateResult);
+            case ErrorType:
+                immediateResult = type;
+                return true;
+            case PrimitiveType { IsAny: true }:
+                immediateResult = PrimitiveType.Any;
+                return true;
+            case PrimitiveType { DisplayName: "unknown" }:
+                return false;
+            default:
+                members.Add(type);
+                return true;
+        }
+    }
+
+    private static TsType AddOptionalUndefined(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is PrimitiveType { DisplayName: "undefined" or "never" } || ContainsUndefined(type))
+        {
+            return type;
+        }
+
+        return new UnionType([type, PrimitiveType.Undefined]);
+    }
+
+    private static bool ContainsUndefined(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "undefined" } => true,
+            UnionType union => union.Types.Any(ContainsUndefined),
+            TypeParameterType { Constraint: not null } parameter => ContainsUndefined(parameter.Constraint),
+            _ => false,
+        };
+    }
+
+    private ValueSymbol? TryGetThisFlowSymbol()
+    {
+        if (_currentThisType is null)
+        {
+            return null;
+        }
+
+        if (!_flowThisSymbols.TryGetValue(_currentThisType, out var symbol))
+        {
+            symbol = new ValueSymbol("this", default)
+            {
+                Type = _currentThisType,
+                IsTypeResolved = true,
+            };
+            _flowThisSymbols[_currentThisType] = symbol;
+        }
+
+        return symbol;
+    }
+
+    private static string AppendFlowPathProperty(string? existing, string property) =>
+        existing is null ? property : existing + FlowPathSeparator + property;
 
     private bool TryGetDiscriminantTarget(ExpressionSyntax expression, out FlowPath path)
     {
@@ -1514,14 +1979,14 @@ public sealed partial class Checker
 
         if (expression is PropertyAccessExpressionSyntax access &&
             (UnwrapParentheses(access.Expression) is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax } || UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax) &&
-            TryGetFlowPath(access, out path) && path.Property is not null)
+            TryGetStructuralFlowPath(access, out path) && path.Property is not null)
         {
             return true;
         }
 
         if (expression is ElementAccessExpressionSyntax element &&
             (UnwrapParentheses(element.Expression) is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax } || UnwrapParentheses(element.Expression) is IdentifierExpressionSyntax) &&
-            TryGetFlowPath(element, out path) && path.Property is not null)
+            TryGetStructuralFlowPath(element, out path) && path.Property is not null)
         {
             return true;
         }
