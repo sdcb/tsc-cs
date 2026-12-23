@@ -80,6 +80,74 @@ public sealed class EnumSemanticWaveTests
     }
 
     [Fact]
+    public void ReportsArithmeticOperandErrorsInEnumInitializers()
+    {
+        var diagnostics = CompileCheck("""
+            enum E {
+                a = "a" - "b",
+                b = `a` - `b`,
+                c = "a" + "b",
+                d = `a` + 1,
+            }
+            """);
+
+        Assert.Equal(
+            [(2, 9, 2362), (2, 15, 2363), (3, 9, 2362), (3, 15, 2363)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            diagnostics[0].Message);
+        Assert.Equal(
+            "The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            diagnostics[1].Message);
+    }
+
+    [Fact]
+    public void ReportsEnumInitializerTypeFromDestructuredBinding()
+    {
+        var diagnostics = CompileCheck("""
+            type Thing = {
+              value?: string | number;
+            };
+
+            declare const thing: Thing;
+            const { value = "123" } = thing;
+
+            enum E {
+              test = value,
+            }
+            """);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal((9, 10, 18033), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal(
+            "Type 'string | number' is not assignable to type 'number' as required for computed enum member values.\n" +
+            "  Type 'string' is not assignable to type 'number'.",
+            diagnostic.Message);
+    }
+
+    [Fact]
+    public void ReportsAwaitAndYieldRestrictionsInEnumInitializers()
+    {
+        var diagnostics = CompileCheck("""
+            async function* test(x: Promise<number>) {
+                enum E {
+                    foo = await x,
+                    baz = yield 1,
+                }
+            }
+            """);
+
+        Assert.Equal(
+            [(3, 15, 1308), (4, 15, 1163)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
+        Assert.Equal(
+            "'await' expressions are only allowed within async functions and at the top levels of modules.",
+            diagnostics[0].Message);
+        Assert.Equal("A 'yield' expression is only allowed in a generator body.", diagnostics[1].Message);
+    }
+
+    [Fact]
     public void ReportsStaticBlockPropertyUseBeforeInitialization()
     {
         var diagnostics = CompileCheck("""

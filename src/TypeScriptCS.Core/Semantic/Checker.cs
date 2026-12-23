@@ -57,6 +57,7 @@ public sealed partial class Checker
     private TsType? _currentThisType;
     private ClassDeclarationSyntax? _currentStaticBlockClass;
     private bool _inStaticBlockControlContext;
+    private bool _inEnumMemberInitializerContext;
     private int _iifeCallDepth;
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
@@ -156,6 +157,7 @@ public sealed partial class Checker
             {
                 ResolveTopLevelTypeAliases();
                 ResolveTopLevelValueTypes();
+                RegisterTopLevelBindingPatternValues();
                 ResolveTopLevelInterfaces();
                 CheckClassDeclarations();
                 InitializeTopLevelFlow();
@@ -996,11 +998,13 @@ public sealed partial class Checker
         var previousThis = _currentThisType;
         var previousStaticBlockClass = _currentStaticBlockClass;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
+        var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
         _flow = functionFlow;
         _currentReturnType = isConstructor ? PrimitiveType.Any : parameters.ReturnType;
         _currentThisType = thisType ?? previousThis;
         _currentStaticBlockClass = null;
         _inStaticBlockControlContext = false;
+        _inEnumMemberInitializerContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
@@ -1035,6 +1039,7 @@ public sealed partial class Checker
             _currentThisType = previousThis;
             _currentStaticBlockClass = previousStaticBlockClass;
             _inStaticBlockControlContext = previousStaticBlockControlContext;
+            _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();
             _localScopes.Pop();
@@ -1979,12 +1984,27 @@ public sealed partial class Checker
             return CheckDelete(expression.Operand);
         }
 
-        if (expression.OperatorToken == SyntaxKind.AwaitKeyword && _inStaticBlockControlContext)
+        var invalidAwaitContext = false;
+        if (expression.OperatorToken == SyntaxKind.AwaitKeyword)
         {
-            Report(expression.Span, 18037, DiagnosticMessages.Format(18037));
+            if (_inStaticBlockControlContext)
+            {
+                Report(expression.Span, 18037, DiagnosticMessages.Format(18037));
+                invalidAwaitContext = true;
+            }
+            else if (_inEnumMemberInitializerContext)
+            {
+                Report(expression.Span, 1308, DiagnosticMessages.Format(1308));
+                invalidAwaitContext = true;
+            }
         }
 
         var operand = CheckExpression(expression.Operand);
+        if (invalidAwaitContext)
+        {
+            return ErrorType.Instance;
+        }
+
         return expression.OperatorToken switch
         {
             SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
@@ -1998,14 +2018,16 @@ public sealed partial class Checker
 
     private TsType CheckYieldExpression(YieldExpressionSyntax expression)
     {
-        if (_inStaticBlockControlContext)
+        var invalidYieldContext = _inStaticBlockControlContext || _inEnumMemberInitializerContext;
+        if (invalidYieldContext)
         {
             Report(expression.Span, 1163, DiagnosticMessages.Format(1163));
         }
 
-        return expression.Expression is null
+        var valueType = expression.Expression is null
             ? PrimitiveType.Undefined
             : CheckExpression(expression.Expression);
+        return invalidYieldContext ? ErrorType.Instance : valueType;
     }
 
     private TextSpan GetKeywordSpan(TextSpan span, string keyword)
@@ -2152,6 +2174,19 @@ public sealed partial class Checker
                 break;
         }
 
+        if (IsArithmeticBinaryOperator(expression.OperatorToken))
+        {
+            if (!IsArithmeticOperandTypeAllowed(left))
+            {
+                Report(expression.Left.Span, 2362, DiagnosticMessages.Format(2362));
+            }
+
+            if (!IsArithmeticOperandTypeAllowed(right))
+            {
+                Report(expression.Right.Span, 2363, DiagnosticMessages.Format(2363));
+            }
+        }
+
         if (expression.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or
             SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken)
         {
@@ -2172,6 +2207,30 @@ public sealed partial class Checker
                 SyntaxKind.InKeyword or SyntaxKind.InstanceOfKeyword => PrimitiveType.Boolean,
             SyntaxKind.CommaToken => right,
             _ => PrimitiveType.Any,
+        };
+    }
+
+    private static bool IsArithmeticBinaryOperator(SyntaxKind operatorToken) =>
+        operatorToken is SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.AsteriskAsteriskToken or
+            SyntaxKind.SlashToken or SyntaxKind.PercentToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or
+            SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
+            SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
+
+    private bool IsArithmeticOperandTypeAllowed(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { IsAny: true } or PrimitiveType { IsNever: true } => true,
+            PrimitiveType { DisplayName: "number" or "bigint" } => true,
+            PrimitiveType { DisplayName: "null" or "undefined" } => !StrictNullChecks,
+            LiteralType { BaseType.DisplayName: "number" or "bigint" } => true,
+            EnumType => true,
+            UnionType union => union.Types.All(IsArithmeticOperandTypeAllowed),
+            IntersectionType intersection => intersection.Types.Any(IsArithmeticOperandTypeAllowed),
+            TypeParameterType { Constraint: not null } parameter => IsArithmeticOperandTypeAllowed(parameter.Constraint),
+            DeferredType or OpaqueType => true,
+            _ => false,
         };
     }
 
@@ -3934,10 +3993,12 @@ public sealed partial class Checker
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
+        var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
         _typeEnvironments.Push(environment);
         _flow = arrowFlow;
         _currentReturnType = explicitReturnType ?? PrimitiveType.Any;
         _inStaticBlockControlContext = false;
+        _inEnumMemberInitializerContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
@@ -4012,6 +4073,7 @@ public sealed partial class Checker
             _currentReturnType = previousReturn;
             _hasReturnValue = previousHasReturn;
             _inStaticBlockControlContext = previousStaticBlockControlContext;
+            _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
             _typeEnvironments.Pop();
             _localScopes.Pop();
         }
@@ -4401,6 +4463,152 @@ public sealed partial class Checker
                 });
                 break;
         }
+    }
+
+    private void RegisterTopLevelBindingPatternValues()
+    {
+        foreach (var statement in _sourceFile.Statements)
+        {
+            if (statement is not VariableStatementSyntax variableStatement)
+            {
+                continue;
+            }
+
+            var declarationKind = variableStatement.DeclarationList.DeclarationKind;
+            var isConst = declarationKind == SyntaxKind.ConstKeyword;
+            foreach (var declaration in variableStatement.DeclarationList.Declarations)
+            {
+                if (declaration.Name is not (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax))
+                {
+                    continue;
+                }
+
+                var patternSymbol = _values.Values.FirstOrDefault(symbol =>
+                    ReferenceEquals(symbol.VariableDeclaration, declaration));
+                if (patternSymbol is null)
+                {
+                    continue;
+                }
+
+                if (!patternSymbol.IsTypeResolved)
+                {
+                    ResolveValueSymbolType(patternSymbol, topLevel: true);
+                }
+
+                BindTopLevelBindingPattern(
+                    declaration.Name,
+                    patternSymbol.Type,
+                    declarationKind,
+                    isConst,
+                    declaration);
+            }
+        }
+    }
+
+    private void BindTopLevelBindingPattern(
+        NameSyntax pattern,
+        TsType type,
+        SyntaxKind declarationKind,
+        bool isConst,
+        VariableDeclarationSyntax declaration)
+    {
+        if (pattern is ObjectBindingPatternSyntax objectPattern)
+        {
+            var materialized = TypeRelations.Materialize(type);
+            foreach (var element in objectPattern.Elements)
+            {
+                var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
+                var elementType = ResolveTopLevelBindingElementType(materialized, propertyName, type);
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
+                BindTopLevelBindingPattern(element.Name, elementType, declarationKind, isConst, declaration);
+            }
+
+            return;
+        }
+
+        if (pattern is ArrayBindingPatternSyntax arrayPattern)
+        {
+            var materialized = TypeRelations.Materialize(type);
+            for (var index = 0; index < arrayPattern.Elements.Count; index++)
+            {
+                var element = arrayPattern.Elements[index];
+                var elementType = materialized switch
+                {
+                    ArrayType array => array.ElementType,
+                    TupleType tuple when index < tuple.ElementTypes.Count => tuple.ElementTypes[index],
+                    TupleType tuple when tuple.ElementTypes.Count > 0 => new UnionType(tuple.ElementTypes),
+                    _ => PrimitiveType.Any,
+                };
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
+                BindTopLevelBindingPattern(element.Name, elementType, declarationKind, isConst, declaration);
+            }
+
+            return;
+        }
+
+        if (pattern is not IdentifierNameSyntax identifier)
+        {
+            return;
+        }
+
+        _values.TryAdd(identifier.Value, new ValueSymbol(identifier.Value, identifier.Span)
+        {
+            IsConst = isConst,
+            DeclarationKind = declarationKind,
+            VariableDeclaration = declaration,
+            Type = type,
+            IsTypeResolved = true,
+        });
+    }
+
+    private TsType ResolveTopLevelBindingElementType(TsType materialized, string propertyName, TsType fallback)
+    {
+        if (materialized is not ObjectType objectType)
+        {
+            return fallback;
+        }
+
+        var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        if (property is null)
+        {
+            return objectType.GetIndexValueType(PrimitiveType.String) ?? fallback;
+        }
+
+        return property.IsOptional && StrictNullChecks
+            ? new UnionType([property.Type, PrimitiveType.Undefined])
+            : property.Type;
+    }
+
+    private static TsType RemoveUndefinedType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is not UnionType union)
+        {
+            return type;
+        }
+
+        var remaining = union.Types
+            .Where(static member => TypeRelations.Materialize(member) is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        return remaining.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => remaining[0],
+            _ => new UnionType(remaining),
+        };
     }
 
     private static void CollectProgramBindingIdentifiers(NameSyntax name, List<(string Name, TextSpan Span)> names)

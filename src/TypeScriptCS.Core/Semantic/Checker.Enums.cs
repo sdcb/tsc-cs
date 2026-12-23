@@ -112,22 +112,31 @@ public sealed partial class Checker
             }
 
             TsType initializerType;
+            var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
             _localScopes.Push(CreateEnumMemberScope(group, symbol));
+            _inEnumMemberInitializerContext = true;
             try
             {
                 initializerType = CheckExpression(initializer);
             }
             finally
             {
+                _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
                 _localScopes.Pop();
             }
 
-            if (!TypeRelations.IsAssignableTo(initializerType, PrimitiveType.Number))
+            if (!TypeRelations.TryCheckAssignable(initializerType, PrimitiveType.Number, out var failure))
             {
-                Report(
-                    initializer.Span,
+                var message = DiagnosticMessages.Format(
                     18033,
-                    DiagnosticMessages.Format(18033, initializerType.DisplayName, PrimitiveType.Number.DisplayName));
+                    initializerType.DisplayName,
+                    PrimitiveType.Number.DisplayName);
+                if (failure.Chain.Count > 0)
+                {
+                    message += "\n" + string.Join("\n", failure.Chain);
+                }
+
+                Report(initializer.Span, 18033, message);
             }
         }
     }

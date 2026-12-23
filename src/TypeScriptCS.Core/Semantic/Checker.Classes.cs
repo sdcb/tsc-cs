@@ -53,9 +53,11 @@ public sealed partial class Checker
             var previousThis = _currentThisType;
             var previousStaticBlockClass = _currentStaticBlockClass;
             var previousStaticBlockControlContext = _inStaticBlockControlContext;
+            var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
             _currentThisType = staticType ?? previousThis;
             _currentStaticBlockClass = classDeclaration;
             _inStaticBlockControlContext = true;
+            _inEnumMemberInitializerContext = false;
             _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
             try
             {
@@ -68,6 +70,7 @@ public sealed partial class Checker
                 _currentThisType = previousThis;
                 _currentStaticBlockClass = previousStaticBlockClass;
                 _inStaticBlockControlContext = previousStaticBlockControlContext;
+                _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
             }
         }
     }
