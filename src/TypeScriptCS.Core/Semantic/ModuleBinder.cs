@@ -1776,7 +1776,14 @@ internal sealed class ModuleBinder
             }
 
             var properties = CollectMergedNamespaceProperties(identifier.Value);
-            if (properties.Count == 0 && existing.Type is ObjectType objectType)
+            var exportedType = existing.Type;
+            if (exportedType is not ObjectType &&
+                existing.VariableDeclaration?.Type is { } declaredType)
+            {
+                exportedType = TypeRelations.Materialize(_resolver.ResolveType(declaredType));
+            }
+
+            if (properties.Count == 0 && exportedType is ObjectType objectType)
             {
                 properties.AddRange(objectType.Properties);
             }
