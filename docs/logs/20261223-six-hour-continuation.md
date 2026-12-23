@@ -57,3 +57,35 @@ work.
 
 All accepted changes are pushed to private `sdcb/tsc-cs`; the working tree is kept
 clean between integration waves.
+
+## Hour-two and expanded-integration checkpoint — through 09:55
+
+- Optional-chain and instantiation-expression support landed in `e0f84e2` together
+  with ES2020 optional-chain lowering, legacy decorator metadata, sourceRoot/mapRoot,
+  and oracle-compatible declaration parameter/module behavior.
+- JSX pragma/runtime/entity/spread/dev work landed in `4cb9af9`; common JavaScript
+  precision fixes (configured JSX option imports, prologue ordering, comment
+  preservation, field lowering, ESM/CJS unused-import elision, call shape, temp names)
+  landed in `d7d38ff`, `975d155` through `d975148`.
+- Module/options and semantic target-library work landed in `76bbdf3`: 337 tests
+  passing; a clean AOT candidate was measured on the full 209-configuration manifest
+  at **140 passed / 66 failed / 3 skipped (206 executed, 68.0%)**.
+- Declaration inference/map work landed in `037bba9`, and project wiring/namespace
+  CommonJS improvements in `cd5c5ad`. Clean commit `cd5c5ad` was published as Native
+  AOT and measured at **152 passed / 54 failed / 3 skipped (206 executed, 73.8%)**.
+- Working fixes after that checkpoint: cyclic type traversal guard (eliminated a
+  `StackOverflowException` in `check/lib-umd-augmentation-import` and made it pass),
+  reference-path/reference-lib program loading, `noLib` handling and global TS2318
+  diagnostics, module augmentation/interface/class merging, namespace `var`/`let`
+  merge and CJS export-assignment shape, JSON module output copying, and multiple
+  declaration map/CommonJS module fixes.
+- Current active agents:
+  - **Halley:** JSX/TSX semantic diagnostics (intrinsic tags/attributes, component
+    types, factory/fragment scope, dynamic import callee guard, related strict checks).
+  - **Poincare:** ambient/relative/reexport module augmentation and UMD global
+    namespace merging.
+  - **Mencius:** declaration generic-call instantiation and cross-file `typeof
+    import(...)` type naming for `multifile-typeof-import-type-only`.
+
+All commits are pushed; verification is repeated from clean worktrees and AOT
+artifacts for any reported conformance/performance claim.
