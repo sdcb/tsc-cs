@@ -10,6 +10,18 @@ public abstract class TsSymbol(string name, TextSpan span)
     public string Name { get; } = name;
 
     public TextSpan Span { get; } = span;
+
+    /// <summary>
+    /// Checker-owned metadata for specialized, transient, mapped, and synthetic symbols.
+    /// Mirrors the <c>CheckFlags</c> field on upstream <c>ast.Symbol</c>.
+    /// </summary>
+    public CheckFlags CheckFlags { get; set; }
+
+    /// <summary>
+    /// Upstream declaration meaning flags projected from the current C# symbol hierarchy.
+    /// This is a derived compatibility view until binder symbols carry a unified flags field.
+    /// </summary>
+    public SymbolFlags Flags => SymbolFlagsAdapter.GetFlags(this);
 }
 
 public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, span)
@@ -873,6 +885,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     private List<EnumDeclarationSyntax>? _enumDeclarations;
     private List<ValueSymbol>? _mergedNamespaceValues;
     private List<TextSpan>? _additionalDeclarationSpans;
+    private Func<TsType>? _deferredTypeResolver;
 
     public TsType Type { get; set; } = PrimitiveType.Any;
 
@@ -939,7 +952,20 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public bool IsTypeResolved { get; set; }
 
-    internal Func<TsType>? DeferredTypeResolver { get; init; }
+    internal Func<TsType>? DeferredTypeResolver
+    {
+        get => _deferredTypeResolver;
+        init
+        {
+            _deferredTypeResolver = value;
+            if (value is not null)
+            {
+                // Upstream newSymbolEx sets CheckFlagsDeferredType together with the
+                // deferred symbol links used by getTypeOfSymbolWithDeferredType.
+                CheckFlags |= CheckFlags.DeferredType;
+            }
+        }
+    }
 
     /// <summary>
     /// A variable declared without a type annotation or initializer has an evolving any type.
