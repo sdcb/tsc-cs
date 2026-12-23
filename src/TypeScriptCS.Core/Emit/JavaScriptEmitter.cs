@@ -2983,7 +2983,7 @@ public sealed partial class JavaScriptEmitter
                 break;
             }
 
-            if (referenceDirectivesOnly && (cursor - start < 3 || bytes[start + 2] != (byte)'/'))
+            if (referenceDirectivesOnly && !IsTripleSlashDirective(bytes, start, cursor))
             {
                 break;
             }
@@ -3018,6 +3018,22 @@ public sealed partial class JavaScriptEmitter
             MapSourcePosition(commentEnd);
             _writer.WriteLine();
         }
+    }
+
+    private static bool IsTripleSlashDirective(ReadOnlySpan<byte> bytes, int start, int end)
+    {
+        if (start + 3 >= end || bytes[start] != (byte)'/' || bytes[start + 1] != (byte)'/' || bytes[start + 2] != (byte)'/')
+        {
+            return false;
+        }
+
+        var position = start + 3;
+        while (position < end && bytes[position] is (byte)' ' or (byte)'\t')
+        {
+            position++;
+        }
+
+        return position < end && bytes[position] == (byte)'<';
     }
 }
 
