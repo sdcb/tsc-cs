@@ -58,12 +58,13 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   diagnostics all match the pinned oracle. The curated
   `emit/sourcemap-declaration-map-targets` cases also match byte-for-byte for ES2015,
   ES2022, and ESNext.
-- `probe-declarations-more` began at 2/12 and is now **9 passed / 3 failed / 0 skipped**
-  (`10/12` candidate-vs-oracle clean). `declClassInheritsAny`, `declArrowNoRename`,
+- `probe-declarations-more` began at 2/12 and is now **10 passed / 2 failed / 0 skipped**
+  (`11/12` candidate-vs-oracle clean). `declClassInheritsAny`, `declArrowNoRename`,
   `declBindingPatterns`, `declConstNoWidening`, `declAnyComputed`, and
-  `declDestructuringArray1` now match oracle diagnostics, exit codes, `.d.ts`, and `.js`
-  bytes (the last still has a retained official-baseline difference). Only
-  `declAliasIndirect` and `declComputedMember` remain declaration-emit mismatches.
+  `declDestructuringArray1`, plus `declAliasIndirect` (external mapped/intersection type
+  expansion for default property exports) now match oracle diagnostics, exit codes,
+  `.d.ts`, and `.js` bytes (the destructuring case retains only an official-baseline
+  difference). Only `declComputedMember` remains a candidate declaration-emit mismatch.
 - A real-project stress check using the pinned TypeScript compiler source (`77` files,
   `9.4 MB`) exposed a parser runaway: a raw token-balance heuristic misclassified chained
   comparisons as generic call arguments, growing memory past 9 GB. `a317303` replaced it

@@ -36,7 +36,7 @@ upstream-tracking commitment.
   TS5069 validation
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 479 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
+- 480 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
   oracle, and all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
@@ -45,14 +45,15 @@ upstream-tracking commitment.
   **179 passed / 27 failed / 3 skipped (86.9% executed pass rate)**. All 27 failures are
   retained oracle-vs-historical-baseline discrepancies; candidate-vs-pinned-oracle
   checks have **zero failures**, and the wave-6 regression gate passes with **zero
-  candidate regressions**. Clean Native AOT results for `c506b21`:
-  `artifacts/conformance/final-c506b21-aot/`.
+  candidate regressions**. Clean Native AOT results for `2c0e8e3`:
+  `artifacts/conformance/final-2c0e8e3-aot/`.
 - extra probe manifests beyond the curated slice: JSX is candidate-clean (10 pass / 5
   retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums is 28 pass / 4 retained
   baseline-only / 1 skip with zero candidate-vs-oracle failures, standard decorators is
   25/25, declaration portability is 5 pass / 0 failed / 4 skipped (100% executed), and
-  declarations-more is 9 pass / 3 failed (10/12 are candidate-vs-oracle clean; one failure
-  is a retained official-baseline difference and two declaration-emit gaps remain).
+  declarations-more is 10 pass / 2 failed (11/12 are candidate-vs-oracle clean; one
+  failure is a retained official-baseline difference and only `declComputedMember` remains
+  a candidate declaration-emit gap).
 - Real-project parser check: the pinned TypeScript compiler's 77-file / 9.4 MB
   `src/compiler` tree exposed a 9+ GB parser runaway from raw `<...>` token balancing;
   speculative real type-grammar validation in `a317303` fixes it. Parse-only execution now
@@ -73,14 +74,14 @@ upstream-tracking commitment.
 The curated 209-configuration slice is candidate-clean against the pinned oracle, but it is
 still a curated subset of the 12,444 official compiler/conformance cases. Remaining work
 includes expanding coverage across the full corpus, closing the remaining
-`declarations-more` gaps (indirect alias inference and computed class-member emission),
+`declarations-more` gap (computed class-member emission),
 validating full semantic checking on real
 projects, full mapped/conditional type semantics, incremental/watch/build, LSP, and API.
 Synthetic speed summaries are not full-compiler claims.
 
 ## Next work queue
 
-1. Close the remaining `declarations-more` indirect-alias and computed-class-member gaps.
+1. Close the remaining `declarations-more` computed-class-member gap.
 2. Expand the conformance corpus beyond the curated 159 sources and add held-out real
    projects; retain skips and oracle discrepancies explicitly.
 3. Profile full semantic checking on the 77-file TypeScript compiler project once its

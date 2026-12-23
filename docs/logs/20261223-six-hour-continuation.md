@@ -262,7 +262,7 @@ any remaining uncommitted files belong to an active agent.
 All accepted mainline commits are pushed to `origin/main`; in-progress agent changes stay
 uncommitted until full review and differential verification.
 
-## Final clean verification — code head `c506b21`
+## Final clean verification — code head `2c0e8e3`
 
 - **Declaration and legacy emitter waves** (`d5d8277`, `45e9ab0`):
   - `d5d8277` fixed heritage-value `any`/error handling (TS2304 cascade), nested arrow
@@ -291,24 +291,29 @@ uncommitted until full review and differential verification.
   - `c506b21` collected shorthand `declare module "x";` ambient modules, preserved imports
     referenced only by computed class-member names, classified `any`-keyed computed methods
     as property arrow signatures, and emitted semicolon class elements. `declAnyComputed`
-    now passes completely and `probe-declarations-more` is **9 passed / 3 failed**
-    (`10/12` candidate-vs-oracle clean; the third failure is a retained official-baseline
-    discrepancy on `declDestructuringArray1`; only `declAliasIndirect` and
-    `declComputedMember` remain candidate gaps).
-- **Authoritative clean Native AOT verification**: a detached worktree at `c506b21`
-  (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final2`) was published with
+    now passes completely and `probe-declarations-more` moved to 9 passing.
+- **External mapped intersection and default export wave** (`d93ee08`, `2c0e8e3`):
+  expanded external object/mapped/intersection type declarations, resolved mapped key
+  unions, selected the shortest valid local specifier without regressing `.js`-suffixed
+  source imports, and wired inferred structured types for `export default` property
+  accesses (`fp.l10ns`) into `_default` declarations while keeping raw entity-name exports
+  intact. `probe-declarations-more` is now **10 passed / 2 failed** (`11/12` candidate-vs-
+  oracle clean; one failure is a retained official-baseline difference on
+  `declDestructuringArray1`; only `declComputedMember` remains a real candidate gap).
+- **Authoritative clean Native AOT verification**: a detached worktree at `2c0e8e3`
+  (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final3`) was published with
   `PublishAot=true` and run against the pinned oracle over all 159 sources / 209 curated
   configurations:
   - **179 passed / 27 failed / 3 skipped**, executed pass rate **86.9%**;
   - **0 candidate-vs-pinned-oracle failures** (all 27 failures are retained
     oracle-vs-historical-baseline discrepancies where candidate matches oracle);
   - wave-6 regression gate **PASS**, **0 candidate regressions**, 0 new skips, 0 missing
-    tests; reports in `artifacts/conformance/final-c506b21-aot/`.
-- **Clean AOT extra probes** (`final-c506b21-*` artifacts): JSX **10 pass / 5 retained
+    tests; reports in `artifacts/conformance/final-2c0e8e3-aot/`.
+- **Clean AOT extra probes** (`final-2c0e8e3-*` artifacts): JSX **10 pass / 5 retained
   baseline-only / 1 skip**, classes/enums **28 pass / 4 retained baseline-only / 1 skip**,
   standard decorators **25/25**, declaration portability **5 pass / 0 fail / 4 skipped**,
-  declarations-more **9 pass / 3 fail**.
-- **Fresh output-gated benchmark** (`eng/benchmark.ps1 -Warmups 2 -Samples 5`, report
+  declarations-more **10 pass / 2 fail**.
+- **Fresh output-gated benchmark** at `c506b21` (`eng/benchmark.ps1 -Warmups 2 -Samples 5`, report
   `artifacts/benchmarks/latest/summary.json`): Go-vs-Go noise control p95 2.3% (`version`)
   and 7.9% (`medium`). Native AOT medians: `version` 18.49 vs 19.64 ms (ratio 0.942),
   `medium` 135.97 vs 76.53 ms (1.777), `declarations` 91.90 vs 61.21 ms (1.502),
@@ -316,8 +321,8 @@ uncommitted until full review and differential verification.
   workloads passed byte-level output comparison. These are synthetic, output-gated
   measurements, not a full-compiler comparison.
 - **Final tests and repository state**: `dotnet test TypeScriptCS.slnx -c Release
-  --no-restore --blame-hang-timeout 30s` passed **479/479** with 0 failures and 0 skips.
+  --no-restore --blame-hang-timeout 30s` passed **480/480** with 0 failures and 0 skips.
   One isolated test-host `RegexRunner` CLR error was observed once during an earlier
   concurrent test run; immediate and subsequent full runs passed cleanly and it did not
   reproduce. All accepted code/test/doc changes are pushed; `origin/main` matches the
-  clean verified code head `c506b21` (this log/status update commits documentation only).
+  clean verified code head `2c0e8e3` (this log/status update commits documentation only).
