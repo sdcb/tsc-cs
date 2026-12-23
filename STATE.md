@@ -30,9 +30,13 @@ upstream-tracking commitment.
 - JavaScript, CommonJS prologue, declaration, and V3 source-map emit
 - `tsgo 7.1` CLI exit conventions: 0 success, 2 diagnostics, 1 suppressed `noEmitOnError`
 - JSONC project loading, source globbing, output mapping, `tsc-cs` CLI
+- recursive `tsconfig` `extends` (single/array, relative/package targets, cycle checks,
+  `${configDir}`), per-origin relative path and include/exclude rebasing, TypeScript-like
+  implicit directory includes and common-folder pruning, plus `declarationDir` output and
+  TS5069 validation
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 442 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
+- 477 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
   oracle, and all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
@@ -44,10 +48,15 @@ upstream-tracking commitment.
   candidate regressions**. Detailed results: `artifacts/conformance/final-15494a6-aot/`
   and subsequent targeted runs after `8299667`.
 - extra probe manifests beyond the curated slice: JSX is candidate-clean (10 pass / 5
-  retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums has zero candidate
-  diagnostic mismatches (18 pass / 14 emit-or-baseline fail / 1 skip), standard decorators
-  reached 20/25 with all emissions matching, and declaration portability is 4/5 with the
-  remaining failure limited to legacy CommonJS async/await + dynamic-import lowering.
+  retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums is 28 pass / 4 retained
+  baseline-only / 1 skip with zero candidate-vs-oracle failures, standard decorators is
+  25/25, declaration portability is 5 pass / 0 failed / 4 skipped (100% executed), and
+  declarations-more is 5 pass / 7 failed (four declaration outputs are byte-clean and only
+  JavaScript printer details remain; three declaration/semantic gaps remain).
+- Real-project parser check: the pinned TypeScript compiler's 77-file / 9.4 MB
+  `src/compiler` tree exposed a 9+ GB parser runaway from raw `<...>` token balancing;
+  speculative real type-grammar validation in `a317303` fixes it. Parse-only execution now
+  finishes in about 621 ms on CoreCLR, with `checker.ts` clean in 150 ms.
 - measured .NET hot paths: Text/StringUtil experiment `0011` gives 30-91% codec time
   reductions and removes ~9 MB allocations on the 16K-literal fixture; Scanner experiment
   `0012` gives 9-20% per-token scan gains (61.7% on JSX text) with identical allocations,
@@ -58,21 +67,21 @@ upstream-tracking commitment.
 
 The curated 209-configuration slice is candidate-clean against the pinned oracle, but it is
 still a curated subset of the 12,444 official compiler/conformance cases. Remaining work
-includes expanding coverage across the full corpus, completing edge-case lowering (class
-static blocks, standard-decorator target variants, async/await + dynamic import), full
-mapped/conditional type semantics, real-project fixtures, incremental/watch/build, LSP,
-and API. Synthetic speed summaries are not full-compiler claims.
+includes expanding coverage across the full corpus, closing the remaining
+`declarations-more` cases (indirect aliases, computed class members, any-computed
+preservation, and JS comment/format details), validating full semantic checking on real
+projects, full mapped/conditional type semantics, incremental/watch/build, LSP, and API.
+Synthetic speed summaries are not full-compiler claims.
 
 ## Next work queue
 
-1. Close the remaining extra-probe emission gaps (class static blocks, legacy CommonJS
-   async/await + dynamic-import lowering, standard-decorator semantic diagnostics).
+1. Close the remaining `declarations-more` declaration and JavaScript printer gaps.
 2. Expand the conformance corpus beyond the curated 159 sources and add held-out real
    projects; retain skips and oracle discrepancies explicitly.
-3. Finish full error recovery, comment-preserving printer formatting, mapped/conditional
-   type inference, and declaration portability edge cases.
-4. Continue profiling equal-output paths after acceptance; test layout, GC, PGO,
-   parallelism, and runtime modes separately.
+3. Profile full semantic checking on the 77-file TypeScript compiler project once its
+   diagnostics stabilize; continue equal-output profiling, GC, PGO, and runtime modes.
+4. Finish mapped/conditional type inference, module-resolution edge cases, and real-project
+   incremental/build/LSP follow-ups.
 
 ## Recovery commands
 

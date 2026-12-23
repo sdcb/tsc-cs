@@ -21,6 +21,9 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
   control-flow diagnostics, and `tsgo 7.1` exit-code conventions
 - JavaScript, CommonJS prologue, declaration, and V3 source-map emission
 - JSONC `tsconfig.json` loading, source discovery, output-path mapping, and `tsc-cs` CLI
+- recursive `tsconfig` `extends` (single, arrays, relative/package targets, `${configDir}`),
+  per-layer relative path resolution, TypeScript-compatible include/exclude file discovery,
+  and `declarationDir` routing with declaration-map source paths
 - the complete 108-file standard-library declaration set embedded from the pinned oracle
 - generated catalog of all 2,130 pinned upstream diagnostic templates
 - manifest-driven official conformance runner, plus Windows/Linux tests and Native AOT CI
@@ -30,6 +33,9 @@ The repository now contains a real compiler path on .NET 11 Native AOT:
   remain visible. The wave-6 regression gate passes with zero regressions
 - differential benchmark harness comparing exit code, stdout/stderr, and emitted bytes
   against a pinned Go executable before accepting every timing sample
+- parser speculative type-argument validation that distinguishes chained comparisons from
+  generic calls; the 77-file / 9.4 MB pinned TypeScript compiler source `src/compiler` tree
+  now parses without memory runaway in about 621 ms on CoreCLR instead of crashing
 
 On the four committed smoke/benchmark workloads, the candidate and pinned Go `main` build
 produce byte-identical JavaScript, declarations, diagnostics, and exit codes. In the clean

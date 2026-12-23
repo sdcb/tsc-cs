@@ -26,6 +26,8 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
 | Enums extra | 6 / 6 | string/template enum constant members, const-enum diagnostics, enum await/yield |
 | Declaration portability | 6 / 9 | TS2883 portability warnings and declaration blocking for nested `node_modules`, re-exported type aliases, CommonJS modules, default-export object `Object.assign` |
 | Standard ES decorators | 12 / 25 | target-lowered and native decorators, fields/accessors/methods/private members, class expressions, `extends`, contextual types |
+| Declarations more | 12 / 12 | declaration widening, binding/array destructuring, computed class members, indirect aliases, arrow generics, heritage `any` |
+| Module resolution | 12 / 15 | `extends`/node import mode, JSON modules, path/package resolution; many official units are deliberately skipped by harness safety limits |
 
 ## Findings and follow-up status
 
@@ -37,23 +39,37 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
 - The classes/enums probe started at 4/33 passing and drove enum constant folding,
   string/template emission, merged-enum shared state, `let` block-scoped enums,
   TS2477/TS2478/TS18033/TS2432/TS1107/TS2729/TS18013/TS18037/TS18038/TS18041 diagnostics,
-  dotted-namespace emission, and parser await-context recovery. It is now **18 passed /
-  14 failed / 1 skipped**, with **zero candidate-diagnostic mismatches**; the remaining
-  failures are emission lowering/printer edge cases plus retained oracle-baseline
-  discrepancies. Enum-extra probe is **6/6 passed**.
-- The declaration portability probe is **4 passed / 1 failed / 4 skipped** after `f497790`
-  and `65ff713`. `declarationEmitUnsafeImportSymbolName`,
-  `declarationEmitCommonJsModuleReferencedType`, `declarationEmitUsingTypeAlias1`, and
-  `declarationEmitObjectAssignedDefaultExport` match the oracle including TS2883, source
-  locations, blocked `.d.ts` output, and emitted JavaScript. The legacy CommonJS case
-  matches diagnostics and differs only in missing ES2015 async/await + dynamic-import
-  lowering.
+  dotted-namespace emission, parser await-context recovery, and class-static-block/legacy
+  async lowering (`2c59c2e`). It is now **28 passed / 4 failed / 1 skipped**, with **zero
+  candidate-vs-oracle failures**; all four remaining failures are retained oracle-vs-
+  historical-baseline discrepancies (missing TS18037/TS18033 in the historical baseline).
+  Enum-extra probe is **6/6 passed**.
+- The declaration portability probe is **5 passed / 0 failed / 4 skipped (100% executed
+  pass rate)**. `declarationEmitUnsafeImportSymbolName`,
+  `declarationEmitCommonJsModuleReferencedType`, `declarationEmitUsingTypeAlias1`,
+  `declarationEmitObjectAssignedDefaultExport`, and
+  `legacyNodeModulesExportsSpecifierGenerationConditions` match the oracle including
+  diagnostics, source locations, declarations, CommonJS helper order, async lowering, and
+  dynamic import output. The four skipped cases are a deliberate duplicate-emit-section
+  baseline safety skip.
 - Standard-decorator follow-up now passes **25/25 configurations** (`2428508`, `09eb1bd`,
   `52a9799`): target-lowered and native decorators, private/static/auto-accessor members,
   class expressions, `extends`, contextual types, `noEmitHelpers`, and semantic
   diagnostics all match the pinned oracle. The curated
   `emit/sourcemap-declaration-map-targets` cases also match byte-for-byte for ES2015,
   ES2022, and ESNext.
+- `probe-declarations-more` began at 2/12 and is now **5 passed / 7 failed / 0 skipped**.
+  `declClassInheritsAny` passes completely; `declArrowNoRename`, `declBindingPatterns`,
+  `declConstNoWidening`, and `declDestructuringArray1` now match oracle diagnostics, exit
+  codes, and `.d.ts` bytes, with only JavaScript printer/comment differences left.
+  `declAliasIndirect` and `declComputedMember` remain declaration emit gaps, and
+  `declAnyComputed` retains an unexpected TS2307/import-preservation gap.
+- A real-project stress check using the pinned TypeScript compiler source (`77` files,
+  `9.4 MB`) exposed a parser runaway: a raw token-balance heuristic misclassified chained
+  comparisons as generic call arguments, growing memory past 9 GB. `a317303` replaced it
+  with speculative type-grammar validation; parsing all 77 files in parse-only mode now
+  completes in about **621 ms** on CoreCLR, and `checker.ts` parses cleanly in **150 ms**
+  with zero diagnostics. Full semantic checking of that project remains future work.
 
 ## Method notes
 
