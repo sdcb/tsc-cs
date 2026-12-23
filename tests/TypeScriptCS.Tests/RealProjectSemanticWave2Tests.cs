@@ -146,6 +146,10 @@ public sealed class RealProjectSemanticWave2Tests
               }
               return 0
             }
+            export function hasConstructor(value: any): boolean {
+              if (Array.isArray(value)) return true
+              return value.constructor !== undefined
+            }
             """;
 
         Assert.Empty(CompileCheck(source, strict: true));

@@ -809,6 +809,11 @@ public sealed partial class Checker
             return assertedType;
         }
 
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } or DeferredType)
+        {
+            return type;
+        }
+
         if (type is TypeParameterType { Constraint: not null } parameter)
         {
             var remaining = ExcludeAssignable(parameter.Constraint, assertedType);
