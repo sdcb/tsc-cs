@@ -161,3 +161,49 @@ and the frozen held-out run remained 49 passed / 3 failed / 12 skipped with only
 `inferFromGenericFunctionReturnTypes2` as a real candidate failure. After
 `d2156a0` the unit suite is 824 passed. The worktree is still in progress; the
 remaining semantic gaps in the matrix above are not closed.
+
+### Continued alignment log and current verified state (01:15)
+
+- `7ebf0dc` / `2347d3d` — Namespace qualified lookup now consults exported
+  member metadata while lexical lookup keeps namespace locals, and synthetic
+  namespace module types print `typeof N` instead of a synthetic `::` import
+  path. `120db4c` tracks implicit exports per ambient/non-ambient block rather
+  than per aggregated namespace.
+- `bba8671` — Added the upstream-shaped `InferencePriority` flags and a pure
+  `InferenceCandidateSet` model (priority replacement, contravariance/bivariance,
+  combination masks). This model is staged infrastructure; the checker hot path
+  still uses the bootstrap inference state and is not yet switched wholesale.
+- `82cfd29` — Structural relation now binds polymorphic `this` on object
+  members, handles same-declaration generic method constraints, and projects
+  mapped indexed-access members. The frozen zod project now passes with
+  oracle 2 / candidate 2 diagnostics, zero extras/missing.
+- `7d15c13` — Object-literal shorthand methods assigned to overloaded callable
+  properties now receive the intersected contextual signature; focused tests
+  cover arity filtering and type-parameter alignment.
+- `9d62120` — Generic inference/default fixes: declared library defaults are
+  recovered at call boundaries (`Promise.then` `TResult2 = never`), contextual
+  return types propagate through nested generic calls and non-async function
+  expressions, provisional function candidates are refined by argument
+  evidence, and intersection/naked-type-variable/literal-constraint handling
+  follows `inference.go`. The held-out candidate failure
+  `inferFromGenericFunctionReturnTypes2` now matches the oracle; the full
+  frozen held-out manifest is 50 passed / 2 oracle-baseline-only failed / 12
+  skipped (96.2% of executed configurations).
+- `2b66c02` — `ContainsUnresolvedTypeParameter` traverses callable generic
+  arguments/call/construct signatures, and anonymous-object inference no
+  longer widens non-fresh literal unions in properties. fp-ts check moved from
+  39 candidate diagnostics (34 extra) to 15 candidate diagnostics (10 extra).
+
+Current verified state at `2b66c02`: 860 xUnit tests pass; `ts-pattern`,
+`type-fest`, and `zod` checks match the oracle (0 extras/missing); `fp-ts`
+check has 5 oracle / 15 candidate diagnostics (10 extra, missing 0); emit
+artifacts are byte-identical 20/20 (`ts-pattern`), 88/88 (`zod`), and 123/123
+(`fp-ts`); frozen held-out is 50 passed / 2 oracle-baseline failed / 12 skipped;
+curated gate is 179 passed / 27 retained oracle-baseline failed / 3 skipped with
+0 candidate regressions, 0 new skips, and 0 runner integrity failures.
+
+The remaining ten fp-ts extras are in `Apply.ts` (2), `EitherT.ts` (1),
+`NonEmptyArray.ts` (4), `pipeable.ts` (2), and `Tree.ts` (1). They are being
+worked as a separate inference/overload/HKT cluster in `Checker.cs`; the matrix
+gaps above (unified mapper wiring, flow CFG, declaration emit pipeline, and
+language services) remain real gaps.
