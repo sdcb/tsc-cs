@@ -3032,6 +3032,13 @@ public sealed class Parser
                 break;
             }
 
+            if (_isJsx && _current.PrecedingLineBreak && At(SyntaxKind.LessThanToken) &&
+                LooksLikeJsxElementStart() &&
+                left is JsxElementSyntax or JsxFragmentSyntax or JsxSelfClosingElementSyntax)
+            {
+                break;
+            }
+
             var precedence = GetBinaryPrecedence(_current.Kind);
             if (precedence < minimumPrecedence)
             {
@@ -3895,7 +3902,7 @@ public sealed class Parser
             result = opening;
         }
 
-        if (!mustBeUnary && inExpressionContext && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
+        if (!mustBeUnary && inExpressionContext && !_current.PrecedingLineBreak && At(SyntaxKind.LessThanToken) && LooksLikeJsxElementStart())
         {
             var invalidElement = ParseJsxElementOrSelfClosingElementOrFragment(
                 inExpressionContext: true,
@@ -4000,6 +4007,11 @@ public sealed class Parser
     private JsxClosingFragmentSyntax ParseJsxClosingFragment(bool inExpressionContext)
     {
         var start = _current.Start;
+        if (At(SyntaxKind.EndOfFileToken))
+        {
+            return new JsxClosingFragmentSyntax(_source, SpanFrom(start));
+        }
+
         ConsumeJsxClosingTagStart();
         if (At(SyntaxKind.GreaterThanToken))
         {
@@ -4012,9 +4024,24 @@ public sealed class Parser
                 ConsumeTokenAndScanJsxToken();
             }
         }
+        else if (At(SyntaxKind.EndOfFileToken))
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "'</' expected.");
+        }
         else
         {
             _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 17015, DiagnosticMessages.Format(17015));
+            while (!At(SyntaxKind.GreaterThanToken) && !At(SyntaxKind.EndOfFileToken))
+            {
+                ConsumeToken();
+            }
+
+            if (At(SyntaxKind.GreaterThanToken))
+            {
+                ConsumeToken();
+            }
+
+            _diagnostics.ReportError(_source, new TextSpan(_lastEnd, 0), 17014, DiagnosticMessages.Format(17014));
         }
 
         return new JsxClosingFragmentSyntax(_source, SpanFrom(start));
@@ -4102,7 +4129,7 @@ public sealed class Parser
         {
             if (openingTag is null)
             {
-                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 17014, DiagnosticMessages.Format(17014));
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "'</' expected.");
             }
             else
             {

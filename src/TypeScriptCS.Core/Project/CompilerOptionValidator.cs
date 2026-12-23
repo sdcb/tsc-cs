@@ -185,6 +185,18 @@ public static class CompilerOptionValidator
             ReportOption(5098, "customConditions", "customConditions");
         }
 
+        if (!string.IsNullOrEmpty(options.JsxFactory) &&
+            !IsIdentifierOrQualifiedName(options.JsxFactory))
+        {
+            Report(5067, locator.GetValueSpan("jsxFactory"), options.JsxFactory);
+        }
+
+        if (!string.IsNullOrEmpty(options.JsxFragmentFactory) &&
+            !IsIdentifierOrQualifiedName(options.JsxFragmentFactory))
+        {
+            Report(18035, locator.GetValueSpan("jsxFragmentFactory"), options.JsxFragmentFactory);
+        }
+
         diagnostics.Sort(static (left, right) =>
         {
             var start = left.Span.Start.CompareTo(right.Span.Start);
@@ -192,6 +204,39 @@ public static class CompilerOptionValidator
         });
         return diagnostics;
     }
+
+    private static bool IsIdentifierOrQualifiedName(string value)
+    {
+        var segments = value.Split('.');
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (var segment in segments)
+        {
+            if (segment.Length == 0 || !IsIdentifierStart(segment[0]))
+            {
+                return false;
+            }
+
+            for (var i = 1; i < segment.Length; i++)
+            {
+                if (!IsIdentifierPart(segment[i]))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsIdentifierStart(char character) =>
+        character is '_' or '$' || char.IsLetter(character);
+
+    private static bool IsIdentifierPart(char character) =>
+        IsIdentifierStart(character) || char.IsDigit(character);
 
     private sealed class OptionSpanLocator
     {
