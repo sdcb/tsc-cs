@@ -43,6 +43,36 @@ public sealed class DeclarationPortabilityWaveTests
         Assert.Equal(CompilerExitCodes.DiagnosticsSuppressedOutput, CompilerExitCodes.FromResult(result, loaded.Options));
     }
 
+    [Fact]
+    public void DeclarationEmitUsesPortableShortestSpecifierForExternalFunctionReturn()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2015",
+                "module": "commonjs",
+                "declaration": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": ["r/entry.ts", "r/node_modules/foo/index.d.ts", "r/node_modules/foo/node_modules/nested/index.d.ts"]
+            }
+            """,
+            ("r/entry.ts", "import { getSpecial } from \"foo\";\nexport const special = getSpecial();\n"),
+            ("r/node_modules/foo/index.d.ts", "import { MySpecialType } from \"nested\";\nexport function getSpecial(): MySpecialType;\n"),
+            ("r/node_modules/foo/node_modules/nested/index.d.ts", "export interface MySpecialType { val: string; }\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded);
+
+        var diagnostic = Assert.Single(result.Diagnostics, item => item.Code == 2883);
+        Assert.Equal(
+            "The inferred type of 'special' cannot be named without a reference to 'MySpecialType' from 'foo/node_modules/nested'. This is likely not portable. A type annotation is necessary.",
+            diagnostic.Message);
+        Assert.False(File.Exists(Path.Combine(project.Directory, "r", "entry.d.ts")));
+        Assert.True(result.EmitSkipped);
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;

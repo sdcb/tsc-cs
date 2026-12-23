@@ -85,9 +85,10 @@ public sealed partial class DeclarationEmitter
             case TypeReferenceSyntax { TypeName: IdentifierNameSyntax identifier, TypeArguments.Count: 0 }:
             {
                 var resolved = ResolveNameDeclaration(owner, identifier.Value);
+                var resolvedName = resolved?.Declaration.Name ?? identifier.Value;
                 return resolved?.Declaration.Statement is ClassDeclarationSyntax classDeclaration
-                    ? new NamedDeclaredType(identifier.Value, classDeclaration, resolved.File, IsClassReference: false)
-                    : new NamedDeclaredType(identifier.Value, SourceFile: owner);
+                    ? new NamedDeclaredType(resolvedName, classDeclaration, resolved.File, IsClassReference: false)
+                    : new NamedDeclaredType(resolvedName, SourceFile: resolved?.File ?? owner);
             }
             case FunctionTypeSyntax function:
                 return new FunctionDeclaredType(
@@ -98,6 +99,10 @@ public sealed partial class DeclarationEmitter
                         : ConvertExternalDeclarationType(function.ReturnType, owner));
             case ArrayTypeSyntax array:
                 return new ArrayDeclaredType(ConvertExternalDeclarationType(array.ElementType, owner));
+            case TupleTypeSyntax tuple:
+                return new TupleDeclaredType(tuple.Elements
+                    .Select(element => ConvertExternalDeclarationType(element, owner))
+                    .ToArray());
             case UnionTypeSyntax union:
                 return new UnionDeclaredType(union.Types
                     .Select(type => ConvertExternalDeclarationType(type, owner))
@@ -111,7 +116,10 @@ public sealed partial class DeclarationEmitter
     {
         if (function.ReturnType is not null)
         {
-            return new SyntaxDeclaredType(function.ReturnType);
+            var owner = SourceFileForNode(function) ?? parent?.SourceFile ?? CurrentFile(parent);
+            return owner is not null && _sourceFile is not null && !IsSameSourceFile(owner, _sourceFile)
+                ? ConvertExternalDeclarationType(function.ReturnType, owner)
+                : new SyntaxDeclaredType(function.ReturnType);
         }
 
         if (function.Body is null)
@@ -635,6 +643,7 @@ public sealed partial class DeclarationEmitter
         ModuleNamespaceDeclaredType module => "m:" + NormalizeProjectPath(module.File.Source.FilePath),
         KeywordDeclaredType keyword => "k:" + keyword.Keyword,
         ArrayDeclaredType array => "a:" + TypeFingerprint(array.ElementType),
+        TupleDeclaredType tuple => "t:" + string.Join(";", tuple.Types.Select(TypeFingerprint)),
         ObjectDeclaredType objectType => "o:" + string.Join(";", objectType.Properties.Select(property => property.Name + ":" + TypeFingerprint(property.Type))),
         UnionDeclaredType union => "u:" + string.Join("|", union.Types.Select(TypeFingerprint)),
         FunctionDeclaredType function => "f:" + function.Parameters.Count.ToString(CultureInfo.InvariantCulture),
@@ -675,7 +684,7 @@ public sealed partial class DeclarationEmitter
             return displayName;
         }
 
-        var specifier = GetRelativeModuleSpecifier(current, named.SourceFile);
+        var specifier = GetPreferredModuleSpecifier(current, named.SourceFile) ?? GetRelativeModuleSpecifier(current, named.SourceFile);
         if (specifier is not null &&
             _diagnostics is not null &&
             _diagnosticContext is not null)
@@ -767,7 +776,7 @@ public sealed partial class DeclarationEmitter
         return string.Equals(resolved.Declaration.Name, named.Name, StringComparison.Ordinal);
     }
 
-    private static string? GetRelativeModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
+    private string? GetRelativeModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
     {
         var fromPath = fromFile.Source.FilePath;
         var targetPath = targetFile.Source.FilePath;
@@ -800,9 +809,91 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private static string MapEmittedModuleExtension(string path)
+    private string? GetPreferredModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
+    {
+        var relative = GetRelativeModuleSpecifier(fromFile, targetFile);
+        if (relative is null)
+        {
+            return null;
+        }
+
+        var unquoted = UnquoteModuleSpecifier(relative);
+        const string nodeModulesSegment = "node_modules/";
+        var nodeModulesIndex = unquoted.IndexOf(nodeModulesSegment, StringComparison.Ordinal);
+        if (nodeModulesIndex < 0)
+        {
+            return relative;
+        }
+
+        var suffix = unquoted[(nodeModulesIndex + nodeModulesSegment.Length)..];
+        var candidates = new List<string>(3);
+        if (suffix.EndsWith("/index.js", StringComparison.Ordinal))
+        {
+            candidates.Add(suffix[..^"/index.js".Length]);
+        }
+
+        if (suffix.EndsWith(".js", StringComparison.Ordinal))
+        {
+            var withoutExtension = suffix[..^3];
+            candidates.Add(withoutExtension);
+            if (withoutExtension.EndsWith("/index", StringComparison.Ordinal))
+            {
+                candidates.Add(withoutExtension[..^"/index".Length]);
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            if (suffix.EndsWith("/index", StringComparison.Ordinal))
+            {
+                candidates.Add(suffix[..^"/index".Length]);
+            }
+
+            candidates.Add(suffix);
+        }
+
+        var targetPath = NormalizeProjectPath(targetFile.Source.FilePath);
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrEmpty(candidate) || candidate.Contains("..", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, candidate);
+            if (resolved is not null &&
+                string.Equals(NormalizeProjectPath(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return "\"" + candidate + "\"";
+            }
+        }
+
+        return relative;
+    }
+
+    private string MapEmittedModuleExtension(string path)
     {
         var lower = path.ToLowerInvariant();
+        if (_moduleKind is not ("node16" or "node18" or "node20" or "nodenext"))
+        {
+            if (lower.EndsWith(".d.ts", StringComparison.Ordinal))
+            {
+                return path[..^5];
+            }
+
+            if (lower.EndsWith(".d.mts", StringComparison.Ordinal) || lower.EndsWith(".d.cts", StringComparison.Ordinal))
+            {
+                return path[..^6];
+            }
+
+            var rawExtension = Path.GetExtension(path);
+            return rawExtension.ToLowerInvariant() switch
+            {
+                ".ts" or ".tsx" or ".mts" or ".cts" => path[..^rawExtension.Length],
+                _ => path,
+            };
+        }
+
         if (lower.EndsWith(".d.ts", StringComparison.Ordinal))
         {
             return path[..^5] + ".js";
@@ -1087,6 +1178,11 @@ public sealed partial class DeclarationEmitter
             {
                 var elementType = SubstituteDeclaredType(array.ElementType, bindings);
                 return ReferenceEquals(elementType, array.ElementType) ? array : new ArrayDeclaredType(elementType);
+            }
+            case TupleDeclaredType tuple:
+            {
+                var types = tuple.Types.Select(member => SubstituteDeclaredType(member, bindings)).ToArray();
+                return types.SequenceEqual(tuple.Types) ? tuple : new TupleDeclaredType(types);
             }
             case ObjectDeclaredType objectType:
             {

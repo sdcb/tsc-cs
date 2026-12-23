@@ -18,6 +18,8 @@ internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
 internal sealed record ArrayDeclaredType(DeclaredType ElementType) : DeclaredType;
 
+internal sealed record TupleDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
+
 internal sealed record ObjectDeclaredType(IReadOnlyList<DeclaredProperty> Properties) : DeclaredType;
 
 internal sealed record UnionDeclaredType(IReadOnlyList<DeclaredType> Types) : DeclaredType;
@@ -73,6 +75,20 @@ internal sealed class DeclaredTypePrinter(
                 }
 
                 writer.Write("[]");
+                break;
+            case TupleDeclaredType tuple:
+                writer.Write('[');
+                for (var i = 0; i < tuple.Types.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        writer.Write(", ");
+                    }
+
+                    Print(tuple.Types[i], context);
+                }
+
+                writer.Write(']');
                 break;
             case ObjectDeclaredType objectType:
                 PrintObject(objectType, context);
