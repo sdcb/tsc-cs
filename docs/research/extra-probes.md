@@ -41,15 +41,19 @@ for the curated regression gate. No expected baseline or oracle checkout is modi
   14 failed / 1 skipped**, with **zero candidate-diagnostic mismatches**; the remaining
   failures are emission lowering/printer edge cases plus retained oracle-baseline
   discrepancies. Enum-extra probe is **6/6 passed**.
-- The declaration portability probe is 3 passed / 2 failed / 4 skipped at the latest run.
-  `declarationEmitUnsafeImportSymbolName`, `declarationEmitCommonJsModuleReferencedType`,
-  and `declarationEmitUsingTypeAlias1` match the oracle including TS2883, source locations,
-  and blocked `.d.ts` output. The legacy CommonJS case now matches diagnostics and differs
-  only in missing ES2015 async/await + dynamic-import lowering; the default-export
-  `Object.assign` case needs mapped-type/`export =` namespace inference.
-- Standard-decorator follow-up work continues from the 15494a6 baseline; the curated
-  `emit/sourcemap-declaration-map-targets` cases already match the oracle byte-for-byte for
-  ES2015, ES2022, and ESNext after that wave.
+- The declaration portability probe is **4 passed / 1 failed / 4 skipped** after `f497790`
+  and `65ff713`. `declarationEmitUnsafeImportSymbolName`,
+  `declarationEmitCommonJsModuleReferencedType`, `declarationEmitUsingTypeAlias1`, and
+  `declarationEmitObjectAssignedDefaultExport` match the oracle including TS2883, source
+  locations, blocked `.d.ts` output, and emitted JavaScript. The legacy CommonJS case
+  matches diagnostics and differs only in missing ES2015 async/await + dynamic-import
+  lowering.
+- Standard-decorator follow-up now passes **25/25 configurations** (`2428508`, `09eb1bd`,
+  `52a9799`): target-lowered and native decorators, private/static/auto-accessor members,
+  class expressions, `extends`, contextual types, `noEmitHelpers`, and semantic
+  diagnostics all match the pinned oracle. The curated
+  `emit/sourcemap-declaration-map-targets` cases also match byte-for-byte for ES2015,
+  ES2022, and ESNext.
 
 ## Method notes
 
