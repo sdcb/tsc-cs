@@ -2944,7 +2944,7 @@ public sealed class TypeResolver
     }
 
     private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
-        environment.Values.Any(static type => type is TypeParameterType or InferTypePlaceholder);
+        environment.Values.Any(static type => type is TypeParameterType or InferTypePlaceholder or DeferredType);
 
     private static void CollectInferTypes(TypeSyntax type, List<InferTypeSyntax> inferTypes)
     {
@@ -3267,7 +3267,8 @@ public sealed class TypeResolver
             var incomingOverloads = GetMethodOverloads(property.Type);
             if (existingOverloads is not null && incomingOverloads is not null &&
                 (existingOverloads.Any(HasTypePredicateSignature) ||
-                 incomingOverloads.Any(HasTypePredicateSignature)))
+                 incomingOverloads.Any(HasTypePredicateSignature) ||
+                 PreferLibraryTypes && ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
             {
                 mergedProperties[existingIndex] = property with
                 {
@@ -3283,6 +3284,26 @@ public sealed class TypeResolver
         }
 
         return new ResolvedObjectMembers(mergedProperties, indexSignatures, callSignatures, constructSignatures);
+    }
+
+    private static bool ShouldPreserveOverloadSet(
+        IReadOnlyList<FunctionType> existing,
+        IReadOnlyList<FunctionType> incoming)
+    {
+        var all = existing.Concat(incoming).ToArray();
+        if (all.Any(HasTypePredicateSignature))
+        {
+            return true;
+        }
+
+        if (all.Any(static signature =>
+                signature.TypeParameters.Count > 0 ||
+                signature.Parameters.Any(static parameter => parameter.IsRest)))
+        {
+            return false;
+        }
+
+        return all.All(signature => signature.Parameters.Count == all[0].Parameters.Count);
     }
 
     private static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch

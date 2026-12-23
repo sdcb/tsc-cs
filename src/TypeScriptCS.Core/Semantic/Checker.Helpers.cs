@@ -337,6 +337,11 @@ public sealed partial class Checker
     {
         source = TypeRelations.Materialize(source);
         target = TypeRelations.Materialize(target);
+        if (target.IsAny)
+        {
+            return target;
+        }
+
         if (target is ObjectType && TypeRelations.IsAssignableTo(source, target))
         {
             return target;
@@ -491,6 +496,267 @@ public sealed partial class Checker
             ? new FunctionType(found.Parameters, found.ReturnType, typeParameters: found.TypeParameters)
             : null;
     }
+
+    private FlowState NarrowStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        var narrowed = NarrowState(state, condition, whenTrue);
+        NarrowUnknownTypeofCondition(narrowed, condition, whenTrue);
+        NarrowTupleLengthCondition(narrowed, condition, whenTrue);
+        return narrowed;
+    }
+
+    private static bool IsUnknownFlowType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is PrimitiveType { DisplayName: "unknown" } ||
+            type is UnionType { Types.Count: 1 } union && IsUnknownFlowType(union.Types[0]);
+    }
+
+    private void NarrowUnknownTypeofCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        while (condition is ParenthesizedExpressionSyntax parenthesized)
+        {
+            condition = parenthesized.Expression;
+        }
+
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            NarrowUnknownTypeofCondition(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (condition is BinaryExpressionSyntax binary)
+        {
+            if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken)
+            {
+                if (whenTrue)
+                {
+                    NarrowUnknownTypeofCondition(state, binary.Left, true);
+                    NarrowUnknownTypeofCondition(state, binary.Right, true);
+                }
+
+                return;
+            }
+
+            if (binary.OperatorToken == SyntaxKind.BarBarToken)
+            {
+                if (!whenTrue)
+                {
+                    NarrowUnknownTypeofCondition(state, binary.Left, false);
+                    NarrowUnknownTypeofCondition(state, binary.Right, false);
+                }
+
+                return;
+            }
+
+            var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+            var isInequality = binary.OperatorToken is SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+            if ((!isEquality && !isInequality) || whenTrue != isEquality)
+            {
+                return;
+            }
+
+            ExpressionSyntax operand;
+            string kind;
+            if (TryUnwrapTypeof(binary.Left, out operand) && TryGetTypeofLiteral(binary.Right, out kind) ||
+                TryUnwrapTypeof(binary.Right, out operand) && TryGetTypeofLiteral(binary.Left, out kind))
+            {
+                if (TryGetStructuralFlowPath(operand, out var path) && path.Root is not null)
+                {
+                    var narrowedPrimitive = kind switch
+                    {
+                        "string" => PrimitiveType.String,
+                        "number" => PrimitiveType.Number,
+                        "boolean" => PrimitiveType.Boolean,
+                        "bigint" => PrimitiveType.BigInt,
+                        "symbol" => PrimitiveType.Symbol,
+                        "undefined" => PrimitiveType.Undefined,
+                        "object" => PrimitiveType.Object,
+                        _ => null,
+                    };
+                    if (narrowedPrimitive is not null)
+                    {
+                        if (path.Property is null)
+                        {
+                            if (IsUnknownFlowType(GetFlowType(state, path.Root)))
+                            {
+                                state.Narrowed[path.Root] = narrowedPrimitive;
+                            }
+                        }
+                        else
+                        {
+                            var rootType = state.Narrowed.TryGetValue(path.Root, out var narrowedRoot)
+                                ? narrowedRoot
+                                : path.Root.Type;
+                            var currentType = state.Paths.TryGetValue(path, out var narrowedPath)
+                                ? narrowedPath
+                                : GetPropertyPathTypeForNarrowing(rootType, path.Property, out _);
+                            if (IsUnknownFlowType(currentType))
+                            {
+                                state.Paths[path] = narrowedPrimitive;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void NarrowTupleLengthCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        while (condition is ParenthesizedExpressionSyntax parenthesized)
+        {
+            condition = parenthesized.Expression;
+        }
+
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            NarrowTupleLengthCondition(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (condition is not BinaryExpressionSyntax binary)
+        {
+            return;
+        }
+
+        if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken)
+        {
+            if (whenTrue)
+            {
+                NarrowTupleLengthCondition(state, binary.Left, true);
+                NarrowTupleLengthCondition(state, binary.Right, true);
+            }
+
+            return;
+        }
+
+        if (binary.OperatorToken == SyntaxKind.BarBarToken)
+        {
+            if (!whenTrue)
+            {
+                NarrowTupleLengthCondition(state, binary.Left, false);
+                NarrowTupleLengthCondition(state, binary.Right, false);
+            }
+
+            return;
+        }
+
+        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+        var isInequality = binary.OperatorToken is SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+        if (!isEquality && !isInequality)
+        {
+            return;
+        }
+
+        ExpressionSyntax receiver;
+        TsType literal;
+        if (TryGetTupleLengthReceiver(binary.Left, out receiver) && TryEvalComparisonValue(binary.Right, out literal) ||
+            TryGetTupleLengthReceiver(binary.Right, out receiver) && TryEvalComparisonValue(binary.Left, out literal))
+        {
+            if (!TryGetLiteralLength(literal, out var targetLength) ||
+                !TryGetFlowExpressionType(state, receiver, out var receiverType) ||
+                !TryGetTupleLengthRange(receiverType, out var minLength, out var maxLength) ||
+                !TryGetStructuralFlowPath(receiver, out var receiverPath) ||
+                receiverPath.Root is null)
+            {
+                return;
+            }
+
+            var equalsLiteral = whenTrue == isEquality;
+            var remaining = new List<int>();
+            for (var length = minLength; length <= maxLength; length++)
+            {
+                if (length != targetLength)
+                {
+                    remaining.Add(length);
+                }
+            }
+
+            var lengthPath = new FlowPath(
+                receiverPath.Root,
+                AppendFlowPathProperty(receiverPath.Property, "length"));
+            if (equalsLiteral)
+            {
+                state.Paths[lengthPath] = targetLength >= minLength && targetLength <= maxLength
+                    ? NumericLiteralType(targetLength)
+                    : PrimitiveType.Never;
+            }
+            else
+            {
+                state.Paths[lengthPath] = remaining.Count == 0
+                    ? PrimitiveType.Never
+                    : remaining.Count == 1
+                        ? NumericLiteralType(remaining[0])
+                        : new UnionType(remaining.Select(NumericLiteralType));
+            }
+        }
+    }
+
+    private bool TryGetTupleLengthReceiver(ExpressionSyntax expression, out ExpressionSyntax receiver)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is PropertyAccessExpressionSyntax { Name.Value: "length" } access)
+        {
+            receiver = access.Expression;
+            return true;
+        }
+
+        if (expression is ElementAccessExpressionSyntax element &&
+            TryEvalPropertyKey(element.ArgumentExpression, out var propertyName) &&
+            propertyName == "length")
+        {
+            receiver = element.Expression;
+            return true;
+        }
+
+        receiver = null!;
+        return false;
+    }
+
+    private static bool TryGetLiteralLength(TsType rawType, out int length)
+    {
+        length = 0;
+        var type = TypeRelations.Materialize(rawType);
+        return type is LiteralType { BaseType.DisplayName: "number" } literal &&
+            int.TryParse(
+                TypeOperations.Unquote(literal.Value),
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out length);
+    }
+
+    private static bool TryGetTupleLengthRange(TsType rawType, out int minLength, out int maxLength)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        while (type is TypeParameterType { Constraint: not null } constrained)
+        {
+            type = TypeRelations.Materialize(constrained.Constraint);
+        }
+
+        if (type is not TupleType tuple || tuple.ElementTypes.Any(static element => element is ArrayType))
+        {
+            minLength = 0;
+            maxLength = -1;
+            return false;
+        }
+
+        maxLength = tuple.ElementTypes.Count;
+        minLength = maxLength;
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsOptionalElement(i))
+            {
+                minLength = i;
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    private static LiteralType NumericLiteralType(int value) =>
+        new(new ExpressionSyntaxValue(value.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
 
     private TsType GetContextualPropertyType(TsProperty property)
     {
@@ -758,12 +1024,28 @@ public sealed partial class Checker
                     break;
                 case MethodDeclarationSyntax method:
                     var methodName = GetPropertyName(method.Name);
+                    var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
+                    var contextualMethodType = contextualMethodProperty is not null
+                        ? FindContextualFunctionType(contextualMethodProperty.Type)
+                        : null;
                     var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
-                    var methodParameters = method.Parameters.Select(parameter => new ParameterType(
-                        parameter.Name.Value,
-                        parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, methodEnvironment),
-                        parameter.IsOptional || parameter.Initializer is not null,
-                        parameter.IsRest)).ToArray();
+                    var methodParameters = method.Parameters.Select((parameter, index) =>
+                    {
+                        var parameterType = parameter.Type is not null
+                            ? _resolver.ResolveType(parameter.Type, methodEnvironment)
+                            : contextualMethodType is not null && index < contextualMethodType.Parameters.Count
+                                ? contextualMethodType.Parameters[index].Type
+                                : PrimitiveType.Any;
+                        return new ParameterType(
+                            parameter.Name.Value,
+                            parameterType,
+                            parameter.IsOptional || parameter.Initializer is not null ||
+                                contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
+                                contextualMethodType.Parameters[index].IsOptional,
+                            parameter.IsRest ||
+                                contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
+                                contextualMethodType.Parameters[index].IsRest);
+                    }).ToArray();
                     TsType methodReturnType;
                     if (method.ReturnType is not null)
                     {
@@ -794,11 +1076,14 @@ public sealed partial class Checker
                             _inStaticBlockControlContext = false;
                             try
                             {
+                                var contextualReturnType = contextualMethodType?.ReturnType;
                                 foreach (var bodyStatement in method.Body.Statements)
                                 {
                                     if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
                                     {
-                                        var inferred = CheckExpression(returnExpression);
+                                        var inferred = contextualReturnType is not null
+                                            ? CheckExpressionWithContext(returnExpression, contextualReturnType)
+                                            : CheckExpression(returnExpression);
                                         inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
                                     }
                                 }

@@ -812,6 +812,8 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     public bool IsTypeResolved { get; set; }
 
+    internal Func<TsType>? DeferredTypeResolver { get; init; }
+
     /// <summary>
     /// A variable declared without a type annotation or initializer has an evolving any type.
     /// Top-level uses narrow from undefined; uses captured by nested functions report TS7005.

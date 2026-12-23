@@ -1850,7 +1850,7 @@ public static class TypeRelations
         }
 
         var baseName = BaseGenericName(targetName);
-        if (baseName is not ("Iterable" or "IterableIterator" or "ArrayLike" or "Array" or "ReadonlyArray"))
+        if (baseName is not ("Iterable" or "IterableIterator" or "ArrayLike" or "ConcatArray" or "Array" or "ReadonlyArray"))
         {
             return false;
         }
