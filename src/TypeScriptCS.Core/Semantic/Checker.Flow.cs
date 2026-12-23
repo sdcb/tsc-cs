@@ -713,18 +713,38 @@ public sealed partial class Checker
             return false;
         }
 
-        if (call.Expression is not IdentifierExpressionSyntax identifier ||
-            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        TsType? calleeType = null;
+        if (call.Expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
-            return false;
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            calleeType = symbol.Type;
+        }
+        else
+        {
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                calleeType = CheckExpression(call.Expression);
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+            }
         }
 
-        if (!symbol.IsTypeResolved)
+        var materializedCallee = TypeRelations.Materialize(calleeType);
+        var function = materializedCallee switch
         {
-            ResolveValueSymbolType(symbol, topLevel: false);
-        }
-
-        if (TypeRelations.Materialize(symbol.Type) is not FunctionType { TypePredicate: { } predicate } function)
+            FunctionType { TypePredicate: not null } direct => direct,
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures.FirstOrDefault(static signature => signature.TypePredicate is not null),
+            _ => null,
+        };
+        if (function?.TypePredicate is not { } predicate)
         {
             return false;
         }

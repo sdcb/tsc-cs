@@ -134,6 +134,23 @@ public sealed class RealProjectSemanticWave2Tests
         Assert.Empty(CompileCheck(source, strict: true));
     }
 
+    [Fact]
+    public void NarrowsPropertyAccessTypePredicates()
+    {
+        const string source = """
+            const isObject = (value: unknown): value is Object => typeof value === 'object' && value !== null
+            export function sizeOf(pattern: any): number {
+              if (isObject(pattern) && Array.isArray(pattern)) {
+                const tail = pattern.slice(1).length
+                return pattern.length + tail
+              }
+              return 0
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source, strict: true));
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict = false)
     {
         var compilerOptions = new Dictionary<string, object?>
