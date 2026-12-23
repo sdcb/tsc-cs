@@ -150,7 +150,9 @@ public sealed partial class JavaScriptEmitter
             _cjsBindings[pair.Key] = pair.Value;
         }
 
-        var usedImportNames = GetValueIdentifierNamesOutsideImports(sourceFile);
+        var usedImportNames = _options.ExperimentalDecorators && _options.EmitDecoratorMetadata
+            ? GetAllIdentifierNamesOutsideImports(sourceFile)
+            : GetValueIdentifierNamesOutsideImports(sourceFile);
         var allowUnusedImportElision = !_jsxTransformEnabled;
         foreach (var statement in sourceFile.Statements)
         {
@@ -956,7 +958,7 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
-    private static HashSet<string> GetValueIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
+    private static HashSet<string> GetAllIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
     {
         var importSpans = sourceFile.Statements
             .OfType<ImportDeclarationSyntax>()
@@ -992,6 +994,383 @@ public sealed partial class JavaScriptEmitter
         }
 
         return names;
+    }
+
+    private static HashSet<string> GetValueIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in sourceFile.Statements)
+        {
+            CollectValueStatement(statement, names);
+        }
+
+        return names;
+    }
+
+    private static void CollectValueStatement(StatementSyntax statement, HashSet<string> names)
+    {
+        if ((GetStatementModifiers(statement) & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        switch (statement)
+        {
+            case BlockSyntax block:
+                foreach (var child in block.Statements) CollectValueStatement(child, names);
+                break;
+            case VariableStatementSyntax variable:
+                foreach (var declaration in variable.DeclarationList.Declarations)
+                {
+                    CollectValueName(declaration.Name, names);
+                    CollectValueExpression(declaration.Initializer, names);
+                }
+
+                break;
+            case ExpressionStatementSyntax expression:
+                CollectValueExpression(expression.Expression, names);
+                break;
+            case ReturnStatementSyntax returnStatement:
+                CollectValueExpression(returnStatement.Expression, names);
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectValueExpression(ifStatement.Condition, names);
+                CollectValueStatement(ifStatement.ThenStatement, names);
+                if (ifStatement.ElseStatement is not null) CollectValueStatement(ifStatement.ElseStatement, names);
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectValueExpression(whileStatement.Condition, names);
+                CollectValueStatement(whileStatement.Statement, names);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectValueStatement(doStatement.Statement, names);
+                CollectValueExpression(doStatement.Condition, names);
+                break;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is not null)
+                {
+                    foreach (var declaration in forStatement.InitializerDeclaration.Declarations)
+                    {
+                        CollectValueName(declaration.Name, names);
+                        CollectValueExpression(declaration.Initializer, names);
+                    }
+                }
+
+                CollectValueExpression(forStatement.InitializerExpression, names);
+                CollectValueExpression(forStatement.Condition, names);
+                CollectValueExpression(forStatement.Incrementor, names);
+                CollectValueStatement(forStatement.Statement, names);
+                break;
+            case ForInStatementSyntax forIn:
+                CollectValueExpression(forIn.InitializerExpression, names);
+                CollectValueExpression(forIn.Expression, names);
+                CollectValueStatement(forIn.Statement, names);
+                break;
+            case ForOfStatementSyntax forOf:
+                CollectValueExpression(forOf.InitializerExpression, names);
+                CollectValueExpression(forOf.Expression, names);
+                CollectValueStatement(forOf.Statement, names);
+                break;
+            case ThrowStatementSyntax throwStatement:
+                CollectValueExpression(throwStatement.Expression, names);
+                break;
+            case LabeledStatementSyntax labeled:
+                CollectValueStatement(labeled.Statement, names);
+                break;
+            case WithStatementSyntax withStatement:
+                CollectValueExpression(withStatement.Expression, names);
+                CollectValueStatement(withStatement.Statement, names);
+                break;
+            case SwitchStatementSyntax switchStatement:
+                CollectValueExpression(switchStatement.Expression, names);
+                foreach (var clause in switchStatement.CaseBlock.Clauses)
+                {
+                    if (clause is CaseClauseSyntax caseClause) CollectValueExpression(caseClause.Expression, names);
+                    foreach (var child in clause.Statements) CollectValueStatement(child, names);
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectValueStatement(tryStatement.TryBlock, names);
+                if (tryStatement.CatchClause is not null) CollectValueStatement(tryStatement.CatchClause.Block, names);
+                if (tryStatement.FinallyBlock is not null) CollectValueStatement(tryStatement.FinallyBlock, names);
+                break;
+            case FunctionDeclarationSyntax function:
+                CollectValueParameters(function.Parameters, names);
+                if (function.Body is not null) CollectValueStatement(function.Body, names);
+                break;
+            case ClassDeclarationSyntax classDeclaration:
+                CollectValueClass(classDeclaration.HeritageClauses, classDeclaration.Members, names);
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                foreach (var member in enumDeclaration.Members) CollectValueExpression(member.Initializer, names);
+                break;
+            case ModuleDeclarationSyntax module when module.Keyword != SyntaxKind.GlobalKeyword && module.ModuleBlock is not null:
+                foreach (var child in module.ModuleBlock.Statements) CollectValueStatement(child, names);
+                break;
+            case ExportAssignmentSyntax exportAssignment:
+                CollectValueExpression(exportAssignment.Expression, names);
+                break;
+            case ExportDeclarationSyntax { ModuleSpecifier: null } exportDeclaration:
+                foreach (var specifier in exportDeclaration.NamedExports)
+                {
+                    if (!specifier.IsTypeOnly && !exportDeclaration.IsTypeOnly) names.Add(specifier.LocalName.Value);
+                }
+
+                break;
+        }
+    }
+
+    private static SyntaxModifiers GetStatementModifiers(StatementSyntax statement) => statement switch
+    {
+        VariableStatementSyntax variable => variable.Modifiers,
+        FunctionDeclarationSyntax function => function.Modifiers,
+        ClassDeclarationSyntax @class => @class.Modifiers,
+        EnumDeclarationSyntax @enum => @enum.Modifiers,
+        ModuleDeclarationSyntax module => module.Modifiers,
+        ImportDeclarationSyntax import => import.IsTypeOnly ? SyntaxModifiers.Declare : SyntaxModifiers.None,
+        ExportDeclarationSyntax export => export.IsTypeOnly ? SyntaxModifiers.Declare : SyntaxModifiers.None,
+        _ => SyntaxModifiers.None,
+    };
+
+    private static void CollectValueClass(
+        IReadOnlyList<HeritageClauseSyntax> heritage,
+        IReadOnlyList<ClassElementSyntax> members,
+        HashSet<string> names)
+    {
+        foreach (var clause in heritage.Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword))
+        {
+            foreach (var type in clause.Types) CollectValueExpression(type.Expression, names);
+        }
+
+        foreach (var member in members)
+        {
+            if (member.HasDecorators)
+            {
+                foreach (var decorator in member.Decorators) CollectValueExpression(decorator.Expression, names);
+            }
+
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property:
+                    CollectValueName(property.Name, names);
+                    CollectValueExpression(property.Initializer, names);
+                    break;
+                case ConstructorDeclarationSyntax constructor:
+                    CollectValueParameters(constructor.Parameters, names);
+                    if (constructor.Body is not null) CollectValueStatement(constructor.Body, names);
+                    break;
+                case MethodDeclarationSyntax method:
+                    CollectValueName(method.Name, names);
+                    CollectValueParameters(method.Parameters, names);
+                    if (method.Body is not null) CollectValueStatement(method.Body, names);
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    CollectValueName(getter.Name, names);
+                    CollectValueParameters(getter.Parameters, names);
+                    if (getter.Body is not null) CollectValueStatement(getter.Body, names);
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    CollectValueName(setter.Name, names);
+                    CollectValueParameters(setter.Parameters, names);
+                    if (setter.Body is not null) CollectValueStatement(setter.Body, names);
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    CollectValueStatement(staticBlock.Body, names);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectValueParameters(IReadOnlyList<ParameterSyntax> parameters, HashSet<string> names)
+    {
+        foreach (var parameter in parameters)
+        {
+            CollectValueName(parameter.Name, names);
+            CollectValueExpression(parameter.Initializer, names);
+            if (parameter.HasDecorators)
+            {
+                foreach (var decorator in parameter.Decorators) CollectValueExpression(decorator.Expression, names);
+            }
+        }
+    }
+
+    private static void CollectValueName(NameSyntax name, HashSet<string> names)
+    {
+        switch (name)
+        {
+            case ComputedPropertyNameSyntax computed:
+                CollectValueExpression(computed.Expression, names);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    if (element.PropertyName is not null) CollectValueName(element.PropertyName, names);
+                    CollectValueName(element.Name, names);
+                    CollectValueExpression(element.Initializer, names);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    if (element.PropertyName is not null) CollectValueName(element.PropertyName, names);
+                    CollectValueName(element.Name, names);
+                    CollectValueExpression(element.Initializer, names);
+                }
+
+                break;
+        }
+    }
+
+    private static void CollectValueExpression(ExpressionSyntax? expression, HashSet<string> names)
+    {
+        if (expression is null) return;
+        switch (expression)
+        {
+            case IdentifierNameSyntax identifierName:
+                names.Add(identifierName.Value);
+                break;
+            case IdentifierExpressionSyntax identifier:
+                names.Add(identifier.Value);
+                break;
+            case PropertyAccessExpressionSyntax access:
+                CollectValueExpression(access.Expression, names);
+                break;
+            case ElementAccessExpressionSyntax element:
+                CollectValueExpression(element.Expression, names);
+                CollectValueExpression(element.ArgumentExpression, names);
+                break;
+            case CallExpressionSyntax call:
+                CollectValueExpression(call.Expression, names);
+                foreach (var argument in call.Arguments) CollectValueExpression(argument, names);
+                break;
+            case NewExpressionSyntax newExpression:
+                CollectValueExpression(newExpression.Expression, names);
+                foreach (var argument in newExpression.Arguments) CollectValueExpression(argument, names);
+                break;
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var element in array.Elements) CollectValueExpression(element, names);
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            CollectValueName(assignment.Name, names);
+                            CollectValueExpression(assignment.Initializer, names);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            names.Add(shorthand.Name.Value);
+                            CollectValueExpression(shorthand.Initializer, names);
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                            CollectValueExpression(spread.Expression, names);
+                            break;
+                        case ClassElementSyntax member:
+                            CollectValueClass([], [member], names);
+                            break;
+                    }
+                }
+
+                break;
+            case ParenthesizedExpressionSyntax parenthesized:
+                CollectValueExpression(parenthesized.Expression, names);
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                CollectValueExpression(prefix.Operand, names);
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                CollectValueExpression(postfix.Operand, names);
+                break;
+            case BinaryExpressionSyntax binary:
+                CollectValueExpression(binary.Left, names);
+                CollectValueExpression(binary.Right, names);
+                break;
+            case AssignmentExpressionSyntax assignment:
+                CollectValueExpression(assignment.Left, names);
+                CollectValueExpression(assignment.Right, names);
+                break;
+            case ConditionalExpressionSyntax conditional:
+                CollectValueExpression(conditional.Condition, names);
+                CollectValueExpression(conditional.WhenTrue, names);
+                CollectValueExpression(conditional.WhenFalse, names);
+                break;
+            case SpreadElementSyntax spread:
+                CollectValueExpression(spread.Expression, names);
+                break;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans) CollectValueExpression(span.Expression, names);
+                break;
+            case TaggedTemplateExpressionSyntax tagged:
+                CollectValueExpression(tagged.Tag, names);
+                CollectValueExpression(tagged.Template, names);
+                break;
+            case ArrowFunctionSyntax arrow:
+                CollectValueParameters(arrow.Parameters, names);
+                if (arrow.Body is ExpressionSyntax arrowExpression) CollectValueExpression(arrowExpression, names);
+                else if (arrow.Body is BlockSyntax arrowBlock) CollectValueStatement(arrowBlock, names);
+                break;
+            case FunctionExpressionSyntax function:
+                CollectValueParameters(function.Declaration.Parameters, names);
+                if (function.Declaration.Body is not null) CollectValueStatement(function.Declaration.Body, names);
+                break;
+            case ClassExpressionSyntax classExpression:
+                CollectValueClass(classExpression.HeritageClauses, classExpression.Members, names);
+                break;
+            case AsExpressionSyntax asExpression:
+                CollectValueExpression(asExpression.Expression, names);
+                break;
+            case TypeAssertionExpressionSyntax assertion:
+                CollectValueExpression(assertion.Expression, names);
+                break;
+            case NonNullExpressionSyntax nonNull:
+                CollectValueExpression(nonNull.Expression, names);
+                break;
+            case InstantiationExpressionSyntax instantiation:
+                CollectValueExpression(instantiation.Expression, names);
+                break;
+            case YieldExpressionSyntax yield:
+                CollectValueExpression(yield.Expression, names);
+                break;
+            case JsxElementSyntax jsxElement:
+                CollectValueExpression(jsxElement.OpeningElement, names);
+                foreach (var child in jsxElement.Children) CollectValueExpression(child, names);
+                CollectValueExpression(jsxElement.ClosingElement, names);
+                break;
+            case JsxSelfClosingElementSyntax jsxSelfClosing:
+                CollectValueExpression(jsxSelfClosing.TagName, names);
+                CollectValueExpression(jsxSelfClosing.Attributes, names);
+                break;
+            case JsxOpeningElementSyntax jsxOpening:
+                CollectValueExpression(jsxOpening.TagName, names);
+                CollectValueExpression(jsxOpening.Attributes, names);
+                break;
+            case JsxClosingElementSyntax jsxClosing:
+                CollectValueExpression(jsxClosing.TagName, names);
+                break;
+            case JsxAttributesSyntax jsxAttributes:
+                foreach (var attribute in jsxAttributes.Attributes)
+                {
+                    if (attribute is JsxAttributeSyntax { Initializer: not null } jsxAttribute)
+                    {
+                        CollectValueExpression(jsxAttribute.Initializer, names);
+                    }
+                    else if (attribute is JsxSpreadAttributeSyntax jsxSpread)
+                    {
+                        CollectValueExpression(jsxSpread.Expression, names);
+                    }
+                }
+
+                break;
+            case JsxFragmentSyntax fragment:
+                foreach (var child in fragment.Children) CollectValueExpression(child, names);
+                break;
+            case JsxExpressionSyntax { Expression: not null } jsxExpression:
+                CollectValueExpression(jsxExpression.Expression, names);
+                break;
+        }
     }
 
     private void EmitCjsExportEqualsIfNeeded()

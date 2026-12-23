@@ -101,25 +101,25 @@ public sealed partial class JavaScriptEmitter
             var statement = sourceFile.Statements[statementIndex];
             if (statement is InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax)
             {
-                WriteLeadingLineComments(statement);
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
             }
 
             if (statement is ImportDeclarationSyntax import && IsTypeOnlyImport(import))
             {
-                WriteLeadingLineComments(statement);
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
             }
 
             if (statement is ExportDeclarationSyntax export && export.IsTypeOnly)
             {
-                WriteLeadingLineComments(statement);
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
             }
 
             if (ShouldSkipAmbientStatement(statement))
             {
-                WriteLeadingLineComments(statement);
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
             }
 
@@ -2250,7 +2250,7 @@ public sealed partial class JavaScriptEmitter
         _writer.AppendBeforeTrailingNewLine(" " + comment);
     }
 
-    private void WriteLeadingLineComments(SyntaxNode node)
+    private void WriteLeadingLineComments(SyntaxNode node, bool referenceDirectivesOnly = false)
     {
         var bytes = node.Source.Bytes;
         var cursor = Math.Clamp(node.Span.Start, 0, bytes.Length);
@@ -2271,6 +2271,11 @@ public sealed partial class JavaScriptEmitter
             cursor = probe;
             if (probe >= 2 && bytes[probe - 2] == (byte)'*' && bytes[probe - 1] == (byte)'/')
             {
+                if (referenceDirectivesOnly)
+                {
+                    break;
+                }
+
                 var search = probe - 2;
                 while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
                 {
@@ -2306,6 +2311,11 @@ public sealed partial class JavaScriptEmitter
             }
 
             if (cursor - start < 2 || bytes[start] != (byte)'/' || bytes[start + 1] != (byte)'/')
+            {
+                break;
+            }
+
+            if (referenceDirectivesOnly && (cursor - start < 3 || bytes[start + 2] != (byte)'/'))
             {
                 break;
             }
