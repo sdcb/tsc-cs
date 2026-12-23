@@ -619,8 +619,11 @@ internal sealed class ModuleBinder
                     RegisterType(enumSymbol, declaration.Name.Span);
                     AddDeclarationExport(declaration.Modifiers, enumSymbol, valueSymbol: null);
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock }:
-                    RegisterNamespaceDeclarations([namespaceName.Value], namespaceBlock);
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } namespaceBlock } moduleDeclaration:
+                    RegisterNamespaceDeclarations(
+                        [namespaceName.Value],
+                        namespaceBlock,
+                        _module.IsAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0);
                     break;
             }
         }
@@ -2736,17 +2739,35 @@ internal sealed class ModuleBinder
         return binder;
     }
 
-    private void RegisterNamespaceDeclarations(IReadOnlyList<string> namespacePath, ModuleBlockSyntax block)
+    private void RegisterNamespaceDeclarations(
+        IReadOnlyList<string> namespacePath,
+        ModuleBlockSyntax block,
+        bool isAmbientNamespace)
     {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/binder/binder.go bindModuleDeclaration, setExportContextFlag,
+        // hasExportDeclarations, and declareModuleMember. Ambient namespaces without top-level
+        // export declarations or assignments are export contexts where declarations are
+        // implicitly exported; otherwise only declarations carrying `export` are exposed.
+        var implicitlyExports = isAmbientNamespace &&
+            !SourceModule.HasTopLevelExportDeclarations(block.Statements);
         foreach (var statement in block.Statements)
         {
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
-                    _resolver.RegisterNamespaceMember(namespacePath, new InterfaceSymbol(interfaceDeclaration, _resolver), null);
+                    _resolver.RegisterNamespaceMember(
+                        namespacePath,
+                        new InterfaceSymbol(interfaceDeclaration, _resolver),
+                        null,
+                        implicitlyExports || IsExported(interfaceDeclaration.Modifiers));
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
-                    _resolver.RegisterNamespaceMember(namespacePath, new TypeAliasSymbol(typeAlias, _resolver), null);
+                    _resolver.RegisterNamespaceMember(
+                        namespacePath,
+                        new TypeAliasSymbol(typeAlias, _resolver),
+                        null,
+                        implicitlyExports || IsExported(typeAlias.Modifiers));
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
@@ -2768,16 +2789,24 @@ internal sealed class ModuleBinder
                     }
 
                     _registeredNamespaceValues[classKey] = classValue;
-                    _resolver.RegisterNamespaceMember(namespacePath, classSymbol, classValue);
+                    _resolver.RegisterNamespaceMember(
+                        namespacePath,
+                        classSymbol,
+                        classValue,
+                        implicitlyExports || IsExported(classDeclaration.Modifiers));
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumSymbol = new EnumSymbol(enumDeclaration);
-                    _resolver.RegisterNamespaceMember(namespacePath, enumSymbol, new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
-                    {
-                        Modifiers = enumDeclaration.Modifiers,
-                        EnumDeclaration = enumDeclaration,
-                        DeclarationTypeSymbol = enumSymbol,
-                    });
+                    _resolver.RegisterNamespaceMember(
+                        namespacePath,
+                        enumSymbol,
+                        new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
+                        {
+                            Modifiers = enumDeclaration.Modifiers,
+                            EnumDeclaration = enumDeclaration,
+                            DeclarationTypeSymbol = enumSymbol,
+                        },
+                        implicitlyExports || IsExported(enumDeclaration.Modifiers));
                     break;
                 case VariableStatementSyntax variableStatement:
                     foreach (var declaration in variableStatement.DeclarationList.Declarations)
@@ -2785,13 +2814,17 @@ internal sealed class ModuleBinder
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
                             _registeredNamespaceValues.Remove(GetNamespaceValueKey(namespacePath, variableName.Value));
-                            _resolver.RegisterNamespaceMember(namespacePath, null, new ValueSymbol(variableName.Value, variableName.Span)
-                            {
-                                Modifiers = variableStatement.Modifiers,
-                                VariableDeclaration = declaration,
-                                Type = PrimitiveType.Any,
-                                IsTypeResolved = true,
-                            });
+                            _resolver.RegisterNamespaceMember(
+                                namespacePath,
+                                null,
+                                new ValueSymbol(variableName.Value, variableName.Span)
+                                {
+                                    Modifiers = variableStatement.Modifiers,
+                                    VariableDeclaration = declaration,
+                                    Type = PrimitiveType.Any,
+                                    IsTypeResolved = true,
+                                },
+                                implicitlyExports || IsExported(variableStatement.Modifiers));
                         }
                     }
 
@@ -2813,15 +2846,32 @@ internal sealed class ModuleBinder
                     {
                         previousFunctionValue.MergeFunctionDeclarationsFrom(functionValue);
                         previousFunctionValue.AddMergedValueDeclaration(functionValue, functionDeclaration.Name.Span);
-                        _resolver.RegisterNamespaceMember(namespacePath, null, previousFunctionValue);
+                        _resolver.RegisterNamespaceMember(
+                            namespacePath,
+                            null,
+                            previousFunctionValue,
+                            implicitlyExports || IsExported(functionDeclaration.Modifiers));
                         break;
                     }
 
                     _registeredNamespaceValues[functionKey] = functionValue;
-                    _resolver.RegisterNamespaceMember(namespacePath, null, functionValue);
+                    _resolver.RegisterNamespaceMember(
+                        namespacePath,
+                        null,
+                        functionValue,
+                        implicitlyExports || IsExported(functionDeclaration.Modifiers));
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
-                    RegisterNamespaceDeclarations([.. namespacePath, nestedName.Value], nestedBlock);
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock } nestedDeclaration:
+                    var nestedPath = new List<string>(namespacePath.Count + 1);
+                    nestedPath.AddRange(namespacePath);
+                    nestedPath.Add(nestedName.Value);
+                    _resolver.RegisterNestedNamespace(
+                        nestedPath,
+                        implicitlyExports || IsExported(nestedDeclaration.Modifiers));
+                    RegisterNamespaceDeclarations(
+                        nestedPath,
+                        nestedBlock,
+                        isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0);
                     break;
             }
         }

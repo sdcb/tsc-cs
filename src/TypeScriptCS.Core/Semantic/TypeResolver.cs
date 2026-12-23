@@ -18,6 +18,17 @@ internal sealed class NamespaceScope(string name)
     public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, NamespaceScope> Namespaces { get; } = new(StringComparer.Ordinal);
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/binder/binder.go declareModuleMember separates namespace locals from exports,
+    // and internal/checker/checker.go resolveQualifiedName consults getExportsOfSymbol. Keep
+    // all declarations in Types/Values for lexical lookup in the declaring namespace, while
+    // these tables gate qualified access with the namespace's exported members.
+    public Dictionary<string, TypeSymbol> ExportedTypes { get; } = new(StringComparer.Ordinal);
+
+    public Dictionary<string, ValueSymbol> ExportedValues { get; } = new(StringComparer.Ordinal);
+
+    public HashSet<string> ExportedNamespaces { get; } = new(StringComparer.Ordinal);
 }
 
 internal sealed record ResolvedObjectMembers(
@@ -1198,7 +1209,7 @@ public sealed class TypeResolver
         }
     }
 
-    internal void RegisterNamespaceMember(IReadOnlyList<string> namespacePath, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol)
+    internal void RegisterNestedNamespace(IReadOnlyList<string> namespacePath, bool isExported)
     {
         var scope = GetOrCreateNamespace(namespacePath[0]);
         for (var i = 1; i < namespacePath.Count; i++)
@@ -1209,8 +1220,42 @@ public sealed class TypeResolver
                 scope.Namespaces[namespacePath[i]] = nested;
             }
 
+            if (i == namespacePath.Count - 1 && isExported)
+            {
+                scope.ExportedNamespaces.Add(namespacePath[i]);
+            }
+
             scope = nested;
         }
+    }
+
+    internal void RegisterNamespaceMember(
+        IReadOnlyList<string> namespacePath,
+        TypeSymbol? typeSymbol,
+        ValueSymbol? valueSymbol,
+        bool? isExported = null)
+    {
+        var scope = GetOrCreateNamespace(namespacePath[0]);
+        for (var i = 1; i < namespacePath.Count; i++)
+        {
+            if (!scope.Namespaces.TryGetValue(namespacePath[i], out var nested))
+            {
+                nested = new NamespaceScope(namespacePath[i]) { Parent = scope };
+                scope.Namespaces[namespacePath[i]] = nested;
+            }
+
+            // The single-file Checker registration path cannot supply namespace visibility
+            // metadata without changing its call sites, so preserve its prior all-visible
+            // behavior for relative qualified references. ModuleBinder supplies exact flags.
+            if (isExported is null)
+            {
+                scope.ExportedNamespaces.Add(namespacePath[i]);
+            }
+
+            scope = nested;
+        }
+
+        var exported = isExported ?? true;
 
         if (typeSymbol is not null)
         {
@@ -1243,6 +1288,10 @@ public sealed class TypeResolver
             }
 
             scope.Types[registeredType.Name] = registeredType;
+            if (exported)
+            {
+                scope.ExportedTypes[registeredType.Name] = registeredType;
+            }
 
             switch (registeredType)
             {
@@ -1276,15 +1325,22 @@ public sealed class TypeResolver
 
         if (valueSymbol is not null)
         {
+            var registeredValue = valueSymbol;
             if (scope.Values.TryGetValue(valueSymbol.Name, out var existingValue) &&
                 existingValue.EnumDeclaration is not null &&
                 valueSymbol.EnumDeclaration is not null)
             {
                 existingValue.AddEnumDeclaration(valueSymbol.EnumDeclaration);
+                registeredValue = existingValue;
             }
             else
             {
                 scope.Values[valueSymbol.Name] = valueSymbol;
+            }
+
+            if (exported)
+            {
+                scope.ExportedValues[registeredValue.Name] = registeredValue;
             }
         }
     }
@@ -2860,17 +2916,20 @@ public sealed class TypeResolver
 
         if (localScope is not null)
         {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go resolveQualifiedName resolves each right-hand name in
+            // getExportsOfSymbol(namespace), never the namespace's local symbol table.
             for (var i = 1; i < segments.Count; i++)
             {
                 var segment = segments[i];
                 if (i == segments.Count - 1)
                 {
-                    if (localScope.Types.TryGetValue(segment, out var localType))
+                    if (localScope.ExportedTypes.TryGetValue(segment, out var localType))
                     {
                         return ResolveTypeSymbol(localType, arguments, referenceSpan);
                     }
 
-                    if (localScope.Values.TryGetValue(segment, out var localValue))
+                    if (localScope.ExportedValues.TryGetValue(segment, out var localValue))
                     {
                         return ResolveLinkedValueType(localValue) is ModuleNamespaceType
                             ? ReportTypeOnlyNamespace(qualifiedName.Right.Span, 2709, string.Join(".", segments))
@@ -2882,12 +2941,18 @@ public sealed class TypeResolver
                         return ResolveEnumMemberReference(rootEnum, segment, qualifiedName);
                     }
 
-                    ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
+                    ReportNamespaceMemberMissing(GetQualifiedNamespaceName(localScope), segment, segmentSpans[i]);
                     return ErrorType.Instance;
                 }
 
                 if (localScope.Namespaces.TryGetValue(segment, out var nestedScope))
                 {
+                    if (!localScope.ExportedNamespaces.Contains(segment))
+                    {
+                        ReportNamespaceMemberMissing(GetQualifiedNamespaceName(localScope), segment, segmentSpans[i]);
+                        return ErrorType.Instance;
+                    }
+
                     localScope = nestedScope;
                     continue;
                 }
@@ -2898,7 +2963,7 @@ public sealed class TypeResolver
                     return ResolveEnumMemberReference(localEnum, segments[i + 1], qualifiedName);
                 }
 
-                if (i < segments.Count - 1 && localScope.Types.TryGetValue(segment, out var namespaceMemberType))
+                if (i < segments.Count - 1 && localScope.ExportedTypes.TryGetValue(segment, out var namespaceMemberType))
                 {
                     var propertyName = segments[i + 1];
                     if (TypeHasProperty(namespaceMemberType.Type, propertyName))
@@ -2917,7 +2982,7 @@ public sealed class TypeResolver
                     return ErrorType.Instance;
                 }
 
-                ReportNamespaceMemberMissing(localScope, segment, qualifiedName.Right.Span);
+                ReportNamespaceMemberMissing(GetQualifiedNamespaceName(localScope), segment, segmentSpans[i]);
                 return ErrorType.Instance;
             }
         }
@@ -3054,12 +3119,12 @@ public sealed class TypeResolver
         TextSpan referenceSpan,
         out EnumSymbol enumSymbol)
     {
-        if (scope.Types.TryGetValue(name, out var type) && TryUnwrapEnumSymbol(type, referenceSpan, out enumSymbol))
+        if (scope.ExportedTypes.TryGetValue(name, out var type) && TryUnwrapEnumSymbol(type, referenceSpan, out enumSymbol))
         {
             return true;
         }
 
-        if (scope.Values.TryGetValue(name, out var value))
+        if (scope.ExportedValues.TryGetValue(name, out var value))
         {
             return TryGetEnumSymbol(null, value, referenceSpan, out enumSymbol);
         }
@@ -3150,9 +3215,27 @@ public sealed class TypeResolver
         return materialized;
     }
 
-    private void ReportNamespaceMemberMissing(NamespaceScope scope, string memberName, TextSpan span)
+    private void ReportNamespaceMemberMissing(string namespaceName, string memberName, TextSpan span)
     {
-        _diagnostics.ReportError(_source, span, 2694, DiagnosticMessages.Format(2694, $"\"{scope.Name}\"", memberName));
+        _diagnostics.ReportError(_source, span, 2694, DiagnosticMessages.Format(2694, namespaceName, memberName));
+    }
+
+    private static string GetQualifiedNamespaceName(NamespaceScope scope)
+    {
+        // Exported nested namespaces carry a parent link in the pinned binder's symbol tree,
+        // so diagnostics use their full name (e.g. Outer.Public). A non-exported nested
+        // namespace is only a local symbol of its block and is reported by its local name.
+        var name = scope.Name;
+        var child = scope;
+        for (var parent = scope.Parent;
+             parent is not null && parent.ExportedNamespaces.Contains(child.Name);
+             parent = parent.Parent)
+        {
+            name = parent.Name + "." + name;
+            child = parent;
+        }
+
+        return name;
     }
 
     private TsType ResolveObjectType(ObjectTypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
