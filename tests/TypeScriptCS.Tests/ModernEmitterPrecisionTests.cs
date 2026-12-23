@@ -262,6 +262,28 @@ public sealed class ModernEmitterPrecisionTests
             new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
     }
 
+    [Fact]
+    public void KeepsElseIfOnOneLine()
+    {
+        const string source = "if (a) { b(); }\nelse if (c) { d(); }\nelse { e(); }\n";
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
+        Assert.Empty(diagnostics.Diagnostics);
+
+        Assert.Equal(
+            "\"use strict\";\n" +
+            "if (a) {\n" +
+            "    b();\n" +
+            "}\n" +
+            "else if (c) {\n" +
+            "    d();\n" +
+            "}\n" +
+            "else {\n" +
+            "    e();\n" +
+            "}\n",
+            new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "es2020")).Emit(syntax));
+    }
+
     private static JavaScriptEmitResult EmitWithMap(string source, string fileName, string sourceFileNameInMap)
     {
         var diagnostics = new DiagnosticBag();

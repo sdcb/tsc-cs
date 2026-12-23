@@ -287,16 +287,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine();
                 break;
             case IfStatementSyntax ifStatement:
-                _writer.Write("if (");
-                WriteExpression(ifStatement.Condition);
-                _writer.Write(')');
-                EmitEmbeddedStatement(ifStatement.ThenStatement);
-                if (ifStatement.ElseStatement is not null)
-                {
-                    _writer.Write("else");
-                    EmitEmbeddedStatement(ifStatement.ElseStatement);
-                }
-
+                EmitIfStatement(ifStatement);
                 break;
             case WhileStatementSyntax whileStatement:
                 _writer.Write("while (");
@@ -1471,6 +1462,27 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void EmitIfStatement(IfStatementSyntax ifStatement)
+    {
+        _writer.Write("if (");
+        WriteExpression(ifStatement.Condition);
+        _writer.Write(')');
+        EmitEmbeddedStatement(ifStatement.ThenStatement);
+        if (ifStatement.ElseStatement is { } elseStatement)
+        {
+            if (elseStatement is IfStatementSyntax elseIf)
+            {
+                _writer.Write("else ");
+                EmitIfStatement(elseIf);
+            }
+            else
+            {
+                _writer.Write("else");
+                EmitEmbeddedStatement(elseStatement);
+            }
+        }
+    }
+
     private void EmitForStatement(ForStatementSyntax statement)
     {
         _writer.Write("for (");
@@ -1772,6 +1784,16 @@ public sealed partial class JavaScriptEmitter
 
                     _writer.Write(", ");
                 }
+                else if (HasLineBreakBetween(binary.Left, binary.Right))
+                {
+                    _writer.Write(' ');
+                    _writer.Write(binary.OperatorToken.GetText());
+                    _writer.WriteLine();
+                    _writer.Indent();
+                    WriteOptionalChainOperand(binary.Right);
+                    _writer.Unindent();
+                    break;
+                }
                 else
                 {
                     _writer.Write(' ');
@@ -1783,12 +1805,23 @@ public sealed partial class JavaScriptEmitter
                 break;
             case ConditionalExpressionSyntax conditional:
                 WriteExpression(conditional.Condition);
+                var multilineConditional = HasLineBreakBetween(conditional.Condition, conditional.WhenTrue) ||
+                    HasLineBreakBetween(conditional.WhenTrue, conditional.WhenFalse);
                 var questionPos = SourceMapRanges.FindToken(
                     conditional.Source,
                     SourceMapRanges.GetEnd(conditional.Condition),
                     conditional.WhenTrue.Span.Start,
                     "?");
-                _writer.Write(' ');
+                if (multilineConditional)
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
+                }
+                else
+                {
+                    _writer.Write(' ');
+                }
+
                 if (questionPos >= 0)
                 {
                     MapSourcePosition(questionPos);
@@ -1807,7 +1840,15 @@ public sealed partial class JavaScriptEmitter
                     SourceMapRanges.GetEnd(conditional.WhenTrue),
                     conditional.WhenFalse.Span.Start,
                     ":");
-                _writer.Write(' ');
+                if (multilineConditional)
+                {
+                    _writer.WriteLine();
+                }
+                else
+                {
+                    _writer.Write(' ');
+                }
+
                 if (colonPos >= 0)
                 {
                     MapSourcePosition(colonPos);
@@ -1821,6 +1862,11 @@ public sealed partial class JavaScriptEmitter
 
                 _writer.Write(' ');
                 WriteExpression(conditional.WhenFalse);
+                if (multilineConditional)
+                {
+                    _writer.Unindent();
+                }
+
                 break;
             case CallExpressionSyntax call:
                 if (TryWriteDownleveledDynamicImport(call))
