@@ -47,6 +47,13 @@ are not evidence of full TypeScript compiler parity or a general C# versus Go re
 and [`docs/experiments/0012-scanner-hotpaths.md`](docs/experiments/0012-scanner-hotpaths.md)
 for raw measurements and limitations.
 
+A fresh output-gated Native AOT snapshot at `c506b21` (2 warmups / 5 samples; Go control
+p95 2.3% `version`, 7.9% `medium`) measured `version` 18.49 vs 19.64 ms (ratio 0.942),
+`medium` 135.97 vs 76.53 ms (1.777), `declarations` 91.90 vs 61.21 ms (1.502), and
+`huge-file` 313.52 vs 425.55 ms (0.737); the C# executable is 10.29 MiB vs Go 28.10 MiB.
+All four workloads passed byte-level output comparison. These remain synthetic,
+output-gated measurements rather than full-project compiler claims.
+
 ## Build and test
 
 Requirements: .NET SDK 11.0.101 (pinned in `global.json`); Go 1.26.3 is only needed to build

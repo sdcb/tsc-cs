@@ -261,3 +261,63 @@ any remaining uncommitted files belong to an active agent.
 
 All accepted mainline commits are pushed to `origin/main`; in-progress agent changes stay
 uncommitted until full review and differential verification.
+
+## Final clean verification — code head `c506b21`
+
+- **Declaration and legacy emitter waves** (`d5d8277`, `45e9ab0`):
+  - `d5d8277` fixed heritage-value `any`/error handling (TS2304 cascade), nested arrow
+    generic environments, `const` literal declaration normalization and readonly field
+    initializers, empty-destructuring omission, binding-pattern declarations, and
+    tuple/array destructuring inference.
+  - `45e9ab0` added CommonJS dynamic-import lowering, ES2015/ES2016 async arrows/functions/
+    methods, `arguments` capture, helper ordering, and `noEmitHelpers` suppression.
+    `probe-declaration-portability` reached **5 pass / 0 fail / 4 deliberate skips (100%
+    executed)**; the legacy case is byte-identical to oracle. Seven focused tests added.
+- **Parser real-project runaway fix** (`a317303`): the raw `<...>` balance heuristic was
+  replaced by speculative validation using the actual type grammar. The pinned 77-file,
+  9,400,100-byte TypeScript compiler source tree that previously grew past 9 GB and crashed
+  now parses (parse-only validation) in **621 ms** on CoreCLR; `checker.ts` alone parses in
+  **150 ms with zero diagnostics**. A focused comparison/generic-call regression test was
+  added. Full semantic checking of that real project remains outside this test.
+- **GitHub Actions Node 24 migration** (`1f33e27`): upgraded `actions/checkout` and
+  `actions/setup-dotnet` from `v4` to `v6.1.0`, whose action metadata runs on `node24`,
+  clearing the Node 20 deprecation annotations. The workflow change is pushed; no local
+  runner equivalent is available to execute GitHub-hosted jobs locally.
+- **Declaration probe formatting and ambient/computed wave** (`fd505dd`, `c506b21`):
+  - `fd505dd` aligned arrow-body leading comments and object parentheses, empty
+    multiline function bodies, lowered readonly-field trailing comments, array binding
+    hole spacing, and semicolon class-element emission. `probe-declarations-more` moved
+    from 5 to 8 passing.
+  - `c506b21` collected shorthand `declare module "x";` ambient modules, preserved imports
+    referenced only by computed class-member names, classified `any`-keyed computed methods
+    as property arrow signatures, and emitted semicolon class elements. `declAnyComputed`
+    now passes completely and `probe-declarations-more` is **9 passed / 3 failed**
+    (`10/12` candidate-vs-oracle clean; the third failure is a retained official-baseline
+    discrepancy on `declDestructuringArray1`; only `declAliasIndirect` and
+    `declComputedMember` remain candidate gaps).
+- **Authoritative clean Native AOT verification**: a detached worktree at `c506b21`
+  (`C:\Users\sdfly\scratch\tsc-cs-eval-20261223-final2`) was published with
+  `PublishAot=true` and run against the pinned oracle over all 159 sources / 209 curated
+  configurations:
+  - **179 passed / 27 failed / 3 skipped**, executed pass rate **86.9%**;
+  - **0 candidate-vs-pinned-oracle failures** (all 27 failures are retained
+    oracle-vs-historical-baseline discrepancies where candidate matches oracle);
+  - wave-6 regression gate **PASS**, **0 candidate regressions**, 0 new skips, 0 missing
+    tests; reports in `artifacts/conformance/final-c506b21-aot/`.
+- **Clean AOT extra probes** (`final-c506b21-*` artifacts): JSX **10 pass / 5 retained
+  baseline-only / 1 skip**, classes/enums **28 pass / 4 retained baseline-only / 1 skip**,
+  standard decorators **25/25**, declaration portability **5 pass / 0 fail / 4 skipped**,
+  declarations-more **9 pass / 3 fail**.
+- **Fresh output-gated benchmark** (`eng/benchmark.ps1 -Warmups 2 -Samples 5`, report
+  `artifacts/benchmarks/latest/summary.json`): Go-vs-Go noise control p95 2.3% (`version`)
+  and 7.9% (`medium`). Native AOT medians: `version` 18.49 vs 19.64 ms (ratio 0.942),
+  `medium` 135.97 vs 76.53 ms (1.777), `declarations` 91.90 vs 61.21 ms (1.502),
+  `huge-file` 313.52 vs 425.55 ms (0.737); executable 10.29 MiB vs Go 28.10 MiB. All four
+  workloads passed byte-level output comparison. These are synthetic, output-gated
+  measurements, not a full-compiler comparison.
+- **Final tests and repository state**: `dotnet test TypeScriptCS.slnx -c Release
+  --no-restore --blame-hang-timeout 30s` passed **479/479** with 0 failures and 0 skips.
+  One isolated test-host `RegexRunner` CLR error was observed once during an earlier
+  concurrent test run; immediate and subsequent full runs passed cleanly and it did not
+  reproduce. All accepted code/test/doc changes are pushed; `origin/main` matches the
+  clean verified code head `c506b21` (this log/status update commits documentation only).

@@ -36,7 +36,7 @@ upstream-tracking commitment.
   TS5069 validation
 - Native AOT publish
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS report
-- 477 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
+- 479 passing xUnit tests, smoke and benchmark output files byte-identical to the pinned
   oracle, and all four synthetic benchmark workloads passing the output gate
 - all 108 pinned standard-library declaration files embedded as resources and verified by
   SHA-256; the generated upstream diagnostic catalog contains all 2,130 templates
@@ -45,14 +45,14 @@ upstream-tracking commitment.
   **179 passed / 27 failed / 3 skipped (86.9% executed pass rate)**. All 27 failures are
   retained oracle-vs-historical-baseline discrepancies; candidate-vs-pinned-oracle
   checks have **zero failures**, and the wave-6 regression gate passes with **zero
-  candidate regressions**. Detailed results: `artifacts/conformance/final-15494a6-aot/`
-  and subsequent targeted runs after `8299667`.
+  candidate regressions**. Clean Native AOT results for `c506b21`:
+  `artifacts/conformance/final-c506b21-aot/`.
 - extra probe manifests beyond the curated slice: JSX is candidate-clean (10 pass / 5
   retained baseline-only / 1 skip), enum-extra is 6/6, classes/enums is 28 pass / 4 retained
   baseline-only / 1 skip with zero candidate-vs-oracle failures, standard decorators is
   25/25, declaration portability is 5 pass / 0 failed / 4 skipped (100% executed), and
-  declarations-more is 5 pass / 7 failed (four declaration outputs are byte-clean and only
-  JavaScript printer details remain; three declaration/semantic gaps remain).
+  declarations-more is 9 pass / 3 failed (10/12 are candidate-vs-oracle clean; one failure
+  is a retained official-baseline difference and two declaration-emit gaps remain).
 - Real-project parser check: the pinned TypeScript compiler's 77-file / 9.4 MB
   `src/compiler` tree exposed a 9+ GB parser runaway from raw `<...>` token balancing;
   speculative real type-grammar validation in `a317303` fixes it. Parse-only execution now
@@ -61,21 +61,26 @@ upstream-tracking commitment.
   reductions and removes ~9 MB allocations on the 16K-literal fixture; Scanner experiment
   `0012` gives 9-20% per-token scan gains (61.7% on JSX text) with identical allocations,
   a 1,428-case differential corpus match, and an unchanged Native AOT output gate.
-- GitHub Actions CI passes Windows tests, Linux tests, and Windows Native AOT publish
+- latest output-gated Native AOT benchmark (2 warmups / 5 samples, Go control p95 2.3%
+  version and 7.9% medium): `version` 18.49 vs 19.64 ms (0.942), `medium` 135.97 vs
+  76.53 ms (1.777), `declarations` 91.90 vs 61.21 ms (1.502), `huge-file` 313.52 vs
+  425.55 ms (0.737); binary 10.29 MiB vs Go 28.10 MiB. Synthetic, output-gated only.
+- GitHub Actions CI covers Windows tests, Linux tests, and Windows Native AOT publish;
+  `actions/checkout` and `actions/setup-dotnet` are on Node 24-compatible `v6.1.0`
 
 ## Known limitations
 
 The curated 209-configuration slice is candidate-clean against the pinned oracle, but it is
 still a curated subset of the 12,444 official compiler/conformance cases. Remaining work
 includes expanding coverage across the full corpus, closing the remaining
-`declarations-more` cases (indirect aliases, computed class members, any-computed
-preservation, and JS comment/format details), validating full semantic checking on real
+`declarations-more` gaps (indirect alias inference and computed class-member emission),
+validating full semantic checking on real
 projects, full mapped/conditional type semantics, incremental/watch/build, LSP, and API.
 Synthetic speed summaries are not full-compiler claims.
 
 ## Next work queue
 
-1. Close the remaining `declarations-more` declaration and JavaScript printer gaps.
+1. Close the remaining `declarations-more` indirect-alias and computed-class-member gaps.
 2. Expand the conformance corpus beyond the curated 159 sources and add held-out real
    projects; retain skips and oracle discrepancies explicitly.
 3. Profile full semantic checking on the 77-file TypeScript compiler project once its
