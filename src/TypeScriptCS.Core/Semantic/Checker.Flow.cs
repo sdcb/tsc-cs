@@ -167,12 +167,17 @@ public sealed partial class Checker
 
     private TsType GetFlowType(ValueSymbol symbol)
     {
-        if (_flow.Narrowed.TryGetValue(symbol, out var narrowed))
+        return GetFlowType(_flow, symbol);
+    }
+
+    private TsType GetFlowType(FlowState state, ValueSymbol symbol)
+    {
+        if (state.Narrowed.TryGetValue(symbol, out var narrowed))
         {
             return narrowed;
         }
 
-        if (symbol.IsEvolvingAny && (!_flow.Assigned.TryGetValue(symbol, out var assigned) || !assigned))
+        if (symbol.IsEvolvingAny && (!state.Assigned.TryGetValue(symbol, out var assigned) || !assigned))
         {
             return StrictNullChecks ? PrimitiveType.Undefined : PrimitiveType.Any;
         }
@@ -285,7 +290,7 @@ public sealed partial class Checker
         }
 
         if (condition is CallExpressionSyntax predicateCall &&
-            TryGetTypePredicateCall(predicateCall, out var predicateArgument, out var assertedType))
+            TryGetTypePredicateCall(state, predicateCall, out var predicateArgument, out var assertedType))
         {
             if (TryGetFlowPath(predicateArgument, out var predicatePath) && predicatePath.Root is not null)
             {
@@ -370,6 +375,15 @@ public sealed partial class Checker
         {
             ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
         }
+    }
+
+    private void ApplySwitchCaseNarrowing(FlowState state, ExpressionSyntax discriminant, TsType caseValue, bool equal)
+    {
+        ApplyNarrowingToPath(
+            state,
+            discriminant,
+            (type, keep) => NarrowTypeForEquality(type, caseValue, keep, loose: false),
+            equal);
     }
 
     private bool TryEvalComparisonValue(ExpressionSyntax expression, out TsType value)
@@ -461,7 +475,7 @@ public sealed partial class Checker
     {
         if (path.Property is null)
         {
-            var current = GetFlowType(path.Root);
+            var current = GetFlowType(state, path.Root);
             SetFlowType(state, path.Root, narrow(current));
             return;
         }
@@ -476,27 +490,43 @@ public sealed partial class Checker
         if (effectiveRootType is UnionType rootUnion)
         {
             var kept = new List<TsType>();
+            var narrowedPaths = new List<TsType>();
             foreach (var constituent in rootUnion.Types)
             {
                 var propertyType = GetPropertyTypeForNarrowing(constituent, path.Property, out var hasProperty);
                 if (!hasProperty)
                 {
-                    if (narrow(PrimitiveType.Undefined) is not PrimitiveType { IsNever: true })
+                    var missingNarrowed = narrow(PrimitiveType.Undefined);
+                    if (missingNarrowed is not PrimitiveType { IsNever: true })
                     {
                         kept.Add(constituent);
+                        narrowedPaths.Add(missingNarrowed);
                     }
 
                     continue;
                 }
 
-                if (narrow(propertyType) is not PrimitiveType { IsNever: true })
+                var narrowedProperty = narrow(propertyType);
+                if (narrowedProperty is not PrimitiveType { IsNever: true })
                 {
                     kept.Add(constituent);
+                    narrowedPaths.Add(narrowedProperty);
                 }
             }
 
             var result = kept.Count == 0 ? (TsType)PrimitiveType.Never : new UnionType(kept);
             SetFlowType(state, path.Root, result);
+            if (narrowedPaths.Count > 0)
+            {
+                state.Paths[path] = narrowedPaths.Count == 1
+                    ? narrowedPaths[0]
+                    : new UnionType(narrowedPaths);
+            }
+            else
+            {
+                state.Paths[path] = PrimitiveType.Never;
+            }
+
             return;
         }
 
@@ -619,34 +649,62 @@ public sealed partial class Checker
     {
         if (!TryEvalPropertyKey(binary.Left, out var propertyName) ||
             !TryGetFlowPath(binary.Right, out var path) ||
-            path is not { Root: not null, Property: null } rootPath)
+            path.Root is null)
         {
             return;
         }
 
-        var rootType = state.Narrowed.TryGetValue(rootPath.Root, out var narrowedRoot) ? narrowedRoot : rootPath.Root.Type;
-        rootType = TypeRelations.Materialize(rootType);
-        if (rootType is TypeParameterType { Constraint: not null } parameterRoot)
+        if (path.Property is null)
         {
-            rootType = TypeRelations.Materialize(parameterRoot.Constraint);
-        }
-
-        if (rootType is not UnionType union)
-        {
+            SetFlowType(state, path.Root, NarrowTypeForIn(GetFlowType(state, path.Root), propertyName, whenTrue));
             return;
         }
 
-        var kept = union.Types.Where(member =>
-        {
-            var hasProperty = member is ObjectType obj &&
-                (obj.Properties.Any(property => property.Name == propertyName) ||
-                 obj.GetIndexValueType(PrimitiveType.String) is not null);
-            return whenTrue ? hasProperty : !hasProperty;
-        }).ToArray();
-        SetFlowType(state, rootPath.Root, kept.Length == 0 ? PrimitiveType.Never : new UnionType(kept));
+        NarrowFlowPath(state, path, type => NarrowTypeForIn(type, propertyName, whenTrue));
     }
 
-    private bool TryGetTypePredicateCall(CallExpressionSyntax call, out ExpressionSyntax argument, out TsType assertedType)
+    private static TsType NarrowTypeForIn(TsType rawType, string propertyName, bool whenTrue)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } or DeferredType)
+        {
+            return type;
+        }
+
+        if (type is TypeParameterType { Constraint: not null } constrained)
+        {
+            var narrowedConstraint = NarrowTypeForIn(constrained.Constraint, propertyName, whenTrue);
+            return narrowedConstraint is PrimitiveType { IsNever: true }
+                ? PrimitiveType.Never
+                : constrained.Narrow(narrowedConstraint);
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = union.Types
+                .Select(member => (Member: member, Narrowed: NarrowTypeForIn(member, propertyName, whenTrue)))
+                .Where(pair => pair.Narrowed is not PrimitiveType { IsNever: true })
+                .Select(static pair => pair.Narrowed)
+                .ToArray();
+            return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        if (type is not ObjectType obj)
+        {
+            return whenTrue ? PrimitiveType.Never : type;
+        }
+
+        var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        var hasProperty = property is not null || obj.GetIndexValueType(PrimitiveType.String) is not null;
+        if (whenTrue)
+        {
+            return hasProperty ? type : PrimitiveType.Never;
+        }
+
+        return property is { IsOptional: false } ? PrimitiveType.Never : type;
+    }
+
+    private bool TryGetTypePredicateCall(FlowState state, CallExpressionSyntax call, out ExpressionSyntax argument, out TsType assertedType)
     {
         argument = null!;
         assertedType = null!;
@@ -666,14 +724,49 @@ public sealed partial class Checker
             ResolveValueSymbolType(symbol, topLevel: false);
         }
 
-        if (TypeRelations.Materialize(symbol.Type) is not FunctionType { TypePredicate: { } predicate })
+        if (TypeRelations.Materialize(symbol.Type) is not FunctionType { TypePredicate: { } predicate } function)
         {
             return false;
         }
 
         argument = call.Arguments[0];
-        assertedType = TypeRelations.Materialize(predicate.AssertedType);
+        var asserted = predicate.AssertedType;
+        if (function.TypeParameters.Count > 0)
+        {
+            var argumentTypes = new TsType[call.Arguments.Count];
+            for (var i = 0; i < call.Arguments.Count; i++)
+            {
+                argumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i]);
+            }
+
+            var mapping = BindGenericParameters(function.TypeParameters, [], function.Parameters, argumentTypes);
+            asserted = TypeRelations.Substitute(asserted, mapping);
+        }
+
+        assertedType = TypeRelations.Materialize(asserted);
         return true;
+    }
+
+    private TsType ResolveFlowExpressionType(FlowState state, ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (TryGetFlowPath(expression, out var path) && path.Root is not null)
+        {
+            var type = GetFlowType(state, path.Root);
+            if (path.Property is null)
+            {
+                return type;
+            }
+
+            var propertyType = GetPropertyTypeForNarrowing(type, path.Property, out var exists);
+            return exists ? propertyType : PrimitiveType.Any;
+        }
+
+        return PrimitiveType.Any;
     }
 
     private static TsType NarrowTypeForTypePredicate(TsType type, TsType assertedType, bool whenTrue)

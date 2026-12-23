@@ -489,6 +489,7 @@ internal sealed class ModuleBinder
     private readonly HashSet<ValueSymbol> _namespaceValueSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, ModuleBinder> _nestedNamespaceBindersByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _namespaceSymbolsByName = new(StringComparer.Ordinal);
+    private readonly List<EntityImportValidation> _entityImportValidations = [];
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
     private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
     private static long s_augmentationScopeSequence;
@@ -837,11 +838,20 @@ internal sealed class ModuleBinder
 
     public void BindImports()
     {
+        var deferredEntityImports = new List<ImportEqualsDeclarationSyntax>();
         foreach (var statement in _module.Syntax.Statements)
         {
             if (statement is ImportEqualsDeclarationSyntax importEquals)
             {
-                BindImportEquals(importEquals);
+                if (importEquals.ModuleReference is ExternalModuleReferenceSyntax)
+                {
+                    BindImportEquals(importEquals);
+                }
+                else
+                {
+                    deferredEntityImports.Add(importEquals);
+                }
+
                 continue;
             }
 
@@ -1016,6 +1026,13 @@ internal sealed class ModuleBinder
             }
         }
 
+        // Entity-name import aliases (`import X = N.X`) are hoisted like ordinary imports;
+        // bind them after this file's module imports so the root namespace alias is present.
+        foreach (var importEquals in deferredEntityImports)
+        {
+            BindImportEquals(importEquals);
+        }
+
         foreach (var nested in _nestedNamespaceBinders)
         {
             nested.BindImports();
@@ -1024,6 +1041,12 @@ internal sealed class ModuleBinder
 
     private void BindImportEquals(ImportEqualsDeclarationSyntax importEquals)
     {
+        if (importEquals.ModuleReference is NameSyntax entityName)
+        {
+            BindEntityImportEquals(importEquals, entityName);
+            return;
+        }
+
         if (importEquals.ModuleReference is not ExternalModuleReferenceSyntax || !_module.Edges.TryGetValue(importEquals, out var edge))
         {
             return;
@@ -1058,6 +1081,91 @@ internal sealed class ModuleBinder
         symbol.Type = symbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
         symbol.IsTypeResolved = true;
         RegisterImportedValue(symbol);
+    }
+
+    private void BindEntityImportEquals(ImportEqualsDeclarationSyntax importEquals, NameSyntax entityName)
+    {
+        var parts = new List<(string Name, TextSpan Span)>();
+        CollectEntityNameParts(entityName, parts);
+        if (parts.Count == 0)
+        {
+            return;
+        }
+
+        var root = parts[0];
+        if (!_module.Values.TryGetValue(root.Name, out var rootValue) ||
+            ResolveNamespaceTarget(this, rootValue) is not { } currentBinder)
+        {
+            Report(root.Span, 2503, DiagnosticMessages.Format(2503, root.Name));
+            BindErrorBinding(importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
+            return;
+        }
+
+        var isTypeOnly = importEquals.IsTypeOnly ||
+            rootValue is NamespaceValueSymbol { IsTypeOnlyImport: true } or ImportedValueSymbol { IsTypeOnlyImport: true };
+        if (parts.Count == 1)
+        {
+            var namespaceSymbol = new NamespaceValueSymbol(currentBinder, importEquals.Name.Value, importEquals.Name.Span, isTypeOnly)
+            {
+                Type = new ModuleNamespaceType(currentBinder, isTypeOnly),
+                IsTypeResolved = true,
+            };
+            RegisterImportedValue(namespaceSymbol);
+            return;
+        }
+
+        var namespacePath = root.Name;
+        for (var i = 1; i < parts.Count - 1; i++)
+        {
+            var part = parts[i];
+            var lookup = Context.LookupExport(currentBinder, part.Name);
+            if (lookup.Status != ExportLookupStatus.Found ||
+                lookup.Binding is not { ValueSymbol: { } namespaceValue } ||
+                ResolveNamespaceTarget(lookup.Binding.Owner, namespaceValue) is not { } nestedBinder)
+            {
+                Report(part.Span, 2694, DiagnosticMessages.Format(2694, Quote(namespacePath), part.Name));
+                BindErrorBinding(importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
+                return;
+            }
+
+            currentBinder = nestedBinder;
+            namespacePath = $"{namespacePath}.{part.Name}";
+        }
+
+        var targetPart = parts[^1];
+        var typeAlias = new ImportedTypeSymbol(
+            this,
+            currentBinder,
+            targetPart.Name,
+            importEquals.Name.Value,
+            importEquals.Name.Span,
+            isTypeOnly);
+        var valueAlias = new ImportedValueSymbol(
+            this,
+            currentBinder,
+            targetPart.Name,
+            importEquals.Name.Value,
+            importEquals.Name.Span,
+            isTypeOnly);
+        RegisterImportedAlias(typeAlias, valueAlias);
+        _entityImportValidations.Add(new EntityImportValidation(
+            currentBinder,
+            targetPart.Name,
+            targetPart.Span,
+            namespacePath));
+    }
+
+    private static void CollectEntityNameParts(NameSyntax name, List<(string Name, TextSpan Span)> parts)
+    {
+        if (name is QualifiedNameSyntax qualified)
+        {
+            CollectEntityNameParts(qualified.Left, parts);
+            parts.Add((qualified.Right.Value, qualified.Right.Span));
+        }
+        else
+        {
+            parts.Add((name.Value, name.Span));
+        }
     }
 
     private SourceModule? ResolveEdgeTarget(ModuleEdge edge)
@@ -1681,6 +1789,18 @@ internal sealed class ModuleBinder
 
     public void ValidateBindings()
     {
+        foreach (var validation in _entityImportValidations)
+        {
+            var result = Context.LookupExport(validation.Target, validation.ImportedName);
+            if (result.Status != ExportLookupStatus.Found)
+            {
+                Report(
+                    validation.Span,
+                    2694,
+                    DiagnosticMessages.Format(2694, Quote(validation.NamespacePath), validation.ImportedName));
+            }
+        }
+
         foreach (var validation in _importValidations)
         {
             var targetBinder = validation.Target.Binder;
@@ -2663,6 +2783,12 @@ internal sealed class ModuleBinder
         bool IsDefault,
         bool IsNamespace,
         bool UseNodeCjsDefaultWrapper);
+
+    private sealed record EntityImportValidation(
+        ModuleBinder Target,
+        string ImportedName,
+        TextSpan Span,
+        string NamespacePath);
 
     private sealed record ImportValidation(
         ModuleEdge Edge,

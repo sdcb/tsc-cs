@@ -28,7 +28,7 @@ public abstract class DeferredType : TsType
 {
     internal abstract TsType Materialize();
 
-    internal abstract TsType Substitute(IReadOnlyDictionary<object, TsType> mapping);
+    internal abstract TsType Substitute(TypeRelations.TypeSubstituter substituter);
 }
 
 public sealed class PrimitiveType : TsType
@@ -1623,18 +1623,70 @@ public static class TypeRelations
         {
             if (target.TypeParameters.Count > 0)
             {
-                for (var i = 0; i < source.TypeParameters.Count; i++)
+                var targetIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+                var ambiguousTargetNames = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < target.TypeParameters.Count; i++)
                 {
-                    mapping[source.TypeParameters[i].Identity] = i < target.TypeParameters.Count
-                        ? target.TypeParameters[i]
-                        : PrimitiveType.Any;
+                    var targetName = target.TypeParameters[i].Name;
+                    if (!targetIndexByName.TryAdd(targetName, i))
+                    {
+                        ambiguousTargetNames.Add(targetName);
+                    }
                 }
 
-                for (var i = 0; i < source.TypeParameters.Count && i < target.TypeParameters.Count; i++)
+                var usedTargetIndices = new HashSet<int>();
+                for (var i = 0; i < source.TypeParameters.Count; i++)
+                {
+                    var sourceName = source.TypeParameters[i].Name;
+                    if (!ambiguousTargetNames.Contains(sourceName) &&
+                        targetIndexByName.TryGetValue(sourceName, out var namedIndex) &&
+                        usedTargetIndices.Add(namedIndex))
+                    {
+                        mapping[source.TypeParameters[i].Identity] = target.TypeParameters[namedIndex];
+                    }
+                }
+
+                for (var i = 0; i < source.TypeParameters.Count; i++)
                 {
                     var sourceParameter = source.TypeParameters[i];
-                    var targetParameter = target.TypeParameters[i];
-                    if (sourceParameter.Constraint is null)
+                    if (mapping.ContainsKey(sourceParameter.Identity))
+                    {
+                        continue;
+                    }
+
+                    var fallbackIndex = -1;
+                    if (i < target.TypeParameters.Count && !usedTargetIndices.Contains(i))
+                    {
+                        fallbackIndex = i;
+                    }
+                    else
+                    {
+                        for (var candidate = 0; candidate < target.TypeParameters.Count; candidate++)
+                        {
+                            if (usedTargetIndices.Add(candidate))
+                            {
+                                fallbackIndex = candidate;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (fallbackIndex >= 0)
+                    {
+                        usedTargetIndices.Add(fallbackIndex);
+                        mapping[sourceParameter.Identity] = target.TypeParameters[fallbackIndex];
+                    }
+                    else
+                    {
+                        mapping[sourceParameter.Identity] = PrimitiveType.Any;
+                    }
+                }
+
+                for (var i = 0; i < source.TypeParameters.Count; i++)
+                {
+                    var sourceParameter = source.TypeParameters[i];
+                    if (sourceParameter.Constraint is null ||
+                        mapping[sourceParameter.Identity] is not TypeParameterType targetParameter)
                     {
                         continue;
                     }
@@ -1875,11 +1927,13 @@ public static class TypeRelations
         return substituter.Apply(type);
     }
 
-    private sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
+    internal sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
     {
         private readonly Dictionary<ObjectType, ObjectType> _objects = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<FunctionType, FunctionType> _functions = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<ConstructorType, ConstructorType> _constructors = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<DeferredType, TsType> _deferred = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<DeferredType> _activeDeferred = new(ReferenceEqualityComparer.Instance);
 
         public TsType Apply(TsType type)
         {
@@ -1913,7 +1967,29 @@ public static class TypeRelations
                     substitutedIntersection.AliasDisplayName = intersection.AliasDisplayName;
                     return substitutedIntersection;
                 case DeferredType deferred:
-                    return deferred.Substitute(mapping);
+                    if (_deferred.TryGetValue(deferred, out var substitutedDeferred))
+                    {
+                        return substitutedDeferred;
+                    }
+
+                    if (!_activeDeferred.Add(deferred))
+                    {
+                        // Recursive deferred types (for example an indexed access whose object
+                        // recursively contains the same access) are coinductive under a finite
+                        // substitution. Keep the original edge instead of recursing forever.
+                        return deferred;
+                    }
+
+                    try
+                    {
+                        substitutedDeferred = deferred.Substitute(this);
+                        _deferred[deferred] = substitutedDeferred;
+                        return substitutedDeferred;
+                    }
+                    finally
+                    {
+                        _activeDeferred.Remove(deferred);
+                    }
                 case ObjectType obj:
                     return ApplyObject(obj);
                 case FunctionType function:

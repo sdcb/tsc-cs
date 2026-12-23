@@ -380,15 +380,16 @@ public sealed partial class Checker
                 return new ContextCheckResult(result.Type, result.HadError);
             }
 
-            if (expression is ArrowFunctionSyntax arrow && materializedContext is FunctionType functionContext)
+            var contextualFunction = FindContextualFunctionType(materializedContext);
+            if (expression is ArrowFunctionSyntax arrow && contextualFunction is not null)
             {
-                var arrowType = CheckArrow(arrow, functionContext);
+                var arrowType = CheckArrow(arrow, contextualFunction);
                 return new ContextCheckResult(arrowType, false);
             }
 
-            if (expression is FunctionExpressionSyntax functionExpression && materializedContext is FunctionType functionExpressionContext)
+            if (expression is FunctionExpressionSyntax functionExpression && contextualFunction is not null)
             {
-                var functionType = CheckFunctionExpression(functionExpression, functionExpressionContext);
+                var functionType = CheckFunctionExpression(functionExpression, contextualFunction);
                 return new ContextCheckResult(functionType, false);
             }
 
@@ -449,6 +450,19 @@ public sealed partial class Checker
         }
 
         return new ContextCheckResult(CheckExpression(expression), false);
+    }
+
+    private static FunctionType? FindContextualFunctionType(TsType materializedContext)
+    {
+        if (materializedContext is FunctionType function)
+        {
+            return function;
+        }
+
+        var signature = FindContextualSignature(materializedContext, isNew: false);
+        return signature is { } found
+            ? new FunctionType(found.Parameters, found.ReturnType, typeParameters: found.TypeParameters)
+            : null;
     }
 
     private TsType GetContextualPropertyType(TsProperty property)
@@ -538,7 +552,10 @@ public sealed partial class Checker
         }
     }
 
-    private ContextCheckResult CheckObjectLiteralWithContext(ObjectLiteralExpressionSyntax literal, ObjectType? context)
+    private ContextCheckResult CheckObjectLiteralWithContext(
+        ObjectLiteralExpressionSyntax literal,
+        ObjectType? context,
+        bool reportMemberErrors = true)
     {
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
@@ -613,7 +630,11 @@ public sealed partial class Checker
                 }
                 else if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveValueType, validationType))
                 {
-                    ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
+                    if (reportMemberErrors)
+                    {
+                        ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
+                    }
+
                     hadError = true;
                 }
             }
@@ -625,13 +646,21 @@ public sealed partial class Checker
                 }
                 else if (!TypeRelations.IsAssignableTo(effectiveValueType, targetType))
                 {
-                    ReportRelationFailure(effectiveValueType, targetType, nameSpan, 2322);
+                    if (reportMemberErrors)
+                    {
+                        ReportRelationFailure(effectiveValueType, targetType, nameSpan, 2322);
+                    }
+
                     hadError = true;
                 }
             }
             else if (context is not null)
             {
-                Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, context.DisplayName));
+                if (reportMemberErrors)
+                {
+                    Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, context.DisplayName));
+                }
+
                 hadError = true;
             }
 
@@ -667,7 +696,11 @@ public sealed partial class Checker
                     {
                         if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveShorthandType, validationType))
                         {
-                            ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
+                            if (reportMemberErrors)
+                            {
+                                ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
+                            }
+
                             hadError = true;
                         }
                     }
@@ -675,13 +708,21 @@ public sealed partial class Checker
                     {
                         if (!TypeRelations.IsAssignableTo(effectiveShorthandType, targetType))
                         {
-                            ReportRelationFailure(effectiveShorthandType, targetType, shorthand.Name.Span, 2322);
+                            if (reportMemberErrors)
+                            {
+                                ReportRelationFailure(effectiveShorthandType, targetType, shorthand.Name.Span, 2322);
+                            }
+
                             hadError = true;
                         }
                     }
                     else if (context is not null)
                     {
-                        Report(shorthand.Name.Span, 2353, DiagnosticMessages.Format(2353, shorthand.Name.Value, context.DisplayName));
+                        if (reportMemberErrors)
+                        {
+                            Report(shorthand.Name.Span, 2353, DiagnosticMessages.Format(2353, shorthand.Name.Value, context.DisplayName));
+                        }
+
                         hadError = true;
                     }
 
@@ -782,7 +823,11 @@ public sealed partial class Checker
                         {
                             if (propertySpans.TryGetValue(spreadProperty.Name, out var existingSpan))
                             {
-                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
+                                if (reportMemberErrors)
+                                {
+                                    Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
+                                }
+
                                 hadError = true;
                             }
 

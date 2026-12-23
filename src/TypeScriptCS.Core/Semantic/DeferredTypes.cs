@@ -20,8 +20,13 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
 
     internal override TsType Materialize() => Alias.Instantiate(Arguments);
 
-    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
-        new TypeAliasReference(Alias, Arguments.Select(argument => TypeRelations.Substitute(argument, mapping)).ToArray());
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var substituted = Arguments.Select(substituter.Apply).ToArray();
+        return substituted.Zip(Arguments).All(static pair => ReferenceEquals(pair.First, pair.Second))
+            ? this
+            : new TypeAliasReference(Alias, substituted);
+    }
 }
 
 internal sealed class InferTypePlaceholder(string name, TsType? constraint = null) : TsType
@@ -43,8 +48,11 @@ internal sealed class KeyOfType(TsType target) : DeferredType
 
     internal override TsType Materialize() => TypeOperations.ResolveKeyOf(this) ?? this;
 
-    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
-        new KeyOfType(TypeRelations.Substitute(Target, mapping));
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var target = substituter.Apply(Target);
+        return ReferenceEquals(target, Target) ? this : new KeyOfType(target);
+    }
 }
 
 internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : DeferredType
@@ -57,8 +65,14 @@ internal sealed class IndexedAccessType(TsType objectType, TsType indexType) : D
 
     internal override TsType Materialize() => TypeOperations.ResolveIndexedAccess(this) ?? this;
 
-    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) =>
-        new IndexedAccessType(TypeRelations.Substitute(ObjectType, mapping), TypeRelations.Substitute(IndexType, mapping));
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var objectType = substituter.Apply(ObjectType);
+        var indexType = substituter.Apply(IndexType);
+        return ReferenceEquals(objectType, ObjectType) && ReferenceEquals(indexType, IndexType)
+            ? this
+            : new IndexedAccessType(objectType, indexType);
+    }
 }
 
 internal sealed class ConditionalType(
@@ -75,14 +89,24 @@ internal sealed class ConditionalType(
 {
     private TsType? _trueType = trueType;
     private TsType? _falseType = falseType;
+    private readonly Func<TsType>? _trueTypeResolver = trueTypeResolver;
+    private readonly Func<TsType>? _falseTypeResolver = falseTypeResolver;
 
     public TsType CheckType { get; } = checkType;
 
     public TsType ExtendsType { get; } = extendsType;
 
-    public TsType TrueType => _trueType ??= trueTypeResolver?.Invoke() ?? PrimitiveType.Any;
+    public TsType TrueType => _trueType ??= _trueTypeResolver?.Invoke() ?? PrimitiveType.Any;
 
-    public TsType FalseType => _falseType ??= falseTypeResolver?.Invoke() ?? PrimitiveType.Any;
+    public TsType FalseType => _falseType ??= _falseTypeResolver?.Invoke() ?? PrimitiveType.Any;
+
+    internal TsType? ResolvedTrueType => _trueType;
+
+    internal TsType? ResolvedFalseType => _falseType;
+
+    internal bool HasLazyTrueType => _trueType is null && _trueTypeResolver is not null;
+
+    internal bool HasLazyFalseType => _falseType is null && _falseTypeResolver is not null;
 
     public object? CheckParameterIdentity { get; } = checkParameterIdentity;
 
@@ -97,15 +121,37 @@ internal sealed class ConditionalType(
 
     internal override TsType Materialize() => TypeOperations.ResolveConditional(this) ?? this;
 
-    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping) => new ConditionalType(
-        TypeRelations.Substitute(CheckType, mapping),
-        TypeRelations.Substitute(ExtendsType, mapping),
-        TypeRelations.Substitute(TrueType, mapping),
-        TypeRelations.Substitute(FalseType, mapping),
-        CheckParameterIdentity,
-        displayText: DisplayText,
-        trueDisplayText: TrueDisplayText,
-        falseDisplayText: FalseDisplayText);
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var checkType = substituter.Apply(CheckType);
+        var extendsType = substituter.Apply(ExtendsType);
+        var resolvedTrueType = _trueType is null ? null : substituter.Apply(_trueType);
+        var resolvedFalseType = _falseType is null ? null : substituter.Apply(_falseType);
+        Func<TsType>? trueTypeResolver = _trueType is null && _trueTypeResolver is not null
+            ? () => substituter.Apply(_trueTypeResolver())
+            : null;
+        Func<TsType>? falseTypeResolver = _falseType is null && _falseTypeResolver is not null
+            ? () => substituter.Apply(_falseTypeResolver())
+            : null;
+        if (ReferenceEquals(checkType, CheckType) && ReferenceEquals(extendsType, ExtendsType) &&
+            ReferenceEquals(resolvedTrueType, _trueType) && ReferenceEquals(resolvedFalseType, _falseType) &&
+            trueTypeResolver is null && falseTypeResolver is null)
+        {
+            return this;
+        }
+
+        return new ConditionalType(
+            checkType,
+            extendsType,
+            resolvedTrueType,
+            resolvedFalseType,
+            CheckParameterIdentity,
+            trueTypeResolver,
+            falseTypeResolver,
+            displayText: DisplayText,
+            trueDisplayText: TrueDisplayText,
+            falseDisplayText: FalseDisplayText);
+    }
 }
 
 internal sealed class MappedType(
@@ -168,19 +214,31 @@ internal sealed class MappedType(
         return this;
     }
 
-    internal override TsType Substitute(IReadOnlyDictionary<object, TsType> mapping)
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
+        var constraint = substituter.Apply(Constraint);
+        var nameType = NameType is null ? null : substituter.Apply(NameType);
+        var valueType = ValueType is null ? null : substituter.Apply(ValueType);
+        var homomorphicSource = HomomorphicSource is null ? null : substituter.Apply(HomomorphicSource);
+        var homomorphicConstraint = HomomorphicConstraint is null ? null : substituter.Apply(HomomorphicConstraint);
+        if (ReferenceEquals(constraint, Constraint) && ReferenceEquals(nameType, NameType) &&
+            ReferenceEquals(valueType, ValueType) && ReferenceEquals(homomorphicSource, HomomorphicSource) &&
+            ReferenceEquals(homomorphicConstraint, HomomorphicConstraint))
+        {
+            return this;
+        }
+
         var next = new MappedType(
             Parameter,
-            TypeRelations.Substitute(Constraint, mapping),
-            NameType is null ? null : TypeRelations.Substitute(NameType, mapping),
-            ValueType is null ? null : TypeRelations.Substitute(ValueType, mapping),
+            constraint,
+            nameType,
+            valueType,
             IsOptional,
             IsReadonly,
             RemoveOptional,
             RemoveReadonly,
-            HomomorphicSource is null ? null : TypeRelations.Substitute(HomomorphicSource, mapping),
-            HomomorphicConstraint is null ? null : TypeRelations.Substitute(HomomorphicConstraint, mapping),
+            homomorphicSource,
+            homomorphicConstraint,
             DisplayText)
         {
             AliasDisplayName = AliasDisplayName,
@@ -301,7 +359,26 @@ internal static class TypeOperations
     {
         var obj = TypeRelations.Materialize(access.ObjectType);
         var index = TypeRelations.Materialize(access.IndexType);
-        if (obj is DeferredType || index is DeferredType || ContainsUnresolved(obj) || ContainsUnresolved(index))
+        if (index is DeferredType || ContainsUnresolved(index))
+        {
+            return null;
+        }
+
+        // Projecting a known property name (for example Eq<A>['equals']) is valid even
+        // while A is still an unresolved type parameter; only the resulting property type
+        // needs to remain lazy until A is substituted.
+        if (obj is not DeferredType && obj is ObjectType knownObject && TryGetLiteralKey(index, out var knownKeyName))
+        {
+            var knownProperty = knownObject.Properties.FirstOrDefault(item => item.Name == knownKeyName);
+            if (knownProperty is not null)
+            {
+                return knownProperty.IsOptional
+                    ? new UnionType([knownProperty.Type, PrimitiveType.Undefined])
+                    : knownProperty.Type;
+            }
+        }
+
+        if (obj is DeferredType || ContainsUnresolved(obj))
         {
             return null;
         }
@@ -897,20 +974,100 @@ internal static class TypeOperations
         return true;
     }
 
-    public static bool ContainsUnresolved(TsType type) => type switch
+    public static bool ContainsUnresolved(TsType type) =>
+        ContainsUnresolved(
+            type,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            boundTypeParameterIdentities: null,
+            depth: 0);
+
+    private static bool ContainsUnresolved(
+        TsType type,
+        HashSet<TsType> active,
+        HashSet<object>? boundTypeParameterIdentities,
+        int depth)
     {
-        TypeParameterType => true,
-        InferTypePlaceholder => true,
-        DeferredType => false,
-        ArrayType array => ContainsUnresolved(array.ElementType),
-        TupleType tuple => tuple.ElementTypes.Any(ContainsUnresolved),
-        UnionType union => union.Types.Any(ContainsUnresolved),
-        IntersectionType intersection => intersection.Types.Any(ContainsUnresolved),
-        FunctionType function => ContainsUnresolved(function.ReturnType) || function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type)),
-        ConstructorType constructor => ContainsUnresolved(constructor.InstanceType) || constructor.Parameters.Any(parameter => ContainsUnresolved(parameter.Type)),
-        ObjectType obj => obj.Properties.Any(property => ContainsUnresolved(property.Type)),
-        _ => false,
-    };
+        if (depth > 48)
+        {
+            return false;
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            return boundTypeParameterIdentities is null || !boundTypeParameterIdentities.Contains(parameter.Identity);
+        }
+
+        if (type is InferTypePlaceholder or DeferredType)
+        {
+            return type is InferTypePlaceholder;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                ArrayType array => ContainsUnresolved(array.ElementType, active, boundTypeParameterIdentities, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsUnresolved(element, active, boundTypeParameterIdentities, depth + 1)),
+                UnionType union => union.Types.Any(member => ContainsUnresolved(member, active, boundTypeParameterIdentities, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsUnresolved(member, active, boundTypeParameterIdentities, depth + 1)),
+                FunctionType function => ContainsUnresolvedFunction(function, active, boundTypeParameterIdentities, depth),
+                ConstructorType constructor => ContainsUnresolvedConstructor(constructor, active, boundTypeParameterIdentities, depth),
+                ObjectType obj => obj.Properties.Any(property => ContainsUnresolved(property.Type, active, boundTypeParameterIdentities, depth + 1)),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static bool ContainsUnresolvedFunction(
+        FunctionType function,
+        HashSet<TsType> active,
+        HashSet<object>? boundTypeParameterIdentities,
+        int depth)
+    {
+        var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, function.TypeParameters);
+        return ContainsUnresolved(function.ReturnType, active, innerBound, depth + 1) ||
+            function.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1));
+    }
+
+    private static bool ContainsUnresolvedConstructor(
+        ConstructorType constructor,
+        HashSet<TsType> active,
+        HashSet<object>? boundTypeParameterIdentities,
+        int depth)
+    {
+        var innerBound = AddBoundTypeParameters(boundTypeParameterIdentities, constructor.TypeParameters);
+        return ContainsUnresolved(constructor.InstanceType, active, innerBound, depth + 1) ||
+            constructor.Parameters.Any(parameter => ContainsUnresolved(parameter.Type, active, innerBound, depth + 1));
+    }
+
+    private static HashSet<object>? AddBoundTypeParameters(
+        HashSet<object>? boundTypeParameterIdentities,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return boundTypeParameterIdentities;
+        }
+
+        var expanded = boundTypeParameterIdentities is null
+            ? new HashSet<object>(ReferenceEqualityComparer.Instance)
+            : new HashSet<object>(boundTypeParameterIdentities, ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in typeParameters)
+        {
+            expanded.Add(typeParameter.Identity);
+        }
+
+        return expanded;
+    }
 
     public static LiteralType StringLiteral(string value) =>
         new(new ExpressionSyntaxValue($"\"{value}\""), PrimitiveType.String);

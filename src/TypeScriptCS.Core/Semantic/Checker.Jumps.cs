@@ -50,21 +50,38 @@ public sealed partial class Checker
         var entryState = _flow.Clone();
         var result = new FlowResult();
         FlowState? fallthrough = null;
+        var priorCaseValues = new List<TsType>();
+        var hasDefault = false;
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
         try
         {
             foreach (var clause in statement.Clauses)
             {
+                var clauseEntry = entryState.Clone();
+                foreach (var priorValue in priorCaseValues)
+                {
+                    ApplySwitchCaseNarrowing(clauseEntry, statement.Expression, priorValue, equal: false);
+                }
+
                 if (clause is CaseClauseSyntax caseClause)
                 {
                     _flow = entryState.Clone();
-                    CheckExpression(caseClause.Expression);
+                    var checkedCaseType = CheckExpression(caseClause.Expression);
+                    var caseValue = TryEvalComparisonValue(caseClause.Expression, out var literalCaseValue)
+                        ? literalCaseValue
+                        : checkedCaseType;
+                    ApplySwitchCaseNarrowing(clauseEntry, statement.Expression, caseValue, equal: true);
+                    priorCaseValues.Add(caseValue);
+                }
+                else
+                {
+                    hasDefault = true;
                 }
 
                 _flow = fallthrough is null
-                    ? entryState.Clone()
-                    : MergeStates([entryState, fallthrough]) ?? fallthrough.Clone();
+                    ? clauseEntry
+                    : MergeStates([clauseEntry, fallthrough]) ?? fallthrough.Clone();
                 var clauseNormals = new List<FlowState> { _flow.Clone() };
                 foreach (var child in clause.Statements)
                 {
@@ -86,7 +103,20 @@ public sealed partial class Checker
 
             result.Normals.AddRange(result.Breaks);
             result.Breaks.Clear();
-            result.Normals.Add(entryState.Clone());
+            if (!hasDefault)
+            {
+                var residual = entryState.Clone();
+                foreach (var value in priorCaseValues)
+                {
+                    ApplySwitchCaseNarrowing(residual, statement.Expression, value, equal: false);
+                }
+
+                if (!IsFlowExpressionUnreachable(residual, statement.Expression))
+                {
+                    result.Normals.Add(residual);
+                }
+            }
+
             _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
             return result;
         }
@@ -95,6 +125,24 @@ public sealed partial class Checker
             _jumpContexts.Pop();
             _localScopes.Pop();
         }
+    }
+
+    private bool IsFlowExpressionUnreachable(FlowState state, ExpressionSyntax expression)
+    {
+        if (!TryGetFlowPath(expression, out var path) || path.Root is null)
+        {
+            return false;
+        }
+
+        if (state.Narrowed.TryGetValue(path.Root, out var rootType) &&
+            TypeRelations.Materialize(rootType) is PrimitiveType { IsNever: true })
+        {
+            return true;
+        }
+
+        return path.Property is not null &&
+            state.Paths.TryGetValue(path, out var propertyType) &&
+            TypeRelations.Materialize(propertyType) is PrimitiveType { IsNever: true };
     }
 
     private void ValidateJumpStatement(StatementSyntax statement, IdentifierNameSyntax? label, bool isContinue)
