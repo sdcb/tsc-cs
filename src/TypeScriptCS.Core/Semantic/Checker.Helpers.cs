@@ -531,7 +531,8 @@ public sealed partial class Checker
                 return new ContextCheckResult(new TupleType(elementTypes, tupleContext.IsReadonly), hadError);
             }
 
-            if (expression is ArrayLiteralExpressionSyntax arrayLiteral && materializedContext is ArrayType arrayContext)
+            if (expression is ArrayLiteralExpressionSyntax arrayLiteral &&
+                TryGetContextualArrayType(materializedContext, out var arrayContext))
             {
                 var elementTypes = new List<TsType>();
                 var hadError = false;
@@ -1027,6 +1028,11 @@ public sealed partial class Checker
             return true;
         }
 
+        if (context is TypeParameterType { Constraint: { } constraint })
+        {
+            return TryGetContextualObjectType(constraint, out objectContext);
+        }
+
         if (context is not UnionType union)
         {
             objectContext = null!;
@@ -1108,12 +1114,66 @@ public sealed partial class Checker
                     return;
                 }
 
+                if (type is TypeParameterType { Constraint: { } constraint })
+                {
+                    CollectObjectTypes(constraint);
+                    return;
+                }
+
                 if (type is UnionType nested)
                 {
                     foreach (var member in nested.Types)
                     {
                         CollectObjectTypes(member);
                     }
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
+    }
+
+    private static bool TryGetContextualArrayType(TsType rawContext, out ArrayType arrayContext)
+    {
+        var candidates = new List<ArrayType>();
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        Collect(rawContext);
+        if (candidates.Count == 1)
+        {
+            arrayContext = candidates[0];
+            return true;
+        }
+
+        arrayContext = null!;
+        return false;
+
+        void Collect(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case ArrayType array:
+                        candidates.Add(array);
+                        return;
+                    case TypeParameterType { Constraint: { } constraint }:
+                        Collect(constraint);
+                        return;
+                    case UnionType union:
+                        foreach (var member in union.Types)
+                        {
+                            Collect(member);
+                        }
+
+                        return;
                 }
             }
             finally
@@ -2208,8 +2268,8 @@ public sealed partial class Checker
             // types, so an unconstructable literal reports TS2604 after TS2339.
         }
 
-        rawAttributes ??= BuildJsxAttributes(attributes);
         var signatures = GetJsxSignatures(tagType);
+        rawAttributes ??= BuildJsxAttributes(attributes, deferCallbackDiagnostics: signatures.Count > 0);
         if (signatures.Count == 0)
         {
             Report(tagName.Span, 2604, DiagnosticMessages.Format(2604, tagName.Text));
@@ -2220,13 +2280,17 @@ public sealed partial class Checker
         var explicitTypeArguments = typeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var elementTypes = new List<TsType>();
         TsType? propsForCheck = null;
+        TsType? propsForContext = null;
         foreach (var signature in signatures)
         {
-            var propsParameter = signature.Parameters.Count > 0 ? signature.Parameters[0].Type : PrimitiveType.Unknown;
+            var rawPropsParameter = signature.Parameters.Count > 0 ? signature.Parameters[0].Type : PrimitiveType.Unknown;
+            var propsParameter = rawPropsParameter;
+            var contextualPropsParameter = rawPropsParameter;
             var returnType = signature.ReturnType;
             if (signature.TypeParameters.Count > 0)
             {
                 var mapping = BindJsxTypeArguments(signature, explicitTypeArguments, propsParameter, rawAttributes.RawType);
+                contextualPropsParameter = BuildJsxContextualParameter(rawPropsParameter, signature, mapping);
                 propsParameter = TypeRelations.Materialize(TypeRelations.Substitute(propsParameter, mapping));
                 returnType = TypeRelations.Materialize(TypeRelations.Substitute(returnType, mapping));
             }
@@ -2237,19 +2301,39 @@ public sealed partial class Checker
                 : propsParameter;
             var managedProps = ApplyJsxLibraryManagedAttributes(tagName, rawTagType, baseProps, jsxScope);
             managedProps = ApplyJsxIntrinsicAttributes(managedProps, returnType, signature.IsConstruct, jsxScope);
+            var contextualManagedProps = managedProps;
+            if (!signature.IsConstruct)
+            {
+                contextualManagedProps = ApplyJsxLibraryManagedAttributes(
+                    tagName,
+                    rawTagType,
+                    contextualPropsParameter,
+                    jsxScope);
+                contextualManagedProps = ApplyJsxIntrinsicAttributes(
+                    contextualManagedProps,
+                    returnType,
+                    signature.IsConstruct,
+                    jsxScope);
+            }
+
             propsForCheck ??= managedProps;
+            propsForContext ??= contextualManagedProps;
         }
 
         var elementType = elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);
         if (propsForCheck is not null)
         {
+            RecheckJsxAttributeCallbacks(rawAttributes, propsForCheck, propsForContext);
             CheckJsxAttributes(tagName, rawAttributes, propsForCheck);
         }
 
         CheckJsxReturnBound(tagName, rawTagType, elementType, jsxScope);
     }
 
-    private JsxAttributesResult BuildJsxAttributes(JsxAttributesSyntax attributes, TsType? effectiveProps = null)
+    private JsxAttributesResult BuildJsxAttributes(
+        JsxAttributesSyntax attributes,
+        TsType? effectiveProps = null,
+        bool deferCallbackDiagnostics = false)
     {
         var result = new JsxAttributesResult();
         foreach (var element in attributes.Properties)
@@ -2266,7 +2350,27 @@ public sealed partial class Checker
                         attributeContext = GetFunctionAttributeContextType(targetProperty.Type);
                     }
 
-                    var rawType = EvaluateRawJsxAttribute(attribute, attributeContext);
+                    var deferredCallback = deferCallbackDiagnostics &&
+                        effectiveProps is null &&
+                        attribute.Initializer is JsxExpressionSyntax { Expression: { } initializerExpression } &&
+                        UnwrapParentheses(initializerExpression) is ArrowFunctionSyntax or FunctionExpressionSyntax;
+                    TsType rawType;
+                    if (deferredCallback)
+                    {
+                        _diagnosticSuppressionDepth++;
+                        try
+                        {
+                            rawType = EvaluateRawJsxAttribute(attribute, attributeContext);
+                        }
+                        finally
+                        {
+                            _diagnosticSuppressionDepth--;
+                        }
+                    }
+                    else
+                    {
+                        rawType = EvaluateRawJsxAttribute(attribute, attributeContext);
+                    }
                     result.Direct.Add((attribute, name, attribute.Name.Span, rawType));
                     SetJsxAttributeProperty(result.RawProperties, new TsProperty(name, rawType, false, false));
                     break;
@@ -2298,24 +2402,7 @@ public sealed partial class Checker
 
     private static TsType? GetFunctionAttributeContextType(TsType rawType)
     {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is FunctionType)
-        {
-            return type;
-        }
-
-        if (type is UnionType union)
-        {
-            var nonNullish = union.Types
-                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
-                .ToArray();
-            if (nonNullish.Length == 1 && TypeRelations.Materialize(nonNullish[0]) is FunctionType function)
-            {
-                return function;
-            }
-        }
-
-        return null;
+        return FindContextualFunctionType(rawType);
     }
 
     private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute, TsType? contextualType = null)
@@ -2355,6 +2442,50 @@ public sealed partial class Checker
         else
         {
             properties.Add(property);
+        }
+    }
+
+    private void RecheckJsxAttributeCallbacks(
+        JsxAttributesResult raw,
+        TsType? propsForCheck,
+        TsType? propsForContext)
+    {
+        for (var i = 0; i < raw.Direct.Count; i++)
+        {
+            var entry = raw.Direct[i];
+            if (entry.Attribute.Initializer is not JsxExpressionSyntax { Expression: { } expression } ||
+                UnwrapParentheses(expression) is not (ArrowFunctionSyntax or FunctionExpressionSyntax))
+            {
+                continue;
+            }
+
+            FunctionType? checkedFunction = null;
+            if (propsForCheck is not null &&
+                !IsJsxUnconstrainedProps(propsForCheck) &&
+                TryFindJsxProperty(propsForCheck, entry.Name, out var checkedProperty))
+            {
+                checkedFunction = FindContextualFunctionType(checkedProperty.Type);
+            }
+
+            FunctionType? contextualFunction = null;
+            if (propsForContext is not null &&
+                !IsJsxUnconstrainedProps(propsForContext) &&
+                TryFindJsxProperty(propsForContext, entry.Name, out var contextualProperty))
+            {
+                contextualFunction = FindContextualFunctionType(contextualProperty.Type);
+            }
+
+            var checkedParametersAreAny = checkedFunction is not null &&
+                checkedFunction.Parameters.All(static parameter =>
+                    TypeRelations.Materialize(parameter.Type).IsAny);
+            var useContextualFunction = contextualFunction is not null &&
+                (checkedFunction is null || checkedParametersAreAny);
+            var selectedContext = useContextualFunction ? contextualFunction : checkedFunction;
+            var updatedType = selectedContext is not null
+                ? CheckExpressionWithContextResult(expression, selectedContext).Type
+                : CheckExpression(expression);
+            raw.Direct[i] = (entry.Attribute, entry.Name, entry.NameSpan, updatedType);
+            SetJsxAttributeProperty(raw.RawProperties, new TsProperty(entry.Name, updatedType, false, false));
         }
     }
 
@@ -2661,6 +2792,34 @@ public sealed partial class Checker
         }
 
         return mapping;
+    }
+
+    private static TsType BuildJsxContextualParameter(
+        TsType rawPropsParameter,
+        JsxSignatureInfo signature,
+        IReadOnlyDictionary<object, TsType> inferredMapping)
+    {
+        if (signature.TypeParameters.Count == 0)
+        {
+            return rawPropsParameter;
+        }
+
+        var contextualMapping = new Dictionary<object, TsType>(
+            inferredMapping,
+            ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            if (typeParameter.Constraint is null)
+            {
+                continue;
+            }
+
+            var contextualConstraint = TypeRelations.Materialize(
+                TypeRelations.Substitute(typeParameter.Constraint, inferredMapping));
+            contextualMapping[typeParameter.Identity] = contextualConstraint;
+        }
+
+        return TypeRelations.Materialize(TypeRelations.Substitute(rawPropsParameter, contextualMapping));
     }
 
     private string? GetJsxElementPropertiesName(NamespaceScope? scope)

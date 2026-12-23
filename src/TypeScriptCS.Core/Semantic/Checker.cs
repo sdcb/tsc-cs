@@ -2454,7 +2454,7 @@ public sealed partial class Checker
                 }
 
                 return;
-            case ArrayLiteralExpressionSyntax arrayLiteral when context is ArrayType arrayContext:
+            case ArrayLiteralExpressionSyntax arrayLiteral when TryGetContextualArrayType(context, out var arrayContext):
                 foreach (var element in arrayLiteral.Elements)
                 {
                     if (element is SpreadElementSyntax spread)
@@ -3575,6 +3575,14 @@ public sealed partial class Checker
                     ? restArray.ElementType
                     : parameter.Type;
                 InferTypeArguments(inferenceTarget, argumentTypes[i], mapping, typeParameters);
+            }
+        }
+
+        if (mapping.Count > 0)
+        {
+            for (var i = 0; i < argumentTypes.Length; i++)
+            {
+                argumentTypes[i] = TypeRelations.Materialize(TypeRelations.Substitute(argumentTypes[i], mapping));
             }
         }
 
@@ -4965,6 +4973,11 @@ public sealed partial class Checker
                 return;
             }
 
+            if (Mapping.Count > 0)
+            {
+                argumentType = TypeRelations.Materialize(TypeRelations.Substitute(argumentType, Mapping));
+            }
+
             if (argumentType is LiteralType &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
@@ -5393,26 +5406,36 @@ public sealed partial class Checker
                     }
                 }
 
-                foreach (var parameterProperty in parameterObject.Properties)
+                foreach (var deferFunctionProperties in new[] { false, true })
                 {
-                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    foreach (var parameterProperty in parameterObject.Properties)
                     {
-                        break;
-                    }
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            break;
+                        }
 
-                    if (!TypeRelations.MayContainUnmappedTypeParameter(
-                            parameterProperty.Type,
-                            state.TargetIdentities,
-                            state.Mapping,
-                            state.ActiveChecks))
-                    {
-                        continue;
-                    }
+                        var isFunctionProperty =
+                            TypeRelations.Materialize(parameterProperty.Type) is FunctionType;
+                        if (isFunctionProperty != deferFunctionProperties)
+                        {
+                            continue;
+                        }
 
-                    var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Name == parameterProperty.Name);
-                    if (argumentProperty is not null)
-                    {
-                        InferTypeArgumentsCore(parameterProperty.Type, argumentProperty.Type, state, depth + 1);
+                        if (!TypeRelations.MayContainUnmappedTypeParameter(
+                                parameterProperty.Type,
+                                state.TargetIdentities,
+                                state.Mapping,
+                                state.ActiveChecks))
+                        {
+                            continue;
+                        }
+
+                        var argumentProperty = argumentObject.Properties.FirstOrDefault(property => property.Name == parameterProperty.Name);
+                        if (argumentProperty is not null)
+                        {
+                            InferTypeArgumentsCore(parameterProperty.Type, argumentProperty.Type, state, depth + 1);
+                        }
                     }
                 }
 
