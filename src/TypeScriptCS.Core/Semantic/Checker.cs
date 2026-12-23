@@ -50,6 +50,9 @@ public sealed partial class Checker
 {
     private static readonly IReadOnlyDictionary<string, TsType> EmptyTypeEnvironment = ImmutableDictionary<string, TsType>.Empty;
     private static readonly ConditionalWeakTable<ModuleLinkContext, ProgramGlobalScope> ProgramGlobalScopes = new();
+    private static readonly InferTypePlaceholder InferenceContextPlaceholder = new("unknown");
+    [ThreadStatic]
+    private static int t_inferenceContextPlaceholderDepth;
 
     private readonly SourceFileSyntax _sourceFile;
     private readonly DiagnosticBag _diagnostics;
@@ -91,6 +94,8 @@ public sealed partial class Checker
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
+    private TypeResolver? _silentDefaultTypeResolver;
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
         : this(sourceFile, diagnostics, libraries: null)
@@ -1228,6 +1233,19 @@ public sealed partial class Checker
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
         var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
+        // Provenance: upstream checks function expression return expressions against the
+        // contextual signature return type (checkFunctionExpression -> getContextualType).
+        // Arrows already propagate this context; apply the same rule to unannotated
+        // non-async function expressions so new Promise((resolve) => ...) in a
+        // () => Promise<T> context receives T and declared defaults such as
+        // Promise.then's TResult2 = never remain meaningful.
+        var contextualReturnType = !isConstructor &&
+            !isAsync &&
+            !declaration.IsGenerator &&
+            declaration.ReturnType is null &&
+            contextualType?.ReturnType is { } declaredContextualReturn
+            ? declaredContextualReturn
+            : null;
         if (isAsync && declaration.ReturnType is not null && asyncReturnType is null)
         {
             Report(declaration.ReturnType.Span, 1064, DiagnosticMessages.Format(1064, parameters.ReturnType.DisplayName));
@@ -1306,9 +1324,9 @@ public sealed partial class Checker
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _flow = functionFlow;
         SeedCapturedParameterNarrowings(previousFlow, functionFlow, functionScope, hoisted.Values);
-        _currentReturnType = isConstructor ? PrimitiveType.Any : bodyReturnType;
+        _currentReturnType = isConstructor ? PrimitiveType.Any : contextualReturnType ?? bodyReturnType;
         _currentAsyncReturnType = isConstructor ? null : asyncReturnType;
-        _currentReturnTypeIsContextual = false;
+        _currentReturnTypeIsContextual = contextualReturnType is not null;
         _currentReturnTypeWasInferred = collectInferredReturns;
         List<TsType>? collectedReturnTypes = null;
         if (collectInferredReturns)
@@ -3309,6 +3327,7 @@ public sealed partial class Checker
         try
         {
             callee = CheckExpression(call.Expression);
+            callee = WithResolvedDeclaredDefaults(callee, receiverType: null);
         }
         finally
         {
@@ -3630,6 +3649,7 @@ public sealed partial class Checker
             if (parameterType is not null && inferenceIdentities is not null &&
                 ContainsUnresolvedTypeParameter(parameterType, inferenceIdentities))
             {
+                var usesInferenceContextPlaceholder = false;
                 if (parameterType is TypeParameterType { Constraint: TupleType } &&
                     UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax tupleLiteral &&
                     tupleLiteral.Elements.All(static element => element is not SpreadElementSyntax))
@@ -3778,13 +3798,55 @@ public sealed partial class Checker
                 }
                 else
                 {
-                    parameterType = null;
+                    // Provenance: upstream inference.go marks contextual inference
+                    // placeholders as non-inferrable (anyFunctionType / nonInferrableAnyType)
+                    // so open outer inference variables do not become candidates for an
+                    // inner generic call. Preserve concrete contextual function parameters
+                    // for call expressions (for example Promise.then(map(([b, s]) => ...)))
+                    // while replacing open outer return variables with a non-inferrable
+                    // placeholder.
+                    if (UnwrapParentheses(arguments[i]) is CallExpressionSyntax &&
+                        TryCreateContextualCallReturnType(parameterType, mapping, inferenceIdentities, out var contextualCallType))
+                    {
+                        parameterType = contextualCallType;
+                        usesInferenceContextPlaceholder = true;
+                    }
+                    else
+                    {
+                        parameterType = null;
+                    }
+                }
+
+                if (parameterType is not null)
+                {
+                    if (usesInferenceContextPlaceholder)
+                    {
+                        t_inferenceContextPlaceholderDepth++;
+                    }
+
+                    try
+                    {
+                        argumentTypes[i] = CheckExpressionWithContextPropagated(arguments[i], parameterType).Type;
+                    }
+                    finally
+                    {
+                        if (usesInferenceContextPlaceholder)
+                        {
+                            t_inferenceContextPlaceholderDepth--;
+                        }
+                    }
+                }
+                else
+                {
+                    argumentTypes[i] = CheckExpression(arguments[i]);
                 }
             }
-
-            argumentTypes[i] = parameterType is not null
-                ? CheckExpressionWithContextPropagated(arguments[i], parameterType).Type
-                : CheckExpression(arguments[i]);
+            else
+            {
+                argumentTypes[i] = parameterType is not null
+                    ? CheckExpressionWithContextPropagated(arguments[i], parameterType).Type
+                    : CheckExpression(arguments[i]);
+            }
 
             if (UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
                 TypeRelations.Materialize(argumentTypes[i]) is ArrayType { IsReadonly: true })
@@ -3828,9 +3890,10 @@ public sealed partial class Checker
             return;
         }
 
+        var hasInferentialFunction = TryGetInferentialFunctionType(argumentType, out var argumentFunction);
         var refineProvisionalContext = false;
         if (TypeRelations.Materialize(parameterType) is FunctionType parameterFunction &&
-            TryGetInferentialFunctionType(argumentType, out var argumentFunction) &&
+            hasInferentialFunction &&
             argumentFunction.TypeParameters.Count == 0)
         {
             var contextualParameters = typeParameters
@@ -3854,7 +3917,12 @@ public sealed partial class Checker
             }
         }
 
-        if (!refineProvisionalContext)
+        var parameterIsFunction = TypeRelations.Materialize(parameterType) is FunctionType;
+        var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
+            contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+            ReferenceEquals(pair.Value, provisional) &&
+            TypeRelations.Materialize(provisional) is FunctionType);
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -3882,8 +3950,23 @@ public sealed partial class Checker
             if (contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(mapping[pair.Key], provisional))
             {
-                mapping[pair.Key] = pair.Value;
-                contextualReturnMapping.Remove(pair.Key);
+                // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+                // gives contextual return inference InferencePriorityReturnType, which is
+                // lower priority than argument inference. When a union contextual return
+                // (for example foldMapWithIndex's overload union) provisionally binds a
+                // type parameter to a stale function type from one union arm, a concrete
+                // non-function argument candidate must replace it. Literal/object
+                // provisional bindings remain because the argument may have been shaped
+                // by that contextual type.
+                var replaceFunctionProvisional =
+                    !parameterIsFunction &&
+                    TypeRelations.Materialize(provisional) is FunctionType &&
+                    TypeRelations.Materialize(pair.Value) is not FunctionType;
+                if (refineProvisionalContext || replaceFunctionProvisional)
+                {
+                    mapping[pair.Key] = pair.Value;
+                    contextualReturnMapping.Remove(pair.Key);
+                }
             }
         }
     }
@@ -5203,6 +5286,266 @@ public sealed partial class Checker
             : TypeRelations.Materialize(TypeRelations.Substitute(fallback, mapping));
     }
 
+    private static bool ContainsUnresolvedInferenceTypeParameter(
+        TsType type,
+        HashSet<object> identities) =>
+        identities.Count > 0 &&
+        ContainsAnyTypeParameterIdentityCore(
+            type,
+            identities.Contains,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+
+    private static bool TryCreateContextualCallReturnType(
+        TsType parameterType,
+        IReadOnlyDictionary<object, TsType> mapping,
+        HashSet<object> inferenceIdentities,
+        out TsType contextualType)
+    {
+        contextualType = parameterType;
+        if (FindContextualFunctionType(parameterType) is not { } contextualFunction)
+        {
+            return false;
+        }
+
+        var unresolvedIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var identity in inferenceIdentities)
+        {
+            if (!mapping.ContainsKey(identity))
+            {
+                unresolvedIdentities.Add(identity);
+            }
+        }
+
+        if (unresolvedIdentities.Count == 0 ||
+            contextualFunction.Parameters.Any(parameter =>
+                ContainsUnresolvedInferenceTypeParameter(parameter.Type, unresolvedIdentities)) ||
+            !ContainsAnyTypeParameterIdentityCore(
+                contextualFunction.ReturnType,
+                unresolvedIdentities.Contains,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0))
+        {
+            return false;
+        }
+
+        var placeholderMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var identity in unresolvedIdentities)
+        {
+            placeholderMapping[identity] = InferenceContextPlaceholder;
+        }
+
+        var sanitizedReturnType = TypeRelations.Substitute(contextualFunction.ReturnType, placeholderMapping);
+        contextualType = new FunctionType(
+            contextualFunction.Parameters,
+            sanitizedReturnType,
+            contextualFunction.Name,
+            typeParameterNames: contextualFunction.TypeParameterNames,
+            typeParameters: contextualFunction.TypeParameters,
+            typePredicate: contextualFunction.TypePredicate,
+            aliasDisplayName: contextualFunction.AliasDisplayName);
+        return true;
+    }
+
+    private static bool IsLiteralLikeConstraint(TsType type)
+    {
+        // Constraint validation is limited to concrete literal/primitive constraints
+        // where TypeRelations can decide assignability without the upstream comparer's
+        // TernaryMaybe result for unresolved or structural type variables.
+        type = TypeRelations.Materialize(type);
+        return type switch
+        {
+            LiteralType => true,
+            PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } => true,
+            UnionType union => union.Types.All(static member =>
+                member is LiteralType ||
+                member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
+            IntersectionType intersection => intersection.Types.Any(static member =>
+                member is LiteralType ||
+                member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
+            _ => false,
+        };
+    }
+
+    private TsType WithResolvedDeclaredDefaults(TsType rawType, TsType? receiverType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is FunctionType function
+            ? WithResolvedDeclaredDefaults(function, receiverType)
+            : rawType;
+    }
+
+    // Provenance: upstream gated default instantiation belongs to
+    // getInferredType -> getDefaultFromTypeParameter (internal/checker/inference.go and
+    // checker.go). Bundled libraries intentionally resolve their declarations without
+    // materializing type-parameter defaults (TypeResolver.PreferLibraryTypes), so a call
+    // such as Promise.then<TResult1 = T, TResult2 = never> would otherwise complete
+    // TResult2 to unknown instead of never. Recover those declared defaults at the call /
+    // property boundary where the receiver's type arguments are available.
+    private FunctionType WithResolvedDeclaredDefaults(FunctionType function, TsType? receiverType)
+    {
+        if (_libraries is null ||
+            _sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal) ||
+            !HasUnresolvedDeclaredDefaults(function.TypeParameters))
+        {
+            return function;
+        }
+
+        if (receiverType is null && _resolvedGenericDefaultFunctions.TryGetValue(function, out var cached))
+        {
+            return cached;
+        }
+
+        var environment = BuildDeclaredDefaultEnvironment(function.TypeParameters, receiverType);
+        var resolvedParameters = ResolveDeclaredDefaultTypeParameters(function.TypeParameters, environment);
+        if (ReferenceEquals(resolvedParameters, function.TypeParameters))
+        {
+            return function;
+        }
+
+        var resolvedFunction = new FunctionType(
+            function.Parameters,
+            function.ReturnType,
+            function.Name,
+            typeParameterNames: function.TypeParameterNames,
+            typeParameters: resolvedParameters,
+            typePredicate: function.TypePredicate,
+            aliasDisplayName: function.AliasDisplayName);
+        if (receiverType is null)
+        {
+            _resolvedGenericDefaultFunctions[function] = resolvedFunction;
+        }
+
+        return resolvedFunction;
+    }
+
+    private static bool HasUnresolvedDeclaredDefaults(IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        foreach (var parameter in typeParameters)
+        {
+            if (parameter.DefaultType is null &&
+                parameter.Identity is TypeParameterSyntax { Default: not null })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Dictionary<string, TsType> BuildDeclaredDefaultEnvironment(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        TsType? receiverType)
+    {
+        var environment = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        foreach (var parameter in typeParameters)
+        {
+            environment[parameter.Name] = parameter;
+        }
+
+        var receiver = receiverType is null ? null : TypeRelations.Materialize(receiverType);
+        if (receiver is TypeParameterType { Constraint: not null } constrainedReceiver)
+        {
+            receiver = TypeRelations.Materialize(constrainedReceiver.Constraint);
+        }
+
+        if (receiver is ObjectType receiverObject)
+        {
+            if (receiverObject.TypeArguments is { Count: > 0 } typeArguments)
+            {
+                foreach (var pair in typeArguments)
+                {
+                    environment[pair.Key] = pair.Value;
+                }
+            }
+
+            if (receiverObject.GenericSymbol is InterfaceSymbol genericSymbol &&
+                receiverObject.GenericArguments is { Count: > 0 } genericArguments)
+            {
+                var parameters = genericSymbol.Declaration.TypeParameters;
+                for (var i = 0; i < parameters.Count && i < genericArguments.Count; i++)
+                {
+                    environment[parameters[i].Name.Value] = genericArguments[i];
+                }
+            }
+        }
+        else if (receiver is ArrayType arrayReceiver)
+        {
+            environment["T"] = arrayReceiver.ElementType;
+        }
+
+        return environment;
+    }
+
+    private IReadOnlyList<TypeParameterType> ResolveDeclaredDefaultTypeParameters(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        Dictionary<string, TsType> environment)
+    {
+        if (!HasUnresolvedDeclaredDefaults(typeParameters))
+        {
+            return typeParameters;
+        }
+
+        TypeParameterType[]? resolved = null;
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            var parameter = typeParameters[i];
+            if (parameter.DefaultType is not null ||
+                parameter.Identity is not TypeParameterSyntax { Default: not null })
+            {
+                continue;
+            }
+
+            var defaultType = ResolveDeclaredDefaultSyntax(parameter, environment);
+            if (defaultType is null)
+            {
+                continue;
+            }
+
+            resolved ??= typeParameters.ToArray();
+            var enriched = parameter.WithDefaultMetadata(parameter.Constraint, defaultType);
+            resolved[i] = enriched;
+            environment[enriched.Name] = enriched;
+        }
+
+        return resolved ?? typeParameters;
+    }
+
+    private TsType? ResolveDeclaredDefaultSyntax(
+        TypeParameterType parameter,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (parameter.Identity is not TypeParameterSyntax { Default: { } defaultSyntax })
+        {
+            return null;
+        }
+
+        if (defaultSyntax is TypeReferenceSyntax { TypeArguments.Count: 0 } reference &&
+            environment.TryGetValue(reference.TypeName.Value, out var direct))
+        {
+            return direct;
+        }
+
+        var resolver = _silentDefaultTypeResolver;
+        if (resolver is null)
+        {
+            resolver = new TypeResolver(
+                _sourceFile.Source,
+                new DiagnosticBag(),
+                _types,
+                _values,
+                resolveValueType: null,
+                libraries: _libraries);
+            resolver.LocalValueLookup = LookupLocalValue;
+            resolver.LocalTypeLookup = LookupLocalType;
+            resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+            _silentDefaultTypeResolver = resolver;
+        }
+
+        var resolved = resolver.ResolveType(defaultSyntax, environment);
+        return resolved is ErrorType ? null : TypeRelations.Materialize(resolved);
+    }
+
     private static void CompleteGenericMapping(
         Dictionary<object, TsType> mapping,
         IReadOnlyList<TypeParameterType> typeParameters)
@@ -5303,9 +5646,59 @@ public sealed partial class Checker
 
         public void TryBind(object identity, TsType argumentType)
         {
+            if (t_inferenceContextPlaceholderDepth > 0 &&
+                ContainsAnyTypeParameterIdentityCore(
+                    argumentType,
+                    static candidate => ReferenceEquals(candidate, Checker.InferenceContextPlaceholder.Identity),
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0))
+            {
+                return;
+            }
+
             if (!TargetIdentities.Contains(identity) || Mapping.ContainsKey(identity))
             {
                 return;
+            }
+
+            if (_targetParameters.TryGetValue(identity, out var constrainedParameter) &&
+                constrainedParameter.ActualConstraint is { } declaredConstraint &&
+                !ContainsAnyTypeParameterIdentityCore(
+                    declaredConstraint,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0) &&
+                !ContainsAnyTypeParameterIdentityCore(
+                    argumentType,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0))
+            {
+                // Provenance: upstream getInferredType (internal/checker/inference.go) drops
+                // an inferred candidate that is not assignable to the type parameter's
+                // declared constraint and falls back to the constraint (or default). Use
+                // ActualConstraint rather than Constraint because WithInferenceDefault
+                // temporarily places the declared default in Constraint. Comparisons that
+                // involve another type parameter are left open (the upstream comparer
+                // reports TernaryMaybe rather than false for those).
+                var constraint = TypeRelations.Materialize(
+                    TypeRelations.Substitute(declaredConstraint, Mapping));
+                if (!TypeRelations.MayContainUnmappedTypeParameter(
+                        constraint,
+                        TargetIdentities,
+                        Mapping,
+                        ActiveChecks) &&
+                    !ContainsAnyTypeParameterIdentityCore(
+                        constraint,
+                        static _ => true,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                        0) &&
+                    IsLiteralLikeConstraint(constraint) &&
+                    !TypeRelations.IsAssignableTo(argumentType, constraint) &&
+                    !AreKnownIdentical(argumentType, constraint))
+                {
+                    return;
+                }
             }
 
             if ((argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
@@ -5720,17 +6113,44 @@ public sealed partial class Checker
 
                 return;
             case IntersectionType parameterIntersection:
-                foreach (var parameterMember in parameterIntersection.Types)
                 {
-                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    // Provenance: upstream inferToMultipleTypes
+                    // (internal/checker/inference.go) infers structural intersection
+                    // members, but only infers a single naked type variable. An
+                    // intersection of multiple naked variables (for example
+                    // DataLast & DataFirst in dual's return type) makes no inference
+                    // from a non-intersection source.
+                    var directIntersectionParameters = parameterIntersection.Types
+                        .OfType<TypeParameterType>()
+                        .ToArray();
+                    foreach (var parameterMember in parameterIntersection.Types)
                     {
-                        break;
+                        if (state.IsComplete || state.RemainingSteps <= 0)
+                        {
+                            return;
+                        }
+
+                        if (parameterMember is TypeParameterType)
+                        {
+                            continue;
+                        }
+
+                        InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
                     }
 
-                    InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
-                }
+                    if (directIntersectionParameters.Length == 1 &&
+                        !state.IsComplete &&
+                        state.RemainingSteps > 0)
+                    {
+                        InferTypeArgumentsCore(
+                            directIntersectionParameters[0],
+                            argumentType,
+                            state,
+                            depth + 1);
+                    }
 
-                return;
+                    return;
+                }
             case ObjectType parameterObject when
                 parameterObject.Name is { } iterableName &&
                 BaseGenericName(iterableName) == "Iterable":
@@ -6003,8 +6423,22 @@ public sealed partial class Checker
         InferenceState state,
         int depth)
     {
+        if (state.PreserveGenericFunctionParameters &&
+            depth > 0 &&
+            (parameterFunction.TypeParameters.Count > 0 || argumentFunction.TypeParameters.Count > 0))
+        {
+            // Provenance: upstream inferFromSignatures
+            // (internal/checker/inference.go) infers from getBaseSignature(source) to
+            // getErasedSignature(target). Preserving generic parameters is only valid for
+            // the top-level contextual signature; below it, method-scoped type parameters
+            // must not bind outer inference variables (for example nested Promise.then
+            // methods sharing the same declaration identity).
+            parameterFunction = EraseInferenceSignatureTypeParameters(parameterFunction, eraseToAny: true);
+            argumentFunction = EraseInferenceSignatureTypeParameters(argumentFunction, eraseToAny: false);
+        }
+
         var instantiatedArgument = argumentFunction;
-        var usedFallbackTypeParameter = false;
+        var usedUnconstrainedFallbackTypeParameter = false;
         if (!state.PreserveGenericFunctionParameters && argumentFunction.TypeParameters.Count > 0)
         {
             var contextualFunction = parameterFunction;
@@ -6032,10 +6466,10 @@ public sealed partial class Checker
                 argumentFunction,
                 contextualFunction,
                 state,
-                out usedFallbackTypeParameter);
+                out usedUnconstrainedFallbackTypeParameter);
         }
 
-        if (!usedFallbackTypeParameter)
+        if (!usedUnconstrainedFallbackTypeParameter)
         {
             InferTypeArgumentsCore(parameterFunction.ReturnType, instantiatedArgument.ReturnType, state, depth + 1);
         }
@@ -6118,11 +6552,69 @@ public sealed partial class Checker
         InferTypeArgumentsCore(restParameter.Type, new TupleType(tupleElements), state, depth + 1);
     }
 
+    private static FunctionType EraseInferenceSignatureTypeParameters(
+        FunctionType function,
+        bool eraseToAny)
+    {
+        if (function.TypeParameters.Count == 0)
+        {
+            return function;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        if (eraseToAny)
+        {
+            foreach (var typeParameter in function.TypeParameters)
+            {
+                mapping[typeParameter.Identity] = PrimitiveType.Any;
+            }
+        }
+        else
+        {
+            foreach (var typeParameter in function.TypeParameters)
+            {
+                mapping[typeParameter.Identity] = typeParameter.ActualConstraint is { } constraint
+                    ? TypeRelations.Materialize(TypeRelations.Substitute(constraint, mapping))
+                    : PrimitiveType.Unknown;
+            }
+
+            foreach (var typeParameter in function.TypeParameters)
+            {
+                if (typeParameter.ActualConstraint is { } constraint)
+                {
+                    mapping[typeParameter.Identity] = TypeRelations.Materialize(
+                        TypeRelations.Substitute(constraint, mapping));
+                }
+            }
+        }
+
+        var parameters = function.Parameters
+            .Select(parameter => parameter with
+            {
+                Type = MaterializeNestedDeferredTypes(TypeRelations.Substitute(parameter.Type, mapping)),
+            })
+            .ToArray();
+        var returnType = MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.ReturnType, mapping));
+        var typePredicate = function.TypePredicate is null
+            ? null
+            : new TypePredicateInfo(
+                function.TypePredicate.ParameterName,
+                MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)));
+        return new FunctionType(
+            parameters,
+            returnType,
+            function.Name,
+            typeParameterNames: [],
+            typeParameters: [],
+            typePredicate: typePredicate,
+            aliasDisplayName: function.AliasDisplayName);
+    }
+
     private static FunctionType InstantiateFunctionArgumentInContext(
         FunctionType argumentFunction,
         FunctionType contextualFunction,
         InferenceState calleeState,
-        out bool usedFallbackTypeParameter)
+        out bool usedUnconstrainedFallbackTypeParameter)
     {
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var argumentState = new InferenceState(mapping, argumentFunction.TypeParameters, 1024);
@@ -6143,7 +6635,7 @@ public sealed partial class Checker
             InferTypeArgumentsCore(argumentFunction.Parameters[i].Type, contextualParameterType, argumentState, 1);
         }
 
-        usedFallbackTypeParameter = false;
+        usedUnconstrainedFallbackTypeParameter = false;
         foreach (var typeParameter in argumentFunction.TypeParameters)
         {
             if (mapping.ContainsKey(typeParameter.Identity))
@@ -6151,7 +6643,12 @@ public sealed partial class Checker
                 continue;
             }
 
-            usedFallbackTypeParameter = true;
+            // A declared default (for example right<E = never, A = never>) produces a
+            // meaningful instantiated return type that the enclosing call can still infer
+            // from. Only an unconstrained unknown fallback taints the return type enough to
+            // suppress the return inference in InferFunctionTypeArguments.
+            usedUnconstrainedFallbackTypeParameter |=
+                typeParameter.DefaultType is null && typeParameter.Constraint is null;
             mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
         }
 
@@ -6251,9 +6748,201 @@ public sealed partial class Checker
         var substituted = mapping is null
             ? returnType
             : TypeRelations.Substitute(returnType, mapping);
-        var normalized = NormalizeRestTupleFunctionType(TypeRelations.Materialize(substituted));
+        var normalized = NormalizeRestTupleFunctionType(MaterializeNestedDeferredTypes(substituted));
         CopyFunctionMetadata(returnType, normalized);
         return normalized;
+    }
+
+    // Provenance: upstream inference instantiates signatures with fresh type arguments
+    // and materializes conditional/indexed results before relating them. Substitution in
+    // this implementation can leave nested DeferredType wrappers inside function
+    // parameters and return types, so resolve them with a bounded structural walk.
+    private static TsType MaterializeNestedDeferredTypes(
+        TsType type,
+        HashSet<TsType>? active = null,
+        int depth = 0)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        if (depth > 12)
+        {
+            return materialized;
+        }
+
+        active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(materialized))
+        {
+            return materialized;
+        }
+
+        try
+        {
+            switch (materialized)
+            {
+                case ArrayType array:
+                {
+                    var element = MaterializeNestedDeferredTypes(array.ElementType, active, depth + 1);
+                    return ReferenceEquals(element, array.ElementType)
+                        ? array
+                        : new ArrayType(element, array.IsReadonly);
+                }
+                case TupleType tuple:
+                {
+                    var changed = false;
+                    var elements = new TsType[tuple.ElementTypes.Count];
+                    for (var i = 0; i < elements.Length; i++)
+                    {
+                        elements[i] = MaterializeNestedDeferredTypes(tuple.ElementTypes[i], active, depth + 1);
+                        changed |= !ReferenceEquals(elements[i], tuple.ElementTypes[i]);
+                    }
+
+                    TsType[]? declared = null;
+                    if (tuple.DeclaredElementTypes is { } declaredElements)
+                    {
+                        declared = new TsType[declaredElements.Count];
+                        for (var i = 0; i < declared.Length; i++)
+                        {
+                            declared[i] = MaterializeNestedDeferredTypes(declaredElements[i], active, depth + 1);
+                            changed |= !ReferenceEquals(declared[i], declaredElements[i]);
+                        }
+                    }
+
+                    return changed
+                        ? new TupleType(elements, tuple.IsReadonly, tuple.OptionalElements, declared)
+                        : tuple;
+                }
+                case UnionType union:
+                {
+                    var changed = false;
+                    var members = new TsType[union.Types.Count];
+                    for (var i = 0; i < members.Length; i++)
+                    {
+                        members[i] = MaterializeNestedDeferredTypes(union.Types[i], active, depth + 1);
+                        changed |= !ReferenceEquals(members[i], union.Types[i]);
+                    }
+
+                    if (!changed)
+                    {
+                        return union;
+                    }
+
+                    var rebuiltUnion = new UnionType(members);
+                    rebuiltUnion.AliasDisplayName = union.AliasDisplayName;
+                    return rebuiltUnion;
+                }
+                case IntersectionType intersection:
+                {
+                    var changed = false;
+                    var members = new TsType[intersection.Types.Count];
+                    for (var i = 0; i < members.Length; i++)
+                    {
+                        members[i] = MaterializeNestedDeferredTypes(intersection.Types[i], active, depth + 1);
+                        changed |= !ReferenceEquals(members[i], intersection.Types[i]);
+                    }
+
+                    if (!changed)
+                    {
+                        return intersection;
+                    }
+
+                    var rebuiltIntersection = new IntersectionType(members);
+                    rebuiltIntersection.AliasDisplayName = intersection.AliasDisplayName;
+                    return rebuiltIntersection;
+                }
+                case FunctionType function:
+                {
+                    var changed = false;
+                    var parameters = new ParameterType[function.Parameters.Count];
+                    for (var i = 0; i < parameters.Length; i++)
+                    {
+                        var parameter = function.Parameters[i];
+                        var parameterType = MaterializeNestedDeferredTypes(parameter.Type, active, depth + 1);
+                        changed |= !ReferenceEquals(parameterType, parameter.Type);
+                        parameters[i] = ReferenceEquals(parameterType, parameter.Type)
+                            ? parameter
+                            : parameter with { Type = parameterType };
+                    }
+
+                    var returnType = MaterializeNestedDeferredTypes(function.ReturnType, active, depth + 1);
+                    changed |= !ReferenceEquals(returnType, function.ReturnType);
+                    TypePredicateInfo? predicate = null;
+                    if (function.TypePredicate is { } typePredicate)
+                    {
+                        var assertedType = MaterializeNestedDeferredTypes(typePredicate.AssertedType, active, depth + 1);
+                        changed |= !ReferenceEquals(assertedType, typePredicate.AssertedType);
+                        predicate = ReferenceEquals(assertedType, typePredicate.AssertedType)
+                            ? typePredicate
+                            : new TypePredicateInfo(typePredicate.ParameterName, assertedType);
+                    }
+
+                    return changed
+                        ? new FunctionType(
+                            parameters,
+                            returnType,
+                            function.Name,
+                            typeParameterNames: function.TypeParameterNames,
+                            typeParameters: function.TypeParameters,
+                            typePredicate: predicate,
+                            aliasDisplayName: function.AliasDisplayName)
+                        : function;
+                }
+                case ConstructorType constructor:
+                {
+                    var changed = false;
+                    var parameters = new ParameterType[constructor.Parameters.Count];
+                    for (var i = 0; i < parameters.Length; i++)
+                    {
+                        var parameter = constructor.Parameters[i];
+                        var parameterType = MaterializeNestedDeferredTypes(parameter.Type, active, depth + 1);
+                        changed |= !ReferenceEquals(parameterType, parameter.Type);
+                        parameters[i] = ReferenceEquals(parameterType, parameter.Type)
+                            ? parameter
+                            : parameter with { Type = parameterType };
+                    }
+
+                    var instanceType = MaterializeNestedDeferredTypes(constructor.InstanceType, active, depth + 1);
+                    changed |= !ReferenceEquals(instanceType, constructor.InstanceType);
+                    return changed
+                        ? new ConstructorType(
+                            parameters,
+                            instanceType,
+                            constructor.Name,
+                            typeParameters: constructor.TypeParameters)
+                        : constructor;
+                }
+                case ObjectType obj when
+                    obj.GenericSymbol is { } genericSymbol &&
+                    obj.GenericArguments is { Count: > 0 } genericArguments:
+                {
+                    var changed = false;
+                    var arguments = new TsType[genericArguments.Count];
+                    for (var i = 0; i < arguments.Length; i++)
+                    {
+                        arguments[i] = MaterializeNestedDeferredTypes(genericArguments[i], active, depth + 1);
+                        changed |= !ReferenceEquals(arguments[i], genericArguments[i]);
+                    }
+
+                    if (!changed)
+                    {
+                        return obj;
+                    }
+
+                    var rebuilt = genericSymbol switch
+                    {
+                        InterfaceSymbol interfaceSymbol => interfaceSymbol.Instantiate(arguments),
+                        TypeAliasSymbol aliasSymbol => aliasSymbol.Instantiate(arguments),
+                        ClassSymbol classSymbol => classSymbol.Instantiate(arguments),
+                        _ => null,
+                    };
+                    return rebuilt ?? obj;
+                }
+                default:
+                    return materialized;
+            }
+        }
+        finally
+        {
+            active.Remove(materialized);
+        }
     }
 
     private static bool ContainsUnmappedInferenceTypeParameter(TsType type, InferenceState state) =>
@@ -6760,7 +7449,7 @@ public sealed partial class Checker
 
         if (TryGetPropertyType(type, propertyName, out var propertyType))
         {
-            return TypeRelations.SubstituteThis(propertyType, type);
+            return WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(propertyType, type), type);
         }
 
         ReportMissingProperty(nameSpan, propertyName, type);
@@ -6802,7 +7491,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            propertyTypes.Add(TypeRelations.SubstituteThis(memberPropertyType, member));
+            propertyTypes.Add(WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(memberPropertyType, member), member));
         }
 
         if (missingMembers.Count == 0 && StrictNullChecks && nullishMembers.Length > 0)
