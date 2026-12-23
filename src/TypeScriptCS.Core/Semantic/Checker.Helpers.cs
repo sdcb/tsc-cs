@@ -2785,9 +2785,7 @@ public sealed partial class Checker
         {
             if (!mapping.ContainsKey(typeParameter.Identity))
             {
-                mapping[typeParameter.Identity] = typeParameter.Constraint is null
-                    ? PrimitiveType.Unknown
-                    : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+                mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
             }
         }
 

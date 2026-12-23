@@ -4674,9 +4674,7 @@ public sealed partial class Checker
             {
                 if (!mapping.ContainsKey(typeParameter.Identity))
                 {
-                    mapping[typeParameter.Identity] = typeParameter.Constraint is null
-                        ? PrimitiveType.Unknown
-                        : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+                    mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
                 }
             }
 
@@ -5082,9 +5080,7 @@ public sealed partial class Checker
         {
             if (!mapping.ContainsKey(typeParameter.Identity))
             {
-                mapping[typeParameter.Identity] = typeParameter.Constraint is null
-                    ? PrimitiveType.Unknown
-                    : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+                mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
             }
         }
 
@@ -5152,6 +5148,22 @@ public sealed partial class Checker
         return mapping;
     }
 
+    private static TsType GetMissingTypeArgument(
+        TypeParameterType typeParameter,
+        IReadOnlyDictionary<object, TsType> mapping)
+    {
+        // Provenance: upstream checkInferenceTypeArgumentContraCovariant
+        // (internal/checker/inference.go) prefers the declared default type for an
+        // unmapped type parameter and only then falls back to its constraint/unknown.
+        // In particular Promise.then<TResult1 = T, TResult2 = never> must complete
+        // TResult2 to never, not unknown, or Promise<void>.then(cb) becomes
+        // Promise<unknown>.
+        var fallback = typeParameter.DefaultType ?? typeParameter.Constraint;
+        return fallback is null
+            ? PrimitiveType.Unknown
+            : TypeRelations.Materialize(TypeRelations.Substitute(fallback, mapping));
+    }
+
     private static void CompleteGenericMapping(
         Dictionary<object, TsType> mapping,
         IReadOnlyList<TypeParameterType> typeParameters)
@@ -5163,9 +5175,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            mapping[typeParameter.Identity] = typeParameter.Constraint is null
-                ? PrimitiveType.Unknown
-                : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+            mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
         }
     }
 
@@ -6103,9 +6113,7 @@ public sealed partial class Checker
             }
 
             usedFallbackTypeParameter = true;
-            mapping[typeParameter.Identity] = typeParameter.Constraint is null
-                ? PrimitiveType.Unknown
-                : TypeRelations.Materialize(TypeRelations.Substitute(typeParameter.Constraint, mapping));
+            mapping[typeParameter.Identity] = GetMissingTypeArgument(typeParameter, mapping);
         }
 
         return InstantiateFunctionErasingTypeParameters(argumentFunction, mapping);
