@@ -3605,7 +3605,9 @@ public sealed class TypeResolver
     }
 
     internal static IReadOnlyList<ParameterSyntax> GetRuntimeParameters(IReadOnlyList<ParameterSyntax> parameters) =>
-        parameters.Where(static parameter => parameter.Name.Value != "this").ToArray();
+        parameters.Count > 0 && parameters[0].Name.Value == "this"
+            ? parameters.Skip(1).ToArray()
+            : parameters;
 
     private TsType ResolveTypeQuery(TypeQuerySyntax query, IReadOnlyDictionary<string, TsType> environment)
     {
