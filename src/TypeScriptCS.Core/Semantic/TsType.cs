@@ -93,11 +93,27 @@ public sealed class ArrayType(TsType elementType, bool isReadonly = false) : TsT
     public override string DisplayName => IsReadonly ? $"readonly {ElementType.DisplayName}[]" : $"{ElementType.DisplayName}[]";
 }
 
-public sealed class TupleType(IReadOnlyList<TsType> elementTypes, bool isReadonly = false) : TsType
+public sealed class TupleType(
+    IReadOnlyList<TsType> elementTypes,
+    bool isReadonly = false,
+    IReadOnlyList<bool>? optionalElements = null,
+    IReadOnlyList<TsType>? declaredElementTypes = null) : TsType
 {
     public IReadOnlyList<TsType> ElementTypes { get; } = elementTypes;
 
     public bool IsReadonly { get; } = isReadonly;
+
+    /// <summary>Per-element optional markers from tuple syntax such as <c>[number?]</c>.</summary>
+    public IReadOnlyList<bool>? OptionalElements { get; } = optionalElements;
+
+    /// <summary>Element types before the implicit <c>| undefined</c> added to optional elements.</summary>
+    public IReadOnlyList<TsType>? DeclaredElementTypes { get; } = declaredElementTypes;
+
+    public bool IsOptionalElement(int index) =>
+        OptionalElements is not null && index >= 0 && index < OptionalElements.Count && OptionalElements[index];
+
+    public TupleType WithReadonly(bool isReadonly) =>
+        new(ElementTypes, isReadonly, OptionalElements, DeclaredElementTypes);
 
     public override bool IsObjectLike => true;
 
@@ -119,6 +135,18 @@ public sealed class UnionType : TsType
             {
                 flattened.Add(type);
             }
+        }
+
+        if (flattened.Any(static type => type.IsAny))
+        {
+            Types = ImmutableArray.Create<TsType>(PrimitiveType.Any);
+            return;
+        }
+
+        if (flattened.Any(static type => type is PrimitiveType { DisplayName: "unknown" }))
+        {
+            Types = ImmutableArray.Create<TsType>(PrimitiveType.Unknown);
+            return;
         }
 
         // TypeScript orders intrinsic and object constituents consistently in printed unions (for
@@ -494,6 +522,19 @@ public static class TypeRelations
     private readonly record struct ComparisonPair(object SourceKey, object TargetKey);
 
     [ThreadStatic]
+    private static bool t_exactOptionalPropertyTypes;
+
+    /// <summary>
+    /// The checker sets this for the duration of a semantic check. Standalone relation tests use
+    /// the TypeScript default (non-exact optional properties).
+    /// </summary>
+    internal static bool ExactOptionalPropertyTypes
+    {
+        get => t_exactOptionalPropertyTypes;
+        set => t_exactOptionalPropertyTypes = value;
+    }
+
+    [ThreadStatic]
     private static HashSet<ComparisonPair>? t_active;
 
     public static bool IsAssignableTo(TsType source, TsType target) =>
@@ -542,7 +583,9 @@ public static class TypeRelations
 
         if (source is PrimitiveType { DisplayName: "unknown" })
         {
-            if (target is PrimitiveType { DisplayName: "unknown" or "any" })
+            if (target is PrimitiveType { DisplayName: "unknown" or "any" } ||
+                target is UnionType targetUnknownUnion &&
+                targetUnknownUnion.Types.Any(static type => type.IsAny || type is PrimitiveType { DisplayName: "unknown" }))
             {
                 return true;
             }
@@ -882,6 +925,12 @@ public static class TypeRelations
                         [$"  Target requires {targetTuple.ElementTypes.Count} element(s) but source may have fewer."]);
                     return false;
                 }
+
+                if (target is ObjectType targetArrayObject &&
+                    IsArrayLikeTargetAssignableTo(sourceArray.ElementType, targetArrayObject, active))
+                {
+                    return true;
+                }
             }
 
             if (source is TupleType sourceTuple)
@@ -932,6 +981,17 @@ public static class TypeRelations
                     }
 
                     return true;
+                }
+
+                if (target is ObjectType targetTupleObject)
+                {
+                    TsType tupleElementType = sourceTuple.ElementTypes.Count == 0
+                        ? PrimitiveType.Never
+                        : new UnionType(sourceTuple.ElementTypes);
+                    if (IsArrayLikeTargetAssignableTo(tupleElementType, targetTupleObject, active))
+                    {
+                        return true;
+                    }
                 }
             }
 
@@ -1211,7 +1271,10 @@ public static class TypeRelations
                 continue;
             }
 
-            if (!IsAssignableTo(sourceProperty.Type, targetProperty.Type, active, out var propertyFailure))
+            var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
+                ? new UnionType([targetProperty.Type, PrimitiveType.Undefined])
+                : targetProperty.Type;
+            if (!IsAssignableTo(sourceProperty.Type, targetPropertyType, active, out var propertyFailure))
             {
                 var outer = Mismatch(source, target);
                 if (propertyFailure is not null &&
@@ -1308,6 +1371,37 @@ public static class TypeRelations
                             .Concat(argumentFailure.Chain.Select(static line => "  " + line)).ToArray(),
                         2322);
                 return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsArrayLikeTargetAssignableTo(
+        TsType elementType,
+        ObjectType target,
+        HashSet<ComparisonPair> active)
+    {
+        var targetName = target.Name ?? target.AliasDisplayName;
+        if (targetName is null)
+        {
+            return false;
+        }
+
+        var baseName = BaseGenericName(targetName);
+        if (baseName is not ("Iterable" or "IterableIterator" or "ArrayLike" or "Array" or "ReadonlyArray"))
+        {
+            return false;
+        }
+
+        if (target.TypeArguments is { Count: > 0 } arguments)
+        {
+            foreach (var argument in arguments.Values)
+            {
+                if (!IsAssignableTo(elementType, argument, active, out _))
+                {
+                    return false;
+                }
             }
         }
 
@@ -1606,7 +1700,11 @@ public static class TypeRelations
                 case ArrayType array:
                     return new ArrayType(Apply(array.ElementType), array.IsReadonly);
                 case TupleType tuple:
-                    return new TupleType(tuple.ElementTypes.Select(Apply).ToArray(), tuple.IsReadonly);
+                    return new TupleType(
+                        tuple.ElementTypes.Select(Apply).ToArray(),
+                        tuple.IsReadonly,
+                        tuple.OptionalElements,
+                        tuple.DeclaredElementTypes?.Select(Apply).ToArray());
                 case UnionType union:
                     return new UnionType(union.Types.Select(Apply));
                 case IntersectionType intersection:

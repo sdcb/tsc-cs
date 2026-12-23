@@ -31,6 +31,8 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     public InterfaceDeclarationSyntax Declaration => _declaration;
 
+    internal TypeResolver Resolver => _resolver;
+
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
@@ -415,12 +417,15 @@ public sealed class EnumSymbol : TypeSymbol
 public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 {
     private List<FunctionDeclarationSyntax>? _functionDeclarations;
+    private List<ValueSymbol>? _mergedNamespaceValues;
 
     public TsType Type { get; set; } = PrimitiveType.Any;
 
     public SyntaxModifiers Modifiers { get; init; }
 
     public bool IsConst { get; init; }
+
+    public SyntaxKind? DeclarationKind { get; init; }
 
     public bool IsFunction { get; init; }
 
@@ -456,4 +461,83 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     public TypeSymbol? DeclarationTypeSymbol { get; init; }
 
     public bool IsTypeResolved { get; set; }
+
+    internal bool HasMergedNamespaces => _mergedNamespaceValues is { Count: > 0 };
+
+    internal static bool IsNamespaceValueSymbol(ValueSymbol symbol) =>
+        symbol.IsTypeResolved &&
+        symbol.FunctionDeclaration is null &&
+        symbol.VariableDeclaration is null &&
+        symbol.ClassDeclaration is null &&
+        symbol.EnumDeclaration is null &&
+        symbol.Type is ObjectType { Name: not null } objectType &&
+        objectType.Name == symbol.Name;
+
+    internal void AddMergedNamespaceValue(ValueSymbol namespaceSymbol)
+    {
+        _mergedNamespaceValues ??= [];
+        if (!_mergedNamespaceValues.Any(existing => ReferenceEquals(existing, namespaceSymbol)))
+        {
+            _mergedNamespaceValues.Add(namespaceSymbol);
+        }
+    }
+
+    internal TsType ApplyMergedNamespaces(TsType type)
+    {
+        if (_mergedNamespaceValues is null || _mergedNamespaceValues.Count == 0)
+        {
+            return type;
+        }
+
+        var combined = type;
+        foreach (var namespaceSymbol in _mergedNamespaceValues)
+        {
+            if (TypeRelations.Materialize(namespaceSymbol.Type) is not ObjectType namespaceObject)
+            {
+                continue;
+            }
+
+            combined = combined switch
+            {
+                FunctionType function => new ObjectType(
+                    namespaceObject.Name,
+                    () => namespaceObject.Properties,
+                    indexValueType: namespaceObject.IndexValueType,
+                    constructSignatures: namespaceObject.ConstructSignatures,
+                    callSignatures: [function],
+                    indexSignatures: namespaceObject.IndexSignatures),
+                ObjectType objectType => CombineWithObject(objectType, namespaceObject),
+                IntersectionType intersection => new IntersectionType([.. intersection.Types, namespaceObject]),
+                _ => new IntersectionType([combined, namespaceObject]),
+            };
+        }
+
+        return combined;
+    }
+
+    private static ObjectType CombineWithObject(ObjectType left, ObjectType right) =>
+        new(
+            left.Name ?? right.Name,
+            () =>
+            {
+                var properties = new List<TsProperty>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in left.Properties.Concat(right.Properties))
+                {
+                    if (seen.Add(property.Name))
+                    {
+                        properties.Add(property);
+                    }
+                }
+
+                return properties;
+            },
+            typeArguments: left.TypeArguments ?? right.TypeArguments,
+            indexValueType: left.IndexValueType ?? right.IndexValueType,
+            constructSignatures: left.ConstructSignatures.Concat(right.ConstructSignatures).ToArray(),
+            callSignatures: left.CallSignatures.Concat(right.CallSignatures).ToArray(),
+            arrayElementType: left.ArrayElementType ?? right.ArrayElementType,
+            isArrayDerived: left.IsArrayDerived || right.IsArrayDerived,
+            aliasDisplayName: left.AliasDisplayName ?? right.AliasDisplayName,
+            indexSignatures: left.IndexSignatures.Concat(right.IndexSignatures).ToArray());
 }

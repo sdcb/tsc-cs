@@ -71,6 +71,12 @@ internal sealed class SourceModule(
 
     public bool IsDeclarationFile { get; } = isGeneratedLibrary || IsDeclarationPath(filePath);
 
+    public ModuleFormat ImpliedNodeFormat { get; set; }
+
+    public bool IsJsonFile { get; set; }
+
+    public bool IsEsmFormat => ImpliedNodeFormat == ModuleFormat.EsModule;
+
     public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
@@ -108,6 +114,11 @@ internal sealed class SourceModule(
 internal sealed class ErrorTypeSymbol(string name, TextSpan span) : TypeSymbol(name, span)
 {
     public override TsType Type => ErrorType.Instance;
+}
+
+internal sealed class AnyTypeSymbol(string name, TextSpan span) : TypeSymbol(name, span)
+{
+    public override TsType Type => PrimitiveType.Any;
 }
 
 internal sealed class ImportedTypeSymbol(
@@ -183,6 +194,13 @@ internal sealed class ImportedValueSymbol(
     public ImportedValueIssue Issue { get; set; }
 
     public bool UseSyntheticDefault { get; set; }
+
+    /// <summary>
+    /// True for ESM imports of a CommonJS module's default export under node16/node18/
+    /// node20/nodenext: the oracle models the default binding as the CJS module namespace
+    /// (typeof import("mod")) rather than unwrapping its exported default value.
+    /// </summary>
+    public bool UseNodeCjsDefaultWrapper { get; set; }
 }
 
 internal sealed class NamespaceValueSymbol(

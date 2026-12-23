@@ -51,6 +51,9 @@ public sealed class TypeResolver
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private TextSpan? _currentTypeReferenceSpan;
 
+    private bool PreferLibraryTypes =>
+        _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
+
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
@@ -89,7 +92,7 @@ public sealed class TypeResolver
             LiteralTypeSyntax literal => ResolveLiteralType(literal.Literal),
             TypeReferenceSyntax reference => ResolveTypeReference(reference, environment),
             ArrayTypeSyntax array => new ArrayType(ResolveType(array.ElementType, environment), array.IsReadonly),
-            TupleTypeSyntax tuple => new TupleType(tuple.Elements.Select(element => ResolveType(element, environment)).ToArray(), tuple.IsReadonly),
+            TupleTypeSyntax tuple => ResolveTupleType(tuple, environment, tuple.IsReadonly),
             UnionTypeSyntax union => new UnionType(union.Types.Select(item => ResolveType(item, environment))),
             IntersectionTypeSyntax intersection => new IntersectionType(intersection.Types.Select(item => ResolveType(item, environment)).ToArray()),
             ParenthesizedTypeSyntax parenthesized => ResolveType(parenthesized.Type, environment),
@@ -103,7 +106,7 @@ public sealed class TypeResolver
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: ArrayTypeSyntax array } =>
                 new ArrayType(ResolveType(array.ElementType, environment), isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: TupleTypeSyntax tuple } =>
-                new TupleType(tuple.Elements.Select(element => ResolveType(element, environment)).ToArray(), isReadonly: true),
+                ResolveTupleType(tuple, environment, isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand } => ResolveReadonlyType(ResolveType(operand, environment)),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword } => PrimitiveType.Symbol,
             TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword, Type: var operand } => new KeyOfType(ResolveType(operand, environment)),
@@ -121,9 +124,49 @@ public sealed class TypeResolver
     private static TsType ResolveReadonlyType(TsType type) => type switch
     {
         ArrayType array => new ArrayType(array.ElementType, isReadonly: true),
-        TupleType tuple => new TupleType(tuple.ElementTypes, isReadonly: true),
+        TupleType tuple => tuple.WithReadonly(isReadonly: true),
         _ => type,
     };
+
+    private TupleType ResolveTupleType(TupleTypeSyntax tuple, IReadOnlyDictionary<string, TsType> environment, bool isReadonly)
+    {
+        var elementTypes = new List<TsType>(tuple.Elements.Count);
+        var optionalElements = new List<bool>(tuple.Elements.Count);
+        var declaredElementTypes = new List<TsType>(tuple.Elements.Count);
+        var hasOptional = false;
+        foreach (var element in tuple.Elements)
+        {
+            TypeSyntax inner = element;
+            var isOptional = false;
+            if (element is OptionalTypeSyntax optional)
+            {
+                inner = optional.Type;
+                isOptional = true;
+            }
+            else if (element is NamedTupleMemberSyntax named && named.IsOptional)
+            {
+                inner = named.Type;
+                isOptional = true;
+            }
+
+            if (element is RestTypeSyntax rest)
+            {
+                inner = rest.Type;
+            }
+
+            var declaredType = ResolveType(inner, environment);
+            declaredElementTypes.Add(declaredType);
+            optionalElements.Add(isOptional);
+            elementTypes.Add(isOptional ? new UnionType([declaredType, PrimitiveType.Undefined]) : declaredType);
+            hasOptional |= isOptional;
+        }
+
+        return new TupleType(
+            elementTypes,
+            isReadonly,
+            hasOptional ? optionalElements : null,
+            hasOptional ? declaredElementTypes : null);
+    }
 
     internal NamespaceScope GetOrCreateNamespace(string name)
     {
@@ -1021,7 +1064,7 @@ public sealed class TypeResolver
             return arguments[0] switch
             {
                 ArrayType array => new ArrayType(array.ElementType, isReadonly: true),
-                TupleType tuple => new TupleType(tuple.ElementTypes, isReadonly: true),
+                TupleType tuple => tuple.WithReadonly(isReadonly: true),
                 _ => arguments[0],
             };
         }
@@ -1032,7 +1075,11 @@ public sealed class TypeResolver
         }
 
         TypeSymbol? symbol = null;
-        if (!_types.TryGetValue(name, out symbol) && !(_libraries is not null && _libraries.TryGetType(name, out symbol)))
+        if (PreferLibraryTypes && _libraries!.TryGetType(name, out var libraryType))
+        {
+            symbol = libraryType;
+        }
+        else if (!_types.TryGetValue(name, out symbol) && !(_libraries is not null && _libraries.TryGetType(name, out symbol)))
         {
             _diagnostics.ReportError(_source, reference.Span, 2304, DiagnosticMessages.Format(2304, name));
             return ErrorType.Instance;
@@ -1760,7 +1807,14 @@ public sealed class TypeResolver
             return localValue.Type;
         }
 
-        if (_values.TryGetValue(name, out var value) || (_libraries is not null && _libraries.TryGetValue(name, out value)))
+        ValueSymbol? value = null;
+        var foundValue = PreferLibraryTypes && _libraries is not null && _libraries.TryGetValue(name, out value);
+        if (!foundValue && !_values.TryGetValue(name, out value) && !(_libraries is not null && _libraries.TryGetValue(name, out value)))
+        {
+            value = null;
+        }
+
+        if (value is not null)
         {
             var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
             if (value is ImportedValueSymbol imported)

@@ -1,0 +1,344 @@
+using System.Text;
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Project;
+
+/// <summary>
+/// Validates option relationships mirroring internal/compiler/program.go verifyCompilerOptions
+/// in the pinned typescript-go checkout.
+/// </summary>
+public static class CompilerOptionValidator
+{
+    public static IReadOnlyList<Diagnostic> Validate(CompilerProject project)
+    {
+        var options = project.Options;
+        var locator = new OptionSpanLocator(project);
+        var diagnostics = new List<Diagnostic>();
+
+        void Report(int code, TextSpan span, params object?[] args)
+        {
+            diagnostics.Add(new Diagnostic(
+                locator.FilePath,
+                span,
+                DiagnosticSeverity.Error,
+                code,
+                DiagnosticMessages.Format(code, args)));
+        }
+
+        void ReportOption(int code, string optionName, params object?[] args)
+        {
+            Report(code, locator.GetKeySpan(optionName), args);
+        }
+
+        void ReportOptionValue(int code, string optionName, params object?[] args)
+        {
+            Report(code, locator.GetValueSpan(optionName), args);
+        }
+
+        void ReportRemoved(string optionName, string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                ReportOption(5102, optionName, optionName);
+            }
+            else
+            {
+                ReportOptionValue(5108, optionName, optionName, value);
+            }
+        }
+
+        var target = options.Target;
+        if (options.HasExplicitTarget && target is "es3" or "es5")
+        {
+            ReportRemoved("target", target == "es5" ? "ES5" : "ES3");
+        }
+
+        var moduleKind = options.Module;
+        if (options.HasExplicitModule && moduleKind is "amd" or "umd" or "system")
+        {
+            ReportRemoved("module", moduleKind switch
+            {
+                "amd" => "AMD",
+                "umd" => "UMD",
+                _ => "System",
+            });
+        }
+
+        if (options.HasExplicitModuleResolution
+            && options.ModuleResolution is "node10" or "classic" or "node")
+        {
+            var removedValue = options.ModuleResolution switch
+            {
+                "classic" => "Classic",
+                "node" => "node10",
+                _ => "node10",
+            };
+            ReportRemoved("moduleResolution", removedValue);
+        }
+
+        if (options.EsModuleInterop == false)
+        {
+            ReportOptionValue(5108, "esModuleInterop", "esModuleInterop", "false");
+        }
+
+        if (options.AllowSyntheticDefaultImports == false)
+        {
+            ReportOptionValue(5108, "allowSyntheticDefaultImports", "allowSyntheticDefaultImports", "false");
+        }
+
+        if (options.ExactOptionalPropertyTypes == true && !options.EffectiveStrictNullChecks)
+        {
+            ReportOption(5052, "exactOptionalPropertyTypes", "exactOptionalPropertyTypes", "strictNullChecks");
+        }
+
+        if (options.EmitDecoratorMetadata == true && !options.EffectiveExperimentalDecorators)
+        {
+            ReportOption(5052, "emitDecoratorMetadata", "emitDecoratorMetadata", "experimentalDecorators");
+        }
+
+        if (options.PreserveConstEnums == false &&
+            (options.EffectiveIsolatedModules || options.EffectiveVerbatimModuleSyntax))
+        {
+            var flagName = options.EffectiveVerbatimModuleSyntax ? "verbatimModuleSyntax" : "isolatedModules";
+            Report(5091, locator.GetKeySpan(flagName), flagName);
+        }
+
+        if (options.SourceMap && options.InlineSourceMap)
+        {
+            Report(5053, locator.GetFirstKeySpan("sourceMap", "inlineSourceMap"), "sourceMap", "inlineSourceMap");
+        }
+
+        if (options.InlineSourceMap && !string.IsNullOrEmpty(options.MapRoot))
+        {
+            Report(5053, locator.GetFirstKeySpan("mapRoot", "inlineSourceMap"), "mapRoot", "inlineSourceMap");
+        }
+
+        if (!options.SourceMap && !options.InlineSourceMap)
+        {
+            if (options.InlineSources)
+            {
+                ReportOption(5051, "inlineSources", "inlineSources");
+            }
+
+            if (!string.IsNullOrEmpty(options.SourceRoot))
+            {
+                ReportOption(5051, "sourceRoot", "sourceRoot");
+            }
+        }
+
+        if (!string.IsNullOrEmpty(options.MapRoot) && !(options.SourceMap || options.DeclarationMap))
+        {
+            ReportOption(5069, "mapRoot", "mapRoot", "sourceMap", "declarationMap");
+        }
+
+        if (options.DeclarationMap && !options.HasCompositeOrDeclaration)
+        {
+            ReportOption(5069, "declarationMap", "declarationMap", "declaration", "composite");
+        }
+
+        if (options.EmitDeclarationOnly && !options.HasCompositeOrDeclaration)
+        {
+            ReportOption(5069, "emitDeclarationOnly", "emitDeclarationOnly", "declaration", "composite");
+        }
+
+        var effectiveResolution = options.EffectiveModuleResolutionKind;
+        if (effectiveResolution == "bundler" &&
+            !(moduleKind is "preserve" or "commonjs" or "es2015" or "es2016" or "es2017" or "es2018" or "es2019" or "es2020" or "es2021" or "es2022" or "es2023" or "es2024" or "es2025" or "esnext" or "es6"))
+        {
+            ReportOptionValue(5095, "moduleResolution", "bundler");
+        }
+
+        if (moduleKind is "node16" or "node18" or "node20" or "nodenext" &&
+            effectiveResolution is not ("node16" or "nodenext"))
+        {
+            var resolutionName = moduleKind == "nodenext" ? "NodeNext" : "Node16";
+            var moduleName = moduleKind switch
+            {
+                "node16" => "Node16",
+                "node18" => "Node18",
+                "node20" => "Node20",
+                _ => "NodeNext",
+            };
+            ReportOptionValue(5109, "moduleResolution", resolutionName, moduleName);
+        }
+        else if (effectiveResolution is "node16" or "nodenext" &&
+                 moduleKind is not ("node16" or "node18" or "node20" or "nodenext"))
+        {
+            var resolutionName = effectiveResolution == "nodenext" ? "NodeNext" : "Node16";
+            ReportOptionValue(5110, "module", resolutionName, resolutionName);
+        }
+
+        var supportsPackageJsonConditions = effectiveResolution is "node16" or "nodenext" or "bundler";
+        if (options.ResolvePackageJsonExports == true && !supportsPackageJsonConditions)
+        {
+            ReportOption(5098, "resolvePackageJsonExports", "resolvePackageJsonExports");
+        }
+
+        if (options.ResolvePackageJsonImports == true && !supportsPackageJsonConditions)
+        {
+            ReportOption(5098, "resolvePackageJsonImports", "resolvePackageJsonImports");
+        }
+
+        if (options.CustomConditions.Count > 0 && !supportsPackageJsonConditions)
+        {
+            ReportOption(5098, "customConditions", "customConditions");
+        }
+
+        diagnostics.Sort(static (left, right) =>
+        {
+            var start = left.Span.Start.CompareTo(right.Span.Start);
+            return start != 0 ? start : left.Code.CompareTo(right.Code);
+        });
+        return diagnostics;
+    }
+
+    private sealed class OptionSpanLocator
+    {
+        private readonly byte[]? _bytes;
+
+        public OptionSpanLocator(CompilerProject project)
+        {
+            FilePath = !string.IsNullOrEmpty(project.ConfigPath)
+                ? project.ConfigPath
+                : project.SourceFiles.FirstOrDefault() ?? string.Empty;
+            if (!string.IsNullOrEmpty(project.ConfigPath) && File.Exists(project.ConfigPath))
+            {
+                try
+                {
+                    _bytes = File.ReadAllBytes(project.ConfigPath);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    _bytes = null;
+                }
+            }
+        }
+
+        public string FilePath { get; }
+
+        public TextSpan GetKeySpan(string optionName)
+        {
+            if (_bytes is null)
+            {
+                return default;
+            }
+
+            var start = FindProperty(_bytes, optionName);
+            return start < 0 ? GetCompilerOptionsSpan() : new TextSpan(start, optionName.Length + 2);
+        }
+
+        public TextSpan GetFirstKeySpan(params string[] optionNames)
+        {
+            if (_bytes is null)
+            {
+                return default;
+            }
+
+            var bestStart = int.MaxValue;
+            var bestLength = 0;
+            foreach (var optionName in optionNames)
+            {
+                var start = FindProperty(_bytes, optionName);
+                if (start >= 0 && start < bestStart)
+                {
+                    bestStart = start;
+                    bestLength = optionName.Length + 2;
+                }
+            }
+
+            return bestStart == int.MaxValue ? GetCompilerOptionsSpan() : new TextSpan(bestStart, bestLength);
+        }
+
+        public TextSpan GetValueSpan(string optionName)
+        {
+            if (_bytes is null)
+            {
+                return default;
+            }
+
+            var propertyStart = FindProperty(_bytes, optionName);
+            if (propertyStart < 0)
+            {
+                // Mirrors createOptionDiagnosticInObjectLiteralSyntax falling back to the
+                // compilerOptions property name when the option was not written in tsconfig.
+                return GetCompilerOptionsSpan();
+            }
+
+            var cursor = propertyStart + optionName.Length + 2;
+            while (cursor < _bytes.Length && _bytes[cursor] != (byte)':') cursor++;
+            if (cursor >= _bytes.Length) return default;
+            cursor++;
+            while (cursor < _bytes.Length && _bytes[cursor] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') cursor++;
+            if (cursor >= _bytes.Length) return default;
+
+            var start = cursor;
+            if (_bytes[cursor] == (byte)'"')
+            {
+                cursor++;
+                while (cursor < _bytes.Length)
+                {
+                    if (_bytes[cursor] == (byte)'\\')
+                    {
+                        cursor += 2;
+                        continue;
+                    }
+
+                    if (_bytes[cursor] == (byte)'"')
+                    {
+                        cursor++;
+                        break;
+                    }
+
+                    cursor++;
+                }
+            }
+            else
+            {
+                while (cursor < _bytes.Length && _bytes[cursor] is not ((byte)',' or (byte)'}' or (byte)']' or (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+                {
+                    cursor++;
+                }
+            }
+
+            return new TextSpan(start, cursor - start);
+        }
+
+        private TextSpan GetCompilerOptionsSpan()
+        {
+            if (_bytes is null) return default;
+            var start = FindProperty(_bytes, "compilerOptions");
+            return start < 0 ? default : new TextSpan(start, "compilerOptions".Length + 2);
+        }
+
+        private static int FindProperty(byte[] bytes, string propertyName)
+        {
+            var needle = Encoding.UTF8.GetBytes($"\"{propertyName}\"");
+            var searchStart = 0;
+            while (searchStart <= bytes.Length - needle.Length)
+            {
+                var index = bytes.AsSpan(searchStart).IndexOf(needle);
+                if (index < 0)
+                {
+                    return -1;
+                }
+
+                var absolute = searchStart + index;
+                var cursor = absolute + needle.Length;
+                while (cursor < bytes.Length && bytes[cursor] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+                {
+                    cursor++;
+                }
+
+                if (cursor < bytes.Length && bytes[cursor] == (byte)':')
+                {
+                    return absolute;
+                }
+
+                searchStart = absolute + 1;
+            }
+
+            return -1;
+        }
+    }
+}

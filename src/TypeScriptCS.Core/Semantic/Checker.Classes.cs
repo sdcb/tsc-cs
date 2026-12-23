@@ -43,6 +43,8 @@ public sealed partial class Checker
             return;
         }
 
+        CheckInstanceFieldInitializerScoping(declaration);
+
         var assignedInConstructor = new HashSet<string>(StringComparer.Ordinal);
         foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
         {
@@ -53,30 +55,33 @@ public sealed partial class Checker
         }
 
         var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
-        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        if (Strict)
         {
-            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
-                property.IsOptional ||
-                property.HasExclamation ||
-                property.Initializer is not null ||
-                property.Type is null)
+            foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
             {
-                continue;
-            }
+                if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                    property.IsOptional ||
+                    property.HasExclamation ||
+                    property.Initializer is not null ||
+                    property.Type is null)
+                {
+                    continue;
+                }
 
-            var propertyType = TypeRelations.Materialize(_resolver.ResolveType(property.Type, typeEnvironment));
-            if (propertyType.IsAny || propertyType is PrimitiveType { DisplayName: "unknown" })
-            {
-                continue;
-            }
+                var propertyType = TypeRelations.Materialize(_resolver.ResolveType(property.Type, typeEnvironment));
+                if (propertyType.IsAny || propertyType is PrimitiveType { DisplayName: "unknown" })
+                {
+                    continue;
+                }
 
-            var propertyName = Unquote(property.Name.Value);
-            if (assignedInConstructor.Contains(propertyName))
-            {
-                continue;
-            }
+                var propertyName = Unquote(property.Name.Value);
+                if (assignedInConstructor.Contains(propertyName))
+                {
+                    continue;
+                }
 
-            Report(property.Name.Span, 2564, DiagnosticMessages.Format(2564, propertyName));
+                Report(property.Name.Span, 2564, DiagnosticMessages.Format(2564, propertyName));
+            }
         }
 
         CheckAbstractMemberImplementations(declaration);
@@ -103,6 +108,236 @@ public sealed partial class Checker
                 method.ReturnType,
                 method.Body);
             CheckFunctionDeclaration(function, typeEnvironment);
+        }
+    }
+
+    private bool EmitStandardClassFields =>
+        (_libraries?.Options.EffectiveUseDefineForClassFields ?? false) &&
+        (_libraries?.Options.IsTargetAtLeast(2022) ?? false);
+
+    private void CheckInstanceFieldInitializerScoping(ClassDeclarationSyntax declaration)
+    {
+        // Mirrors checkAndReportErrorForInvalidInitializer / GetEmitStandardClassFields in the
+        // pinned typescript-go checker: in non-standard (constructor-assignment) emit, instance
+        // field initializers are evaluated in constructor scope and report TS2301 when an
+        // initializer binds to a constructor parameter.
+        if (EmitStandardClassFields)
+        {
+            return;
+        }
+
+        var constructorParameters = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            foreach (var parameter in constructor.Parameters)
+            {
+                CollectBindingNames(parameter.Name, constructorParameters);
+            }
+        }
+
+        if (constructorParameters.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                property.Initializer is null)
+            {
+                continue;
+            }
+
+            var propertyName = Unquote(property.Name.Value);
+            foreach (var identifier in EnumerateInitializerIdentifiers(property.Initializer))
+            {
+                if (constructorParameters.Contains(identifier.Value))
+                {
+                    Report(identifier.Span, 2301, DiagnosticMessages.Format(2301, propertyName, identifier.Value));
+                }
+            }
+        }
+    }
+
+    private static void CollectBindingNames(NameSyntax name, HashSet<string> names)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                names.Add(identifier.Value);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CollectBindingNames(element.Name, names);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CollectBindingNames(element.Name, names);
+                }
+
+                break;
+        }
+    }
+
+    private static IEnumerable<IdentifierExpressionSyntax> EnumerateInitializerIdentifiers(ExpressionSyntax expression)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                yield return identifier;
+                break;
+            case ParenthesizedExpressionSyntax parenthesized:
+                foreach (var item in EnumerateInitializerIdentifiers(parenthesized.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                foreach (var item in EnumerateInitializerIdentifiers(prefix.Operand))
+                {
+                    yield return item;
+                }
+
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                foreach (var item in EnumerateInitializerIdentifiers(postfix.Operand))
+                {
+                    yield return item;
+                }
+
+                break;
+            case BinaryExpressionSyntax binary:
+                foreach (var item in EnumerateInitializerIdentifiers(binary.Left).Concat(EnumerateInitializerIdentifiers(binary.Right)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case ConditionalExpressionSyntax conditional:
+                foreach (var item in EnumerateInitializerIdentifiers(conditional.Condition)
+                    .Concat(EnumerateInitializerIdentifiers(conditional.WhenTrue))
+                    .Concat(EnumerateInitializerIdentifiers(conditional.WhenFalse)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case CallExpressionSyntax call:
+                foreach (var item in EnumerateInitializerIdentifiers(call.Expression)
+                    .Concat(call.Arguments.SelectMany(EnumerateInitializerIdentifiers)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case NewExpressionSyntax newExpression:
+                foreach (var item in EnumerateInitializerIdentifiers(newExpression.Expression)
+                    .Concat(newExpression.Arguments.SelectMany(EnumerateInitializerIdentifiers)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case PropertyAccessExpressionSyntax propertyAccess:
+                foreach (var item in EnumerateInitializerIdentifiers(propertyAccess.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case ElementAccessExpressionSyntax elementAccess:
+                foreach (var item in EnumerateInitializerIdentifiers(elementAccess.Expression)
+                    .Concat(EnumerateInitializerIdentifiers(elementAccess.ArgumentExpression)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case AssignmentExpressionSyntax assignment:
+                foreach (var item in EnumerateInitializerIdentifiers(assignment.Left)
+                    .Concat(EnumerateInitializerIdentifiers(assignment.Right)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case AsExpressionSyntax assertion:
+                foreach (var item in EnumerateInitializerIdentifiers(assertion.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                foreach (var item in EnumerateInitializerIdentifiers(typeAssertion.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case NonNullExpressionSyntax nonNull:
+                foreach (var item in EnumerateInitializerIdentifiers(nonNull.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                foreach (var item in arrayLiteral.Elements.SelectMany(EnumerateInitializerIdentifiers))
+                {
+                    yield return item;
+                }
+
+                break;
+            case SpreadElementSyntax spread:
+                foreach (var item in EnumerateInitializerIdentifiers(spread.Expression))
+                {
+                    yield return item;
+                }
+
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var element in objectLiteral.Properties)
+                {
+                    IEnumerable<IdentifierExpressionSyntax> nested = element switch
+                    {
+                        PropertyAssignmentSyntax propertyAssignment => EnumerateInitializerIdentifiers(propertyAssignment.Initializer),
+                        SpreadAssignmentSyntax spreadAssignment => EnumerateInitializerIdentifiers(spreadAssignment.Expression),
+                        _ => [],
+                    };
+                    foreach (var item in nested)
+                    {
+                        yield return item;
+                    }
+                }
+
+                break;
+            case TemplateExpressionSyntax template:
+                foreach (var item in template.Spans.SelectMany(static span => EnumerateInitializerIdentifiers(span.Expression)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case TaggedTemplateExpressionSyntax tagged:
+                foreach (var item in EnumerateInitializerIdentifiers(tagged.Tag).Concat(EnumerateInitializerIdentifiers(tagged.Template)))
+                {
+                    yield return item;
+                }
+
+                break;
+            case YieldExpressionSyntax { Expression: { } yieldExpression }:
+                foreach (var item in EnumerateInitializerIdentifiers(yieldExpression))
+                {
+                    yield return item;
+                }
+
+                break;
         }
     }
 

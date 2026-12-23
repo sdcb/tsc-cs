@@ -1,6 +1,7 @@
 using System.Text;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Project;
 using TypeScriptCS.Semantic;
 using TypeScriptCS.Syntax;
@@ -15,6 +16,7 @@ public sealed class FileCompilation
     public required SemanticModel Semantics { get; init; }
     public required DiagnosticBag Diagnostics { get; init; }
     public bool IsDeclarationFile { get; init; }
+    public bool IsJsonFile { get; init; }
 }
 
 public sealed class CompilationResult
@@ -24,9 +26,12 @@ public sealed class CompilationResult
     public required IReadOnlyList<string> EmittedFiles { get; init; }
     public IReadOnlyList<string> LoadedLibraryFiles { get; init; } = [];
 
-    public IEnumerable<Diagnostic> Diagnostics => Files.SelectMany(static file => file.Diagnostics.Diagnostics);
+    public IReadOnlyList<Diagnostic> ProjectDiagnostics { get; init; } = [];
 
-    public bool HasErrors => Files.Any(static file => file.Diagnostics.HasErrors);
+    public IEnumerable<Diagnostic> Diagnostics => ProjectDiagnostics.Concat(Files.SelectMany(static file => file.Diagnostics.Diagnostics));
+
+    public bool HasErrors => ProjectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
+                             Files.Any(static file => file.Diagnostics.HasErrors);
 }
 
 public sealed class Compiler
@@ -48,17 +53,35 @@ public sealed class Compiler
 
     public static CompilationResult CompileProject(CompilerProject project, bool emit = true)
     {
-        var libraries = new BundledLibraryLoader(project.Options);
-        var graph = ModuleGraph.Build(project, new ModuleResolver(project.Options));
+        var options = project.Options;
+        var projectDiagnostics = CompilerOptionValidator.Validate(project);
+        var hasOptionErrors = projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        // Checker resolves omitted/explicit values through the Effective* properties, keeping
+        // CompilerProject.Options' raw omitted state intact.
+        var libraries = new BundledLibraryLoader(options);
+        var graph = ModuleGraph.Build(project, new ModuleResolver(options));
         var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
             .ToHashSet();
-        graph.Context.BindModules(libraries);
+        if (!hasOptionErrors)
+        {
+            graph.Context.BindModules(libraries);
+        }
 
-        var files = new List<FileCompilation>(graph.Modules.Count);
+        var checkedModules = new List<(SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(graph.Modules.Count);
         foreach (var module in graph.Modules)
         {
+            if (hasOptionErrors)
+            {
+                // tsgo suppresses semantic diagnostics when configuration validation fails, but
+                // still parses files and emits JavaScript for valid source files.
+                module.Diagnostics.SortAndDeduplicate();
+                var parseOnlySemantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+                checkedModules.Add((module, parseOnlySemantics, module.Diagnostics));
+                continue;
+            }
+
             SemanticModel semantics;
             if (syntaxErrorModules.Contains(module))
             {
@@ -72,17 +95,28 @@ public sealed class Compiler
                 semantics = module.Checker.Check();
             }
             module.Diagnostics.SortAndDeduplicate();
+            checkedModules.Add((module, semantics, module.Diagnostics));
+        }
+
+        var files = new List<FileCompilation>(checkedModules.Count);
+        foreach (var entry in checkedModules)
+        {
+            var module = entry.Module;
+            var semantics = entry.Semantics;
+            var diagnostics = entry.Diagnostics;
+
             files.Add(new FileCompilation
             {
                 Source = module.Source,
                 Syntax = module.Syntax,
                 Semantics = semantics,
-                Diagnostics = module.Diagnostics,
+                Diagnostics = diagnostics,
                 IsDeclarationFile = module.IsDeclarationFile,
+                IsJsonFile = module.IsJsonFile,
             });
         }
 
-        var hasErrors = files.Any(static file => file.Diagnostics.HasErrors);
+        var hasErrors = hasOptionErrors || files.Any(static file => file.Diagnostics.HasErrors);
         var emitted = new List<string>();
         if (emit && !project.Options.NoEmit && !(hasErrors && project.Options.NoEmitOnError))
         {
@@ -93,6 +127,7 @@ public sealed class Compiler
         {
             Project = project,
             Files = files,
+            ProjectDiagnostics = projectDiagnostics,
             EmittedFiles = emitted,
             LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
         };
@@ -101,10 +136,9 @@ public sealed class Compiler
     private static void EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        var javaScriptOptions = CreateJavaScriptEmitOptions(project.Options);
         foreach (var file in files)
         {
-            if (file.IsDeclarationFile)
+            if (file.IsDeclarationFile || file.IsJsonFile)
             {
                 continue;
             }
@@ -126,6 +160,9 @@ public sealed class Compiler
             {
                 var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
                 var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
+                var javaScriptOptions = CreateJavaScriptEmitOptions(
+                    project.Options,
+                    ModuleFormatHelpers.GetJavaScriptEmitModuleKind(project.Options, file.Source.FilePath));
                 if (project.Options.SourceMap)
                 {
                     var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
@@ -150,42 +187,68 @@ public sealed class Compiler
 
             if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
             {
-                var declarationFileName = baseName + ".d.ts";
+                var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
                 var declarationPath = Path.Combine(outputDirectory, declarationFileName);
+                var strictNullChecks = project.Options.EffectiveStrictNullChecks;
                 if (project.Options.DeclarationMap)
                 {
                     // The pinned oracle ignores inlineSources for declaration maps
                     // (internal/compiler/emitter.go emitDeclarationFile).
-                    var emitResult = new DeclarationEmitter().EmitWithSourceMap(
+                    var emitResult = new DeclarationEmitter(strictNullChecks).EmitWithSourceMap(
                         file.Syntax,
                         declarationFileName,
                         sourcePathInMap);
-                    File.WriteAllText(declarationPath, emitResult.Declaration, utf8);
+                    // The pinned oracle forwards sourceRoot/mapRoot to declaration maps even
+                    // though DeclarationEmitter's current signature does not accept them.
+                    var declaration = ApplyDeclarationMapRoot(
+                        emitResult.Declaration,
+                        project.Options.MapRoot,
+                        declarationFileName);
+                    var declarationSourceMap = ApplySourceMapSourceRoot(
+                        emitResult.SourceMap,
+                        project.Options.SourceRoot);
+                    File.WriteAllText(declarationPath, declaration, utf8);
                     var declarationMapPath = Path.Combine(outputDirectory, emitResult.SourceMapFileName);
-                    File.WriteAllText(declarationMapPath, emitResult.SourceMap, utf8);
+                    File.WriteAllText(declarationMapPath, declarationSourceMap, utf8);
                     emitted.Add(declarationPath);
                     emitted.Add(declarationMapPath);
                 }
                 else
                 {
-                    File.WriteAllText(declarationPath, new DeclarationEmitter().Emit(file.Syntax), utf8);
+                    File.WriteAllText(declarationPath, new DeclarationEmitter(strictNullChecks).Emit(file.Syntax), utf8);
                     emitted.Add(declarationPath);
                 }
             }
         }
     }
 
-    private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options) =>
-        new(options.Module, options.Target)
+    private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options, string moduleKind) =>
+        new(moduleKind, options.Target)
         {
+            UseDefineForClassFields = options.UseDefineForClassFields,
+            ExperimentalDecorators = options.EffectiveExperimentalDecorators,
+            EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
+            SourceRoot = options.SourceRoot ?? string.Empty,
+            MapRoot = options.MapRoot ?? string.Empty,
             Jsx = options.Jsx,
             JsxFactory = options.JsxFactory,
             JsxFragmentFactory = options.JsxFragmentFactory,
             JsxImportSource = options.JsxImportSource,
+            ReactNamespace = options.ReactNamespace,
         };
 
     private static string GetJavaScriptOutputExtension(string sourceFilePath, CompilerOptions options)
     {
+        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".mjs";
+        }
+
+        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".cjs";
+        }
+
         if (options.HasExplicitJsx &&
             string.Equals(options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase) &&
             (sourceFilePath.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
@@ -197,12 +260,119 @@ public sealed class Compiler
         return ".js";
     }
 
+    private static string GetDeclarationOutputExtension(string sourceFilePath)
+    {
+        if (sourceFilePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".d.mts";
+        }
+
+        if (sourceFilePath.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".d.cts";
+        }
+
+        return ".d.ts";
+    }
+
+    private static string ApplyDeclarationMapRoot(string declaration, string? mapRoot, string declarationFileName)
+    {
+        if (string.IsNullOrEmpty(mapRoot))
+        {
+            return declaration;
+        }
+
+        const string marker = "//# sourceMappingURL=";
+        var markerIndex = declaration.LastIndexOf(marker, StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return declaration;
+        }
+
+        var mapDirectory = mapRoot.Replace('\\', '/').TrimEnd('/');
+        var mapUrl = SourceMapBuilder.EncodeUri(mapDirectory + "/" + declarationFileName + ".map");
+        return declaration[..(markerIndex + marker.Length)] + mapUrl;
+    }
+
+    private static string ApplySourceMapSourceRoot(string sourceMap, string? sourceRoot)
+    {
+        if (string.IsNullOrEmpty(sourceRoot))
+        {
+            return sourceMap;
+        }
+
+        var normalized = sourceRoot.Replace('\\', '/');
+        if (!normalized.EndsWith('/'))
+        {
+            normalized += "/";
+        }
+
+        const string placeholder = "\"sourceRoot\":\"\"";
+        if (!sourceMap.Contains(placeholder, StringComparison.Ordinal))
+        {
+            return sourceMap;
+        }
+
+        var encoded = EncodeSourceMapString(normalized);
+        return sourceMap.Replace(placeholder, "\"sourceRoot\":" + encoded, StringComparison.Ordinal);
+    }
+
+    private static string EncodeSourceMapString(string value)
+    {
+        var builder = new StringBuilder(value.Length + 2);
+        builder.Append('"');
+        for (var i = 0; i < value.Length; i++)
+        {
+            var character = value[i];
+            switch (character)
+            {
+                case '"': builder.Append("\\\""); break;
+                case '\\': builder.Append("\\\\"); break;
+                case '\b': builder.Append("\\b"); break;
+                case '\f': builder.Append("\\f"); break;
+                case '\n': builder.Append("\\n"); break;
+                case '\r': builder.Append("\\r"); break;
+                case '\t': builder.Append("\\t"); break;
+                default:
+                    if (character < 0x20)
+                    {
+                        builder.Append("\\u00");
+                        builder.Append("0123456789abcdef"[character >> 4]);
+                        builder.Append("0123456789abcdef"[character & 0x0f]);
+                    }
+                    else if (char.IsHighSurrogate(character) &&
+                             i + 1 < value.Length &&
+                             char.IsLowSurrogate(value[i + 1]))
+                    {
+                        builder.Append(character);
+                        builder.Append(value[++i]);
+                    }
+                    else if (char.IsSurrogate(character))
+                    {
+                        builder.Append('\ufffd');
+                    }
+                    else
+                    {
+                        builder.Append(character);
+                    }
+
+                    break;
+            }
+        }
+
+        builder.Append('"');
+        return builder.ToString();
+    }
+
     private static string GetRelativeSourcePath(CompilerProject project, IReadOnlyList<FileCompilation> files, string sourcePath)
     {
         var root = project.Options.RootDir;
         if (root is null)
         {
-            var sourceFiles = files.Where(static file => !file.IsDeclarationFile).Select(static file => file.Source.FilePath).ToArray();
+            var sourceFiles = files
+                .Where(static file => !file.IsDeclarationFile && !file.IsJsonFile)
+                .Select(static file => file.Source.FilePath)
+                .ToArray();
             root = sourceFiles.Length > 0
                 ? GetCommonDirectory(sourceFiles.Select(Path.GetDirectoryName)!)
                 : files.Count > 0

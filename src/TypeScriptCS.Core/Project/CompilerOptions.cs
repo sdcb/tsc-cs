@@ -2,13 +2,88 @@ namespace TypeScriptCS.Project;
 
 public sealed class CompilerOptions
 {
-    public string Target { get; set; } = "es5";
+    private string? _target;
+    private string? _module;
+    private string? _moduleResolution;
+    private string _jsx = "preserve";
 
-    public string Module { get; set; } = "commonjs";
+    // Mirrors internal/core/compileroptions.go GetEmitScriptTarget in the pinned
+    // typescript-go oracle: an omitted target defaults to ScriptTargetLatestStandard (ES2025).
+    public string Target
+    {
+        get => _target ?? "es2025";
+        set
+        {
+            _target = value.ToLowerInvariant();
+            HasExplicitTarget = true;
+        }
+    }
 
-    public string ModuleResolution { get; set; } = "node10";
+    public bool HasExplicitTarget { get; private set; }
 
-    public bool Strict { get; set; }
+    // Mirrors GetEmitModuleKind: when module is omitted it is derived from the effective
+    // target rather than unconditionally falling back to CommonJS.
+    public string Module
+    {
+        get => _module ?? GetDefaultModuleKind(Target);
+        set
+        {
+            _module = value.ToLowerInvariant();
+            HasExplicitModule = true;
+        }
+    }
+
+    public bool HasExplicitModule { get; private set; }
+
+    // Mirrors GetModuleResolutionKind: node16/node18/node20 imply node16, nodenext implies
+    // nodenext, and all remaining module kinds default to bundler in the pinned oracle.
+    public string ModuleResolution
+    {
+        get => _moduleResolution ?? GetDefaultModuleResolution(Module);
+        set
+        {
+            _moduleResolution = value.ToLowerInvariant();
+            HasExplicitModuleResolution = true;
+        }
+    }
+
+    public bool HasExplicitModuleResolution { get; private set; }
+
+    // Nullable properties record whether a boolean option was omitted, so callers can apply
+    // the pinned oracle's per-option defaults without losing explicit false values.
+    public bool? Strict { get; set; }
+
+    public bool? StrictNullChecks { get; set; }
+
+    public bool? ExactOptionalPropertyTypes { get; set; }
+
+    public bool? NoUncheckedSideEffectImports { get; set; }
+
+    public bool? IsolatedModules { get; set; }
+
+    public bool? VerbatimModuleSyntax { get; set; }
+
+    public bool? AllowSyntheticDefaultImports { get; set; }
+
+    public bool? EsModuleInterop { get; set; }
+
+    public bool? UseDefineForClassFields { get; set; }
+
+    public bool? ExperimentalDecorators { get; set; }
+
+    public bool? EmitDecoratorMetadata { get; set; }
+
+    public bool? ResolveJsonModule { get; set; }
+
+    public bool? ResolvePackageJsonExports { get; set; }
+
+    public bool? ResolvePackageJsonImports { get; set; }
+
+    public bool? PreserveConstEnums { get; set; }
+
+    public bool? Composite { get; set; }
+
+    public IReadOnlyList<string> CustomConditions { get; set; } = [];
 
     public bool SkipLibCheck { get; set; }
 
@@ -20,13 +95,17 @@ public sealed class CompilerOptions
 
     public bool SourceMap { get; set; }
 
+    public bool InlineSourceMap { get; set; }
+
     public bool InlineSources { get; set; }
+
+    public string? SourceRoot { get; set; }
+
+    public string? MapRoot { get; set; }
 
     public bool NoEmit { get; set; }
 
     public bool NoEmitOnError { get; set; }
-
-    private string _jsx = "preserve";
 
     public string Jsx
     {
@@ -42,11 +121,16 @@ public sealed class CompilerOptions
     // mode is explicitly preserve; an unset jsx option still preserves syntax but uses .js.
     public bool HasExplicitJsx { get; private set; }
 
-    public string JsxFactory { get; set; } = "React.createElement";
+    // Omitted JSX factory/import-source values stay empty here; the JavaScript emitter applies
+    // the React.createElement / React.Fragment / "react" fallbacks (matching the pinned oracle's
+    // zero-valued compiler options).
+    public string JsxFactory { get; set; } = string.Empty;
 
-    public string JsxFragmentFactory { get; set; } = "React.Fragment";
+    public string JsxFragmentFactory { get; set; } = string.Empty;
 
-    public string JsxImportSource { get; set; } = "react";
+    public string JsxImportSource { get; set; } = string.Empty;
+
+    public string ReactNamespace { get; set; } = "React";
 
     public string? RootDir { get; set; }
 
@@ -60,6 +144,98 @@ public sealed class CompilerOptions
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
     public IReadOnlyList<string> Lib { get; set; } = [];
+
+    public bool EffectiveStrict => Strict != false;
+
+    public bool EffectiveStrictNullChecks => StrictNullChecks ?? EffectiveStrict;
+
+    public bool EffectiveExactOptionalPropertyTypes => ExactOptionalPropertyTypes == true;
+
+    // Matches NoUncheckedSideEffectImports.IsTrueOrUnknown() in the pinned oracle.
+    public bool EffectiveNoUncheckedSideEffectImports => NoUncheckedSideEffectImports != false;
+
+    public bool EffectiveIsolatedModules => IsolatedModules == true || VerbatimModuleSyntax == true;
+
+    public bool EffectiveVerbatimModuleSyntax => VerbatimModuleSyntax == true;
+
+    // The pinned typescript-go oracle always enables ESM/CommonJS interop; explicit false is
+    // rejected as a removed option (TS5108).
+    public bool EffectiveAllowSyntheticDefaultImports => AllowSyntheticDefaultImports != false;
+
+    public bool EffectiveEsModuleInterop => EsModuleInterop != false;
+
+    public bool EffectiveUseDefineForClassFields => UseDefineForClassFields ?? IsTargetAtLeast(2022);
+
+    public bool EffectiveExperimentalDecorators => ExperimentalDecorators == true;
+
+    public bool EffectiveEmitDecoratorMetadata => EmitDecoratorMetadata == true;
+
+    public bool EffectiveResolveJsonModule => ResolveJsonModule ?? (
+        Module is "node20" or "nodenext" || ModuleResolution == "bundler");
+
+    public bool EffectiveResolvePackageJsonExports => ResolvePackageJsonExports != false;
+
+    public bool EffectiveResolvePackageJsonImports => ResolvePackageJsonImports != false;
+
+    public string EffectiveModuleKind => Module;
+
+    public string EffectiveModuleResolutionKind
+    {
+        get
+        {
+            var normalized = ModuleResolution;
+            // TS7 removed node10/classic/node resolution values. The oracle reports TS5108 for
+            // them while using the inferred default resolution for downstream behavior.
+            return normalized is "node10" or "classic" or "node"
+                ? GetDefaultModuleResolution(Module)
+                : normalized;
+        }
+    }
+
+    public bool IsTargetAtLeast(int year) => TargetVersion >= year;
+
+    public int TargetVersion => Target switch
+    {
+        "esnext" => int.MaxValue,
+        "es6" => 2015,
+        var value when value.StartsWith("es", StringComparison.Ordinal) && int.TryParse(value.AsSpan(2), out var parsed) => parsed,
+        _ => 2025,
+    };
+
+    public bool HasCompositeOrDeclaration => Declaration || Composite == true;
+
+    internal static string GetDefaultModuleKind(string target)
+    {
+        var normalized = target.Trim().ToLowerInvariant();
+        if (normalized == "esnext")
+        {
+            return "esnext";
+        }
+
+        var year = normalized == "es6"
+            ? 2015
+            : normalized.StartsWith("es", StringComparison.Ordinal) && int.TryParse(normalized.AsSpan(2), out var parsed)
+                ? parsed
+                : 2025;
+        return year switch
+        {
+            >= 2022 => "es2022",
+            >= 2020 => "es2020",
+            >= 2015 => "es2015",
+            _ => "commonjs",
+        };
+    }
+
+    internal static string GetDefaultModuleResolution(string module)
+    {
+        var normalized = module.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "node16" or "node18" or "node20" => "node16",
+            "nodenext" => "nodenext",
+            _ => "bundler",
+        };
+    }
 }
 
 public sealed class CompilerProject

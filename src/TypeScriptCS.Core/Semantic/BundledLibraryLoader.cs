@@ -30,9 +30,28 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
     private readonly HashSet<string> _searchedNames = new(StringComparer.Ordinal);
     private readonly List<string> _loadedFileNames = [];
     private readonly Dictionary<string, TypeSymbol> _mergedTypes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<TypeSymbol>> _programTypes = new(StringComparer.Ordinal);
     private Dictionary<string, List<string>>? _declarationIndex;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
+
+    internal void AddProgramType(TypeSymbol symbol)
+    {
+        if (!_programTypes.TryGetValue(symbol.Name, out var symbols))
+        {
+            symbols = [];
+            _programTypes[symbol.Name] = symbols;
+        }
+
+        if (!symbols.Any(existing => ReferenceEquals(existing, symbol)))
+        {
+            symbols.Add(symbol);
+            if (symbol is InterfaceSymbol)
+            {
+                _mergedTypes.Remove(symbol.Name);
+            }
+        }
+    }
 
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
@@ -51,6 +70,12 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
             }
         }
 
+        if (_programTypes.TryGetValue(name, out var programTypes) && programTypes.Count > 0)
+        {
+            symbol = programTypes[0];
+            return true;
+        }
+
         symbol = null!;
         return false;
     }
@@ -59,14 +84,19 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
     {
         EnsureCandidatesLoaded(name);
         MergeLoadedInterfaces(name);
-        foreach (var library in _loaded.Values)
+        foreach (var library in _loaded.Values.ToArray())
         {
             if (!library.Model.Values.TryGetValue(name, out symbol!))
             {
                 continue;
             }
 
-            if (!symbol.IsTypeResolved)
+            // Resolving a value can pull in additional library files (for example
+            // `Int8Array` -> `Int8ArrayConstructor` -> es2017.typedarrays). Loading those
+            // files invalidates the resolved value caches, so keep resolving until the
+            // value's type has been produced against the complete set of candidates.
+            var attempts = 0;
+            while (!symbol.IsTypeResolved && attempts++ < 16)
             {
                 library.Checker.ResolveValueSymbolType(symbol, topLevel: false);
             }
@@ -85,12 +115,24 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
             return;
         }
 
-        var matches = new List<(ParsedLibrary Library, InterfaceSymbol Symbol)>();
+        var matches = new List<(InterfaceSymbol Symbol, TypeResolver Resolver)>();
         foreach (var library in _loaded.Values)
         {
             if (library.Model.Types.TryGetValue(name, out var candidate) && candidate is InterfaceSymbol interfaceSymbol)
             {
-                matches.Add((library, interfaceSymbol));
+                matches.Add((interfaceSymbol, library.Checker.Resolver));
+            }
+        }
+
+        if (_programTypes.TryGetValue(name, out var programTypes))
+        {
+            foreach (var programType in programTypes)
+            {
+                if (programType is InterfaceSymbol programInterface &&
+                    !matches.Any(match => ReferenceEquals(match.Symbol.Declaration, programInterface.Declaration)))
+                {
+                    matches.Add((programInterface, programInterface.Resolver));
+                }
             }
         }
 
@@ -106,24 +148,24 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
             {
                 var extends = matches.SelectMany(match => match.Symbol.Declaration.Extends).ToArray();
                 var members = matches.SelectMany(match => match.Symbol.Declaration.Members).ToArray();
+                // Prefer the declaration that carries type-parameter defaults (for example es5's
+                // `Int8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike>`) while merging
+                // all members from every enabled library file.
+                var parameterDeclaration = matches
+                    .Select(static match => match.Symbol.Declaration)
+                    .OrderByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Default is not null))
+                    .ThenByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Constraint is not null))
+                    .First();
                 var mergedDeclaration = new InterfaceDeclarationSyntax(
                     firstDeclaration.Source,
                     firstDeclaration.Span,
                     firstDeclaration.Modifiers,
                     firstDeclaration.Name,
-                    firstDeclaration.TypeParameters,
+                    parameterDeclaration.TypeParameters,
                     extends,
                     members);
-                var merged = new InterfaceSymbol(mergedDeclaration, matches[0].Library.Checker.Resolver);
+                var merged = new InterfaceSymbol(mergedDeclaration, matches[0].Resolver);
                 _mergedTypes[name] = merged;
-                foreach (var match in matches)
-                {
-                    if (match.Library.Model.Types is Dictionary<string, TypeSymbol> types)
-                    {
-                        types[name] = merged;
-                    }
-                }
-
                 return;
             }
         }
@@ -161,13 +203,43 @@ internal sealed class BundledLibraryLoader(CompilerOptions options)
                 continue;
             }
 
-            var checker = new Checker(syntax, diagnostics);
+            var checker = new Checker(syntax, diagnostics, this);
             var model = checker.Check();
             _loaded[fileName] = new ParsedLibrary(checker, model);
             _loadedFileNames.Add(fileName);
+            InvalidateLoadedCaches(model);
         }
 
         _searchedNames.Add(name);
+    }
+
+    private void InvalidateLoadedCaches(SemanticModel newlyLoadedModel)
+    {
+        // Only interfaces declared by the newly loaded file can change merge results. Keeping
+        // unrelated merged symbols intact avoids re-creating a merged declaration while its own
+        // members are still being resolved (for example Array/Promise self references).
+        foreach (var type in newlyLoadedModel.Types.Values)
+        {
+            if (type is InterfaceSymbol)
+            {
+                _mergedTypes.Remove(type.Name);
+            }
+        }
+
+        // A newly loaded augmentation can change the resolved type of an already resolved value
+        // symbol (for example ErrorConstructor gaining constructor overloads). Resetting the
+        // flags lets the next lookup resolve against the merged declarations.
+        foreach (var library in _loaded.Values)
+        {
+            foreach (var value in library.Model.Values.Values)
+            {
+                if (value.IsTypeResolved)
+                {
+                    value.IsTypeResolved = false;
+                    value.Type = PrimitiveType.Any;
+                }
+            }
+        }
     }
 
     private Dictionary<string, List<string>> BuildDeclarationIndex()

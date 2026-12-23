@@ -48,16 +48,47 @@ public static partial class ProjectLoader
             return options;
         }
 
-        options.Target = ReadString(compilerOptions, "target", options.Target).ToLowerInvariant();
-        options.Module = ReadString(compilerOptions, "module", options.Module).ToLowerInvariant();
-        options.ModuleResolution = ReadString(compilerOptions, "moduleResolution", options.ModuleResolution).ToLowerInvariant();
-        options.Strict = ReadBoolean(compilerOptions, "strict", options.Strict);
+        if (ReadOptionalString(compilerOptions, "target") is { } target)
+        {
+            options.Target = target;
+        }
+
+        if (ReadOptionalString(compilerOptions, "module") is { } module)
+        {
+            options.Module = module;
+        }
+
+        if (ReadOptionalString(compilerOptions, "moduleResolution") is { } moduleResolution)
+        {
+            options.ModuleResolution = moduleResolution;
+        }
+
+        options.Strict = ReadOptionalBoolean(compilerOptions, "strict");
+        options.StrictNullChecks = ReadOptionalBoolean(compilerOptions, "strictNullChecks");
+        options.ExactOptionalPropertyTypes = ReadOptionalBoolean(compilerOptions, "exactOptionalPropertyTypes");
+        options.NoUncheckedSideEffectImports = ReadOptionalBoolean(compilerOptions, "noUncheckedSideEffectImports");
+        options.IsolatedModules = ReadOptionalBoolean(compilerOptions, "isolatedModules");
+        options.VerbatimModuleSyntax = ReadOptionalBoolean(compilerOptions, "verbatimModuleSyntax");
+        options.AllowSyntheticDefaultImports = ReadOptionalBoolean(compilerOptions, "allowSyntheticDefaultImports");
+        options.EsModuleInterop = ReadOptionalBoolean(compilerOptions, "esModuleInterop");
+        options.UseDefineForClassFields = ReadOptionalBoolean(compilerOptions, "useDefineForClassFields");
+        options.ExperimentalDecorators = ReadOptionalBoolean(compilerOptions, "experimentalDecorators");
+        options.EmitDecoratorMetadata = ReadOptionalBoolean(compilerOptions, "emitDecoratorMetadata");
+        options.ResolveJsonModule = ReadOptionalBoolean(compilerOptions, "resolveJsonModule");
+        options.ResolvePackageJsonExports = ReadOptionalBoolean(compilerOptions, "resolvePackageJsonExports");
+        options.ResolvePackageJsonImports = ReadOptionalBoolean(compilerOptions, "resolvePackageJsonImports");
+        options.PreserveConstEnums = ReadOptionalBoolean(compilerOptions, "preserveConstEnums");
+        options.Composite = ReadOptionalBoolean(compilerOptions, "composite");
+        options.CustomConditions = ReadStringArray(compilerOptions, "customConditions");
         options.SkipLibCheck = ReadBoolean(compilerOptions, "skipLibCheck", options.SkipLibCheck);
         options.Declaration = ReadBoolean(compilerOptions, "declaration", options.Declaration);
         options.DeclarationMap = ReadBoolean(compilerOptions, "declarationMap", options.DeclarationMap);
         options.EmitDeclarationOnly = ReadBoolean(compilerOptions, "emitDeclarationOnly", options.EmitDeclarationOnly);
         options.SourceMap = ReadBoolean(compilerOptions, "sourceMap", options.SourceMap);
+        options.InlineSourceMap = ReadBoolean(compilerOptions, "inlineSourceMap", options.InlineSourceMap);
         options.InlineSources = ReadBoolean(compilerOptions, "inlineSources", options.InlineSources);
+        options.SourceRoot = ReadOptionalString(compilerOptions, "sourceRoot");
+        options.MapRoot = ReadOptionalString(compilerOptions, "mapRoot");
         options.NoEmit = ReadBoolean(compilerOptions, "noEmit", options.NoEmit);
         options.NoEmitOnError = ReadBoolean(compilerOptions, "noEmitOnError", options.NoEmitOnError);
         if (ReadOptionalString(compilerOptions, "jsx") is { } jsx)
@@ -68,6 +99,7 @@ public static partial class ProjectLoader
         options.JsxFactory = ReadString(compilerOptions, "jsxFactory", options.JsxFactory);
         options.JsxFragmentFactory = ReadString(compilerOptions, "jsxFragmentFactory", options.JsxFragmentFactory);
         options.JsxImportSource = ReadString(compilerOptions, "jsxImportSource", options.JsxImportSource);
+        options.ReactNamespace = ReadString(compilerOptions, "reactNamespace", options.ReactNamespace);
         options.Lib = ReadStringArray(compilerOptions, "lib");
         var rootDir = ReadOptionalString(compilerOptions, "rootDir");
         var outDir = ReadOptionalString(compilerOptions, "outDir");
@@ -126,8 +158,13 @@ public static partial class ProjectLoader
         var files = new List<string>();
         foreach (var file in Directory.EnumerateFiles(projectDirectory, "*", SearchOption.AllDirectories))
         {
-            if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) && !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase)) ||
-                file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+            if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) &&
+                 !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) &&
+                 !file.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) &&
+                 !file.EndsWith(".cts", StringComparison.OrdinalIgnoreCase)) ||
+                file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+                file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+                file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -185,6 +222,9 @@ public static partial class ProjectLoader
 
     private static bool ReadBoolean(JsonElement element, string property, bool fallback) =>
         element.TryGetProperty(property, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : fallback;
+
+    private static bool? ReadOptionalBoolean(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : null;
 
     private static IReadOnlyList<string> ReadStringArray(JsonElement element, string property)
     {

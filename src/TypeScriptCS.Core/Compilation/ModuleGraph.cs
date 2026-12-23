@@ -43,12 +43,24 @@ internal sealed class ModuleGraph
                 continue;
             }
 
-            var source = SourceText.FromFile(filePath);
+            var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+            var source = isJson
+                ? SourceText.FromString("export {};\n", filePath)
+                : SourceText.FromFile(filePath);
             var diagnostics = new DiagnosticBag();
             var syntax = Parser.ParseSourceFile(source, diagnostics);
-            var module = new SourceModule(filePath, source, syntax, diagnostics);
+            var module = new SourceModule(filePath, source, syntax, diagnostics)
+            {
+                ImpliedNodeFormat = resolver.GetFileModuleFormat(filePath),
+                IsJsonFile = isJson,
+            };
             modules[filePath] = module;
             orderedModules.Add(module);
+
+            if (isJson)
+            {
+                continue;
+            }
 
             foreach (var statement in syntax.Statements)
             {
@@ -82,10 +94,10 @@ internal sealed class ModuleGraph
             }
         }
 
-        return new ModuleGraph(new ModuleLinkContext(orderedModules));
+        return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
     }
 
-    private static TextSpan FindSpecifierSpan(StatementSyntax statement, string rawSpecifier)
+    internal static TextSpan FindSpecifierSpan(StatementSyntax statement, string rawSpecifier)
     {
         // SourceText spans and scanner tokens are UTF-8 byte offsets. Search the raw statement
         // bytes instead of mixing decoded UTF-16 string indices into a byte-based TextSpan.
@@ -96,7 +108,7 @@ internal sealed class ModuleGraph
             : statement.Span;
     }
 
-    private static string Unquote(string value) =>
+    internal static string Unquote(string value) =>
         value.Length >= 2 && (value[0] == '\'' || value[0] == '"') && value[^1] == value[0]
             ? value[1..^1]
             : value;
