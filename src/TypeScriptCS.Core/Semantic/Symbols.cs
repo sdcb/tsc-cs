@@ -633,6 +633,9 @@ public sealed class ClassSymbol : TypeSymbol
 
     public ClassDeclarationSyntax Declaration => _declaration;
 
+    internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
+        _mergedInterfaces.Select(static merged => merged.Declaration);
+
     internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
         if (_mergedInterfaces.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
@@ -869,6 +872,7 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     private List<FunctionDeclarationSyntax>? _functionDeclarations;
     private List<EnumDeclarationSyntax>? _enumDeclarations;
     private List<ValueSymbol>? _mergedNamespaceValues;
+    private List<TextSpan>? _additionalDeclarationSpans;
 
     public TsType Type { get; set; } = PrimitiveType.Any;
 
@@ -949,6 +953,48 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     internal bool HasMergedNamespaces => _mergedNamespaceValues is { Count: > 0 };
 
+    internal IReadOnlyList<ValueSymbol> MergedNamespaceValues =>
+        _mergedNamespaceValues is null ? [] : _mergedNamespaceValues;
+
+    internal IReadOnlyList<TextSpan> DeclarationSpans
+    {
+        get
+        {
+            if (_additionalDeclarationSpans is null || _additionalDeclarationSpans.Count == 0)
+            {
+                return [Span];
+            }
+
+            var spans = new List<TextSpan>(_additionalDeclarationSpans.Count + 1) { Span };
+            spans.AddRange(_additionalDeclarationSpans);
+            spans.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+            return spans;
+        }
+    }
+
+    internal void AddDeclarationSpan(TextSpan span)
+    {
+        if (span == Span)
+        {
+            return;
+        }
+
+        _additionalDeclarationSpans ??= [];
+        if (!_additionalDeclarationSpans.Contains(span))
+        {
+            _additionalDeclarationSpans.Add(span);
+        }
+    }
+
+    internal void AddMergedValueDeclaration(ValueSymbol incoming, TextSpan? incomingSpan = null)
+    {
+        AddDeclarationSpan(incomingSpan ?? incoming.Span);
+        foreach (var span in incoming.DeclarationSpans)
+        {
+            AddDeclarationSpan(span);
+        }
+    }
+
     internal static bool IsNamespaceValueSymbol(ValueSymbol symbol) =>
         symbol.IsTypeResolved &&
         symbol.FunctionDeclaration is null &&
@@ -960,6 +1006,11 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 
     internal void AddMergedNamespaceValue(ValueSymbol namespaceSymbol)
     {
+        if (ReferenceEquals(this, namespaceSymbol))
+        {
+            return;
+        }
+
         _mergedNamespaceValues ??= [];
         if (!_mergedNamespaceValues.Any(existing => ReferenceEquals(existing, namespaceSymbol)))
         {
@@ -977,7 +1028,15 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
         var combined = type;
         foreach (var namespaceSymbol in _mergedNamespaceValues)
         {
-            if (TypeRelations.Materialize(namespaceSymbol.Type) is not ObjectType namespaceObject)
+            var mergedType = TypeRelations.Materialize(namespaceSymbol.Type);
+            if (mergedType is ModuleNamespaceType moduleNamespace)
+            {
+                mergedType = new ObjectType(
+                    namespaceSymbol.Name,
+                    () => moduleNamespace.Target.GetNamespaceRuntimeProperties());
+            }
+
+            if (mergedType is not ObjectType namespaceObject)
             {
                 continue;
             }

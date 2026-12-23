@@ -337,6 +337,46 @@ public static class SymbolFlagsAdapter
 
     private static SymbolFlags GetValueFlags(ValueSymbol symbol)
     {
+        var flags = GetDirectValueFlags(symbol);
+        if (!symbol.HasMergedNamespaces)
+        {
+            return flags;
+        }
+
+        var active = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance) { symbol };
+        foreach (var merged in symbol.MergedNamespaceValues)
+        {
+            flags |= GetValueFlags(merged, active);
+        }
+
+        return flags;
+    }
+
+    private static SymbolFlags GetValueFlags(ValueSymbol symbol, HashSet<ValueSymbol> active)
+    {
+        if (!active.Add(symbol))
+        {
+            return SymbolFlags.None;
+        }
+
+        try
+        {
+            var flags = GetDirectValueFlags(symbol);
+            foreach (var merged in symbol.MergedNamespaceValues)
+            {
+                flags |= GetValueFlags(merged, active);
+            }
+
+            return flags;
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
+    }
+
+    private static SymbolFlags GetDirectValueFlags(ValueSymbol symbol)
+    {
         SymbolFlags flags;
 
         if (symbol.ClassDeclaration is not null || symbol.DeclarationTypeSymbol is ClassSymbol)
@@ -394,13 +434,6 @@ public static class SymbolFlagsAdapter
             flags = SymbolFlags.None;
         }
 
-        if (symbol.HasMergedNamespaces && !flags.HasAny(SymbolFlags.Module))
-        {
-            // ModuleBinder records value/namespace merges by attaching the merged namespace
-            // values to the surviving ValueSymbol.
-            flags |= SymbolFlags.ValueModule;
-        }
-
         return flags;
     }
 
@@ -422,7 +455,7 @@ public static class SymbolFlagsAdapter
         return SymbolFlags.ConstEnum;
     }
 
-    private static bool IsInstantiatedNamespace(IReadOnlyList<StatementSyntax> statements)
+    internal static bool IsInstantiatedNamespace(IReadOnlyList<StatementSyntax> statements)
     {
         // Approximates ast.GetModuleInstanceState over the nested namespace binder's syntax:
         // type-only declarations (interfaces, type aliases, non-exported imports) do not
@@ -450,4 +483,3 @@ public static class SymbolFlagsAdapter
         return false;
     }
 }
-

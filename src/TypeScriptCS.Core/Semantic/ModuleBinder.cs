@@ -532,6 +532,10 @@ internal sealed class ModuleBinder
     private readonly List<EntityImportValidation> _entityImportValidations = [];
     private readonly List<ModuleBinder> _nestedNamespaceBinders = [];
     private readonly List<ModuleBinder> _mergedNamespaceBinders = [];
+    private readonly HashSet<SyntaxNode> _suppressedValueDeclarations = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<SyntaxNode> _typeConflictValueDeclarations = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, List<TextSpan>> _instantiatedNamespaceDeclarations = new(StringComparer.Ordinal);
+    private readonly HashSet<int> _reportedNamespaceOrderingDiagnostics = [];
     private static long s_augmentationScopeSequence;
     private bool _exportEqualsUnknown;
 
@@ -557,6 +561,7 @@ internal sealed class ModuleBinder
         CreateNestedNamespaceBinders();
 
         var defaultFunctionsByName = new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
+        var reportedDuplicateFunctionStarts = new HashSet<int>();
         foreach (var statement in _module.Syntax.Statements)
         {
             if (statement is FunctionDeclarationSyntax { Name: { Value: var functionName } } functionDeclaration &&
@@ -582,6 +587,7 @@ internal sealed class ModuleBinder
 
             foreach (var declaration in declarations)
             {
+                reportedDuplicateFunctionStarts.Add(declaration.Name.Span.Start);
                 Report(declaration.Name.Span, 2323, DiagnosticMessages.Format(2323, "default"));
                 Report(declaration.Name.Span, 2393, DiagnosticMessages.Format(2393));
             }
@@ -635,8 +641,8 @@ internal sealed class ModuleBinder
                             DeclarationKind = variableStatement.DeclarationList.DeclarationKind,
                             VariableDeclaration = declaration,
                         };
-                        RegisterValue(symbol);
-                        if ((IsExported(variableStatement.Modifiers) || _module.ImplicitlyExportsDeclarations) &&
+                        if (RegisterValue(symbol) &&
+                            (IsExported(variableStatement.Modifiers) || _module.ImplicitlyExportsDeclarations) &&
                             (!isDefaultVariable || index == 0))
                         {
                             var exportName = isDefaultVariable ? "default" : declaration.Name.Value;
@@ -655,8 +661,11 @@ internal sealed class ModuleBinder
                         IsFunction = true,
                         FunctionDeclaration = functionDeclaration,
                     };
-                    RegisterValue(functionSymbol);
-                    AddDeclarationExport(functionDeclaration.Modifiers, typeSymbol: null, functionSymbol);
+                    if (RegisterValue(functionSymbol))
+                    {
+                        AddDeclarationExport(functionDeclaration.Modifiers, typeSymbol: null, functionSymbol);
+                    }
+
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
@@ -666,8 +675,11 @@ internal sealed class ModuleBinder
                         ClassDeclaration = classDeclaration,
                         DeclarationTypeSymbol = _module.Types.GetValueOrDefault(className),
                     };
-                    RegisterValue(classValue);
-                    AddDeclarationExport(classDeclaration.Modifiers, typeSymbol: null, classValue);
+                    if (RegisterValue(classValue))
+                    {
+                        AddDeclarationExport(classDeclaration.Modifiers, typeSymbol: null, classValue);
+                    }
+
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumValue = new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
@@ -676,8 +688,11 @@ internal sealed class ModuleBinder
                         EnumDeclaration = enumDeclaration,
                         DeclarationTypeSymbol = _module.Types.GetValueOrDefault(enumDeclaration.Name.Value),
                     };
-                    RegisterValue(enumValue);
-                    AddDeclarationExport(enumDeclaration.Modifiers, typeSymbol: null, enumValue);
+                    if (RegisterValue(enumValue))
+                    {
+                        AddDeclarationExport(enumDeclaration.Modifiers, typeSymbol: null, enumValue);
+                    }
+
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName, ModuleBlock: { } moduleBlock } moduleDeclaration:
                     if (!_namespaceSymbolsByName.TryGetValue(namespaceName.Value, out var namespaceValue))
@@ -693,14 +708,26 @@ internal sealed class ModuleBinder
                         _namespaceValueSymbols.Add(namespaceValue);
                     }
 
-                    RegisterValue(namespaceValue);
-                    AddDeclarationExport(
-                        moduleDeclaration.Modifiers,
-                        typeSymbol: null,
-                        _module.Values.GetValueOrDefault(namespaceName.Value) ?? namespaceValue);
+                    var isInstantiatedNamespace = SymbolFlagsAdapter.IsInstantiatedNamespace(moduleBlock.Statements);
+                    if (RegisterValue(
+                            namespaceValue,
+                            namespaceName.Span,
+                            isNamespaceDeclaration: true,
+                            isInstantiatedNamespace: isInstantiatedNamespace,
+                            isAmbientNamespace: _module.IsAmbientContext ||
+                                (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0))
+                    {
+                        AddDeclarationExport(
+                            moduleDeclaration.Modifiers,
+                            typeSymbol: null,
+                            _module.Values.GetValueOrDefault(namespaceName.Value) ?? namespaceValue);
+                    }
+
                     break;
             }
         }
+
+        ReportDuplicateFunctionImplementations(reportedDuplicateFunctionStarts);
     }
 
     private void CreateNestedNamespaceBinders()
@@ -753,10 +780,13 @@ internal sealed class ModuleBinder
         }
     }
 
-    private List<TsProperty> BuildNamespaceProperties(ModuleBlockSyntax block)
+    internal List<TsProperty> GetNamespaceRuntimeProperties() =>
+        BuildNamespaceProperties(_module.Syntax.Statements);
+
+    private List<TsProperty> BuildNamespaceProperties(IReadOnlyList<StatementSyntax> statements)
     {
         var properties = new List<TsProperty>();
-        foreach (var statement in block.Statements)
+        foreach (var statement in statements)
         {
             if ((statement switch
                 {
@@ -799,7 +829,7 @@ internal sealed class ModuleBinder
                     properties.Add(new TsProperty(enumDeclaration.Name.Value, PrimitiveType.Any, false, false));
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName, ModuleBlock: { } nestedBlock }:
-                    var nestedProperties = BuildNamespaceProperties(nestedBlock);
+                    var nestedProperties = BuildNamespaceProperties(nestedBlock.Statements);
                     properties.Add(new TsProperty(
                         nestedName.Value,
                         new ObjectType(nestedName.Value, () => nestedProperties),
@@ -1858,7 +1888,7 @@ internal sealed class ModuleBinder
                 } &&
                 namespaceName.Value == name)
             {
-                properties.AddRange(BuildNamespaceProperties(block));
+                properties.AddRange(BuildNamespaceProperties(block.Statements));
             }
         }
 
@@ -2369,7 +2399,9 @@ internal sealed class ModuleBinder
     {
         if (_module.Types.TryGetValue(symbol.Name, out var existing))
         {
-            if (existing is EnumSymbol || symbol is EnumSymbol)
+            var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
+            var incomingFlags = SymbolFlagsAdapter.GetFlags(symbol);
+            if (SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
             {
                 if (existing is EnumSymbol existingEnum && symbol is EnumSymbol incomingEnum)
                 {
@@ -2377,50 +2409,104 @@ internal sealed class ModuleBinder
                     return;
                 }
 
-                Report(existing.Span, 2567, DiagnosticMessages.Format(2567));
-                Report(symbol.Span, 2567, DiagnosticMessages.Format(2567));
-                return;
-            }
-
-            if (existing is ClassSymbol existingClass && symbol is InterfaceSymbol incomingInterface)
-            {
-                existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
-                return;
-            }
-
-            if (existing is InterfaceSymbol existingInterface && symbol is ClassSymbol incomingClass)
-            {
-                _module.Types[symbol.Name] = symbol;
-                foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+                if (existing is ClassSymbol existingClass && symbol is InterfaceSymbol incomingInterface)
                 {
-                    incomingClass.AddMergedInterface(declaration, resolver);
+                    existingClass.AddMergedInterface(incomingInterface.Declaration, incomingInterface.Resolver);
+                    return;
                 }
 
-                if (_directExports.TryGetValue(symbol.Name, out var exportBinding) &&
-                    ReferenceEquals(exportBinding.TypeSymbol, existingInterface))
+                if (existing is InterfaceSymbol existingInterface && symbol is ClassSymbol incomingClass)
                 {
-                    _directExports[symbol.Name] = new ExportBinding(
-                        exportBinding.Owner,
-                        incomingClass,
-                        exportBinding.ValueSymbol,
-                        exportBinding.IsTypeOnly);
+                    foreach (var (declaration, resolver) in existingInterface.AllDeclarations)
+                    {
+                        incomingClass.AddMergedInterface(declaration, resolver);
+                    }
+
+                    ReplaceRegisteredType(existing, incomingClass);
+                    return;
                 }
 
-                return;
+                if (existing is InterfaceSymbol existingInterfaceSame && symbol is InterfaceSymbol incomingInterfaceSame)
+                {
+                    existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
+                    return;
+                }
             }
 
-            if (existing is InterfaceSymbol existingInterfaceSame && symbol is InterfaceSymbol incomingInterfaceSame)
+            ReportTypeConflict(existing, symbol, span, existingFlags, incomingFlags);
+            foreach (var declaration in GetTypeDeclarations(existing))
             {
-                existingInterfaceSame.AddMergedDeclaration(incomingInterfaceSame.Declaration, incomingInterfaceSame.Resolver);
-                return;
+                _suppressedValueDeclarations.Add(declaration);
             }
 
-            Report(span, 2300, DiagnosticMessages.Format(2300, symbol.Name));
+            foreach (var declaration in GetTypeDeclarations(symbol))
+            {
+                _typeConflictValueDeclarations.Add(declaration);
+            }
+
+            ReplaceRegisteredType(existing, symbol);
             return;
         }
 
         _module.Types[symbol.Name] = symbol;
     }
+
+    private void ReplaceRegisteredType(TypeSymbol existing, TypeSymbol replacement)
+    {
+        _module.Types[replacement.Name] = replacement;
+        if (_directExports.TryGetValue(replacement.Name, out var exportBinding) &&
+            ReferenceEquals(exportBinding.TypeSymbol, existing))
+        {
+            _directExports[replacement.Name] = new ExportBinding(
+                exportBinding.Owner,
+                replacement,
+                exportBinding.ValueSymbol,
+                exportBinding.IsTypeOnly);
+        }
+    }
+
+    private void ReportTypeConflict(
+        TypeSymbol existing,
+        TypeSymbol incoming,
+        TextSpan incomingSpan,
+        SymbolFlags existingFlags,
+        SymbolFlags incomingFlags)
+    {
+        var code = existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum)
+            ? 2567
+            : existingFlags.IsBlockScopedVariable()
+                ? 2451
+                : 2300;
+        var message = code switch
+        {
+            2567 => DiagnosticMessages.Format(2567),
+            2451 => DiagnosticMessages.Format(2451, incoming.Name),
+            _ => DiagnosticMessages.Format(2300, incoming.Name),
+        };
+        foreach (var span in GetTypeDeclarationSpans(existing).OrderBy(static span => span.Start))
+        {
+            Report(span, code, message);
+        }
+
+        Report(incomingSpan, code, message);
+    }
+
+    private static IEnumerable<TextSpan> GetTypeDeclarationSpans(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.AllDeclarations.Select(static declaration => declaration.Declaration.Name.Span),
+        ClassSymbol classSymbol => [classSymbol.Span, .. classSymbol.MergedInterfaceDeclarations.Select(static declaration => declaration.Name.Span)],
+        EnumSymbol enumSymbol => enumSymbol.AllDeclarations.Select(static declaration => declaration.Name.Span),
+        _ => [symbol.Span],
+    };
+
+    private static IEnumerable<SyntaxNode> GetTypeDeclarations(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.AllDeclarations.Select(static declaration => (SyntaxNode)declaration.Declaration),
+        ClassSymbol classSymbol => [classSymbol.Declaration, .. classSymbol.MergedInterfaceDeclarations],
+        EnumSymbol enumSymbol => enumSymbol.AllDeclarations,
+        TypeAliasSymbol aliasSymbol => [aliasSymbol.Declaration],
+        _ => [],
+    };
 
     internal void MergeAugmentedModule(
         IReadOnlyList<StatementSyntax> statements,
@@ -2713,39 +2799,107 @@ internal sealed class ModuleBinder
         }
     }
 
-    private void RegisterValue(ValueSymbol symbol)
+    private bool RegisterValue(
+        ValueSymbol symbol,
+        TextSpan? declarationSpan = null,
+        bool isNamespaceDeclaration = false,
+        bool isInstantiatedNamespace = false,
+        bool isAmbientNamespace = false)
     {
-        if (_module.Values.TryGetValue(symbol.Name, out var existing))
+        var span = declarationSpan ?? symbol.Span;
+        var declarationNode = (SyntaxNode?)symbol.ClassDeclaration ?? symbol.EnumDeclaration;
+        if (declarationNode is not null && _suppressedValueDeclarations.Contains(declarationNode))
         {
-            if (existing.EnumDeclaration is not null && symbol.EnumDeclaration is not null)
+            return false;
+        }
+
+        if (declarationNode is not null && _typeConflictValueDeclarations.Remove(declarationNode))
+        {
+            if (_module.Values.TryGetValue(symbol.Name, out var previousValue))
             {
-                existing.AddEnumDeclaration(symbol.EnumDeclaration);
-                return;
+                UpdateDirectExportValue(previousValue, symbol);
             }
 
-            if (existing is { IsFunction: true, FunctionDeclaration: not null } &&
-                symbol is { IsFunction: true, FunctionDeclaration: not null })
+            _module.Values[symbol.Name] = symbol;
+            return true;
+        }
+
+        if (isNamespaceDeclaration && isInstantiatedNamespace)
+        {
+            if (!_instantiatedNamespaceDeclarations.TryGetValue(symbol.Name, out var namespaceSpans))
+            {
+                namespaceSpans = [];
+                _instantiatedNamespaceDeclarations[symbol.Name] = namespaceSpans;
+            }
+
+            if (!namespaceSpans.Contains(span))
+            {
+                namespaceSpans.Add(span);
+            }
+        }
+
+        if (_module.Values.TryGetValue(symbol.Name, out var existing))
+        {
+            var existingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(existing) ||
+                                      _namespaceValueSymbols.Contains(existing);
+            var incomingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(symbol) ||
+                                      _namespaceValueSymbols.Contains(symbol) ||
+                                      isNamespaceDeclaration;
+            ReportNamespaceOrderingIfNeeded(
+                symbol,
+                span,
+                existing,
+                existingIsNamespace,
+                incomingIsNamespace,
+                isNamespaceDeclaration,
+                isInstantiatedNamespace,
+                isAmbientNamespace);
+
+            var existingFlags = SymbolFlagsAdapter.GetFlags(existing);
+            var incomingFlags = SymbolFlagsAdapter.GetFlags(symbol);
+            if (!SymbolFlagsAdapter.CanMerge(existingFlags, incomingFlags))
+            {
+                ReportValueConflict(existing, symbol, span, existingFlags, incomingFlags);
+                _module.Values[symbol.Name] = symbol;
+                UpdateDirectExportValue(existing, symbol);
+                return true;
+            }
+
+            if (ReferenceEquals(existing, symbol))
+            {
+                existing.AddDeclarationSpan(span);
+                return true;
+            }
+
+            if (existingFlags.IsEnum() && incomingFlags.IsEnum())
+            {
+                existing.AddEnumDeclaration(symbol.EnumDeclaration!);
+                existing.AddMergedValueDeclaration(symbol, span);
+                return true;
+            }
+
+            if (existing.IsFunction && existing.FunctionDeclaration is not null &&
+                symbol.IsFunction && symbol.FunctionDeclaration is not null)
             {
                 existing.AddFunctionDeclaration(symbol.FunctionDeclaration);
+                existing.AddMergedValueDeclaration(symbol, span);
                 if (existing.FunctionDeclaration.Body is null && symbol.FunctionDeclaration.Body is not null)
                 {
                     existing.FunctionDeclaration = symbol.FunctionDeclaration;
                 }
 
-                return;
+                return true;
             }
 
-            if (existing.DeclarationKind == SyntaxKind.VarKeyword && symbol.DeclarationKind == SyntaxKind.VarKeyword)
+            if (existingFlags.IsFunctionScopedVariable() && incomingFlags.IsFunctionScopedVariable())
             {
-                return;
+                existing.AddMergedValueDeclaration(symbol, span);
+                return true;
             }
 
-            var existingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(existing) ||
-                                      _namespaceValueSymbols.Contains(existing);
-            var incomingIsNamespace = ValueSymbol.IsNamespaceValueSymbol(symbol) ||
-                                      _namespaceValueSymbols.Contains(symbol);
             if (existingIsNamespace && !incomingIsNamespace)
             {
+                symbol.AddMergedValueDeclaration(existing);
                 symbol.AddMergedNamespaceValue(existing);
                 _module.Values[symbol.Name] = symbol;
                 if (_directExports.TryGetValue(symbol.Name, out var exportBinding) &&
@@ -2758,26 +2912,152 @@ internal sealed class ModuleBinder
                         exportBinding.IsTypeOnly);
                 }
 
-                return;
+                return true;
             }
 
             if (incomingIsNamespace && !existingIsNamespace)
             {
                 existing.AddMergedNamespaceValue(symbol);
-                return;
+                existing.AddMergedValueDeclaration(symbol, span);
+                return true;
             }
 
             if (existingIsNamespace && incomingIsNamespace)
             {
                 existing.AddMergedNamespaceValue(symbol);
-                return;
+                existing.AddMergedValueDeclaration(symbol, span);
+                return true;
             }
 
-            Report(symbol.Span, 2300, DiagnosticMessages.Format(2300, symbol.Name));
-            return;
+            // The flag masks permit this pair (for example class/function), but the current
+            // split value model has no representation for the merged declaration. Preserve
+            // the previous duplicate diagnostic until that representation is aligned.
+            ReportValueConflict(existing, symbol, span, existingFlags, incomingFlags);
+            _module.Values[symbol.Name] = symbol;
+            UpdateDirectExportValue(existing, symbol);
+            return true;
         }
 
         _module.Values[symbol.Name] = symbol;
+        return true;
+    }
+
+    private void ReportValueConflict(
+        ValueSymbol existing,
+        ValueSymbol incoming,
+        TextSpan incomingSpan,
+        SymbolFlags existingFlags,
+        SymbolFlags incomingFlags)
+    {
+        var code = existingFlags.HasAny(SymbolFlags.Enum) || incomingFlags.HasAny(SymbolFlags.Enum)
+            ? 2567
+            : existingFlags.IsBlockScopedVariable()
+                ? 2451
+                : 2300;
+        var message = code switch
+        {
+            2567 => DiagnosticMessages.Format(2567),
+            2451 => DiagnosticMessages.Format(2451, incoming.Name),
+            _ => DiagnosticMessages.Format(2300, incoming.Name),
+        };
+        foreach (var span in existing.DeclarationSpans.Distinct().OrderBy(static span => span.Start))
+        {
+            Report(span, code, message);
+        }
+
+        Report(incomingSpan, code, message);
+    }
+
+    private void UpdateDirectExportValue(ValueSymbol existing, ValueSymbol replacement)
+    {
+        if (_directExports.TryGetValue(replacement.Name, out var exportBinding) &&
+            ReferenceEquals(exportBinding.ValueSymbol, existing))
+        {
+            _directExports[replacement.Name] = new ExportBinding(
+                exportBinding.Owner,
+                exportBinding.TypeSymbol,
+                replacement,
+                exportBinding.IsTypeOnly);
+        }
+    }
+
+    private void ReportNamespaceOrderingIfNeeded(
+        ValueSymbol incoming,
+        TextSpan incomingSpan,
+        ValueSymbol existing,
+        bool existingIsNamespace,
+        bool incomingIsNamespace,
+        bool isNamespaceDeclaration,
+        bool isInstantiatedNamespace,
+        bool isAmbientNamespace)
+    {
+        if (isNamespaceDeclaration)
+        {
+            if (isInstantiatedNamespace &&
+                !isAmbientNamespace &&
+                !existingIsNamespace &&
+                IsNonAmbientClassOrFunction(existing) &&
+                incomingSpan.Start < existing.Span.Start)
+            {
+                ReportNamespaceOrdering(incomingSpan);
+            }
+
+            return;
+        }
+
+        if (existingIsNamespace &&
+            incomingIsNamespace == false &&
+            IsNonAmbientClassOrFunction(incoming) &&
+            _instantiatedNamespaceDeclarations.TryGetValue(incoming.Name, out var namespaceSpans))
+        {
+            foreach (var span in namespaceSpans.Where(span => span.Start < incomingSpan.Start))
+            {
+                ReportNamespaceOrdering(span);
+            }
+        }
+    }
+
+    private void ReportNamespaceOrdering(TextSpan span)
+    {
+        if (_reportedNamespaceOrderingDiagnostics.Add(span.Start))
+        {
+            Report(span, 2434, DiagnosticMessages.Format(2434));
+        }
+    }
+
+    private bool IsNonAmbientClassOrFunction(ValueSymbol symbol)
+    {
+        if (_module.IsAmbientContext || (symbol.Modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return false;
+        }
+
+        return symbol.IsFunction || symbol.ClassDeclaration is not null;
+    }
+
+    private void ReportDuplicateFunctionImplementations(HashSet<int> alreadyReportedStarts)
+    {
+        foreach (var symbol in _module.Values.Values)
+        {
+            if (!symbol.IsFunction)
+            {
+                continue;
+            }
+
+            var declarations = symbol.FunctionDeclarations;
+            if (declarations.Count(static declaration => declaration.Body is not null) <= 1)
+            {
+                continue;
+            }
+
+            foreach (var declaration in declarations)
+            {
+                if (alreadyReportedStarts.Add(declaration.Name.Span.Start))
+                {
+                    Report(declaration.Name.Span, 2393, DiagnosticMessages.Format(2393));
+                }
+            }
+        }
     }
 
     private void RegisterImportedAlias(TypeSymbol typeSymbol, ValueSymbol valueSymbol)
