@@ -187,6 +187,13 @@ out of these commits until reviewed and verified together.
     assertion parentheses around high-precedence expressions dropped. Standard
     decorator probe moved to **20 passed / 5 failed**, with all emissions matching
     the oracle; remaining failures are three semantic-diagnostic source cases.
+  - `52a9799`: closed the final standard-decorator semantic diagnostics (TS1238 arity
+    chains, static-private TS18013, contextual TS2304/TS7006), bringing the extra
+    decorator probe to **25/25 passed**.
+- Clean Native AOT `7e6631c` (detached worktree) re-ran the complete 209-configuration
+  curated manifest and gate: **179 passed / 27 failed / 3 skipped**, candidate-vs-oracle
+  failures **0**, regression gate **PASS** with zero regressions and 111 fixed cases.
+  Shared tests at that checkpoint: **445/445 passed**.
 - Extra probe status at this checkpoint: JSX **10 pass / 5 retained baseline-only /
   1 skip** (candidate-clean), classes/enums **18 pass / 14 fail / 1 skip** (all
   remaining candidate failures are emit/printer edge cases), enum-extra **6/6 pass**,
@@ -196,8 +203,8 @@ out of these commits until reviewed and verified together.
   after `09eb1bd`, and **442/442** after `65ff713` in the shared tree.
 - Active agents at this checkpoint:
   - **Newton:** class-static-block lowering/printer emit mismatches (13 probe configs).
-  - **Goodall:** standard-decorator semantic diagnostics (TS1238 class-decorator arity,
-    static-private TS18013, and contextual-types TS2304/TS7006).
+  - **Peirce:** Parser hot-path profiling and safe measurable optimizations with
+    experiment `0013` and exact AST/diagnostic gates.
 
 All accepted commits are pushed; the shared worktree is kept clean between waves and
 any remaining uncommitted files belong to an active agent.
