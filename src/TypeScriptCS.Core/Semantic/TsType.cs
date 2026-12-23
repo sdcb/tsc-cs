@@ -342,6 +342,10 @@ public sealed class ObjectType : TsType
     private readonly Func<IReadOnlyList<FunctionType>>? _callSignatureResolver;
     private readonly Func<IReadOnlyList<ConstructorType>>? _constructSignatureResolver;
 
+    internal sbyte RelationThisBindState { get; set; }
+
+    internal Dictionary<string, TsType>? RelationBoundPropertyTypes { get; set; }
+
     public ObjectType(
         string? name,
         Func<IReadOnlyList<TsProperty>>? propertyResolver = null,
@@ -1286,7 +1290,8 @@ public static class TypeRelations
         {
             if (target is PrimitiveType { DisplayName: "unknown" or "any" } ||
                 target is UnionType targetUnknownUnion &&
-                targetUnknownUnion.Types.Any(static type => type.IsAny || type is PrimitiveType { DisplayName: "unknown" }))
+                targetUnknownUnion.Types.Any(static type => type.IsAny || type is PrimitiveType { DisplayName: "unknown" }) ||
+                target is ConditionalType targetConditional && ConditionalAcceptsUnknown(targetConditional))
             {
                 return true;
             }
@@ -1918,7 +1923,11 @@ public static class TypeRelations
                         var sourceSignature = sourceObj.IndexSignatures.FirstOrDefault(signature =>
                             signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName);
                         if (sourceSignature is not null &&
-                            !IsAssignableTo(sourceSignature.ValueType, targetSignature.ValueType, active, out var indexFailure))
+                            !IsAssignableTo(
+                                BindMemberThis(sourceSignature.ValueType, sourceObj, CanBindReceiverThis(sourceObj)),
+                                BindMemberThis(targetSignature.ValueType, targetObj, CanBindReceiverThis(targetObj)),
+                                active,
+                                out var indexFailure))
                         {
                             failure = indexFailure is null
                                 ? Mismatch(source, target)
@@ -1956,7 +1965,10 @@ public static class TypeRelations
                 RelationFailure? constructorFailure = null;
                 foreach (var signature in constructable.ConstructSignatures)
                 {
-                    if (IsConstructorAssignableTo(signature, targetConstructor, active, out var signatureFailure))
+                    var boundSignature = CanBindReceiverThis(constructable)
+                        ? (ConstructorType)SubstituteThis(signature, constructable)
+                        : signature;
+                    if (IsConstructorAssignableTo(boundSignature, targetConstructor, active, out var signatureFailure))
                     {
                         return true;
                     }
@@ -1980,7 +1992,10 @@ public static class TypeRelations
                 RelationFailure? callableFailure = null;
                 foreach (var callSignature in targetCallableObject.CallSignatures)
                 {
-                    if (IsFunctionAssignableTo(sourceCallableFunction, callSignature, active, out var signatureFailure))
+                    var boundSignature = CanBindReceiverThis(targetCallableObject)
+                        ? (FunctionType)SubstituteThis(callSignature, targetCallableObject)
+                        : callSignature;
+                    if (IsFunctionAssignableTo(sourceCallableFunction, boundSignature, active, out var signatureFailure))
                     {
                         return true;
                     }
@@ -2004,7 +2019,10 @@ public static class TypeRelations
                 RelationFailure? callableFailure = null;
                 foreach (var callSignature in sourceCallable.CallSignatures)
                 {
-                    if (IsFunctionAssignableTo(callSignature, targetSignatureType, active, out var signatureFailure))
+                    var boundSignature = CanBindReceiverThis(sourceCallable)
+                        ? (FunctionType)SubstituteThis(callSignature, sourceCallable)
+                        : callSignature;
+                    if (IsFunctionAssignableTo(boundSignature, targetSignatureType, active, out var signatureFailure))
                     {
                         return true;
                     }
@@ -2037,6 +2055,7 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        var bindTargetThis = CanBindReceiverThis(target);
         var sources = new List<TsType>();
         var pending = new Stack<TsType>(source.Types);
         while (pending.Count > 0)
@@ -2059,7 +2078,9 @@ public static class TypeRelations
         {
             var matchingProperties = sources
                 .Select(member => member is ObjectType obj
-                    ? obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name)
+                    ? obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name) is { } property
+                        ? GetRelationPropertyType(obj, property, CanBindReceiverThis(obj))
+                        : null
                     : null)
                 .Where(static property => property is not null)
                 .Select(static property => property!)
@@ -2078,11 +2099,12 @@ public static class TypeRelations
             }
 
             var sourcePropertyType = matchingProperties.Length == 1
-                ? matchingProperties[0].Type
-                : new IntersectionType(matchingProperties.Select(static property => property.Type).ToArray());
+                ? matchingProperties[0]
+                : new IntersectionType(matchingProperties);
+            var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
-                ? new UnionType([targetProperty.Type, PrimitiveType.Undefined])
-                : targetProperty.Type;
+                ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
+                : targetPropertyTypeBound;
             if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out _))
             {
                 failure = Mismatch(source, target);
@@ -2094,10 +2116,16 @@ public static class TypeRelations
         {
             var matching = sources
                 .OfType<ObjectType>()
-                .SelectMany(static obj => obj.IndexSignatures)
-                .Where(signature => signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName)
+                .SelectMany(static obj => obj.IndexSignatures.Select(signature => (Owner: obj, Signature: signature)))
+                .Where(item => item.Signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName)
                 .ToArray();
-            if (matching.Length > 0 && !matching.Any(signature => IsAssignableTo(signature.ValueType, targetSignature.ValueType, active, out _)))
+            var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
+            if (matching.Length > 0 && !matching.Any(item =>
+                    IsAssignableTo(
+                        BindMemberThis(item.Signature.ValueType, item.Owner, CanBindReceiverThis(item.Owner)),
+                        targetIndexType,
+                        active,
+                        out _)))
             {
                 failure = Mismatch(source, target);
                 return false;
@@ -2292,6 +2320,20 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        if (TryResolveMappedPropertyType(sourceObject, sourceIndex, out var sourceResolved) &&
+            TryResolveMappedPropertyType(targetObject, targetIndex, out var targetResolved))
+        {
+            if (IsAssignableTo(sourceResolved, targetResolved, active, out var propertyFailure))
+            {
+                return true;
+            }
+
+            failure = propertyFailure is null
+                ? Mismatch(sourceDisplay, targetDisplay)
+                : NestFailure(Mismatch(sourceDisplay, targetDisplay), propertyFailure);
+            return false;
+        }
+
         if (!IsAssignableTo(sourceIndex, targetIndex, active, out var indexFailure))
         {
             failure = indexFailure is null
@@ -2309,6 +2351,206 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    [ThreadStatic]
+    private static HashSet<(TsType Object, TsType Index)>? t_mappedPropertyActive;
+
+    /// <summary>
+    /// Mirrors upstream <c>getIndexedAccessType</c>'s per-property projection for homomorphic
+    /// mapped types. Materializing the whole mapped type is blocked when an unrelated member of
+    /// the source interface still contains <c>this</c> or a type parameter, so a known literal
+    /// key is resolved directly through the mapped type's value template.
+    /// </summary>
+    private static bool TryResolveMappedPropertyType(TsType rawObject, TsType rawIndex, out TsType resolved)
+    {
+        resolved = null!;
+        var mapped = rawObject is MappedType ? rawObject : Materialize(rawObject);
+        if (mapped is not MappedType { NameType: null, Constraint: KeyOfType keyOf } mappedType)
+        {
+            return false;
+        }
+
+        var index = rawIndex is DeferredType ? Materialize(rawIndex) : rawIndex;
+        if (index is DeferredType || !TypeOperations.TryGetLiteralKey(index, out var keyName))
+        {
+            return false;
+        }
+
+        var source = keyOf.Target is ObjectType targetObject ? targetObject : Materialize(keyOf.Target);
+        if (source is not ObjectType sourceObject)
+        {
+            return false;
+        }
+
+        var hasProperty = sourceObject.Properties.Any(property => property.Name == keyName);
+        if (!hasProperty && sourceObject.GetIndexValueType(PrimitiveType.String) is null)
+        {
+            return false;
+        }
+
+        var active = t_mappedPropertyActive ??= [];
+        if (!active.Add((rawObject, rawIndex)))
+        {
+            return false;
+        }
+
+        try
+        {
+            var valueType = mappedType.ValueType ?? PrimitiveType.Any;
+            var substituted = Substitute(
+                valueType,
+                new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                {
+                    [mappedType.Parameter.Identity] = index,
+                });
+            var result = Materialize(substituted);
+            if (result is DeferredType)
+            {
+                return false;
+            }
+
+            resolved = mappedType.IsOptional && !mappedType.RemoveOptional
+                ? new UnionType([result, PrimitiveType.Undefined])
+                : result;
+            return true;
+        }
+        finally
+        {
+            active.Remove((rawObject, rawIndex));
+        }
+    }
+
+    /// <summary>
+    /// Upstream relates <c>unknown</c> to a deferred conditional through its constraint and
+    /// possible branches. The bootstrap checker leaves a conditional deferred when its check
+    /// type is a type parameter, so evaluate the branches for the parameter's actual constraint
+    /// (distributing over a union constraint) instead of rejecting every deferred conditional.
+    /// </summary>
+    [ThreadStatic]
+    private static HashSet<ConditionalType>? t_conditionalUnknownActive;
+
+    private static bool ConditionalAcceptsUnknown(ConditionalType conditional, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        var active = t_conditionalUnknownActive ??= new HashSet<ConditionalType>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(conditional))
+        {
+            return true;
+        }
+
+        try
+        {
+            return ConditionalAcceptsUnknownCore(conditional, depth);
+        }
+        finally
+        {
+            active.Remove(conditional);
+        }
+    }
+
+    private static bool ConditionalAcceptsUnknownCore(ConditionalType conditional, int depth)
+    {
+
+        if (conditional.CheckType is not TypeParameterType checkParameter)
+        {
+            return false;
+        }
+
+        TsType constraint;
+        if (TypeMapper.IsThisTypeParameter(checkParameter))
+        {
+            constraint = PrimitiveType.Unknown;
+        }
+        else if (checkParameter.ActualConstraint is { } actualConstraint)
+        {
+            constraint = Materialize(actualConstraint);
+            if (constraint is DeferredType)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        if (conditional.CheckParameterIdentity is not null && constraint is UnionType unionConstraint)
+        {
+            return unionConstraint.Types.Any(candidate =>
+                ConditionalCandidateAcceptsUnknown(conditional, checkParameter, candidate, depth + 1));
+        }
+
+        return ConditionalCandidateAcceptsUnknown(conditional, checkParameter, constraint, depth + 1);
+    }
+
+    private static bool ConditionalCandidateAcceptsUnknown(
+        ConditionalType conditional,
+        TypeParameterType checkParameter,
+        TsType candidate,
+        int depth)
+    {
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+        {
+            [checkParameter.Identity] = candidate,
+        };
+        var extendsType = Materialize(Substitute(conditional.ExtendsType, mapping));
+        if (extendsType is DeferredType)
+        {
+            return true;
+        }
+
+        var branch = IsAssignableTo(candidate, extendsType)
+            ? Substitute(conditional.TrueType, mapping)
+            : Substitute(conditional.FalseType, mapping);
+        return BranchAcceptsUnknown(branch, depth);
+    }
+
+    private static bool BranchAcceptsUnknown(TsType type, int depth)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        var materialized = Materialize(type);
+        if (materialized.IsAny || materialized is PrimitiveType { DisplayName: "unknown" or "any" })
+        {
+            return true;
+        }
+
+        if (materialized is UnionType union)
+        {
+            return union.Types.Any(member => BranchAcceptsUnknown(member, depth + 1));
+        }
+
+        if (materialized is DistributedConditionalType distributed)
+        {
+            return distributed.Branches.Any(branch => BranchAcceptsUnknown(branch, depth + 1));
+        }
+
+        if (materialized is ConditionalType conditional)
+        {
+            return ConditionalAcceptsUnknown(conditional, depth + 1);
+        }
+
+        if (materialized is IndexedAccessType indexed &&
+            TryResolveMappedPropertyType(indexed.ObjectType, indexed.IndexType, out var indexedResolved))
+        {
+            return BranchAcceptsUnknown(indexedResolved, depth + 1);
+        }
+
+        if (materialized is IntersectionAwareIndexedAccess intersection &&
+            TryResolveMappedPropertyType(intersection.ObjectType, intersection.IndexType, out var intersectionResolved))
+        {
+            return BranchAcceptsUnknown(intersectionResolved, depth + 1);
+        }
+
+        return materialized is DeferredType;
     }
 
     private static RelationFailure NestFailure(RelationFailure outer, RelationFailure inner) =>
@@ -2401,9 +2643,10 @@ public static class TypeRelations
         }
 
         var targets = targetUnion.Types.Cast<ObjectType>().ToArray();
+        var bindSourceThis = CanBindReceiverThis(source);
         foreach (var sourceProperty in source.Properties)
         {
-            var sourcePropertyType = Materialize(sourceProperty.Type);
+            var sourcePropertyType = Materialize(GetRelationPropertyType(source, sourceProperty, bindSourceThis));
             if (sourcePropertyType is not UnionType sourceLiteralUnion ||
                 sourceLiteralUnion.Types.Count < 2 ||
                 sourceLiteralUnion.Types.Any(static member => member is not LiteralType))
@@ -2434,7 +2677,11 @@ public static class TypeRelations
                 var matches = new List<ObjectType>();
                 for (var i = 0; i < targets.Length; i++)
                 {
-                    if (IsAssignableTo(literal, targetProperties[i]!.Type, active, out _))
+                    if (IsAssignableTo(
+                            literal,
+                            GetRelationPropertyType(targets[i], targetProperties[i]!, CanBindReceiverThis(targets[i])),
+                            active,
+                            out _))
                     {
                         matches.Add(targets[i]);
                     }
@@ -2460,7 +2707,7 @@ public static class TypeRelations
                 var narrowedProperties = source.Properties
                     .Select(property => property.Name == sourceProperty.Name
                         ? property with { Type = literal }
-                        : property)
+                        : property with { Type = GetRelationPropertyType(source, property, bindSourceThis) })
                     .ToArray();
                 var narrowed = new ObjectType(
                     source.Name,
@@ -2487,6 +2734,219 @@ public static class TypeRelations
         }
 
         return false;
+    }
+
+    private static readonly Dictionary<object, TsType> ThisIdentityProbe =
+        new(ReferenceEqualityComparer.Instance) { [TypeResolver.ThisTypeIdentity] = PrimitiveType.Any };
+
+    [ThreadStatic]
+    private static HashSet<TsType>? t_thisIdentityProbeActive;
+
+    private static bool ContainsThisTypeIdentity(TsType type)
+    {
+        if (type is PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType or InferTypePlaceholder)
+        {
+            return false;
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            return TypeMapper.IsThisTypeParameter(parameter);
+        }
+
+        var active = t_thisIdentityProbeActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return TypeSubstitutionHelpers.ContainsIdentity(type, ThisIdentityProbe, active, 0);
+    }
+
+    /// <summary>
+    /// A free <c>this</c> in an object's type arguments belongs to an enclosing class or method
+    /// context (for example <c>OK&lt;this["_output"]&gt;</c> in a method body), not to the
+    /// instantiated object itself. The C# model uses one synthetic <c>this</c> identity, so binding
+    /// such an object's members to itself would retarget the enclosing receiver incorrectly.
+    /// </summary>
+    private static bool HasFreeThisTypeArgument(ObjectType type)
+    {
+        if (type.GenericArguments is { Count: > 0 } genericArguments &&
+            genericArguments.Any(ContainsThisTypeIdentity))
+        {
+            return true;
+        }
+
+        return type.TypeArguments is { Count: > 0 } typeArguments &&
+            typeArguments.Values.Any(ContainsThisTypeIdentity);
+    }
+
+    private static bool CanBindReceiverThis(ObjectType receiver)
+    {
+        var state = receiver.RelationThisBindState;
+        if (state != 0)
+        {
+            return state == 2;
+        }
+
+        var bind = receiver.Name is not null && !HasFreeThisTypeArgument(receiver);
+        receiver.RelationThisBindState = (sbyte)(bind ? 2 : 1);
+        return bind;
+    }
+
+    /// <summary>
+    /// The C# type model has one synthetic <c>this</c> identity. Indexed accesses such as
+    /// <c>this["Out1"]</c> resolved from another named interface (for example fp-ts's
+    /// <c>EitherTypeLambda.type</c> used through <c>Kind&lt;F, ...&gt;</c>) retain that interface's
+    /// receiver, not the receiver of the member currently being related. Keep those accesses
+    /// opaque to relation-time <c>this</c> substitution so they continue through the deferred
+    /// relation path instead of being retargeted to the enclosing member's owner.
+    /// </summary>
+    [ThreadStatic]
+    private static HashSet<TsType>? t_thisOutsideIndexedActive;
+
+    private static bool HasThisOutsideIndexedAccess(TsType rawType)
+    {
+        if (rawType is PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType or InferTypePlaceholder)
+        {
+            return false;
+        }
+
+        var active = t_thisOutsideIndexedActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return HasThisOutsideIndexedAccessCore(rawType, active, 0);
+    }
+
+    private static bool HasThisOutsideIndexedAccessCore(TsType rawType, HashSet<TsType> active, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        if (rawType is TypeParameterType parameter)
+        {
+            return TypeMapper.IsThisTypeParameter(parameter);
+        }
+
+        if (rawType is IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType)
+        {
+            return false;
+        }
+
+        if (!active.Add(rawType))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (rawType.InstantiationIdentity is { } instantiationIdentity &&
+                instantiationIdentity.Arguments.Any(argument =>
+                    HasThisOutsideIndexedAccessCore(argument, active, depth + 1)))
+            {
+                return true;
+            }
+
+            return rawType switch
+            {
+                NamedObjectReference reference =>
+                    HasThisOutsideIndexedAccessCore(reference.Target, active, depth + 1),
+                DeferredTypeReference reference =>
+                    HasThisOutsideIndexedAccessCore(reference.Target, active, depth + 1),
+                KeyOfType keyOf =>
+                    HasThisOutsideIndexedAccessCore(keyOf.Target, active, depth + 1),
+                ConditionalType conditional =>
+                    HasThisOutsideIndexedAccessCore(conditional.CheckType, active, depth + 1) ||
+                    HasThisOutsideIndexedAccessCore(conditional.ExtendsType, active, depth + 1) ||
+                    (conditional.ResolvedTrueType is { } resolvedTrue &&
+                        HasThisOutsideIndexedAccessCore(resolvedTrue, active, depth + 1)) ||
+                    (conditional.ResolvedFalseType is { } resolvedFalse &&
+                        HasThisOutsideIndexedAccessCore(resolvedFalse, active, depth + 1)),
+                DistributedConditionalType distributed =>
+                    distributed.Branches.Any(branch =>
+                        HasThisOutsideIndexedAccessCore(branch, active, depth + 1)),
+                InferenceConditionalType inferenceConditional =>
+                    HasThisOutsideIndexedAccessCore(inferenceConditional.CheckType, active, depth + 1) ||
+                    HasThisOutsideIndexedAccessCore(inferenceConditional.ExtendsType, active, depth + 1) ||
+                    inferenceConditional.Environment.Values.Any(value =>
+                        HasThisOutsideIndexedAccessCore(value, active, depth + 1)),
+                MappedType mapped =>
+                    HasThisOutsideIndexedAccessCore(mapped.Constraint, active, depth + 1) ||
+                    (mapped.NameType is not null &&
+                        HasThisOutsideIndexedAccessCore(mapped.NameType, active, depth + 1)) ||
+                    (mapped.ValueType is not null &&
+                        HasThisOutsideIndexedAccessCore(mapped.ValueType, active, depth + 1)) ||
+                    (mapped.HomomorphicSource is not null &&
+                        HasThisOutsideIndexedAccessCore(mapped.HomomorphicSource, active, depth + 1)) ||
+                    (mapped.HomomorphicConstraint is not null &&
+                        HasThisOutsideIndexedAccessCore(mapped.HomomorphicConstraint, active, depth + 1)),
+                TypeAliasReference aliasReference =>
+                    aliasReference.Arguments.Any(argument =>
+                        HasThisOutsideIndexedAccessCore(argument, active, depth + 1)),
+                ArrayType array =>
+                    HasThisOutsideIndexedAccessCore(array.ElementType, active, depth + 1),
+                TupleType tuple =>
+                    tuple.ElementTypes.Any(element =>
+                        HasThisOutsideIndexedAccessCore(element, active, depth + 1)),
+                UnionType union =>
+                    union.Types.Any(member =>
+                        HasThisOutsideIndexedAccessCore(member, active, depth + 1)),
+                IntersectionType intersection =>
+                    intersection.Types.Any(member =>
+                        HasThisOutsideIndexedAccessCore(member, active, depth + 1)),
+                FunctionType function =>
+                    HasThisOutsideIndexedAccessCore(function.ReturnType, active, depth + 1) ||
+                    function.Parameters.Any(parameter =>
+                        HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)) ||
+                    (function.TypePredicate is { } predicate &&
+                        HasThisOutsideIndexedAccessCore(predicate.AssertedType, active, depth + 1)),
+                ConstructorType constructor =>
+                    HasThisOutsideIndexedAccessCore(constructor.InstanceType, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter =>
+                        HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)),
+                ObjectType obj => obj.GenericArguments is { Count: > 0 } genericArguments
+                    ? genericArguments.Any(argument =>
+                        HasThisOutsideIndexedAccessCore(argument, active, depth + 1))
+                    : obj.TypeArguments is { Count: > 0 } typeArguments
+                        ? typeArguments.Values.Any(argument =>
+                            HasThisOutsideIndexedAccessCore(argument, active, depth + 1))
+                        : obj.Name is null &&
+                            (obj.Properties.Any(property =>
+                                HasThisOutsideIndexedAccessCore(property.Type, active, depth + 1)) ||
+                             obj.IndexSignatures.Any(signature =>
+                                HasThisOutsideIndexedAccessCore(signature.ValueType, active, depth + 1)) ||
+                             obj.CallSignatures.Any(signature =>
+                                HasThisOutsideIndexedAccessCore(signature.ReturnType, active, depth + 1) ||
+                                signature.Parameters.Any(parameter =>
+                                    HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1))) ||
+                             obj.ConstructSignatures.Any(signature =>
+                                HasThisOutsideIndexedAccessCore(signature.InstanceType, active, depth + 1) ||
+                                signature.Parameters.Any(parameter =>
+                                    HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)))),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(rawType);
+        }
+    }
+
+    private static TsType BindMemberThis(TsType type, ObjectType receiver, bool bind) =>
+        bind && HasThisOutsideIndexedAccess(type) ? SubstituteThis(type, receiver) : type;
+
+    private static TsType GetRelationPropertyType(ObjectType owner, TsProperty property, bool bind)
+    {
+        if (!bind)
+        {
+            return property.Type;
+        }
+
+        var cache = owner.RelationBoundPropertyTypes ??=
+            new Dictionary<string, TsType>(StringComparer.Ordinal);
+        if (cache.TryGetValue(property.Name, out var cached))
+        {
+            return cached;
+        }
+
+        var bound = BindMemberThis(property.Type, owner, bind: true);
+        cache[property.Name] = bound;
+        return bound;
     }
 
     private static bool IsObjectAssignableTo(ObjectType source, ObjectType target, HashSet<ComparisonPair> active, out RelationFailure? failure)
@@ -2524,6 +2984,8 @@ public static class TypeRelations
             return false;
         }
 
+        var bindSourceThis = CanBindReceiverThis(source);
+        var bindTargetThis = CanBindReceiverThis(target);
         var missing = target.Properties
             .Where(targetProperty => !targetProperty.IsOptional && source.Properties.All(sourceProperty => sourceProperty.Name != targetProperty.Name))
             .ToArray();
@@ -2556,6 +3018,7 @@ public static class TypeRelations
                 continue;
             }
 
+            var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
             foreach (var property in source.Properties)
             {
                 if (targetSignature.KeyType.DisplayName == "number" && !IsNumericPropertyName(property.Name))
@@ -2563,7 +3026,7 @@ public static class TypeRelations
                     continue;
                 }
 
-                if (!IsAssignableTo(property.Type, targetSignature.ValueType, active, out var indexFailure))
+                if (!IsAssignableTo(BindMemberThis(property.Type, source, bindSourceThis), targetIndexType, active, out var indexFailure))
                 {
                     failure = indexFailure is null
                         ? Mismatch(source, target)
@@ -2580,7 +3043,7 @@ public static class TypeRelations
                 signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName ||
                 targetSignature.KeyType.DisplayName == "string" && signature.KeyType.DisplayName == "number");
             if (sourceSignature is not null &&
-                !IsAssignableTo(sourceSignature.ValueType, targetSignature.ValueType, active, out var sourceIndexFailure))
+                !IsAssignableTo(BindMemberThis(sourceSignature.ValueType, source, bindSourceThis), targetIndexType, active, out var sourceIndexFailure))
             {
                 failure = sourceIndexFailure is null
                     ? Mismatch(source, target)
@@ -2601,15 +3064,17 @@ public static class TypeRelations
                 continue;
             }
 
+            var methodLikePair = IsMethodLikeProperty(sourceProperty) && IsMethodLikeProperty(targetProperty);
+            var sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
+            var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
-                ? new UnionType([targetProperty.Type, PrimitiveType.Undefined])
-                : targetProperty.Type;
+                ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
+                : targetPropertyTypeBound;
             RelationFailure? methodFailure;
             bool propertyAssignable;
-            var sourcePropertyType = Materialize(sourceProperty.Type);
-            var targetPropertyTypeForMethod = Materialize(targetProperty.Type);
-            if (IsMethodLikeProperty(sourceProperty) &&
-                IsMethodLikeProperty(targetProperty) &&
+            var sourcePropertyType = Materialize(sourcePropertyTypeBound);
+            var targetPropertyTypeForMethod = Materialize(targetPropertyTypeBound);
+            if (methodLikePair &&
                 sourcePropertyType is FunctionType sourceMethod &&
                 targetPropertyTypeForMethod is FunctionType targetMethod)
             {
@@ -2622,7 +3087,7 @@ public static class TypeRelations
             }
             else
             {
-                propertyAssignable = IsAssignableTo(sourceProperty.Type, targetPropertyType, active, out methodFailure);
+                propertyAssignable = IsAssignableTo(sourcePropertyTypeBound, targetPropertyType, active, out methodFailure);
             }
 
             if (!propertyAssignable)
@@ -2933,6 +3398,21 @@ public static class TypeRelations
         return true;
     }
 
+    private static bool SameTypeParameterDeclaration(
+        IReadOnlyList<TypeParameterType> source,
+        IReadOnlyList<TypeParameterType> target)
+    {
+        for (var i = 0; i < source.Count; i++)
+        {
+            if (!ReferenceEquals(source[i].Identity, target[i].Identity))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static bool IsFunctionAssignableTo(
         FunctionType source,
         FunctionType target,
@@ -2945,6 +3425,9 @@ public static class TypeRelations
         string Top() => top ??= $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var hasSourceParameters = source.TypeParameters.Count > 0;
+        var sameMethodDeclaration = hasSourceParameters &&
+            source.TypeParameters.Count == target.TypeParameters.Count &&
+            SameTypeParameterDeclaration(source.TypeParameters, target.TypeParameters);
         if (hasSourceParameters)
         {
             // Relate a generic source signature by instantiating its type parameters in the
@@ -2993,7 +3476,7 @@ public static class TypeRelations
                 }
             }
 
-            for (var i = 0; i < source.TypeParameters.Count; i++)
+            for (var i = 0; i < source.TypeParameters.Count && !sameMethodDeclaration; i++)
             {
                 var sourceParameter = source.TypeParameters[i];
                 if (sourceParameter.ActualConstraint is null ||
