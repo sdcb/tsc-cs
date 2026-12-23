@@ -122,3 +122,42 @@ Stages:
 - Provenance comments cite the pinned Go file and function/algorithm translated.
   Files remain in the C# compiler namespace; migration is incremental, not a
   second parallel checker.
+
+## Overnight alignment log (as of 00:50 Asia/Shanghai)
+
+- `a356ffa` — Mapped members are resolved lazily by literal key during
+  destructuring, and intersection destructuring prefers explicit constituent
+  properties before index signatures (`createUnionOrIntersectionProperty`).
+  This removed the zod `to-json-schema.ts:462` implicit-any mismatch; zod extra
+  diagnostics moved from 4 to 3 with no real-project or unit-test regression.
+- `ad916ff` — Domain C class/function declaration merging: the binder retains
+  class and function declarations on one `ValueSymbol` (including nested
+  namespaces and reversed declaration order), `SymbolFlagsAdapter` reports
+  `Class | Function`, merged value types expose both construct and call
+  signatures, and non-ambient merges report TS2813/TS2814 while ambient merges
+  remain callable. Added four focused tests.
+- `261da17` — `TypeResolver.RegisterNamespaceMember` now gates type-space
+  merges with `SymbolFlagsAdapter.CanMerge`, merging interface/class in both
+  orders, interface/interface, and enum/enum while preserving relative
+  declaration namespaces. Added three focused tests.
+- `85aaddb` — Unannotated contextually typed arrow bodies infer their return
+  from return expressions instead of validating every branch against the
+  contextual return; contextual mismatch reporting is deferred in the
+  expression checker while nested callbacks retain contextual parameter types.
+  Both zod `parse.ts` TS2322 extras disappeared; zod extra diagnostics moved to
+  1 (the remaining v3 polymorphic-`this` relation). Added three focused tests.
+- `df6b452` — Conditional expression branches defer contextual object/array
+  mismatch diagnostics to the whole expression, matching the pinned checker's
+  contextual-mode behavior. Added one focused test.
+- `7162c72` — Annotated conditional returns validate each branch against the
+  declared return type without also emitting a duplicate whole-return error.
+  Added one focused test.
+- `d2156a0` — Non-exported members of non-ambient nested namespaces are no
+  longer exposed through the ambient-module fallback. Added one focused test.
+
+At `7162c72` (before the final namespace-lookup test), the clean unit suite was
+822 passed, fp-ts check was 5 oracle / 37 candidate (32 extra, down from 34),
+and the frozen held-out run remained 49 passed / 3 failed / 12 skipped with only
+`inferFromGenericFunctionReturnTypes2` as a real candidate failure. After
+`d2156a0` the unit suite is 824 passed. The worktree is still in progress; the
+remaining semantic gaps in the matrix above are not closed.
