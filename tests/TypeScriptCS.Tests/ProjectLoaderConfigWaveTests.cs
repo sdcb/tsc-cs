@@ -182,6 +182,29 @@ public sealed class ProjectLoaderConfigWaveTests
             loaded.SourceFiles);
     }
 
+    [Fact]
+    public void ExtendsResolvesPackageExportsFromNodeModules()
+    {
+        using var project = TemporaryProject.Create(
+            [
+                ("node_modules/@scope/tsconfig/package.json", """
+                    { "name": "@scope/tsconfig", "exports": { ".": "./base.json" } }
+                    """),
+                ("node_modules/@scope/tsconfig/base.json", """
+                    { "compilerOptions": { "target": "es2021", "strict": false } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "@scope/tsconfig", "compilerOptions": { "module": "esnext" } }
+                    """),
+            ]);
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        Assert.Equal("es2021", loaded.Options.Target);
+        Assert.False(loaded.Options.EffectiveStrict);
+        Assert.Equal("esnext", loaded.Options.Module);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)
