@@ -152,28 +152,53 @@ public sealed class UnionType : TsType
     private UnionType(IEnumerable<TsType> types, TsType[]? freshLiteralElements)
     {
         FreshLiteralElements = freshLiteralElements;
+        var inputTypes = types as IReadOnlyList<TsType> ?? types.ToArray();
+        AliasDisplayName = inputTypes.Count == 1 && inputTypes[0] is UnionType singleUnion
+            ? singleUnion.AliasDisplayName
+            : null;
+        var flattenAliasedUnions = inputTypes.Count(static type => type is UnionType { AliasDisplayName: not null }) > 1;
         var flattened = new List<TsType>();
-        foreach (var type in types)
+        var displayFlattened = new List<TsType>();
+        foreach (var type in inputTypes)
         {
-            if (type is UnionType union && union.AliasDisplayName is null)
+            if (type is UnionType union)
             {
-                flattened.AddRange(union.Types);
+                if (union.AliasDisplayName is null || flattenAliasedUnions)
+                {
+                    flattened.AddRange(union.Types);
+                }
+                else
+                {
+                    flattened.Add(union);
+                }
+
+                if (union.AliasDisplayName is null)
+                {
+                    displayFlattened.AddRange(union.Types);
+                }
+                else
+                {
+                    displayFlattened.Add(union);
+                }
             }
             else if (type is not PrimitiveType { IsNever: true })
             {
                 flattened.Add(type);
+                displayFlattened.Add(type);
             }
         }
 
         if (flattened.Any(static type => type.IsAny))
         {
             Types = ImmutableArray.Create<TsType>(PrimitiveType.Any);
+            _displayTypes = Types;
             return;
         }
 
         if (flattened.Any(static type => type is PrimitiveType { DisplayName: "unknown" }))
         {
             Types = ImmutableArray.Create<TsType>(PrimitiveType.Unknown);
+            _displayTypes = Types;
             return;
         }
 
@@ -185,15 +210,22 @@ public sealed class UnionType : TsType
             .OrderBy(static type => GetUnionRank(type))
             .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
             .ToImmutableArray();
+        _displayTypes = displayFlattened
+            .DistinctBy(DistinctKey)
+            .OrderBy(static type => GetUnionRank(type))
+            .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
+            .ToImmutableArray();
     }
 
     public IReadOnlyList<TsType> Types { get; }
+
+    private readonly IReadOnlyList<TsType> _displayTypes;
 
     internal IReadOnlyList<TsType>? FreshLiteralElements { get; }
 
     public string? AliasDisplayName { get; internal set; }
 
-    public override string DisplayName => AliasDisplayName ?? string.Join(" | ", Types.Select(static type => type.DisplayName));
+    public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => type.DisplayName));
 
     private static double GetUnionRank(TsType type) => type switch
     {
@@ -765,7 +797,7 @@ public sealed class FunctionType(
     }
 
     private static string FormatTypeParameter(TypeParameterType parameter) =>
-        parameter.Constraint is null ? parameter.Name : $"{parameter.Name} extends {parameter.Constraint.DisplayName}";
+        parameter.ActualConstraint is null ? parameter.Name : $"{parameter.Name} extends {parameter.ActualConstraint.DisplayName}";
 
     private static string FormatParameterType(ParameterType parameter)
     {
@@ -853,7 +885,9 @@ public sealed class TypeParameterType(
     TsType? constraint = null,
     object? identity = null,
     bool displayConstraint = false,
-    TsType? declaredConstraint = null) : TsType
+    TsType? declaredConstraint = null,
+    TsType? defaultType = null,
+    TsType? displayedDeclaredConstraint = null) : TsType
 {
     public string Name { get; } = name;
 
@@ -863,12 +897,27 @@ public sealed class TypeParameterType(
 
     public bool DisplayConstraint { get; } = displayConstraint;
 
-    public TsType? DeclaredConstraint { get; } = declaredConstraint ?? constraint;
+    public TsType? ActualConstraint { get; } = defaultType is not null ? declaredConstraint : declaredConstraint ?? constraint;
+
+    public TsType? DeclaredConstraint { get; } = displayedDeclaredConstraint ?? (defaultType is not null ? declaredConstraint : declaredConstraint ?? constraint);
+
+    public TsType? DefaultType { get; } = defaultType;
 
     public override string DisplayName => DisplayConstraint && Constraint is not null ? Constraint.DisplayName : Name;
 
     public TypeParameterType WithDeclaredConstraint(TsType? constraint) =>
         new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint);
+
+    public TypeParameterType WithDefaultMetadata(TsType? constraint, TsType? defaultType) =>
+        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType);
+
+    public TypeParameterType WithConstraintParts(TsType? constraint, TsType? actualConstraint, TsType? defaultType, TsType? declaredConstraint = null) =>
+        new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint);
+
+    public TypeParameterType WithInferenceDefault() =>
+        DefaultType is { } defaultType
+            ? new(Name, defaultType, Identity, displayConstraint: false, declaredConstraint: ActualConstraint, defaultType: defaultType, displayedDeclaredConstraint: DeclaredConstraint)
+            : this;
 
     public TypeParameterType WithConstraint(TsType? constraint) =>
         new(
@@ -876,10 +925,12 @@ public sealed class TypeParameterType(
             constraint,
             Identity,
             DisplayConstraint && constraint is not null,
+            constraint,
+            DefaultType,
             DisplayConstraint ? DeclaredConstraint : constraint);
 
     public TypeParameterType Narrow(TsType constraint) =>
-        new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: DeclaredConstraint);
+        new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint);
 }
 
 /// <summary>
@@ -1291,8 +1342,8 @@ public static class TypeRelations
                 return true;
             }
 
-            if (source is TypeParameterType sourceParameterWithConstraint && sourceParameterWithConstraint.Constraint is not null &&
-                IsAssignableTo(sourceParameterWithConstraint.Constraint, targetUnion, active, out _))
+            if (source is TypeParameterType sourceParameterWithConstraint && sourceParameterWithConstraint.ActualConstraint is not null &&
+                IsAssignableTo(sourceParameterWithConstraint.ActualConstraint, targetUnion, active, out _))
             {
                 return true;
             }
@@ -1406,9 +1457,9 @@ public static class TypeRelations
 
         if (target is LiteralType)
         {
-            if (source is TypeParameterType { Constraint: not null } constrainedSource)
+            if (source is TypeParameterType { ActualConstraint: not null } constrainedSource)
             {
-                return IsAssignableTo(constrainedSource.Constraint, target, active, out failure);
+                return IsAssignableTo(constrainedSource.ActualConstraint, target, active, out failure);
             }
 
             if (source is EnumType sourceEnum && target is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
@@ -1484,14 +1535,14 @@ public static class TypeRelations
                 return true;
             }
 
-            if (sourceParameter.Constraint is not null)
+            if (sourceParameter.ActualConstraint is not null)
             {
-                if (AreStructurallyEquivalent(sourceParameter.Constraint, target))
+                if (AreStructurallyEquivalent(sourceParameter.ActualConstraint, target))
                 {
                     return true;
                 }
 
-                if (IsAssignableTo(sourceParameter.Constraint, target, active, out var constraintFailure))
+                if (IsAssignableTo(sourceParameter.ActualConstraint, target, active, out var constraintFailure))
                 {
                     return true;
                 }
@@ -1514,7 +1565,7 @@ public static class TypeRelations
 
                 failure = new RelationFailure(
                     $"Type '{source.DisplayName}' is not assignable to type '{differentTarget.DisplayName}'.",
-                    differentTarget.Constraint is null
+                    differentTarget.ActualConstraint is null
                         ? [$"  '{differentTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]
                         : []);
                 return false;
@@ -2899,29 +2950,28 @@ public static class TypeRelations
             {
                 if (!mapping.ContainsKey(parameter.Identity))
                 {
-                    mapping[parameter.Identity] = parameter.Constraint is null
+                    mapping[parameter.Identity] = parameter.ActualConstraint is null
                         ? PrimitiveType.Any
-                        : Substitute(parameter.Constraint, mapping);
+                        : Substitute(parameter.ActualConstraint, mapping);
                 }
             }
 
             for (var i = 0; i < source.TypeParameters.Count; i++)
             {
                 var sourceParameter = source.TypeParameters[i];
-                if (sourceParameter.Constraint is null ||
+                if (sourceParameter.ActualConstraint is null ||
                     mapping[sourceParameter.Identity] is not TypeParameterType inferredType)
                 {
                     continue;
                 }
 
-                var mappedConstraint = Substitute(sourceParameter.Constraint, mapping);
+                var mappedConstraint = Substitute(sourceParameter.ActualConstraint, mapping);
                 if (mappedConstraint is PrimitiveType { DisplayName: "unknown" } or PrimitiveType { DisplayName: "any" })
                 {
                     continue;
                 }
 
-                if ((inferredType.Constraint is not null && AreStructurallyEquivalent(inferredType.Constraint, mappedConstraint)) ||
-                    (inferredType.DeclaredConstraint is not null && AreStructurallyEquivalent(inferredType.DeclaredConstraint, mappedConstraint)))
+                if (inferredType.ActualConstraint is not null && AreStructurallyEquivalent(inferredType.ActualConstraint, mappedConstraint))
                 {
                     continue;
                 }
@@ -3624,8 +3674,8 @@ public static class TypeRelations
 
                     foreach (var typeParameter in function.TypeParameters)
                     {
-                        if (typeParameter.Constraint is not null &&
-                            MayContainUnmappedTypeParameter(typeParameter.Constraint, targetIdentities, mapping, active, depth + 1))
+                        if (typeParameter.ActualConstraint is not null &&
+                            MayContainUnmappedTypeParameter(typeParameter.ActualConstraint, targetIdentities, mapping, active, depth + 1))
                         {
                             return true;
                         }
@@ -3648,8 +3698,8 @@ public static class TypeRelations
 
                     foreach (var typeParameter in constructor.TypeParameters)
                     {
-                        if (typeParameter.Constraint is not null &&
-                            MayContainUnmappedTypeParameter(typeParameter.Constraint, targetIdentities, mapping, active, depth + 1))
+                        if (typeParameter.ActualConstraint is not null &&
+                            MayContainUnmappedTypeParameter(typeParameter.ActualConstraint, targetIdentities, mapping, active, depth + 1))
                         {
                             return true;
                         }
@@ -4193,7 +4243,19 @@ public static class TypeRelations
         var typeParameters = eraseTypeParameters
             ? []
             : function.TypeParameters
-                .Select(parameter => parameter.WithConstraint(parameter.Constraint is null ? null : Substitute(parameter.Constraint, mapping)))
+                .Select(parameter =>
+                {
+                    var constraint = parameter.Constraint is null ? null : Substitute(parameter.Constraint, mapping);
+                    var actualConstraint = parameter.ActualConstraint is null ? null : Substitute(parameter.ActualConstraint, mapping);
+                    var declaredConstraint = parameter.DeclaredConstraint is null ? null : Substitute(parameter.DeclaredConstraint, mapping);
+                    var defaultType = parameter.DefaultType is null ? null : Substitute(parameter.DefaultType, mapping);
+                    return ReferenceEquals(constraint, parameter.Constraint) &&
+                           ReferenceEquals(actualConstraint, parameter.ActualConstraint) &&
+                           ReferenceEquals(declaredConstraint, parameter.DeclaredConstraint) &&
+                           ReferenceEquals(defaultType, parameter.DefaultType)
+                        ? parameter
+                        : parameter.WithConstraintParts(constraint, actualConstraint, defaultType, declaredConstraint);
+                })
                 .ToArray();
         return new FunctionType(
             parameters,
@@ -4324,9 +4386,7 @@ public static class TypeRelations
                         return replacement;
                     }
 
-                    return parameter.Constraint is null
-                        ? parameter
-                        : parameter.WithConstraint(Apply(parameter.Constraint));
+                    return ApplyTypeParameter(parameter);
                 case InferTypePlaceholder infer:
                     return mapping.TryGetValue(infer.Identity, out var inferReplacement) ? inferReplacement : infer;
                 case ArrayType array:
@@ -4431,6 +4491,23 @@ public static class TypeRelations
                 default:
                     return type;
             }
+        }
+
+        private TypeParameterType ApplyTypeParameter(TypeParameterType parameter)
+        {
+            var constraint = parameter.Constraint is null ? null : Apply(parameter.Constraint);
+            var actualConstraint = parameter.ActualConstraint is null ? null : Apply(parameter.ActualConstraint);
+            var declaredConstraint = parameter.DeclaredConstraint is null ? null : Apply(parameter.DeclaredConstraint);
+            var defaultType = parameter.DefaultType is null ? null : Apply(parameter.DefaultType);
+            if (ReferenceEquals(constraint, parameter.Constraint) &&
+                ReferenceEquals(actualConstraint, parameter.ActualConstraint) &&
+                ReferenceEquals(declaredConstraint, parameter.DeclaredConstraint) &&
+                ReferenceEquals(defaultType, parameter.DefaultType))
+            {
+                return parameter;
+            }
+
+            return parameter.WithConstraintParts(constraint, actualConstraint, defaultType, declaredConstraint);
         }
 
         private static void UpdateAliasDisplayName(TsType type, TypeInstantiationIdentity instantiationIdentity)
@@ -4717,13 +4794,10 @@ public static class TypeRelations
                 var parameter = originalTypeParameters[i];
                 var removed = mapping.ContainsKey(parameter.Identity);
                 var substitutedParameter = parameter;
-                if (!removed && parameter.Constraint is not null)
+                if (!removed &&
+                    (parameter.Constraint is not null || parameter.ActualConstraint is not null || parameter.DefaultType is not null))
                 {
-                    var substitutedConstraint = Apply(parameter.Constraint);
-                    if (!ReferenceEquals(substitutedConstraint, parameter.Constraint))
-                    {
-                        substitutedParameter = parameter.WithConstraint(substitutedConstraint);
-                    }
+                    substitutedParameter = ApplyTypeParameter(parameter);
                 }
 
                 if (removed || !ReferenceEquals(substitutedParameter, parameter))
@@ -4831,13 +4905,10 @@ public static class TypeRelations
                 var parameter = originalTypeParameters[i];
                 var removed = mapping.ContainsKey(parameter.Identity);
                 var substitutedParameter = parameter;
-                if (!removed && parameter.Constraint is not null)
+                if (!removed &&
+                    (parameter.Constraint is not null || parameter.ActualConstraint is not null || parameter.DefaultType is not null))
                 {
-                    var substitutedConstraint = Apply(parameter.Constraint);
-                    if (!ReferenceEquals(substitutedConstraint, parameter.Constraint))
-                    {
-                        substitutedParameter = parameter.WithConstraint(substitutedConstraint);
-                    }
+                    substitutedParameter = ApplyTypeParameter(parameter);
                 }
 
                 if (removed || !ReferenceEquals(substitutedParameter, parameter))
@@ -5391,8 +5462,8 @@ public static class TypeRelations
 
         for (var i = 0; i < left.TypeParameters.Count; i++)
         {
-            var leftConstraint = MapLeft(left.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown);
-            var rightConstraint = right.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown;
+            var leftConstraint = MapLeft(left.TypeParameters[i].ActualConstraint ?? PrimitiveType.Unknown);
+            var rightConstraint = right.TypeParameters[i].ActualConstraint ?? PrimitiveType.Unknown;
             if (!AreIdenticalCore(leftConstraint, rightConstraint, context, depth + 1))
             {
                 return false;
@@ -5459,8 +5530,8 @@ public static class TypeRelations
 
         for (var i = 0; i < left.TypeParameters.Count; i++)
         {
-            var leftConstraint = MapLeft(left.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown);
-            var rightConstraint = right.TypeParameters[i].DeclaredConstraint ?? PrimitiveType.Unknown;
+            var leftConstraint = MapLeft(left.TypeParameters[i].ActualConstraint ?? PrimitiveType.Unknown);
+            var rightConstraint = right.TypeParameters[i].ActualConstraint ?? PrimitiveType.Unknown;
             if (!AreIdenticalCore(leftConstraint, rightConstraint, context, depth + 1))
             {
                 return false;
@@ -5732,26 +5803,26 @@ public static class TypeRelations
                 return true;
             }
 
-            if (sourceParameter.Constraint is not null &&
-                AreComparableDirectional(sourceParameter.Constraint, target, active, depth + 1))
+            if (sourceParameter.ActualConstraint is not null &&
+                AreComparableDirectional(sourceParameter.ActualConstraint, target, active, depth + 1))
             {
                 return true;
             }
 
-            return targetParameter.Constraint is not null &&
-                AreComparableDirectional(source, targetParameter.Constraint, active, depth + 1);
+            return targetParameter.ActualConstraint is not null &&
+                AreComparableDirectional(source, targetParameter.ActualConstraint, active, depth + 1);
         }
 
         if (source is TypeParameterType constrainedSourceParameter)
         {
-            return constrainedSourceParameter.Constraint is not null &&
-                AreComparableDirectional(constrainedSourceParameter.Constraint, target, active, depth + 1);
+            return constrainedSourceParameter.ActualConstraint is not null &&
+                AreComparableDirectional(constrainedSourceParameter.ActualConstraint, target, active, depth + 1);
         }
 
         if (target is TypeParameterType constrainedTargetParameter)
         {
-            return constrainedTargetParameter.Constraint is null ||
-                AreComparableDirectional(source, constrainedTargetParameter.Constraint, active, depth + 1);
+            return constrainedTargetParameter.ActualConstraint is null ||
+                AreComparableDirectional(source, constrainedTargetParameter.ActualConstraint, active, depth + 1);
         }
 
         if (source is UnionType sourceUnion)
@@ -6035,9 +6106,9 @@ public static class TypeRelations
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         foreach (var parameter in typeParameters)
         {
-            mapping[parameter.Identity] = parameter.Constraint is null
+            mapping[parameter.Identity] = parameter.ActualConstraint is null
                 ? PrimitiveType.Unknown
-                : parameter.Constraint;
+                : parameter.ActualConstraint;
         }
 
         return Substitute(type, mapping);

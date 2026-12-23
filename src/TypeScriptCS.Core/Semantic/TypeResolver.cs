@@ -215,12 +215,20 @@ internal static class TypeSubstitutionHelpers
                     (function.TypePredicate is { } predicate &&
                         ContainsIdentity(predicate.AssertedType, mapping, active, depth + 1)) ||
                     function.TypeParameters.Any(parameter => parameter.Constraint is not null &&
-                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)),
+                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)) ||
+                    function.TypeParameters.Any(parameter => parameter.ActualConstraint is not null &&
+                        ContainsIdentity(parameter.ActualConstraint, mapping, active, depth + 1)) ||
+                    function.TypeParameters.Any(parameter => parameter.DefaultType is not null &&
+                        ContainsIdentity(parameter.DefaultType, mapping, active, depth + 1)),
                 ConstructorType constructor => constructor.TypeParameters.Any(parameter => mapping.ContainsKey(parameter.Identity)) ||
                     ContainsIdentity(constructor.InstanceType, mapping, active, depth + 1) ||
                     constructor.Parameters.Any(parameter => ContainsIdentity(parameter.Type, mapping, active, depth + 1)) ||
                     constructor.TypeParameters.Any(parameter => parameter.Constraint is not null &&
-                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)),
+                        ContainsIdentity(parameter.Constraint, mapping, active, depth + 1)) ||
+                    constructor.TypeParameters.Any(parameter => parameter.ActualConstraint is not null &&
+                        ContainsIdentity(parameter.ActualConstraint, mapping, active, depth + 1)) ||
+                    constructor.TypeParameters.Any(parameter => parameter.DefaultType is not null &&
+                        ContainsIdentity(parameter.DefaultType, mapping, active, depth + 1)),
                 NamedObjectReference reference => ContainsIdentity(reference.Target, mapping, active, depth + 1),
                 DeferredTypeReference deferredReference => ContainsIdentity(deferredReference.Target, mapping, active, depth + 1),
                 ObjectType obj => obj.GenericArguments is { Count: > 0 } genericArguments
@@ -665,6 +673,22 @@ internal sealed class InferenceConditionalType(
                 return;
             }
 
+            if (patternObject.GenericSymbol is { } patternSymbol &&
+                ReferenceEquals(patternSymbol, checkObject.GenericSymbol) &&
+                patternObject.GenericArguments is { Count: > 0 } patternGenericArguments &&
+                checkObject.GenericArguments is { Count: > 0 } checkGenericArguments &&
+                patternGenericArguments.Count == checkGenericArguments.Count)
+            {
+                for (var i = 0; i < patternGenericArguments.Count; i++)
+                {
+                    BindInferTypes(checkGenericArguments[i], patternGenericArguments[i], bindings, visited, requiredIdentities, depth + 1);
+                    if (requiredIdentities.All(bindings.ContainsKey))
+                    {
+                        return;
+                    }
+                }
+            }
+
             if (patternObject.TypeArguments is { Count: > 0 } patternArguments &&
                 checkObject.TypeArguments is { Count: > 0 } checkArguments)
             {
@@ -709,6 +733,48 @@ internal sealed class InferenceConditionalType(
             return;
         }
 
+        if (pattern is UnionType patternUnion)
+        {
+            BindInferFromUnion(check, patternUnion, bindings, visited, requiredIdentities, depth);
+            return;
+        }
+
+        if (pattern is IntersectionType patternIntersection)
+        {
+            IReadOnlyList<TsType> checkMembers = check is IntersectionType checkIntersection
+                ? checkIntersection.Types
+                : [check];
+            var remainingCheck = checkMembers.ToList();
+            foreach (var patternMember in patternIntersection.Types)
+            {
+                if (!ContainsInferPlaceholder(patternMember, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
+                {
+                    continue;
+                }
+
+                var match = remainingCheck.FirstOrDefault(member =>
+                    TypeRelations.InferenceTypeKey(member) == TypeRelations.InferenceTypeKey(patternMember));
+                if (match is null && remainingCheck.Count > 0)
+                {
+                    match = remainingCheck[0];
+                }
+
+                if (match is null)
+                {
+                    continue;
+                }
+
+                remainingCheck.Remove(match);
+                BindInferTypes(match, patternMember, bindings, visited, requiredIdentities, depth + 1);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+            }
+
+            return;
+        }
+
         if (pattern is ArrayType patternArray)
         {
             if (check is ArrayType checkArray)
@@ -747,6 +813,47 @@ internal sealed class InferenceConditionalType(
             {
                 BindInferTypes(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings, visited, requiredIdentities, depth + 1);
             }
+        }
+    }
+
+    private static void BindInferFromUnion(
+        TsType rawCheck,
+        UnionType patternUnion,
+        Dictionary<object, TsType> bindings,
+        HashSet<(object, object)> visited,
+        IReadOnlyCollection<object> requiredIdentities,
+        int depth)
+    {
+        var check = TypeRelations.Materialize(rawCheck);
+        IReadOnlyList<TsType> checkMembers = check is UnionType checkUnion ? checkUnion.Types : [check];
+        var remainingCheck = checkMembers.ToList();
+        foreach (var patternMember in patternUnion.Types)
+        {
+            if (requiredIdentities.All(bindings.ContainsKey))
+            {
+                return;
+            }
+
+            if (!ContainsInferPlaceholder(patternMember, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
+            {
+                continue;
+            }
+
+            var key = TypeRelations.InferenceTypeKey(patternMember);
+            var matchIndex = remainingCheck.FindIndex(member => TypeRelations.InferenceTypeKey(member) == key);
+            if (matchIndex < 0 && remainingCheck.Count > 0)
+            {
+                matchIndex = 0;
+            }
+
+            if (matchIndex < 0)
+            {
+                continue;
+            }
+
+            var match = remainingCheck[matchIndex];
+            remainingCheck.RemoveAt(matchIndex);
+            BindInferTypes(match, patternMember, bindings, visited, requiredIdentities, depth + 1);
         }
     }
 
@@ -1211,9 +1318,11 @@ public sealed class TypeResolver
         {
             var parameter = parameters[i];
             var placeholder = (TypeParameterType)builder[parameter.Name.Value];
-            builder[parameter.Name.Value] = parameter.Constraint is null
+            var constraint = parameter.Constraint is null ? null : ResolveType(parameter.Constraint, builder);
+            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
+            builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
-                : placeholder.WithDeclaredConstraint(ResolveType(parameter.Constraint, builder));
+                : placeholder.WithDefaultMetadata(constraint, defaultType);
         }
 
         return builder.ToImmutable();
@@ -1223,7 +1332,7 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<TypeParameterSyntax> parameters) =>
         parameters.Select(parameter => environment.TryGetValue(parameter.Name.Value, out var type) && type is TypeParameterType typeParameter
-            ? typeParameter
+            ? typeParameter.WithInferenceDefault()
             : new TypeParameterType(parameter.Name.Value, identity: parameter)).ToArray();
 
     internal ResolvedObjectMembers ResolveInterfaceMembers(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
@@ -3991,9 +4100,11 @@ public sealed class TypeResolver
         foreach (var parameter in typeParameters)
         {
             var placeholder = (TypeParameterType)builder[parameter.Name.Value];
-            builder[parameter.Name.Value] = parameter.Constraint is null
+            var constraint = parameter.Constraint is null ? null : ResolveType(parameter.Constraint, builder);
+            var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
+            builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
-                : placeholder.WithDeclaredConstraint(ResolveType(parameter.Constraint, builder));
+                : placeholder.WithDefaultMetadata(constraint, defaultType);
         }
 
         return builder.ToImmutable();

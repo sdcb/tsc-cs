@@ -617,7 +617,7 @@ public sealed partial class Checker
             }
         }
 
-        if (fixedPrefixCount == 0)
+        if (fixedPrefixCount == 0 && !sawSpread)
         {
             return false;
         }
@@ -710,9 +710,49 @@ public sealed partial class Checker
     private FlowState NarrowStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
         var narrowed = NarrowState(state, condition, whenTrue);
+        NarrowRootWhenFinalDiscriminantBranchIsImpossible(narrowed, condition, whenTrue);
         NarrowUnknownTypeofCondition(narrowed, condition, whenTrue);
         NarrowTupleLengthCondition(narrowed, condition, whenTrue);
         return narrowed;
+    }
+
+    private void NarrowRootWhenFinalDiscriminantBranchIsImpossible(
+        FlowState state,
+        ExpressionSyntax condition,
+        bool whenTrue)
+    {
+        condition = UnwrapParentheses(condition);
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            NarrowRootWhenFinalDiscriminantBranchIsImpossible(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (whenTrue || condition is not BinaryExpressionSyntax binary)
+        {
+            return;
+        }
+
+        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+        if (!isEquality)
+        {
+            return;
+        }
+
+        FlowPath path;
+        if ((!(TryEvalComparisonValue(binary.Left, out _) && TryGetStructuralFlowPath(binary.Right, out path)) &&
+             !(TryEvalComparisonValue(binary.Right, out _) && TryGetStructuralFlowPath(binary.Left, out path))) ||
+            path.Root is null ||
+            path.Property is null)
+        {
+            return;
+        }
+
+        if (state.Paths.TryGetValue(path, out var narrowedPath) &&
+            TypeRelations.Materialize(narrowedPath) is PrimitiveType { IsNever: true })
+        {
+            SetFlowType(state, path.Root, PrimitiveType.Never);
+        }
     }
 
     private static bool IsUnknownFlowType(TsType rawType)
@@ -1179,6 +1219,8 @@ public sealed partial class Checker
     {
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
+        List<TsType>? spreadUnionMembers = null;
+        List<TsType>? genericSpreadTypes = null;
         var hadError = false;
 
         void SetProperty(TsProperty property)
@@ -1231,7 +1273,7 @@ public sealed partial class Checker
                     : new ContextCheckResult(CheckExpression(valueExpression), false);
             }
             var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType) &&
-                valueExpression is not ObjectLiteralExpressionSyntax
+                valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                 ? WidenType(valueResult.Type)
                 : valueResult.Type;
             var overwritten = WillBeOverwritten(index, name);
@@ -1476,13 +1518,146 @@ public sealed partial class Checker
                             propertySpans[spreadProperty.Name] = existingSpan;
                         }
                     }
+                    else if (context is null &&
+                        spreadType is UnionType spreadUnion &&
+                        HasSharedRequiredLiteralDiscriminant(spreadUnion))
+                    {
+                        spreadUnionMembers ??= [];
+                        spreadUnionMembers.AddRange(spreadUnion.Types);
+                    }
+                    else if (context is null && spreadType is TypeParameterType)
+                    {
+                        genericSpreadTypes ??= [];
+                        genericSpreadTypes.Add(spreadType);
+                    }
 
                     break;
             }
         }
 
-        var resultType = new ObjectType(null, () => properties);
+        TsType resultType;
+        if (spreadUnionMembers is null)
+        {
+            resultType = new ObjectType(null, () => properties);
+        }
+        else
+        {
+            var explicitProperties = properties.ToArray();
+            var variants = new List<TsType>(spreadUnionMembers.Count);
+            foreach (var member in spreadUnionMembers)
+            {
+                var variantProperties = new List<TsProperty>();
+                CollectObjectSpreadProperties(member, variantProperties);
+                foreach (var explicitProperty in explicitProperties)
+                {
+                    var existing = variantProperties.FindIndex(candidate => candidate.Name == explicitProperty.Name);
+                    if (existing >= 0)
+                    {
+                        variantProperties[existing] = explicitProperty;
+                    }
+                    else
+                    {
+                        variantProperties.Add(explicitProperty);
+                    }
+                }
+
+                variants.Add(new ObjectType(null, () => variantProperties));
+            }
+
+            resultType = variants.Count == 0
+                ? new ObjectType(null, () => properties)
+                : variants.Count == 1
+                    ? variants[0]
+                    : new UnionType(variants);
+        }
+
+        if (genericSpreadTypes is not null)
+        {
+            resultType = new IntersectionType([resultType, .. genericSpreadTypes]);
+        }
+
         return new ContextCheckResult(resultType, hadError);
+    }
+
+    private static void CollectObjectSpreadProperties(TsType rawType, List<TsProperty> properties)
+    {
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType obj:
+                properties.AddRange(obj.Properties.Select(NormalizeDistributedSpreadProperty));
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectObjectSpreadProperties(member, properties);
+                }
+
+                break;
+        }
+    }
+
+    private static TsProperty NormalizeDistributedSpreadProperty(TsProperty property)
+    {
+        if (!property.IsOptional || TypeRelations.Materialize(property.Type) is not UnionType union)
+        {
+            return property;
+        }
+
+        var remaining = union.Types
+            .Where(static type => TypeRelations.Materialize(type) is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        return remaining.Length == 0
+            ? property with { Type = PrimitiveType.Undefined }
+            : remaining.Length == 1
+                ? property with { Type = remaining[0] }
+                : property with { Type = new UnionType(remaining) };
+    }
+
+    private static bool HasSharedRequiredLiteralDiscriminant(UnionType union)
+    {
+        if (union.Types.Count == 0)
+        {
+            return false;
+        }
+
+        var memberProperties = new List<IReadOnlyList<TsProperty>>(union.Types.Count);
+        foreach (var member in union.Types)
+        {
+            var properties = new List<TsProperty>();
+            CollectObjectSpreadProperties(member, properties);
+            if (properties.Count == 0)
+            {
+                return false;
+            }
+
+            memberProperties.Add(properties);
+        }
+
+        foreach (var candidate in memberProperties[0])
+        {
+            if (candidate.IsOptional || TypeRelations.Materialize(candidate.Type) is not LiteralType)
+            {
+                continue;
+            }
+
+            var shared = true;
+            foreach (var properties in memberProperties.Skip(1))
+            {
+                var property = properties.FirstOrDefault(existing => existing.Name == candidate.Name);
+                if (property is null || property.IsOptional || TypeRelations.Materialize(property.Type) is not LiteralType)
+                {
+                    shared = false;
+                    break;
+                }
+            }
+
+            if (shared)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static IReadOnlyList<string> GetSpreadLiteralPropertyNames(ExpressionSyntax expression)
