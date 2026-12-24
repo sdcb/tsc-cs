@@ -17,6 +17,8 @@ public abstract class TsType
     // 0 = unknown, 1 = no conditional types, 2 = contains conditional types.
     internal sbyte ContainsConditionalTypeCache { get; set; }
 
+    internal string? InstantiationKeyCache { get; set; }
+
     public abstract string DisplayName { get; }
 
     public virtual bool IsAny => false;

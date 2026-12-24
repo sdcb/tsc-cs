@@ -48,8 +48,21 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         return builder.ToString();
     }
 
-    internal static string InstantiationKeyPart(TsType type) =>
-        InstantiationKeyPart(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+    internal static string InstantiationKeyPart(TsType type)
+    {
+        if (type.InstantiationKeyCache is { } cached)
+        {
+            return cached;
+        }
+
+        var computed = InstantiationKeyPart(type, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+        if (type is not DeferredType and not ConditionalType and not InferenceConditionalType and not DistributedConditionalType)
+        {
+            type.InstantiationKeyCache = computed;
+        }
+
+        return computed;
+    }
 
     private static string InstantiationKeyPart(TsType type, HashSet<TsType> active, int depth)
     {
