@@ -6018,6 +6018,39 @@ public sealed partial class Checker
         }
 
         var finalAttributes = WidenJsxAttributes(raw, effectiveProps);
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getNarrowableTypeForReference / hasContextualTypeWithNoGenericTypes. A JSX
+        // attribute reference whose contextual property type contains no generics has its
+        // instantiable union-constrained constituents replaced by their base constraints.
+        for (var i = 0; i < raw.Direct.Count; i++)
+        {
+            var entry = raw.Direct[i];
+            if (!IsJsxContextualReference(entry.Attribute) ||
+                !TryFindJsxProperty(effectiveProps, entry.Name, out var contextualProperty))
+            {
+                continue;
+            }
+
+            var contextualType = TypeRelations.Materialize(contextualProperty.Type);
+            if (ContainsGenericTypeForJsxContext(contextualType))
+            {
+                continue;
+            }
+
+            var sourceType = finalAttributes.GetType(entry.Name);
+            if (!ContainsInstantiableUnionConstraint(sourceType))
+            {
+                continue;
+            }
+
+            var narrowedType = SubstituteJsxContextualConstraints(sourceType);
+            var propertyIndex = finalAttributes.Properties.FindIndex(property => property.Name == entry.Name);
+            if (propertyIndex >= 0)
+            {
+                finalAttributes.Properties[propertyIndex] = finalAttributes.Properties[propertyIndex] with { Type = narrowedType };
+            }
+        }
+
         var hadPropertyError = false;
         foreach (var entry in raw.Direct)
         {
@@ -6441,12 +6474,33 @@ public sealed partial class Checker
 
                 break;
             case UnionType union:
+                TsProperty? combinedProperty = null;
                 foreach (var member in union.Types)
                 {
-                    if (TryFindJsxProperty(member, name, out property))
+                    if (!TryFindJsxProperty(member, name, out var memberProperty))
                     {
-                        return true;
+                        continue;
                     }
+
+                    if (combinedProperty is null)
+                    {
+                        combinedProperty = memberProperty;
+                    }
+                    else
+                    {
+                        combinedProperty = combinedProperty with
+                        {
+                            Type = new UnionType([combinedProperty.Type, memberProperty.Type]),
+                            IsOptional = combinedProperty.IsOptional || memberProperty.IsOptional,
+                            IsReadonly = combinedProperty.IsReadonly && memberProperty.IsReadonly,
+                        };
+                    }
+                }
+
+                if (combinedProperty is not null)
+                {
+                    property = combinedProperty;
+                    return true;
                 }
 
                 break;
@@ -6456,6 +6510,97 @@ public sealed partial class Checker
 
         property = null!;
         return false;
+    }
+
+    private static bool IsJsxContextualReference(JsxAttributeSyntax attribute)
+    {
+        if (attribute.Initializer is not JsxExpressionSyntax { Expression: { } expression })
+        {
+            return false;
+        }
+
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        while (expression is NonNullExpressionSyntax nonNull)
+        {
+            expression = nonNull.Expression;
+            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+            }
+        }
+
+        return expression is IdentifierExpressionSyntax or PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax;
+    }
+
+    private static bool ContainsGenericTypeForJsxContext(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            TypeParameterType => true,
+            UnionType union => union.Types.Any(ContainsGenericTypeForJsxContext),
+            IntersectionType intersection => intersection.Types.Any(ContainsGenericTypeForJsxContext),
+            _ => (TypeFlagsClassifier.GetFlags(type) & TypeFlags.Instantiable) != 0,
+        };
+    }
+
+    private static bool ContainsInstantiableUnionConstraint(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case TypeParameterType { Constraint: { } constraint }:
+                var constraintFlags = TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(constraint));
+                if ((constraintFlags & (TypeFlags.Union | TypeFlags.Nullable)) != 0)
+                {
+                    return true;
+                }
+
+                return ContainsInstantiableUnionConstraint(constraint);
+            case UnionType union:
+                return union.Types.Any(ContainsInstantiableUnionConstraint);
+            case IntersectionType intersection:
+                return intersection.Types.Any(ContainsInstantiableUnionConstraint);
+            default:
+                return false;
+        }
+    }
+
+    private static TsType SubstituteJsxContextualConstraints(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case TypeParameterType { Constraint: { } constraint } parameter:
+                var effectiveConstraint = TypeRelations.Materialize(parameter.ActualConstraint ?? constraint);
+                var constraintFlags = TypeFlagsClassifier.GetFlags(effectiveConstraint);
+                if ((constraintFlags & (TypeFlags.Union | TypeFlags.Nullable)) == 0)
+                {
+                    return type;
+                }
+
+                return SubstituteJsxContextualConstraints(effectiveConstraint);
+            case EnumType enumType when !enumType.HasUnknownValues && enumType.KnownNumericValues.Count > 0:
+                var members = new List<TsType>(enumType.KnownNumericValues.Count);
+                foreach (var value in enumType.KnownNumericValues)
+                {
+                    members.Add(new LiteralType(
+                        new ExpressionSyntaxValue(value == 0 ? "0" : value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
+                        PrimitiveType.Number));
+                }
+
+                return members.Count == 1 ? members[0] : new UnionType(members);
+            case UnionType union:
+                return new UnionType(union.Types.Select(SubstituteJsxContextualConstraints));
+            case IntersectionType intersection:
+                return new IntersectionType(intersection.Types.Select(SubstituteJsxContextualConstraints).ToArray());
+            default:
+                return type;
+        }
     }
 
     private static bool IsKnownJsxProperty(TsType rawTarget, string name)

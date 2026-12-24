@@ -2423,7 +2423,28 @@ public sealed class Parser
             _diagnostics.ReportError(_source, _current.Span, 1005, "',' expected.");
             if (!CanStartVariableDeclaration())
             {
-                break;
+                if (IsVariableDeclarationListTerminator() || IsStartOfExpressionKind(_current.Kind))
+                {
+                    break;
+                }
+
+                // Mirrors abortParsingListOrMoveToNextToken(PCVariableDeclarations): report the
+                // list recovery diagnostic (deduplicated at the previous position), then skip
+                // tokens until a declarator, list terminator, or enclosing statement resumes.
+                do
+                {
+                    _diagnostics.ReportError(_source, _current.Span, 1134, DiagnosticMessages.Format(1134));
+                    NextToken();
+                }
+                while (!CanStartVariableDeclaration() &&
+                       !IsVariableDeclarationListTerminator() &&
+                       !IsStartOfExpressionKind(_current.Kind) &&
+                       !At(SyntaxKind.EndOfFileToken));
+
+                if (!CanStartVariableDeclaration())
+                {
+                    break;
+                }
             }
         }
 
@@ -4663,7 +4684,7 @@ public sealed class Parser
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
-        if (At(SyntaxKind.LessThanToken) && !(_isJsx && LooksLikeJsxElementStart()))
+        if (!_isJsx && At(SyntaxKind.LessThanToken))
         {
             NextToken();
             var type = ParseType();
@@ -6023,9 +6044,15 @@ public sealed class Parser
             {
                 properties.Add(ParseJsxSpreadAttribute());
             }
-            else
+            else if (_current.Kind == SyntaxKind.Identifier || _current.Kind.IsKeyword())
             {
                 properties.Add(ParseJsxAttribute());
+            }
+            else
+            {
+                // Mirrors isListElement/abortParsingListOrMoveToNextToken for PCJsxAttributes.
+                _diagnostics.ReportError(_source, _current.Span, 1003, DiagnosticMessages.Format(1003));
+                NextToken();
             }
 
             if (_current.Start == before && !At(SyntaxKind.GreaterThanToken) &&
@@ -6142,7 +6169,7 @@ public sealed class Parser
             return new IdentifierNameSyntax(_source, token.Span, token.Kind != SyntaxKind.Identifier);
         }
 
-        return MissingIdentifier("identifier");
+        return MissingIdentifier("Identifier");
     }
 
     private void ScanCurrentJsxIdentifier()
