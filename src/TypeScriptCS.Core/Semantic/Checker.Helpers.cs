@@ -2681,97 +2681,105 @@ public sealed partial class Checker
                     propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
                     break;
                 case MethodDeclarationSyntax method:
-                    var methodName = GetPropertyName(method.Name);
-                    var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
-                    var contextualMethodType = contextualMethodProperty is not null
-                        ? FindContextualMethodFunctionType(contextualMethodProperty.Type, method)
-                        : null;
-                    var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
-                    var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
-                    var methodParameters = runtimeMethodParameters.Select((parameter, index) =>
                     {
-                        var parameterType = parameter.Type is not null
-                            ? _resolver.ResolveType(parameter.Type, methodEnvironment)
-                            : contextualMethodType is not null && index < contextualMethodType.Parameters.Count
-                                ? contextualMethodType.Parameters[index].Type
-                                : PrimitiveType.Any;
-                        return new ParameterType(
-                            parameter.Name.Value,
-                            parameterType,
-                            parameter.IsOptional || parameter.Initializer is not null ||
-                                contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
-                                contextualMethodType.Parameters[index].IsOptional,
-                            parameter.IsRest ||
-                                contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
-                                contextualMethodType.Parameters[index].IsRest);
-                    }).ToArray();
-                    TsType methodReturnType;
-                    if (method.ReturnType is not null)
-                    {
-                        methodReturnType = _resolver.ResolveType(method.ReturnType, methodEnvironment);
-                    }
-                    else
-                    {
-                        TsType? inferredReturnType = null;
-                        if (method.Body is not null)
+                        var methodName = GetPropertyName(method.Name);
+                        var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
+                        var contextualMethodType = contextualMethodProperty is not null
+                            ? FindContextualMethodFunctionType(contextualMethodProperty.Type, method)
+                            : null;
+                        var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
+                        var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
+                        var methodParameters = runtimeMethodParameters.Select((parameter, index) =>
                         {
-                            var previousFlow = _flow;
-                            var previousStaticBlockClass = _currentStaticBlockClass;
-                            var previousStaticBlockControlContext = _inStaticBlockControlContext;
-                            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
-                            var methodScope = _localScopes.Peek();
-                            var methodFlow = new FlowState();
-                            for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
-                            {
-                                BindParameterPattern(
-                                    runtimeMethodParameters[parameterIndex].Name,
-                                    methodParameters[parameterIndex].Type,
-                                    methodScope,
-                                    methodFlow);
-                            }
+                            var parameterType = parameter.Type is not null
+                                ? _resolver.ResolveType(parameter.Type, methodEnvironment)
+                                : contextualMethodType is not null && index < contextualMethodType.Parameters.Count
+                                    ? contextualMethodType.Parameters[index].Type
+                                    : PrimitiveType.Any;
+                            return new ParameterType(
+                                parameter.Name.Value,
+                                parameterType,
+                                parameter.IsOptional || parameter.Initializer is not null ||
+                                    contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
+                                    contextualMethodType.Parameters[index].IsOptional,
+                                parameter.IsRest ||
+                                    contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
+                                    contextualMethodType.Parameters[index].IsRest);
+                        }).ToArray();
+                        TypePredicateInfo? methodTypePredicate = null;
+                        TsType? explicitReturnType = null;
+                        if (method.ReturnType is TypePredicateSyntax typePredicate)
+                        {
+                            methodTypePredicate = new TypePredicateInfo(
+                                typePredicate.ParameterName.Value,
+                                typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                            explicitReturnType = PrimitiveType.Boolean;
+                        }
+                        else if (method.ReturnType is not null)
+                        {
+                            explicitReturnType = _resolver.ResolveType(method.ReturnType, methodEnvironment);
+                        }
 
-                            _flow = methodFlow;
-                            _currentStaticBlockClass = null;
-                            _inStaticBlockControlContext = false;
-                            try
+                        var methodReturnType = CheckObjectLiteralMethodBody(
+                            method,
+                            contextualMethodType,
+                            runtimeMethodParameters,
+                            methodParameters,
+                            methodEnvironment,
+                            explicitReturnType);
+                        var methodTypeParameters = TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters);
+                        var methodFunctionType = new FunctionType(
+                            methodParameters,
+                            methodReturnType,
+                            typeParameters: methodTypeParameters,
+                            typePredicate: methodTypePredicate);
+                        AttachNonNullReturnMetadata(methodFunctionType, method.ReturnType, methodTypeParameters);
+                        AttachNestedNonNullReturnMetadata(methodReturnType, method.ReturnType);
+
+                        if (!WillBeOverwritten(elementIndex, methodName))
+                        {
+                            if (contextualMethodProperty is not null)
                             {
-                                var contextualReturnType = contextualMethodType?.ReturnType;
-                                foreach (var bodyStatement in method.Body.Statements)
+                                var contextualValidationType = GetAssignablePropertyType(contextualMethodProperty);
+                                if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualValidationType))
                                 {
-                                    if (bodyStatement is ReturnStatementSyntax { Expression: { } returnExpression })
+                                    if (reportMemberErrors)
                                     {
-                                        var inferred = contextualReturnType is not null
-                                            ? CheckExpressionWithContextResult(
-                                                returnExpression,
-                                                contextualReturnType,
-                                                reportMemberErrors).Type
-                                            : CheckExpression(returnExpression);
-                                        inferredReturnType = inferredReturnType is null ? inferred : new UnionType([inferredReturnType, inferred]);
+                                        ReportRelationFailure(methodFunctionType, contextualValidationType, method.Name.Span, 2322);
+                                        hadError = true;
                                     }
                                 }
                             }
-                            finally
+                            else
                             {
-                                _flow = previousFlow;
-                                _currentStaticBlockClass = previousStaticBlockClass;
-                                _inStaticBlockControlContext = previousStaticBlockControlContext;
-                                _localScopes.Pop();
+                                var contextualTargetType = context?.GetIndexValueType(PrimitiveType.String) ?? context?.IndexValueType;
+                                if (contextualTargetType is not null)
+                                {
+                                    if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualTargetType))
+                                    {
+                                        if (reportMemberErrors)
+                                        {
+                                            ReportRelationFailure(methodFunctionType, contextualTargetType, method.Name.Span, 2322);
+                                            hadError = true;
+                                        }
+                                    }
+                                }
+                                else if (context is not null && reportMemberErrors)
+                                {
+                                    Report(method.Name.Span, 2353, DiagnosticMessages.Format(2353, methodName, context.DisplayName));
+                                    hadError = true;
+                                }
                             }
                         }
 
-                        methodReturnType = inferredReturnType ?? PrimitiveType.Any;
+                        SetProperty(new TsProperty(
+                            methodName,
+                            methodFunctionType,
+                            method.IsOptional,
+                            false));
+                        propertySpans[methodName] = method.Name.Span;
+                        break;
                     }
-
-                    SetProperty(new TsProperty(
-                        methodName,
-                        new FunctionType(
-                            methodParameters,
-                            methodReturnType,
-                            typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters)),
-                        method.IsOptional,
-                        false));
-                    propertySpans[methodName] = method.Name.Span;
-                    break;
                 case GetAccessorDeclarationSyntax getter:
                     var getterName = GetPropertyName(getter.Name);
                     var getterType = getter.ReturnType is null
@@ -2866,6 +2874,342 @@ public sealed partial class Checker
         }
 
         return new ContextCheckResult(resultType, hadError);
+    }
+
+    // Provenance: ported from pinned typescript-go 89d5d5b internal/checker/checker.go
+    // checkFunctionExpressionOrObjectLiteralMethod, contextuallyCheckFunctionExpressionOrObjectLiteralMethod,
+    // getReturnTypeFromBody, and checkAllCodePathsInNonVoidFunctionReturnOrThrow. Object-literal
+    // method bodies previously bound parameters and scanned only direct top-level return statements,
+    // which skipped local declarations, control flow, nested functions, and annotated-return bodies.
+    // Route them through the same block/flow/scope machinery as function declarations and arrows
+    // while retaining contextual return typing, async return wrapping, and destructuring defaults.
+    private TsType CheckObjectLiteralMethodBody(
+        MethodDeclarationSyntax method,
+        FunctionType? contextualMethodType,
+        IReadOnlyList<ParameterSyntax> runtimeMethodParameters,
+        IReadOnlyList<ParameterType> methodParameters,
+        IReadOnlyDictionary<string, TsType> methodEnvironment,
+        TsType? explicitReturnType)
+    {
+        if (method.Body is null)
+        {
+            return explicitReturnType ?? contextualMethodType?.ReturnType ?? PrimitiveType.Any;
+        }
+
+        var isAsync = (method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator;
+        var isGenerator = method.IsGenerator;
+        var contextualReturnType = explicitReturnType is null ? contextualMethodType?.ReturnType : null;
+        var declaredReturnType = explicitReturnType ?? contextualReturnType;
+        var bodyReturnType = isAsync && declaredReturnType is not null
+            ? UnwrapAwaitType(declaredReturnType)
+            : declaredReturnType ?? PrimitiveType.Any;
+        var asyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
+            ? declaredReturnType
+            : null;
+        if (explicitReturnType is not null && isAsync && asyncReturnType is null)
+        {
+            Report(method.ReturnType!.Span, 1064, DiagnosticMessages.Format(1064, explicitReturnType.DisplayName));
+        }
+
+        // Mirrors CheckArrow's contextual collection: an unannotated method still infers its
+        // return type from body returns, while contextual checking suppresses member mismatches
+        // that are reported at the method property once the resulting signature is compared.
+        var collectInferredReturns = explicitReturnType is null &&
+            (contextualReturnType is null || !isAsync || contextualReturnType is not { IsAny: true });
+
+        var previousFlow = _flow;
+        var previousReturn = _currentReturnType;
+        var previousAsyncReturn = _currentAsyncReturnType;
+        var previousContextualReturn = _currentReturnTypeIsContextual;
+        var previousInferredReturn = _currentReturnTypeWasInferred;
+        var previousHasReturn = _hasReturnValue;
+        var previousConstructorWritablePropertyNames = _constructorWritablePropertyNames;
+        var previousStaticBlockClass = _currentStaticBlockClass;
+        var previousStaticBlockControlContext = _inStaticBlockControlContext;
+        var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
+        var previousInGenerator = _inGeneratorFunction;
+        var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
+
+        var body = method.Body;
+        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var methodScope = _localScopes.Peek();
+        var methodFlow = new FlowState();
+        for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
+        {
+            BindObjectLiteralMethodParameterPattern(
+                runtimeMethodParameters[parameterIndex].Name,
+                methodParameters[parameterIndex].Type,
+                methodScope,
+                methodFlow);
+        }
+
+        // Object-literal methods are non-arrow functions and own a runtime `arguments` binding.
+        methodScope.TryAdd(
+            "arguments",
+            new ValueSymbol("arguments", method.Name.Span)
+            {
+                IsTypeResolved = false,
+                DeferredTypeResolver = ResolveImplicitArgumentsType,
+            });
+
+        SeedCapturedMethodFlow(methodFlow, previousFlow);
+
+        PushBlockScopes(body, isFunctionBody: true);
+        Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
+        try
+        {
+            hoisted = HoistFunctionScope(body, methodScope, methodEnvironment);
+        }
+        catch
+        {
+            PopBlockScopes();
+            _localScopes.Pop();
+            throw;
+        }
+
+        ReportFunctionBodyEnumScopeConflicts(body, methodScope);
+        _hoistedDeclarationScopes.Push(hoisted);
+        _typeEnvironments.Push(methodEnvironment);
+        List<TsType>? collectedReturnTypes = null;
+        if (collectInferredReturns)
+        {
+            collectedReturnTypes = [];
+            _returnTypeCollectors.Push(collectedReturnTypes);
+        }
+
+        try
+        {
+            _flow = methodFlow;
+            SeedCapturedParameterNarrowings(previousFlow, methodFlow, methodScope, hoisted.Values);
+            _currentReturnType = bodyReturnType;
+            _currentAsyncReturnType = asyncReturnType;
+            _currentReturnTypeIsContextual = explicitReturnType is null && contextualReturnType is not null;
+            _currentReturnTypeWasInferred = collectInferredReturns;
+            _inGeneratorFunction = isGenerator;
+            _currentGeneratorHasReturnType = isGenerator && method.ReturnType is not null;
+            _constructorWritablePropertyNames = null;
+            _currentStaticBlockClass = null;
+            _inStaticBlockControlContext = false;
+            _inEnumMemberInitializerContext = false;
+            _hasReturnValue = false;
+            _functionNestingDepth++;
+            _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
+            FlowResult bodyResult;
+            try
+            {
+                bodyResult = CheckBlockContents(body);
+                _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
+                if (explicitReturnType is not null &&
+                    !ReturnTypeAllowsMissingValue(method.ReturnType, bodyReturnType) &&
+                    bodyResult.Normals.Count > 0)
+                {
+                    if (!_hasReturnValue)
+                    {
+                        Report(method.Name.Span, 2355, DiagnosticMessages.Format(2355));
+                    }
+                    else
+                    {
+                        Report(method.ReturnType!.Span, 2366, DiagnosticMessages.Format(2366));
+                    }
+                }
+            }
+            finally
+            {
+                _jumpContexts.Pop();
+                _functionNestingDepth--;
+            }
+
+            if (explicitReturnType is not null)
+            {
+                return explicitReturnType;
+            }
+
+            if (!collectInferredReturns)
+            {
+                return contextualReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
+            }
+
+            if (collectedReturnTypes is { Count: > 0 })
+            {
+                var inferredReturnType = collectedReturnTypes.Count == 1
+                    ? collectedReturnTypes[0]
+                    : new UnionType(collectedReturnTypes);
+                return isAsync ? WrapPromiseType(WidenType(inferredReturnType)) : inferredReturnType;
+            }
+
+            // Upstream getReturnTypeFromBody: an unreachable end infers never; a reachable end
+            // without returns infers void (or undefined when contextual return allows it), with
+            // async methods wrapping the result in Promise.
+            var fallbackReturnType = bodyResult.Normals.Count == 0
+                ? PrimitiveType.Never
+                : contextualReturnType is not null &&
+                  ReturnTypeAllowsMissingValue(
+                      method.ReturnType,
+                      isAsync ? UnwrapAwaitType(contextualReturnType) : contextualReturnType)
+                    ? PrimitiveType.Undefined
+                    : PrimitiveType.Void;
+            return isAsync ? WrapPromiseType(fallbackReturnType) : fallbackReturnType;
+        }
+        finally
+        {
+            _flow = previousFlow;
+            _currentReturnType = previousReturn;
+            _currentAsyncReturnType = previousAsyncReturn;
+            _currentReturnTypeIsContextual = previousContextualReturn;
+            _currentReturnTypeWasInferred = previousInferredReturn;
+            if (collectInferredReturns)
+            {
+                _returnTypeCollectors.Pop();
+            }
+
+            _hasReturnValue = previousHasReturn;
+            _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
+            _currentStaticBlockClass = previousStaticBlockClass;
+            _inStaticBlockControlContext = previousStaticBlockControlContext;
+            _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
+            _inGeneratorFunction = previousInGenerator;
+            _currentGeneratorHasReturnType = previousGeneratorHasReturnType;
+            _typeEnvironments.Pop();
+            _hoistedDeclarationScopes.Pop();
+            PopBlockScopes();
+            _localScopes.Pop();
+        }
+    }
+
+    // Provenance: mirrors the binding pattern rules in Checker.cs BindParameterPatternCore,
+    // with the default-initializer handling already used by BindTopLevelBindingPattern: a
+    // binding element default removes undefined from the destructured property type (required
+    // for exactOptionalPropertyTypes object destructuring defaults).
+    private void BindObjectLiteralMethodParameterPattern(
+        NameSyntax name,
+        TsType type,
+        Dictionary<string, ValueSymbol> scope,
+        FlowState flow)
+    {
+        var group = name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
+            ? CreateDestructuredBindingGroup(type)
+            : null;
+        BindObjectLiteralMethodParameterPatternCore(name, type, scope, flow, group, propertyPath: null);
+    }
+
+    private void BindObjectLiteralMethodParameterPatternCore(
+        NameSyntax name,
+        TsType type,
+        Dictionary<string, ValueSymbol> scope,
+        FlowState flow,
+        DestructuredBindingGroup? group,
+        string? propertyPath)
+    {
+        if (name is ObjectBindingPatternSyntax objectPattern)
+        {
+            foreach (var element in objectPattern.Elements)
+            {
+                var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
+                var elementType = ResolveObjectBindingElementType(type, propertyName);
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
+                var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
+                BindObjectLiteralMethodParameterPatternCore(
+                    element.Name,
+                    elementType,
+                    scope,
+                    flow,
+                    isNestedPattern ? null : group,
+                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName));
+            }
+
+            return;
+        }
+
+        if (name is ArrayBindingPatternSyntax arrayPattern)
+        {
+            for (var index = 0; index < arrayPattern.Elements.Count; index++)
+            {
+                var element = arrayPattern.Elements[index];
+                var elementType = ResolveArrayBindingElementType(type, index);
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
+                var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
+                BindObjectLiteralMethodParameterPatternCore(
+                    element.Name,
+                    elementType,
+                    scope,
+                    flow,
+                    isNestedPattern ? null : group,
+                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            }
+
+            return;
+        }
+
+        var simple = new ValueSymbol(name.Value, name.Span) { Type = type, IsTypeResolved = true, IsConst = true };
+        scope[name.Value] = simple;
+        flow.Assigned[simple] = true;
+        if (propertyPath is not null)
+        {
+            RegisterDestructuredBindingAlias(group, simple, propertyPath, isConst: true);
+        }
+    }
+
+    // Provenance: mirrors Checker.Flow.cs CopyCapturedArrowFlow for object-literal methods.
+    // Captured outer bindings are excluded from the method's definite-assignment graph so
+    // branch-local assignments to an outer `let` do not make later reads look unassigned,
+    // and narrowed outer `const` bindings remain visible inside the method body.
+    private void SeedCapturedMethodFlow(FlowState target, FlowState outer)
+    {
+        ActivateFlowChecker();
+        var outerVariables = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        var skipMethodScope = true;
+        foreach (var scope in _localScopes)
+        {
+            if (skipMethodScope)
+            {
+                skipMethodScope = false;
+                continue;
+            }
+
+            foreach (var symbol in scope.Values)
+            {
+                outerVariables.Add(symbol);
+            }
+        }
+
+        foreach (var symbol in _values.Values)
+        {
+            outerVariables.Add(symbol);
+        }
+
+        target.OuterVariables = outerVariables;
+
+        foreach (var pair in outer.Narrowed)
+        {
+            if (pair.Key.IsConst)
+            {
+                target.Narrowed[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var pair in outer.Paths)
+        {
+            if (pair.Key.Root.IsConst && pair.Key.Property != OptionalFlowPathProperty)
+            {
+                target.Paths[pair.Key] = pair.Value;
+            }
+        }
+
+        foreach (var path in outer.UnionFilteredPaths)
+        {
+            if (path.Root.IsConst && path.Property != OptionalFlowPathProperty)
+            {
+                target.UnionFilteredPaths.Add(path);
+            }
+        }
     }
 
     private static void CollectObjectSpreadProperties(TsType rawType, List<TsProperty> properties)
