@@ -302,7 +302,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
                 try
                 {
-                    var defaultEnvironment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
+                    var defaultEnvironment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments, constraintOwner: this);
                     var defaultDisplayName = $"{Name}<{string.Join(", ", _declaration.TypeParameters.Select(parameter => defaultEnvironment.TryGetValue(parameter.Name.Value, out var argument) ? argument.DisplayName : parameter.Name.Value))}>";
                     var defaultInstance = CreateObjectType(defaultDisplayName, defaultEnvironment);
                     var defaultCanonicalArguments = CanonicalArguments(defaultEnvironment);
@@ -327,26 +327,58 @@ public sealed class InterfaceSymbol : TypeSymbol
         if (arguments.Count == _declaration.TypeParameters.Count)
         {
             canonicalArguments = arguments as TsType[] ?? arguments.ToArray();
-        }
-        else
-        {
-            environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-            canonicalArguments = CanonicalArguments(environment);
+            var key = BuildInstantiationKey(canonicalArguments);
+            if (_instances is not null && _instances.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            ObjectType? provisional = null;
+            try
+            {
+                environment = _resolver.CreateEnvironment(
+                    _declaration.TypeParameters,
+                    arguments,
+                    initialEnvironment =>
+                    {
+                        var displayName = FormatArguments(Name, canonicalArguments);
+                        provisional = CreateObjectType(displayName, initialEnvironment);
+                        provisional.GenericSymbol = this;
+                        provisional.GenericArguments = canonicalArguments;
+                        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = provisional;
+                    },
+                    this);
+                return provisional!;
+            }
+            catch
+            {
+                if (provisional is not null &&
+                    _instances is not null &&
+                    _instances.TryGetValue(key, out var cachedProvisional) &&
+                    ReferenceEquals(cachedProvisional, provisional))
+                {
+                    _instances.Remove(key);
+                }
+
+                throw;
+            }
         }
 
-        var key = BuildInstantiationKey(canonicalArguments);
-        if (_instances is not null && _instances.TryGetValue(key, out var cached))
+        environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments, constraintOwner: this);
+        canonicalArguments = CanonicalArguments(environment);
+
+        var fallbackKey = BuildInstantiationKey(canonicalArguments);
+        if (_instances is not null && _instances.TryGetValue(fallbackKey, out var fallbackCached))
         {
-            return cached;
+            return fallbackCached;
         }
 
-        environment ??= _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = FormatArguments(Name, canonicalArguments);
-        var instance = CreateObjectType(displayName, environment);
-        instance.GenericSymbol = this;
-        instance.GenericArguments = canonicalArguments;
-        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = instance;
-        return instance;
+        var fallbackDisplayName = FormatArguments(Name, canonicalArguments);
+        var fallbackInstance = CreateObjectType(fallbackDisplayName, environment);
+        fallbackInstance.GenericSymbol = this;
+        fallbackInstance.GenericArguments = canonicalArguments;
+        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[fallbackKey] = fallbackInstance;
+        return fallbackInstance;
     }
 
     private TsType[] CanonicalArguments(IReadOnlyDictionary<string, TsType> environment)
@@ -396,10 +428,18 @@ public sealed class InterfaceSymbol : TypeSymbol
             return [];
         }
 
-        var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        if (environment is not TypeParameterEnvironment parameterEnvironment)
+        if (instance.TypeArguments is not TypeParameterEnvironment parameterEnvironment)
         {
-            return [];
+            var resolvedEnvironment = _resolver.CreateEnvironment(
+                _declaration.TypeParameters,
+                arguments,
+                constraintOwner: this) as TypeParameterEnvironment;
+            if (resolvedEnvironment is null)
+            {
+                return [];
+            }
+
+            parameterEnvironment = resolvedEnvironment;
         }
 
         return _declaration.TypeParameters
@@ -996,11 +1036,33 @@ public sealed class ClassSymbol : TypeSymbol
             return cached;
         }
 
-        var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = InterfaceSymbol.FormatArguments(Name, arguments);
-        var instance = CreateObjectType(displayName, environment);
-        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = instance;
-        return instance;
+        ObjectType? provisional = null;
+        try
+        {
+            _ = _resolver.CreateEnvironment(
+                _declaration.TypeParameters,
+                arguments,
+                initialEnvironment =>
+                {
+                    var displayName = InterfaceSymbol.FormatArguments(Name, arguments);
+                    provisional = CreateObjectType(displayName, initialEnvironment);
+                    (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = provisional;
+                },
+                this);
+            return provisional!;
+        }
+        catch
+        {
+            if (provisional is not null &&
+                _instances is not null &&
+                _instances.TryGetValue(key, out var cachedProvisional) &&
+                ReferenceEquals(cachedProvisional, provisional))
+            {
+                _instances.Remove(key);
+            }
+
+            throw;
+        }
     }
 
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)

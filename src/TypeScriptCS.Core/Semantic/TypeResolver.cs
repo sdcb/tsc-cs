@@ -1848,6 +1848,9 @@ public sealed class TypeResolver
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
+
+    [ThreadStatic]
+    private static Dictionary<TypeSymbol, HashSet<TypeParameterSyntax>>? t_resolvingDeclaredConstraints;
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
@@ -6234,6 +6237,16 @@ public sealed class TypeResolver
             return;
         }
 
+        // Member resolution resolves heritage clauses before an interface's own members are
+        // complete. Checker.Classes revisits each heritage clause after the derived type is
+        // fully resolved, so do not publish a speculative TS2344 while that declaration is
+        // still provisional.
+        if (constraintCheckNode is not null &&
+            IsActivelyResolvingHeritage(constraintCheckNode))
+        {
+            return;
+        }
+
         if (constraintCheckNode is not null && _checkedTypeArgumentReferences.Contains(constraintCheckNode))
         {
             return;
@@ -6318,6 +6331,30 @@ public sealed class TypeResolver
 
             _diagnostics.ReportError(_source, span, 2344, message);
         }
+    }
+
+    private bool IsActivelyResolvingHeritage(SyntaxNode heritage)
+    {
+        foreach (var declaration in _resolvingInterfaces)
+        {
+            if (declaration.Extends.Any(extended => ReferenceEquals(extended, heritage)))
+            {
+                return true;
+            }
+        }
+
+        foreach (var declaration in _resolvingClasses)
+        {
+            foreach (var clause in declaration.HeritageClauses)
+            {
+                if (clause.Types.Any(candidate => ReferenceEquals(candidate, heritage)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool TypeArgumentSatisfiesConstraint(
@@ -6731,7 +6768,7 @@ public sealed class TypeResolver
                 return suppliedArguments;
             }
 
-            var environment = owner.CreateEnvironment(ownerParameters, completed);
+            var environment = owner.CreateEnvironment(ownerParameters, completed, constraintOwner: symbol);
             completed.Add(owner.ResolveType(defaultSyntax, environment));
         }
 
@@ -6765,7 +6802,7 @@ public sealed class TypeResolver
 
         try
         {
-            var environment = CreateEnvironment(parameters, suppliedArguments);
+            var environment = CreateEnvironment(parameters, suppliedArguments, constraintOwner: symbol);
             var completed = new List<TsType>(parameters.Count);
             for (var i = 0; i < parameters.Count; i++)
             {
@@ -10272,7 +10309,9 @@ public sealed class TypeResolver
 
     internal IReadOnlyDictionary<string, TsType> CreateEnvironment(
         IReadOnlyList<TypeParameterSyntax> parameters,
-        IReadOnlyList<TsType> suppliedArguments)
+        IReadOnlyList<TsType> suppliedArguments,
+        Action<TypeParameterEnvironment>? onValuesInitialized = null,
+        TypeSymbol? constraintOwner = null)
     {
         if (parameters.Count == 0)
         {
@@ -10296,30 +10335,96 @@ public sealed class TypeResolver
             }
         }
 
+        // Generic class and interface instantiations publish their object type before resolving
+        // constraints so recursive constraint references observe the in-progress instantiation
+        // instead of rebuilding the same environment forever. The environment and its
+        // declared-constraint table are populated in place after the provisional object is cached.
+        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
+        var environment = new TypeParameterEnvironment(values, declaredConstraints, parameters);
+        onValuesInitialized?.Invoke(environment);
+
         foreach (var (name, syntax, placeholder) in missingParameters)
         {
             if (syntax.Default is not null)
             {
-                values[name] = ResolveType(syntax.Default, values);
+                environment[name] = ResolveType(syntax.Default, environment);
             }
-            else if (syntax.Constraint is not null)
+            else if (syntax.Constraint is not null &&
+                     TryBeginConstraintResolution(constraintOwner, syntax))
             {
-                values[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, values));
+                try
+                {
+                    environment[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, environment));
+                }
+                finally
+                {
+                    EndConstraintResolution(constraintOwner, syntax);
+                }
             }
         }
 
-        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, values);
+        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, environment);
 
-        var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
-            if (parameter.Constraint is not null && circularConstraints?.Contains(parameter) != true)
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getResolvedBaseConstraint. Re-entering the same declaration's constraint while
+            // its provisional environment is active resolves no base constraint; the outer
+            // resolution still records the real instantiated constraint.
+            if (parameter.Constraint is not null &&
+                circularConstraints?.Contains(parameter) != true &&
+                TryBeginConstraintResolution(constraintOwner, parameter))
             {
-                declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, values);
+                try
+                {
+                    declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
+                }
+                finally
+                {
+                    EndConstraintResolution(constraintOwner, parameter);
+                }
             }
         }
 
-        return new TypeParameterEnvironment(values, declaredConstraints, parameters);
+        return environment;
+    }
+
+    private static bool TryBeginConstraintResolution(TypeSymbol? owner, TypeParameterSyntax parameter)
+    {
+        if (owner is null)
+        {
+            return true;
+        }
+
+        var resolving = t_resolvingDeclaredConstraints ??=
+            new Dictionary<TypeSymbol, HashSet<TypeParameterSyntax>>(ReferenceEqualityComparer.Instance);
+        if (!resolving.TryGetValue(owner, out var active))
+        {
+            active = new HashSet<TypeParameterSyntax>(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+            resolving[owner] = active;
+        }
+
+        return active.Add(parameter);
+    }
+
+    private static void EndConstraintResolution(TypeSymbol? owner, TypeParameterSyntax parameter)
+    {
+        if (owner is null ||
+            t_resolvingDeclaredConstraints is not { } resolving ||
+            !resolving.TryGetValue(owner, out var active))
+        {
+            return;
+        }
+
+        active.Remove(parameter);
+        if (active.Count == 0)
+        {
+            resolving.Remove(owner);
+            if (resolving.Count == 0)
+            {
+                t_resolvingDeclaredConstraints = null;
+            }
+        }
     }
 
     private static TsType ResolveKeywordType(SyntaxKind kind) => kind switch
