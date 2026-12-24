@@ -17958,6 +17958,13 @@ public sealed partial class Checker
                     CheckLegacyPropertyDecorator(decorator, runtimeArguments);
                 }
             }
+            else if (member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+            {
+                foreach (var decorator in member.Decorators)
+                {
+                    CheckLegacyMethodDecorator(decorator);
+                }
+            }
         }
     }
 

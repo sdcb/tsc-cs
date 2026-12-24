@@ -18,9 +18,10 @@ internal static class TestCompiler
         bool? strict = true,
         bool noErrorTruncation = false,
         bool sortByFile = true,
-        string? module = null)
+        string? module = null,
+        bool experimentalDecorators = false)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module);
+        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -38,9 +39,10 @@ internal static class TestCompiler
         bool? strict = true,
         bool noErrorTruncation = false,
         bool sortByFile = true,
-        string? module = null)
+        string? module = null,
+        bool experimentalDecorators = false)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module);
+        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -83,7 +85,8 @@ internal static class TestCompiler
         string target,
         bool? strict,
         bool noErrorTruncation,
-        string? module)
+        string? module,
+        bool experimentalDecorators = false)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -104,6 +107,11 @@ internal static class TestCompiler
         if (module is not null)
         {
             compilerOptions["module"] = module;
+        }
+
+        if (experimentalDecorators)
+        {
+            compilerOptions["experimentalDecorators"] = true;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

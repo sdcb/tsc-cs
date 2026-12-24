@@ -580,6 +580,78 @@ public sealed partial class Checker
         }
     }
 
+    private void CheckLegacyMethodDecorator(DecoratorSyntax decorator)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go resolveDecorator,
+        // isPotentiallyUncalledDecorator and getLegacyDecoratorArgumentCount. Legacy method
+        // and accessor decorators accept two runtime arguments when all callable signatures
+        // take at most two parameters; otherwise the runtime supplies the descriptor as a third.
+        var decoratorType = TypeRelations.Materialize(CheckDecoratorExpressionWithOuterFlow(decorator.Expression));
+        IReadOnlyList<FunctionType> signatures = decoratorType switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+        if (signatures.Count == 0 ||
+            signatures.Any(static signature => DecoratorAcceptsArguments(
+                signature,
+                GetDecoratorArity(signature).Maximum <= 2 ? 2 : 3)))
+        {
+            return;
+        }
+
+        if (decorator.Expression is not ParenthesizedExpressionSyntax &&
+            signatures.All(static signature => IsPotentiallyUncalledDecorator(
+                signature,
+                GetDecoratorArity(signature).Maximum <= 2 ? 2 : 3)))
+        {
+            Report(
+                decorator.Span,
+                1329,
+                DiagnosticMessages.Format(1329, decorator.Expression.Text));
+            return;
+        }
+
+        var arities = signatures.Select(GetDecoratorArity).ToArray();
+        var minCount = arities.Min(static arity => arity.Minimum);
+        var maxCount = arities.Max(static arity => arity.Maximum);
+        var hasRest = arities.Any(static arity => arity.HasRest);
+        const int runtimeArguments = 3;
+        if (minCount < runtimeArguments && runtimeArguments < maxCount)
+        {
+            var maxBelow = arities
+                .Where(arity => arity.Minimum < runtimeArguments)
+                .Select(static arity => arity.Minimum)
+                .DefaultIfEmpty(int.MinValue)
+                .Max();
+            var minAbove = arities
+                .Where(arity => runtimeArguments < arity.Maximum)
+                .Select(static arity => arity.Maximum)
+                .DefaultIfEmpty(int.MaxValue)
+                .Min();
+            Report(
+                decorator.Span,
+                1241,
+                DiagnosticMessages.Format(1241) + "\n  " +
+                DiagnosticMessages.Format(2575, runtimeArguments, maxBelow, minAbove));
+            return;
+        }
+
+        var expected = hasRest
+            ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : minCount == maxCount
+                ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : $"{minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}-{maxCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        var chainCode = hasRest ? 1279 : 1278;
+        var span = maxCount < runtimeArguments ? decorator.Expression.Span : decorator.Span;
+        Report(
+            span,
+            1241,
+            DiagnosticMessages.Format(1241) + "\n  " +
+            DiagnosticMessages.Format(chainCode, expected, runtimeArguments));
+    }
+
     private void CheckLegacyAccessorDecoratorConflicts(ClassDeclarationSyntax declaration)
     {
         if (Options?.EffectiveExperimentalDecorators != true)

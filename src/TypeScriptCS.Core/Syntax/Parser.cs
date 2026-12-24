@@ -1074,7 +1074,10 @@ public sealed class Parser
         RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         Expect(SyntaxKind.AtToken, 1005, "'@' expected.");
-        var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
+        // Provenance: pinned typescript-go parseDecorator/parseMemberExpressionRest.
+        // In decorator context, `[` starts a computed property name rather than an
+        // element access (`@dec ["method"]() {}`), except after optional chaining.
+        var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true, allowElementAccess: false);
         return new DecoratorSyntax(_source, SpanFrom(start), expression);
     }
 
@@ -5214,7 +5217,11 @@ public sealed class Parser
              next.Kind is SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.StringLiteral);
     }
 
-    private ExpressionSyntax ParsePostfixExpression(ExpressionSyntax expression, bool allowCalls, bool allowPostfixUpdate = true)
+    private ExpressionSyntax ParsePostfixExpression(
+        ExpressionSyntax expression,
+        bool allowCalls,
+        bool allowPostfixUpdate = true,
+        bool allowElementAccess = true)
     {
         while (true)
         {
@@ -5282,7 +5289,7 @@ public sealed class Parser
                 continue;
             }
 
-            if (optional || At(SyntaxKind.OpenBracketToken))
+            if (optional || allowElementAccess && At(SyntaxKind.OpenBracketToken))
             {
                 if (optional)
                 {
