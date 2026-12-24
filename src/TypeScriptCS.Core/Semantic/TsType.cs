@@ -14,6 +14,9 @@ public abstract class TsType
     // 0 = unknown, 1 = no unresolved types, 2 = contains unresolved types.
     internal sbyte ContainsUnresolvedCache { get; set; }
 
+    // 0 = unknown, 1 = no conditional types, 2 = contains conditional types.
+    internal sbyte ContainsConditionalTypeCache { get; set; }
+
     public abstract string DisplayName { get; }
 
     public virtual bool IsAny => false;
@@ -2749,6 +2752,11 @@ public static class TypeRelations
 
     internal static TsType Materialize(TsType type)
     {
+        if (type is not DeferredType)
+        {
+            return type;
+        }
+
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var topLevel = t_materializeDepth == 0;
         if (topLevel)
@@ -3591,8 +3599,7 @@ public static class TypeRelations
             target.GenericSymbol is InterfaceSymbol &&
             !ReferenceEquals(source.GenericSymbol, target.GenericSymbol) &&
             HasSameGenericFunctionSurface(source, target) &&
-            (ContainsConditionalType(source, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0) ||
-             ContainsConditionalType(target, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0)))
+            (ContainsConditionalType(source) || ContainsConditionalType(target)))
         {
             failure = Mismatch(source, target);
             return false;
@@ -6531,9 +6538,8 @@ public static class TypeRelations
         if (materializedLeft is ObjectType { GenericSymbol: not null } leftObject &&
             materializedRight is ObjectType { GenericSymbol: not null } rightObject &&
             !ReferenceEquals(leftObject.GenericSymbol, rightObject.GenericSymbol) &&
-            (ContainsConditionalType(leftObject, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0) ||
-             ContainsConditionalType(rightObject, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0)) &&
-            HasSameGenericFunctionSurface(leftObject, rightObject))
+            HasSameGenericFunctionSurface(leftObject, rightObject) &&
+            (ContainsConditionalType(leftObject) || ContainsConditionalType(rightObject)))
         {
             // Different generic declarations whose members still contain an unevaluated conditional
             // are not known identical. In particular, HKT<F, A> and Kind<F, A> must not be folded
@@ -6581,7 +6587,44 @@ public static class TypeRelations
         return genericFunctionCount > 0;
     }
 
-    private static bool ContainsConditionalType(
+    [ThreadStatic]
+    private static HashSet<TsType>? t_containsConditionalActive;
+
+    private static bool ContainsConditionalType(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        var cached = type.ContainsConditionalTypeCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
+        var pooled = t_containsConditionalActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var active = pooled.Count == 0
+            ? pooled
+            : new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        bool result;
+        try
+        {
+            result = ContainsConditionalTypeCore(type, active, 0);
+        }
+        finally
+        {
+            if (ReferenceEquals(active, pooled))
+            {
+                active.Clear();
+            }
+        }
+
+        if (type is not DeferredType)
+        {
+            type.ContainsConditionalTypeCache = result ? (sbyte)2 : (sbyte)1;
+        }
+
+        return result;
+    }
+
+    private static bool ContainsConditionalTypeCore(
         TsType rawType,
         HashSet<TsType> active,
         int depth)
@@ -6592,8 +6635,15 @@ public static class TypeRelations
         }
 
         var type = Materialize(rawType);
+        var cached = type.ContainsConditionalTypeCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
         if (type is ConditionalType or InferenceConditionalType or DistributedConditionalType)
         {
+            type.ContainsConditionalTypeCache = 2;
             return true;
         }
 
@@ -6604,22 +6654,28 @@ public static class TypeRelations
 
         try
         {
-            return type switch
+            var result = type switch
             {
-                ObjectType obj => obj.Properties.Any(property => ContainsConditionalType(property.Type, active, depth + 1)) ||
-                    obj.IndexSignatures.Any(signature => ContainsConditionalType(signature.ValueType, active, depth + 1)) ||
-                    obj.CallSignatures.Any(signature => ContainsConditionalType(signature, active, depth + 1)) ||
-                    obj.ConstructSignatures.Any(signature => ContainsConditionalType(signature, active, depth + 1)),
-                FunctionType function => ContainsConditionalType(function.ReturnType, active, depth + 1) ||
-                    function.Parameters.Any(parameter => ContainsConditionalType(parameter.Type, active, depth + 1)),
-                ConstructorType constructor => ContainsConditionalType(constructor.InstanceType, active, depth + 1) ||
-                    constructor.Parameters.Any(parameter => ContainsConditionalType(parameter.Type, active, depth + 1)),
-                ArrayType array => ContainsConditionalType(array.ElementType, active, depth + 1),
-                TupleType tuple => tuple.ElementTypes.Any(element => ContainsConditionalType(element, active, depth + 1)),
-                UnionType union => union.Types.Any(member => ContainsConditionalType(member, active, depth + 1)),
-                IntersectionType intersection => intersection.Types.Any(member => ContainsConditionalType(member, active, depth + 1)),
+                ObjectType obj => obj.Properties.Any(property => ContainsConditionalTypeCore(property.Type, active, depth + 1)) ||
+                    obj.IndexSignatures.Any(signature => ContainsConditionalTypeCore(signature.ValueType, active, depth + 1)) ||
+                    obj.CallSignatures.Any(signature => ContainsConditionalTypeCore(signature, active, depth + 1)) ||
+                    obj.ConstructSignatures.Any(signature => ContainsConditionalTypeCore(signature, active, depth + 1)),
+                FunctionType function => ContainsConditionalTypeCore(function.ReturnType, active, depth + 1) ||
+                    function.Parameters.Any(parameter => ContainsConditionalTypeCore(parameter.Type, active, depth + 1)),
+                ConstructorType constructor => ContainsConditionalTypeCore(constructor.InstanceType, active, depth + 1) ||
+                    constructor.Parameters.Any(parameter => ContainsConditionalTypeCore(parameter.Type, active, depth + 1)),
+                ArrayType array => ContainsConditionalTypeCore(array.ElementType, active, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element => ContainsConditionalTypeCore(element, active, depth + 1)),
+                UnionType union => union.Types.Any(member => ContainsConditionalTypeCore(member, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member => ContainsConditionalTypeCore(member, active, depth + 1)),
                 _ => false,
             };
+            if (result && type is not DeferredType)
+            {
+                type.ContainsConditionalTypeCache = 2;
+            }
+
+            return result;
         }
         finally
         {
