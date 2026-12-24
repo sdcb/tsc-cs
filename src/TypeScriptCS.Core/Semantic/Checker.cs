@@ -722,13 +722,23 @@ public sealed partial class Checker
             }
 
             ResolveValueSymbolType(symbol, topLevel: true);
-            if (_secondaryTopLevelVarDeclarations.TryGetValue(symbol, out var secondaryDeclarations))
+        }
+    }
+
+    private void ResolveSecondaryTopLevelVariableStatement(VariableStatementSyntax statement)
+    {
+        for (var declarationIndex = 0; declarationIndex < statement.DeclarationList.Declarations.Count; declarationIndex++)
+        {
+            var declaration = statement.DeclarationList.Declarations[declarationIndex];
+            if (declaration.Name is not IdentifierNameSyntax identifier ||
+                !_values.TryGetValue(identifier.Value, out var symbol) ||
+                !_secondaryTopLevelVarDeclarations.TryGetValue(symbol, out var secondaryDeclarations) ||
+                !secondaryDeclarations.Contains(declaration))
             {
-                foreach (var declaration in secondaryDeclarations)
-                {
-                    ResolveSecondaryTopLevelVarDeclaration(symbol, declaration);
-                }
+                continue;
             }
+
+            ResolveSecondaryTopLevelVarDeclaration(symbol, declaration);
         }
     }
 
@@ -1393,6 +1403,7 @@ public sealed partial class Checker
                 case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
                     break;
                 case VariableStatementSyntax variableStatement:
+                    ResolveSecondaryTopLevelVariableStatement(variableStatement);
                     CheckTopLevelVariableStatement(variableStatement);
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration

@@ -3619,6 +3619,22 @@ internal sealed class ModuleBinder
                         functionValue,
                         !localVisibilityOnly && (implicitlyExports || IsExported(functionDeclaration.Modifiers)));
                     break;
+                case ImportEqualsDeclarationSyntax importEquals
+                    when importEquals.ModuleReference is NameSyntax entityName:
+                    var entityParts = new List<(string Name, TextSpan Span)>();
+                    CollectEntityNameParts(entityName, entityParts);
+                    if (entityParts.Count > 0)
+                    {
+                        var aliasExported = !localVisibilityOnly &&
+                            (implicitlyExports || IsExported(importEquals.Modifiers));
+                        _resolver.RegisterNamespaceAlias(
+                            namespacePath,
+                            importEquals.Name.Value,
+                            entityParts.Select(static part => part.Name).ToArray(),
+                            aliasExported);
+                    }
+
+                    break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                     var nestedPath = new List<string>(namespacePath.Count + 1);

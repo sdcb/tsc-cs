@@ -1092,11 +1092,6 @@ public sealed partial class Checker
                         CheckExpression(forStatement.Incrementor);
                     }
 
-                    if (forStatement.Condition is not null)
-                    {
-                        CheckExpression(forStatement.Condition);
-                    }
-
                     backStates.Add(_flow.Clone());
                 }
 

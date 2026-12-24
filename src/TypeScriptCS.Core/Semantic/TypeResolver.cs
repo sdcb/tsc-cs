@@ -13,6 +13,8 @@ internal sealed class NamespaceScope(string name)
 
     public NamespaceScope? Parent { get; init; }
 
+    public IReadOnlyList<string>? AliasTargetPath { get; init; }
+
     public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
 
     public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
@@ -2131,6 +2133,7 @@ public sealed class TypeResolver
             return null;
         }
 
+        scope = ResolveNamespaceAlias(scope);
         for (var i = 1; i < path.Count; i++)
         {
             if (!scope.Namespaces.TryGetValue(path[i], out var nested))
@@ -2138,7 +2141,73 @@ public sealed class TypeResolver
                 return null;
             }
 
+            scope = ResolveNamespaceAlias(nested);
+        }
+
+        return scope;
+    }
+
+    internal void RegisterNamespaceAlias(
+        IReadOnlyList<string> namespacePath,
+        string aliasName,
+        IReadOnlyList<string> targetPath,
+        bool isExported)
+    {
+        var scope = GetOrCreateNamespace(namespacePath[0]);
+        for (var i = 1; i < namespacePath.Count; i++)
+        {
+            if (!scope.Namespaces.TryGetValue(namespacePath[i], out var nested))
+            {
+                nested = new NamespaceScope(namespacePath[i]) { Parent = scope };
+                scope.Namespaces[namespacePath[i]] = nested;
+            }
+
             scope = nested;
+        }
+
+        if (!scope.Namespaces.TryGetValue(aliasName, out var alias))
+        {
+            alias = new NamespaceScope(aliasName)
+            {
+                Parent = scope,
+                AliasTargetPath = targetPath,
+            };
+            scope.Namespaces[aliasName] = alias;
+        }
+
+        if (isExported)
+        {
+            scope.ExportedNamespaces.Add(aliasName);
+        }
+    }
+
+    private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope, int depth = 0)
+    {
+        for (var currentDepth = depth; scope.AliasTargetPath is { Count: > 0 } targetPath && currentDepth < 16; currentDepth++)
+        {
+            if (!_namespaces.TryGetValue(targetPath[0], out var target))
+            {
+                break;
+            }
+
+            target = ResolveNamespaceAlias(target, depth + 1);
+            for (var i = 1; i < targetPath.Count && target is not null; i++)
+            {
+                if (!target.Namespaces.TryGetValue(targetPath[i], out var nested))
+                {
+                    target = null;
+                    break;
+                }
+
+                target = ResolveNamespaceAlias(nested, depth + 1);
+            }
+
+            if (target is null)
+            {
+                break;
+            }
+
+            scope = target;
         }
 
         return scope;
@@ -3126,7 +3195,7 @@ public sealed class TypeResolver
                         else
                         {
                             returnType = method.ReturnType is null
-                                ? InferSimpleMethodReturnType(method.Body)
+                                ? InferSimpleMethodReturnType(method, parameters, methodEnvironment)
                                 : ResolveType(method.ReturnType, methodEnvironment);
                         }
 
@@ -4499,22 +4568,64 @@ public sealed class TypeResolver
         _ => PrimitiveType.Any,
     };
 
-    private static TsType InferSimpleMethodReturnType(BlockSyntax? body)
+    private TsType InferSimpleMethodReturnType(
+        MethodDeclarationSyntax method,
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyDictionary<string, TsType> environment)
     {
-        if (body is null)
+        if (method.Body is not { } body)
         {
             return PrimitiveType.Any;
         }
 
+        var inferenceEnvironment = new Dictionary<string, TsType>(environment, StringComparer.Ordinal);
+        foreach (var parameter in parameters)
+        {
+            inferenceEnvironment.TryAdd(parameter.Name, parameter.Type);
+        }
+
+        TsType? inferred = null;
+        var sawBareReturn = false;
         foreach (var statement in body.Statements)
         {
-            if (statement is ReturnStatementSyntax { Expression: { } expression })
+            if (statement is VariableStatementSyntax variableStatement)
             {
-                return InferSimpleExpressionType(expression);
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    if (declaration.Name is not IdentifierNameSyntax identifier)
+                    {
+                        continue;
+                    }
+
+                    inferenceEnvironment[identifier.Value] = declaration.Type is not null
+                        ? ResolveType(declaration.Type, inferenceEnvironment)
+                        : declaration.Initializer is not null
+                            ? InferSimpleReturnExpressionType(declaration.Initializer, inferenceEnvironment)
+                            : PrimitiveType.Any;
+                }
+            }
+            else if (statement is ReturnStatementSyntax { Expression: { } expression })
+            {
+                var returnType = InferSimpleReturnExpressionType(expression, inferenceEnvironment);
+                if (returnType.IsAny)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
+            }
+            else if (statement is ReturnStatementSyntax)
+            {
+                sawBareReturn = true;
             }
         }
 
-        return PrimitiveType.Any;
+        if (inferred is null)
+        {
+            return PrimitiveType.Any;
+        }
+
+        return sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
     }
 
     private static TsType InferSimpleExpressionType(ExpressionSyntax expression) => expression switch
@@ -5332,6 +5443,7 @@ public sealed class TypeResolver
 
         if (localScope is not null)
         {
+            localScope = ResolveNamespaceAlias(localScope);
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
             // internal/checker/checker.go resolveQualifiedName resolves each right-hand name in
             // getExportsOfSymbol(namespace), never the namespace's local symbol table.
@@ -5369,7 +5481,7 @@ public sealed class TypeResolver
                         return ErrorType.Instance;
                     }
 
-                    localScope = nestedScope;
+                    localScope = ResolveNamespaceAlias(nestedScope);
                     continue;
                 }
 
@@ -5422,6 +5534,7 @@ public sealed class TypeResolver
         localScope ??= FindGlobalNamespaceScope([root]);
         if (localScope is not null)
         {
+            localScope = ResolveNamespaceAlias(localScope);
             for (var i = 1; i < segments.Count; i++)
             {
                 var segment = segments[i];
@@ -5440,7 +5553,7 @@ public sealed class TypeResolver
                     break;
                 }
 
-                localScope = nestedScope;
+                localScope = ResolveNamespaceAlias(nestedScope);
             }
         }
 
