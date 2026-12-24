@@ -55,6 +55,42 @@ public sealed record CompilationPhaseTimings(
         $"options={ValidateOptions.TotalMilliseconds:F3}ms graph={BuildModuleGraph.TotalMilliseconds:F3}ms libraries={ResolveLibraries.TotalMilliseconds:F3}ms bind={BindModules.TotalMilliseconds:F3}ms check={CheckModules.TotalMilliseconds:F3}ms emit={Emit.TotalMilliseconds:F3}ms total={Total.TotalMilliseconds:F3}ms modules={ModuleCount} librariesLoaded={LibraryCount} emitted={EmittedFileCount}");
 }
 
+public sealed record CompilationWorkMetrics(
+    int Modules,
+    int Libraries,
+    int TopLevelStatements,
+    int TypeSymbols,
+    int ValueSymbols,
+    int Diagnostics,
+    int EmittedFiles)
+{
+    public string Format() => string.Create(
+        CultureInfo.InvariantCulture,
+        $"work modules={Modules} libraries={Libraries} statements={TopLevelStatements} types={TypeSymbols} values={ValueSymbols} diagnostics={Diagnostics} emitted={EmittedFiles}");
+
+    public static CompilationWorkMetrics FromResult(CompilationResult result)
+    {
+        var statements = 0;
+        var types = 0;
+        var values = 0;
+        foreach (var file in result.Files)
+        {
+            statements += file.Syntax.Statements.Count;
+            types += file.Semantics.Types.Count;
+            values += file.Semantics.Values.Count;
+        }
+
+        return new CompilationWorkMetrics(
+            result.Files.Count,
+            result.LoadedLibraryFiles.Count,
+            statements,
+            types,
+            values,
+            result.Diagnostics.Count(),
+            result.EmittedFiles.Count);
+    }
+}
+
 public sealed class Compiler
 {
     public static FileCompilation CompileFile(string filePath)

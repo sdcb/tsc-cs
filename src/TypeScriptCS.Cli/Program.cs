@@ -79,6 +79,11 @@ if (commandLine.PhaseTimings)
         $"phases load={projectLoadElapsed.TotalMilliseconds:F3}ms {phaseTimings.Format()} cli={cliElapsed.TotalMilliseconds:F3}ms");
 }
 
+if (commandLine.WorkMetrics)
+{
+    Console.Error.WriteLine(CompilationWorkMetrics.FromResult(result).Format());
+}
+
 return CompilerExitCodes.FromResult(result, project.Options);
 
 static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
@@ -124,6 +129,7 @@ static void PrintHelp()
     Console.WriteLine("  --experimentalDecorators Emit legacy decorators.");
     Console.WriteLine("  --useDefineForClassFields Use define semantics for class fields.");
     Console.WriteLine("  --pretty <boolean>    Accepted for tsc compatibility.");
+    Console.WriteLine("  --workMetrics         Print deterministic module/symbol/work counts to stderr.");
     Console.WriteLine("  -v, --version         Print the compiler version.");
 }
 
@@ -139,6 +145,7 @@ internal sealed class CommandLineOptions
     public bool? InlineSources { get; private set; }
     public bool? NoEmitOnError { get; private set; }
     public bool PhaseTimings { get; private set; }
+    public bool WorkMetrics { get; private set; }
 
     public bool? NoEmitHelpers { get; private set; }
     public bool? AllowImportingTsExtensions { get; private set; }
@@ -211,6 +218,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--phaseTimings":
                     options.PhaseTimings = true;
+                    break;
+                case "--workMetrics":
+                    options.WorkMetrics = true;
                     break;
                 case "--noEmitHelpers":
                     options.NoEmitHelpers = true;

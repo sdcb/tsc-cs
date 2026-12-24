@@ -11,6 +11,10 @@ namespace TypeScriptCS.Harness;
 
 internal static class Program
 {
+    private static readonly Regex WorkMetricsLinePattern = new(
+        @"^work modules=(?<modules>\d+) libraries=(?<libraries>\d+) statements=(?<statements>\d+) types=(?<types>\d+) values=(?<values>\d+) diagnostics=(?<diagnostics>\d+) emitted=(?<emitted>\d+)\r?$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
+
     public static async Task<int> Main(string[] args)
     {
         if (args.Contains("--help") || args.Contains("-h"))
@@ -62,6 +66,7 @@ internal static class Program
             Console.WriteLine($"Preparing {workload.Name}...");
             var workloadDirectory = Path.Combine(workRoot, workload.Name);
             FixtureBuilder.Prepare(workload, workloadDirectory);
+            var workMetrics = await RunWorkMetricsGateAsync(workload, options, workloadDirectory);
             var observations = new List<RunObservation>();
             var totalRuns = options.Warmups + options.Samples;
             for (var iteration = 0; iteration < totalRuns; iteration++)
@@ -91,7 +96,7 @@ internal static class Program
                 }
             }
 
-            var summary = Summarize(workload, observations);
+            var summary = Summarize(workload, observations, workMetrics);
             summaries.Add(summary);
             PrintSummary(summary);
         }
@@ -269,6 +274,105 @@ internal static class Program
         };
     }
 
+    private static async Task<WorkMetricsSummary?> RunWorkMetricsGateAsync(
+        Workload workload,
+        HarnessOptions options,
+        string workloadDirectory)
+    {
+        if (workload.Name == "version")
+        {
+            return null;
+        }
+
+        var directory = Path.Combine(workloadDirectory, "candidate");
+        var outputDirectory = Path.Combine(directory, "out");
+        if (Directory.Exists(outputDirectory))
+        {
+            Directory.Delete(outputDirectory, recursive: true);
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = options.CandidateUsesDotnet ? "dotnet" : options.CandidateExecutable,
+            WorkingDirectory = directory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        if (options.CandidateUsesDotnet)
+        {
+            startInfo.ArgumentList.Add(options.CandidateExecutable);
+        }
+
+        foreach (var argument in workload.Arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        startInfo.ArgumentList.Add("--workMetrics");
+        startInfo.Environment["DOTNET_gcServer"] = options.ServerGc ? "1" : "0";
+        startInfo.Environment["COMPlus_gcServer"] = options.ServerGc ? "1" : "0";
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+        if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(stdout))
+        {
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics preflight failed (exit {process.ExitCode}).\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        }
+
+        var match = WorkMetricsLinePattern.Match(stderr);
+        if (!match.Success)
+        {
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics preflight did not produce the expected metrics line.\nstderr:\n{stderr}");
+        }
+
+        var metrics = new WorkMetricsSummary
+        {
+            Modules = int.Parse(match.Groups["modules"].Value, CultureInfo.InvariantCulture),
+            Libraries = int.Parse(match.Groups["libraries"].Value, CultureInfo.InvariantCulture),
+            TopLevelStatements = int.Parse(match.Groups["statements"].Value, CultureInfo.InvariantCulture),
+            TypeSymbols = int.Parse(match.Groups["types"].Value, CultureInfo.InvariantCulture),
+            ValueSymbols = int.Parse(match.Groups["values"].Value, CultureInfo.InvariantCulture),
+            Diagnostics = int.Parse(match.Groups["diagnostics"].Value, CultureInfo.InvariantCulture),
+            EmittedFiles = int.Parse(match.Groups["emitted"].Value, CultureInfo.InvariantCulture),
+        };
+        var artifacts = SnapshotArtifacts(outputDirectory);
+        var expectedModules = workload.Name switch
+        {
+            "medium" => workload.MediumFileCount,
+            "declarations" => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0),
+            "huge-file" => 1,
+            _ => workload.MediumFileCount + (workload.IncludeGeneric ? 1 : 0) + (workload.HugeFileLines > 0 ? 1 : 0),
+        };
+        var minimumStatements = workload.MediumFileCount > 0
+            ? workload.MediumFileCount * 48 + (workload.IncludeGeneric ? 3 : 0)
+            : workload.HugeFileLines;
+        if (metrics.Modules != expectedModules ||
+            metrics.TopLevelStatements < minimumStatements ||
+            metrics.TypeSymbols < workload.MediumFileCount * 24 ||
+            metrics.ValueSymbols < workload.MediumFileCount * 24 + workload.HugeFileLines ||
+            metrics.Diagnostics != 0 ||
+            metrics.EmittedFiles == 0 ||
+            metrics.EmittedFiles != artifacts.Count)
+        {
+            throw new InvalidOperationException(
+                $"{workload.Name}: work-metrics gate failed: modules={metrics.Modules}/{expectedModules} statements={metrics.TopLevelStatements}/{minimumStatements} types={metrics.TypeSymbols}/{workload.MediumFileCount * 24} values={metrics.ValueSymbols}/{workload.MediumFileCount * 24 + workload.HugeFileLines} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}/{artifacts.Count}.");
+        }
+
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Work metrics gate: modules={metrics.Modules} libraries={metrics.Libraries} statements={metrics.TopLevelStatements} types={metrics.TypeSymbols} values={metrics.ValueSymbols} diagnostics={metrics.Diagnostics} emitted={metrics.EmittedFiles}"));
+        return metrics;
+    }
+
     private static void EnsureEquivalent(Workload workload, RunObservation first, RunObservation second)
     {
         if (first.ExitCode != second.ExitCode)
@@ -296,7 +400,10 @@ internal static class Program
         }
     }
 
-    private static WorkloadSummary Summarize(Workload workload, IReadOnlyList<RunObservation> observations)
+    private static WorkloadSummary Summarize(
+        Workload workload,
+        IReadOnlyList<RunObservation> observations,
+        WorkMetricsSummary? workMetrics)
     {
         var oracle = observations.Where(static item => item.Backend == "oracle").ToArray();
         var candidate = observations.Where(static item => item.Backend == "candidate").ToArray();
@@ -312,6 +419,7 @@ internal static class Program
             ElapsedRatio = MetricSummary.From(candidate.Select(static item => item.ElapsedMilliseconds)).Median /
                             MetricSummary.From(oracle.Select(static item => item.ElapsedMilliseconds)).Median,
             OutputFingerprint = oracle[0].OutputFingerprint,
+            WorkMetrics = workMetrics,
         };
     }
 
@@ -637,6 +745,18 @@ internal sealed class WorkloadSummary
     public required MetricSummary CandidatePeakWorkingSetBytes { get; init; }
     public required double ElapsedRatio { get; init; }
     public required string OutputFingerprint { get; init; }
+    public WorkMetricsSummary? WorkMetrics { get; init; }
+}
+
+internal sealed class WorkMetricsSummary
+{
+    public required int Modules { get; init; }
+    public required int Libraries { get; init; }
+    public required int TopLevelStatements { get; init; }
+    public required int TypeSymbols { get; init; }
+    public required int ValueSymbols { get; init; }
+    public required int Diagnostics { get; init; }
+    public required int EmittedFiles { get; init; }
 }
 
 internal sealed class MetricSummary
