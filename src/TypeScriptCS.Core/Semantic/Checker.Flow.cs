@@ -3269,7 +3269,12 @@ public sealed partial class Checker
                     ? meaningfulParts[0]
                     : meaningfulParts.All(member => FlowTypesMatch(member, meaningfulParts[0]))
                         ? meaningfulParts[0]
-                        : new IntersectionType(meaningfulParts);
+                        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                        // internal/checker/flow.go intersection/union narrowing consumes the
+                        // normalized runtime type. Keep collapsing property intersections as
+                        // their actual primitive, union, or never result so downstream
+                        // nullish/discriminant checks can recognize the narrowed constituent.
+                        : IntersectionType.CreateNormalized(meaningfulParts);
             case UnionType union:
                 var parts = new List<TsType>();
                 var sawProperty = false;
