@@ -104,4 +104,19 @@ public sealed class ContextualTypePropagationRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void OptionalMethodCallKeepsOverloadCallbackContext()
+    {
+        const string source = """
+            interface Node { id: string | undefined; parentId: string | null }
+            interface Tree { nodesRef: { current: Array<Node> } }
+            declare const tree: Tree | null;
+            const found = tree?.nodesRef.current.find((node) => node.id === 'x');
+            declare const arr: Node[] | undefined;
+            const optional = arr?.find((node) => node.parentId === null);
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

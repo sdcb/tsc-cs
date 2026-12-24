@@ -6589,6 +6589,20 @@ public sealed partial class Checker
         bool isNew)
     {
         var callee = TypeRelations.Materialize(rawCallee);
+        if (callee is UnionType calleeUnion)
+        {
+            var nonNullish = calleeUnion.Types
+                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                .ToArray();
+            if (nonNullish.Length == 1)
+            {
+                // Optional-chain call receivers arrive as `callable | undefined`; overload and
+                // contextual-signature lookup still needs the callable constituent so callback
+                // parameters keep their contextual types.
+                callee = TypeRelations.Materialize(nonNullish[0]);
+            }
+        }
+
         var signature = FindContextualSignature(callee, isNew);
         if (signature is null && callee is ObjectType overloadedCallee)
         {

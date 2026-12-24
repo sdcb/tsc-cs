@@ -5532,7 +5532,9 @@ public sealed partial class Checker
                 return false;
             }
 
-            propertyTypes.Add(propertyType);
+            propertyTypes.Add(WithResolvedDeclaredDefaults(
+                TypeRelations.SubstituteThis(propertyType, member),
+                member));
         }
 
         result = AddOptionalUndefined(CombineFlowTypes(propertyTypes));
