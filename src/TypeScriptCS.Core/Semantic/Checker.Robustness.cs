@@ -5,6 +5,49 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private void ReportRestrictedLexicalBindingNames(VariableDeclarationListSyntax list)
+    {
+        if (list.DeclarationKind is not (SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword))
+        {
+            return;
+        }
+
+        foreach (var declaration in list.Declarations)
+        {
+            ReportRestrictedLexicalBindingName(declaration.Name);
+        }
+    }
+
+    private void ReportRestrictedLexicalBindingName(NameSyntax name)
+    {
+        if (name is ObjectBindingPatternSyntax objectPattern)
+        {
+            foreach (var element in objectPattern.Elements)
+            {
+                ReportRestrictedLexicalBindingName(element.Name);
+            }
+
+            return;
+        }
+
+        if (name is ArrayBindingPatternSyntax arrayPattern)
+        {
+            foreach (var element in arrayPattern.Elements)
+            {
+                ReportRestrictedLexicalBindingName(element.Name);
+            }
+
+            return;
+        }
+
+        if (name is IdentifierNameSyntax { Value: "let" } identifier &&
+            _reportedRestrictedLexicalNames.Add(identifier.Span.Start))
+        {
+            Report(identifier.Span, 1212, DiagnosticMessages.Format(1212, "let"));
+            Report(identifier.Span, 2480, DiagnosticMessages.Format(2480));
+        }
+    }
+
     private bool ValidateReferenceExpression(ExpressionSyntax expression, int invalidCode, int optionalCode)
     {
         // Provenance: internal/checker/checker.go checkReferenceExpression. References are

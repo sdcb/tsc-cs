@@ -110,6 +110,7 @@ public sealed partial class Checker
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
+    private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
@@ -1185,6 +1186,7 @@ public sealed partial class Checker
 
     private void CheckTopLevelVariableStatement(VariableStatementSyntax statement)
     {
+        ReportRestrictedLexicalBindingNames(statement.DeclarationList);
         _topLevelInitializerFlowDepth++;
         try
         {
@@ -3208,6 +3210,7 @@ public sealed partial class Checker
 
     private void CheckLocalVariableDeclarationList(VariableDeclarationListSyntax list)
     {
+        ReportRestrictedLexicalBindingNames(list);
         foreach (var declaration in list.Declarations)
         {
             ValueSymbol? predeclaredSymbol = null;
