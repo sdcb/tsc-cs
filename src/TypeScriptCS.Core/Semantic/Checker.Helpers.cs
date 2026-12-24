@@ -268,6 +268,9 @@ public sealed partial class Checker
                 (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
             _flow.Assigned[symbol] = assigned;
         }
+
+        ActivateFlowChecker();
+        CheckClassAccessorBodies();
     }
 
     private static bool ShouldPreserveLiteral(TsType? context)
@@ -355,7 +358,11 @@ public sealed partial class Checker
         target = TypeRelations.Materialize(target);
         if (target.IsAny)
         {
-            return target;
+            // Preserve the widened assigned type for evolving-any targets; SetFlowType
+            // discards it for explicit any bindings and property paths stay any.
+            return source.IsAny || source is ErrorType
+                ? target
+                : new AnyTargetAssignmentValue(WidenType(source));
         }
 
         if (target is ObjectType && TypeRelations.IsAssignableTo(source, target))
@@ -377,6 +384,20 @@ public sealed partial class Checker
 
         if (source is UnionType union)
         {
+            // A union mixing boolean literals with non-literal members (for example
+            // number | false or false | D1) is not a literal-only source type in the pinned
+            // checker: the outer diagnostic keeps false and only the nested relation error
+            // generalizes the failing boolean literal to boolean.
+            if (!ShouldPreserveLiteral(target) &&
+                union.Types.Any(static member => TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }) &&
+                !union.Types.All(static member => TypeRelations.Materialize(member) is LiteralType or PrimitiveType { DisplayName: "null" or "undefined" }))
+            {
+                return CreateCollapsedUnion(union.Types.Select(member =>
+                    TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }
+                        ? member
+                        : WidenForAssignment(member, target)));
+            }
+
             return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target)));
         }
 
@@ -396,6 +417,7 @@ public sealed partial class Checker
             return;
         }
 
+        failure = GeneralizeBooleanLiteralRelationFailure(source, target, failure);
         var code = usePreferredCode ? failure.PreferredCode ?? fallbackCode : fallbackCode;
         if (fallbackCode == 1360)
         {
@@ -1533,6 +1555,11 @@ public sealed partial class Checker
         NarrowRootWhenFinalDiscriminantBranchIsImpossible(narrowed, condition, whenTrue);
         NarrowUnknownTypeofCondition(narrowed, condition, whenTrue);
         NarrowTupleLengthCondition(narrowed, condition, whenTrue);
+        if (!narrowed.IsUnreachable)
+        {
+            ReportBenignSuppressedConditionReads(state, condition);
+        }
+
         return narrowed;
     }
 
@@ -5358,5 +5385,637 @@ public sealed partial class Checker
             default:
                 return false;
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go reportRelationError and
+    // typeCouldHaveTopLevelSingletonTypes. A boolean literal in a non-literal-only union is
+    // displayed as written in the outer message, while the failing constituent in the nested
+    // relation chain is generalized to boolean when the target has no top-level singleton types.
+    private static RelationFailure GeneralizeBooleanLiteralRelationFailure(
+        TsType rawSource,
+        TsType rawTarget,
+        RelationFailure original)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (source is not (LiteralType or UnionType) ||
+            TypeCouldHaveTopLevelSingletonTypes(target))
+        {
+            return original;
+        }
+
+        var hasBooleanLiteral = false;
+        var allLiteral = true;
+        var generalizedMembers = new List<TsType>();
+        Collect(source);
+
+        void Collect(TsType rawMember)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is UnionType union)
+            {
+                foreach (var item in union.Types)
+                {
+                    Collect(item);
+                }
+
+                return;
+            }
+
+            if (member is LiteralType { BaseType.DisplayName: "boolean" })
+            {
+                hasBooleanLiteral = true;
+                generalizedMembers.Add(PrimitiveType.Boolean);
+                return;
+            }
+
+            if (member is not (LiteralType or PrimitiveType { DisplayName: "null" or "undefined" }))
+            {
+                allLiteral = false;
+            }
+
+            generalizedMembers.Add(member);
+        }
+
+        if (!hasBooleanLiteral)
+        {
+            return original;
+        }
+
+        var generalized = generalizedMembers.Count == 1
+            ? generalizedMembers[0]
+            : new UnionType(generalizedMembers);
+        if (TypeRelations.TryCheckAssignable(generalized, target, out var generalizedFailure) ||
+            generalizedFailure is null)
+        {
+            return original;
+        }
+
+        if (allLiteral)
+        {
+            return generalizedFailure;
+        }
+
+        return new RelationFailure(
+            original.Message,
+            generalizedFailure.Chain,
+            original.PreferredCode ?? generalizedFailure.PreferredCode);
+    }
+
+    private static bool TypeCouldHaveTopLevelSingletonTypes(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "boolean" } => false,
+            LiteralType or TemplateLiteralType or EnumType => true,
+            UnionType union => union.Types.Any(TypeCouldHaveTopLevelSingletonTypes),
+            IntersectionType intersection => intersection.Types.Any(TypeCouldHaveTopLevelSingletonTypes),
+            TypeParameterType { Constraint: not null } parameter => TypeCouldHaveTopLevelSingletonTypes(parameter.Constraint),
+            _ => false,
+        };
+    }
+
+    // Class declaration checking in Checker.Classes.cs walks methods and constructors; accessor
+    // bodies are checked here with the same function-body pipeline so flow narrowing and
+    // definite-assignment diagnostics match ordinary methods and the pinned checker.
+    private void CheckClassAccessorBodies()
+    {
+        if (_module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (var statement in _sourceFile.Statements)
+        {
+            CheckClassAccessorBodiesInStatement(statement, [], inAmbientContext: false);
+        }
+    }
+
+    private void CheckClassAccessorBodiesInStatement(
+        StatementSyntax statement,
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext)
+    {
+        switch (statement)
+        {
+            case ClassDeclarationSyntax classDeclaration when !inAmbientContext:
+                var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
+                if (classSymbol is not null && !ReferenceEquals(classSymbol.Declaration, classDeclaration))
+                {
+                    classSymbol = null;
+                }
+
+                var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
+                try
+                {
+                    CheckClassAccessorBodies(classDeclaration, classSymbol);
+                }
+                finally
+                {
+                    if (pushedScopes > 0)
+                    {
+                        _resolver.PopNamespaceScopes(pushedScopes);
+                    }
+                }
+
+                break;
+            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
+                var ambient = inAmbientContext || (module.Modifiers & SyntaxModifiers.Declare) != 0;
+                if (ambient)
+                {
+                    break;
+                }
+
+                var nestedPath = module.Name is IdentifierNameSyntax moduleName
+                    ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
+                    : namespacePath;
+                foreach (var nested in moduleBlock.Statements)
+                {
+                    CheckClassAccessorBodiesInStatement(nested, nestedPath, ambient);
+                }
+
+                break;
+        }
+    }
+
+    private void CheckClassAccessorBodies(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
+    {
+        if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+        {
+            return;
+        }
+
+        var instanceType = classSymbol?.Type ??
+            (declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
+                ? typeSymbol.Type
+                : null);
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        TsType? staticThisType = null;
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case GetAccessorDeclarationSyntax getter:
+                    if (getter.Body is null ||
+                        (getter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                    {
+                        continue;
+                    }
+
+                    CheckClassAccessorBody(
+                        getter.Modifiers,
+                        getter.Name,
+                        getter.Span,
+                        getter.Parameters,
+                        getter.ReturnType,
+                        getter.Body,
+                        declaration,
+                        typeEnvironment,
+                        instanceType,
+                        isStatic: (getter.Modifiers & SyntaxModifiers.Static) != 0,
+                        contextualType: null,
+                        ref staticThisType);
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    if (setter.Body is null ||
+                        (setter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                    {
+                        continue;
+                    }
+
+                    var setterIsStatic = (setter.Modifiers & SyntaxModifiers.Static) != 0;
+                    var setterName = GetPropertyName(setter.Name);
+                    GetAccessorDeclarationSyntax? pairedGetter = null;
+                    foreach (var candidate in declaration.Members)
+                    {
+                        if (candidate is GetAccessorDeclarationSyntax candidateGetter &&
+                            ((candidateGetter.Modifiers & SyntaxModifiers.Static) != 0) == setterIsStatic &&
+                            GetPropertyName(candidateGetter.Name) == setterName)
+                        {
+                            pairedGetter = candidateGetter;
+                            break;
+                        }
+                    }
+
+                    // A setter parameter without an annotation inherits the paired getter's
+                    // return type; without a getter the property is implicitly any (TS7032).
+                    FunctionType? setterContext = null;
+                    if (setter.Parameters.Count > 0 && setter.Parameters[0].Type is null)
+                    {
+                        if (pairedGetter is not null)
+                        {
+                            var getterType = ResolveClassAccessorGetterType(
+                                pairedGetter,
+                                declaration,
+                                typeEnvironment,
+                                instanceType,
+                                setterIsStatic,
+                                ref staticThisType);
+                            setterContext = new FunctionType(
+                                [new ParameterType(setter.Parameters[0].Name.Value, getterType, false, false)],
+                                PrimitiveType.Void,
+                                setterName);
+                        }
+                        else if (Strict)
+                        {
+                            Report(setter.Name.Span, 7032, DiagnosticMessages.Format(7032, setterName));
+                        }
+                    }
+
+                    CheckClassAccessorBody(
+                        setter.Modifiers,
+                        setter.Name,
+                        setter.Span,
+                        setter.Parameters,
+                        setter.ReturnType,
+                        setter.Body,
+                        declaration,
+                        typeEnvironment,
+                        instanceType,
+                        isStatic: setterIsStatic,
+                        contextualType: setterContext,
+                        ref staticThisType);
+                    break;
+            }
+        }
+    }
+
+    private TsType ResolveClassAccessorGetterType(
+        GetAccessorDeclarationSyntax getter,
+        ClassDeclarationSyntax declaringClass,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        TsType? instanceType,
+        bool isStatic,
+        ref TsType? staticThisType)
+    {
+        if (getter.ReturnType is not null)
+        {
+            return _resolver.ResolveType(getter.ReturnType, typeEnvironment);
+        }
+
+        var propertyName = GetPropertyName(getter.Name);
+        var carrierType = isStatic
+            ? staticThisType ??= ResolveClassStaticThisType(declaringClass, typeEnvironment)
+            : instanceType;
+        if (carrierType is ObjectType objectType)
+        {
+            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            if (property is not null && !TypeRelations.Materialize(property.Type).IsAny)
+            {
+                return property.Type;
+            }
+        }
+
+        if (getter.Body is not null)
+        {
+            var getterName = getter.Name is IdentifierNameSyntax identifierName
+                ? identifierName
+                : new IdentifierNameSyntax(getter.Source, getter.Name.Span);
+            var getterFunction = new FunctionDeclarationSyntax(
+                getter.Source,
+                getter.Span,
+                getter.Modifiers,
+                isGenerator: false,
+                getterName,
+                [],
+                getter.Parameters,
+                getter.ReturnType,
+                getter.Body);
+            return ResolveFunctionSignature(getterFunction, out _, typeEnvironment).ReturnType;
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private void CheckClassAccessorBody(
+        SyntaxModifiers modifiers,
+        NameSyntax name,
+        TextSpan span,
+        IReadOnlyList<ParameterSyntax> parameters,
+        TypeSyntax? returnType,
+        BlockSyntax body,
+        ClassDeclarationSyntax declaringClass,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        TsType? instanceType,
+        bool isStatic,
+        FunctionType? contextualType,
+        ref TsType? staticThisType)
+    {
+        var accessorName = name is IdentifierNameSyntax identifierName
+            ? identifierName
+            : new IdentifierNameSyntax(body.Source, name.Span);
+        var function = new FunctionDeclarationSyntax(
+            body.Source,
+            span,
+            modifiers,
+            isGenerator: false,
+            accessorName,
+            [],
+            parameters,
+            returnType,
+            body);
+        var thisType = isStatic
+            ? staticThisType ??= ResolveClassStaticThisType(declaringClass, typeEnvironment)
+            : instanceType;
+        CheckFunctionDeclaration(function, typeEnvironment, contextualType, thisType);
+    }
+
+    // Candidate's ResolveIdentifier treats uninitialized top-level named object/tuple bindings
+    // as benign, while the pinned checker reports TS2454 for them because the declaration and
+    // read share the top-level flow container. Condition expressions narrowed through flow
+    // analysis are the point where those reads participate in a branch, so walk the condition
+    // and emit the suppressed diagnostic for reachable identifier reads.
+    private void ReportBenignSuppressedConditionReads(FlowState state, ExpressionSyntax condition)
+    {
+        if (_diagnosticSuppressionDepth > 0 || _topLevelInitializerFlowDepth > 0)
+        {
+            return;
+        }
+
+        var hasCandidate = false;
+        foreach (var pair in state.Assigned)
+        {
+            if (!pair.Value && IsBenignSuppressedUnassigned(pair.Key))
+            {
+                hasCandidate = true;
+                break;
+            }
+        }
+
+        if (!hasCandidate)
+        {
+            return;
+        }
+
+        var pending = new Stack<(ExpressionSyntax Expression, bool Reachable)>();
+        pending.Push((condition, true));
+        while (pending.Count > 0)
+        {
+            var (rawExpression, reachable) = pending.Pop();
+            if (!reachable)
+            {
+                continue;
+            }
+
+            var expression = UnwrapParentheses(rawExpression);
+            switch (expression)
+            {
+                case IdentifierExpressionSyntax identifier:
+                    if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                        state.Assigned.TryGetValue(symbol, out var assigned) &&
+                        !assigned &&
+                        IsBenignSuppressedUnassigned(symbol))
+                    {
+                        Report(identifier.Span, 2454, DiagnosticMessages.Format(2454, identifier.Value));
+                    }
+
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    if (assignment.OperatorToken != SyntaxKind.EqualsToken)
+                    {
+                        pending.Push((assignment.Left, true));
+                    }
+                    else if (UnwrapParentheses(assignment.Left) is not (IdentifierExpressionSyntax or ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax))
+                    {
+                        pending.Push((assignment.Left, true));
+                    }
+
+                    pending.Push((assignment.Right, true));
+                    break;
+                case BinaryExpressionSyntax binary:
+                    switch (binary.OperatorToken)
+                    {
+                        case SyntaxKind.AmpersandAmpersandToken:
+                            pending.Push((binary.Left, true));
+                            if (!(TryGetKnownConditionTruthiness(binary.Left, out var andLeft) && !andLeft))
+                            {
+                                pending.Push((binary.Right, true));
+                            }
+
+                            break;
+                        case SyntaxKind.BarBarToken:
+                            pending.Push((binary.Left, true));
+                            if (!(TryGetKnownConditionTruthiness(binary.Left, out var orLeft) && orLeft))
+                            {
+                                pending.Push((binary.Right, true));
+                            }
+
+                            break;
+                        default:
+                            pending.Push((binary.Left, true));
+                            pending.Push((binary.Right, true));
+                            break;
+                    }
+
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    pending.Push((conditional.Condition, true));
+                    if (TryGetKnownConditionTruthiness(conditional.Condition, out var conditionalValue))
+                    {
+                        pending.Push((conditionalValue ? conditional.WhenTrue : conditional.WhenFalse, true));
+                    }
+                    else
+                    {
+                        pending.Push((conditional.WhenTrue, true));
+                        pending.Push((conditional.WhenFalse, true));
+                    }
+
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    pending.Push((prefix.Operand, true));
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    pending.Push((postfix.Operand, true));
+                    break;
+                case CallExpressionSyntax call:
+                    pending.Push((call.Expression, true));
+                    foreach (var argument in call.Arguments)
+                    {
+                        pending.Push((argument, true));
+                    }
+
+                    break;
+                case NewExpressionSyntax newExpression:
+                    pending.Push((newExpression.Expression, true));
+                    foreach (var argument in newExpression.Arguments)
+                    {
+                        pending.Push((argument, true));
+                    }
+
+                    break;
+                case PropertyAccessExpressionSyntax access:
+                    pending.Push((access.Expression, true));
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    pending.Push((elementAccess.Expression, true));
+                    pending.Push((elementAccess.ArgumentExpression, true));
+                    break;
+                case TemplateExpressionSyntax template:
+                    foreach (var span in template.Spans)
+                    {
+                        pending.Push((span.Expression, true));
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    pending.Push((taggedTemplate.Tag, true));
+                    pending.Push((taggedTemplate.Template, true));
+                    break;
+                case AsExpressionSyntax assertion:
+                    pending.Push((assertion.Expression, true));
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    pending.Push((typeAssertion.Expression, true));
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    if (nonNull.Expression is not IdentifierExpressionSyntax)
+                    {
+                        pending.Push((nonNull.Expression, true));
+                    }
+
+                    break;
+                case YieldExpressionSyntax { Expression: { } yielded }:
+                    pending.Push((yielded, true));
+                    break;
+                case SpreadElementSyntax spread:
+                    pending.Push((spread.Expression, true));
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    pending.Push((instantiation.Expression, true));
+                    break;
+                case ArrayLiteralExpressionSyntax array:
+                    foreach (var item in array.Elements)
+                    {
+                        pending.Push((item, true));
+                    }
+
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    foreach (var property in objectLiteral.Properties)
+                    {
+                        switch (property)
+                        {
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                if (propertyAssignment.Name is ComputedPropertyNameSyntax computed)
+                                {
+                                    pending.Push((computed.Expression, true));
+                                }
+
+                                pending.Push((propertyAssignment.Initializer, true));
+                                break;
+                            case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                                pending.Push((shorthandInitializer, true));
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                pending.Push((spreadAssignment.Expression, true));
+                                break;
+                        }
+                    }
+
+                    break;
+                case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                    pending.Push((jsxExpression, true));
+                    break;
+            }
+        }
+    }
+
+    private bool IsBenignSuppressedUnassigned(ValueSymbol symbol)
+    {
+        if (!StrictNullChecks || symbol.VariableDeclaration is { HasExclamation: true })
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(symbol.Type);
+        if (type.IsAny || type is ErrorType)
+        {
+            return false;
+        }
+
+        if (type is PrimitiveType { DisplayName: "unknown" or "void" or "undefined" })
+        {
+            return false;
+        }
+
+        if (type is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return false;
+        }
+
+        if (_topLevelInitializerFlowDepth > 0)
+        {
+            return false;
+        }
+
+        if (!_values.TryGetValue(symbol.Name, out var topLevel) || !ReferenceEquals(topLevel, symbol))
+        {
+            return false;
+        }
+
+        return type is ObjectType { Name: not null } or TupleType;
+    }
+
+    private bool TryGetKnownConditionTruthiness(ExpressionSyntax expression, out bool value)
+    {
+        if (TryEvaluateConstantCondition(expression, out value))
+        {
+            return true;
+        }
+
+        expression = UnwrapParentheses(expression);
+        if (expression is LiteralExpressionSyntax literal)
+        {
+            switch (literal.Kind)
+            {
+                case SyntaxKind.TrueLiteralExpression:
+                    value = true;
+                    return true;
+                case SyntaxKind.FalseLiteralExpression or SyntaxKind.NullLiteralExpression:
+                    value = false;
+                    return true;
+                case SyntaxKind.NumericLiteralExpression:
+                    if (double.TryParse(
+                            literal.Text,
+                            System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            out var number))
+                    {
+                        value = number != 0;
+                        return true;
+                    }
+
+                    break;
+                case SyntaxKind.BigIntLiteralExpression:
+                    var digits = literal.Text.TrimEnd('n', 'N').Replace("_", string.Empty, StringComparison.Ordinal);
+                    value = digits.Any(static character => character is >= '1' and <= '9');
+                    return true;
+                case SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral:
+                    value = literal.CookedValue.Length != 0;
+                    return true;
+            }
+        }
+
+        if (expression is RegularExpressionLiteralSyntax)
+        {
+            value = true;
+            return true;
+        }
+
+        switch (GetSyntacticTruthiness(expression))
+        {
+            case SyntacticTruthiness.Always:
+                value = true;
+                return true;
+            case SyntacticTruthiness.Never:
+                value = false;
+                return true;
+        }
+
+        value = true;
+        return false;
     }
 }

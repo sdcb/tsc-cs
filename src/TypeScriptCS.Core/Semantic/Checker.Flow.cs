@@ -56,6 +56,17 @@ public sealed partial class Checker
     private FlowState? _lastNarrowInput;
     private PendingFalseBranch? _pendingFalseBranch;
 
+    // CheckForStatement checks its incrementor once per normal/continue state. TypeScript
+    // merges those paths at the loop's continue target, so the first enumeration of the
+    // loop body's Normals/Continues pair after the for-level FlowResult is created collapses
+    // both lists into one merged state. Only the immediately following enumeration window
+    // (between the for FlowResult constructor and its incrementor loop) is intercepted.
+    [ThreadStatic]
+    private static FlowResult? t_pendingForIncrementorFlowResult;
+
+    [ThreadStatic]
+    private static FlowResult? t_lastConstructedFlowResult;
+
     // Track which conditional branch owns a state so a while header's final merge can
     // discard normal backedge states instead of letting them widen the exit state.
     private readonly record struct ConditionOrigin(ExpressionSyntax Condition, bool WhenTrue);
@@ -145,6 +156,24 @@ public sealed partial class Checker
 
     private readonly record struct FlowPath(ValueSymbol Root, string? Property);
 
+    /// <summary>
+    /// Preserves the widened right-hand type written to an <c>any</c>-typed target so
+    /// <see cref="SetFlowType"/> can evolve bindings declared without a type (<c>let x;</c>),
+    /// while explicit <c>any</c> bindings and property-path writes keep materializing to
+    /// <c>any</c>. Mirrors autoType assignment evolution in pinned typescript-go
+    /// internal/checker/flow.go getTypeAtFlowAssignment.
+    /// </summary>
+    private sealed class AnyTargetAssignmentValue(TsType source) : DeferredType
+    {
+        public TsType Source { get; } = source;
+
+        public override string DisplayName => PrimitiveType.Any.DisplayName;
+
+        internal override TsType Materialize() => PrimitiveType.Any;
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) => this;
+    }
+
     private enum FlowStateListKind
     {
         Normals,
@@ -167,11 +196,77 @@ public sealed partial class Checker
 
         private readonly List<FlowState> _states = [];
 
+        public IReadOnlyList<FlowState> RawStates => _states;
+
         public int Count => _states.Count;
 
         public FlowState this[int index] => _states[index];
 
-        public IEnumerator<FlowState> GetEnumerator() => _states.GetEnumerator();
+        public IEnumerator<FlowState> GetEnumerator()
+        {
+            if (TryGetForIncrementorStates(out var merged))
+            {
+                return merged.GetEnumerator();
+            }
+
+            return _states.GetEnumerator();
+        }
+
+        private bool TryGetForIncrementorStates(out List<FlowState> merged)
+        {
+            merged = null!;
+            if (Kind is not (FlowStateListKind.Normals or FlowStateListKind.Continues))
+            {
+                return false;
+            }
+
+            if (owner.ForIncrementorMergeConsumed)
+            {
+                // The companion list was already collapsed into the merged state below.
+                merged = [];
+                return true;
+            }
+
+            var pending = t_pendingForIncrementorFlowResult;
+            if (pending is null ||
+                !ReferenceEquals(pending, t_lastConstructedFlowResult) ||
+                ReferenceEquals(owner, pending))
+            {
+                return false;
+            }
+
+            var checker = FirstStateOwner(pending) ?? FirstStateOwner(owner);
+            if (checker is null)
+            {
+                return false;
+            }
+
+            t_pendingForIncrementorFlowResult = null;
+            owner.ForIncrementorMergeConsumed = true;
+            merged = checker.MergeForIncrementorStates(owner);
+            return true;
+        }
+
+        private static Checker? FirstStateOwner(FlowResult result)
+        {
+            foreach (var state in result.Normals.RawStates)
+            {
+                if (state.Owner is not null)
+                {
+                    return state.Owner;
+                }
+            }
+
+            foreach (var state in result.Continues.RawStates)
+            {
+                if (state.Owner is not null)
+                {
+                    return state.Owner;
+                }
+            }
+
+            return null;
+        }
 
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 
@@ -236,6 +331,8 @@ public sealed partial class Checker
 
         public bool IsLoopOwner => OwnerKind is FlowOwnerKind.While or FlowOwnerKind.Do or FlowOwnerKind.For;
 
+        public bool ForIncrementorMergeConsumed { get; set; }
+
         public FlowStateList Normals { get; }
 
         public FlowStateList Breaks { get; }
@@ -253,6 +350,8 @@ public sealed partial class Checker
                 nameof(CheckForStatement) => FlowOwnerKind.For,
                 _ => FlowOwnerKind.Other,
             };
+            t_lastConstructedFlowResult = this;
+            t_pendingForIncrementorFlowResult = OwnerKind == FlowOwnerKind.For ? this : null;
             Normals = new FlowStateList(this, FlowStateListKind.Normals);
             Breaks = new FlowStateList(this, FlowStateListKind.Breaks);
             Continues = new FlowStateList(this, FlowStateListKind.Continues);
@@ -515,6 +614,48 @@ public sealed partial class Checker
         return merged;
     }
 
+    // CheckForStatement visits the incrementor once per normal/continue body state. The
+    // pinned checker merges those paths at the continue target, so combine them before the
+    // incrementor expression is checked to keep the flow type a union of every incoming path.
+    private List<FlowState> MergeForIncrementorStates(FlowResult owner)
+    {
+        var inputs = new List<FlowState>(owner.Normals.RawStates.Count + owner.Continues.RawStates.Count);
+        foreach (var state in owner.Normals.RawStates)
+        {
+            if (!state.IsUnreachable)
+            {
+                inputs.Add(state);
+            }
+        }
+
+        foreach (var state in owner.Continues.RawStates)
+        {
+            if (!state.IsUnreachable)
+            {
+                inputs.Add(state);
+            }
+        }
+
+        if (inputs.Count == 0)
+        {
+            return [];
+        }
+
+        var merged = inputs[0].Clone();
+        for (var i = 1; i < inputs.Count; i++)
+        {
+            MergeFlowStateMaps(merged, inputs[i]);
+        }
+
+        merged.JumpKind = inputs.All(state => state.JumpKind == inputs[0].JumpKind)
+            ? inputs[0].JumpKind
+            : FlowJumpKind.None;
+        merged.Owner = this;
+        ActivateFlowChecker();
+        _flowMutationEpoch++;
+        return [merged];
+    }
+
     private void MergeFlowStateMaps(FlowState merged, FlowState other)
     {
         merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
@@ -603,7 +744,7 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (hasLeft && hasRight && symbol.Type is not PrimitiveType { IsAny: true })
+            if (hasLeft && hasRight && (symbol.Type is not PrimitiveType { IsAny: true } || symbol.IsEvolvingAny))
             {
                 var union = new UnionType([leftType!, rightType!]);
                 if (!FlowTypesMatch(union, symbol.Type))
@@ -791,6 +932,13 @@ public sealed partial class Checker
         state.Owner ??= this;
         _flowMutationEpoch++;
         state.UnionFilteredPaths.RemoveWhere(path => ReferenceEquals(path.Root, symbol));
+        if (type is AnyTargetAssignmentValue anyTargetAssignment)
+        {
+            // Evolving-any bindings adopt the assigned type; explicit any targets and
+            // property paths keep their previous any behavior.
+            type = symbol.IsEvolvingAny ? anyTargetAssignment.Source : symbol.Type;
+        }
+
         if (type is DeferredType)
         {
             type = TypeRelations.Materialize(type);
@@ -880,6 +1028,9 @@ public sealed partial class Checker
         if (TryEvaluateConstantCondition(condition, out var constantCondition) && constantCondition != whenTrue)
         {
             narrowed.IsUnreachable = true;
+            // Unreachable flow carries no definite-assignment facts; reports such as TS2454
+            // are suppressed for identifiers inside statically unreachable branches.
+            narrowed.Assigned.Clear();
         }
 
         var origin = new ConditionOrigin(condition, whenTrue);
@@ -1207,6 +1358,11 @@ public sealed partial class Checker
         target.UnionFilteredPaths.Clear();
         target.UnionFilteredPaths.UnionWith(first.UnionFilteredPaths);
         MergeFlowStateMaps(target, second);
+        if (target.IsUnreachable)
+        {
+            target.Assigned.Clear();
+        }
+
         ActivateFlowChecker();
         _flowMutationEpoch++;
     }
@@ -1309,6 +1465,11 @@ public sealed partial class Checker
         foreach (var pair in accumulated.Paths)
         {
             target.Paths[pair.Key] = pair.Value;
+        }
+
+        if (target.IsUnreachable)
+        {
+            target.Assigned.Clear();
         }
     }
 
@@ -3437,6 +3598,12 @@ public sealed partial class Checker
         };
     }
 
+    private static readonly TsType BooleanTrueLiteral =
+        new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean);
+
+    private static readonly TsType BooleanFalseLiteral =
+        new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean);
+
     private TsType NarrowTypeForTruthy(TsType type, bool truthy)
     {
         type = TypeRelations.Materialize(type);
@@ -3445,17 +3612,45 @@ public sealed partial class Checker
             return type;
         }
 
+        // Provenance: pinned typescript-go internal/checker/checker.go getDefinitelyFalsyPartOfType
+        // and TypeFacts boolean narrowing; truthiness narrows boolean to its true/false literal.
+        if (type is PrimitiveType { DisplayName: "boolean" })
+        {
+            return truthy ? BooleanTrueLiteral : BooleanFalseLiteral;
+        }
+
         if (type is UnionType union)
         {
-            var kept = union.Types.Where(member => truthy ? CanBeTruthy(member) : CanBeFalsy(member)).ToArray();
-            if (kept.Length == 0)
+            var kept = new List<TsType>(union.Types.Count);
+            var changed = false;
+            foreach (var member in union.Types)
+            {
+                var narrowedMember = NarrowTypeForTruthy(member, truthy);
+                if (narrowedMember is PrimitiveType { IsNever: true })
+                {
+                    changed = true;
+                    continue;
+                }
+
+                if (!ReferenceEquals(narrowedMember, member))
+                {
+                    changed = true;
+                }
+
+                kept.Add(narrowedMember);
+            }
+
+            if (kept.Count == 0)
             {
                 return PrimitiveType.Never;
             }
 
-            return kept.Length == union.Types.Count
-                ? type
-                : kept.Length == 1 ? kept[0] : new UnionType(kept);
+            if (!changed)
+            {
+                return type;
+            }
+
+            return kept.Count == 1 ? kept[0] : new UnionType(kept);
         }
 
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
