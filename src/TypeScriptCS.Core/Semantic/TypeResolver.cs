@@ -1993,40 +1993,129 @@ public sealed class TypeResolver
     internal NamespaceScope? FindGlobalNamespaceScope(IReadOnlyList<string> path)
     {
         var local = FindNamespaceScope(path);
-        if (local is not null || path.Count != 1)
+        if (local is not null || path.Count == 0)
         {
             return local;
         }
 
-        var name = path[0];
-        if (_globalNamespaceScopes.TryGetValue(name, out var cached))
+        var cacheKey = path.Count == 1 ? path[0] : string.Join('\0', path);
+        if (_globalNamespaceScopes.TryGetValue(cacheKey, out var cached))
         {
             return cached;
         }
 
         NamespaceScope? resolved = null;
-        if (_libraries?.GetNamespaceScope(name) is { } libraryNamespace)
+        if (path.Count > 1)
+        {
+            resolved = ResolveGlobalNamespacePath(path);
+        }
+        else if (_libraries?.GetNamespaceScope(path[0]) is { } libraryNamespace)
         {
             resolved = libraryNamespace;
         }
-        else if (_libraries?.GetProgramNamespaceScope(name) is { } programNamespace)
+        else if (_libraries?.GetProgramNamespaceScope(path[0]) is { } programNamespace)
         {
             resolved = programNamespace;
         }
 
         if (resolved is null && _libraries is not null &&
-            _libraries.TryGetValue(name, out var globalValue) &&
+            _libraries.TryGetValue(path[0], out var globalValue) &&
             globalValue.Type is ModuleNamespaceType namespaceType)
         {
-            resolved = namespaceType.Target.CreateExportedNamespaceScope(name);
+            resolved = namespaceType.Target.CreateExportedNamespaceScope(path[0]);
         }
 
         if (resolved is not null)
         {
-            _globalNamespaceScopes[name] = resolved;
+            _globalNamespaceScopes[cacheKey] = resolved;
         }
 
         return resolved;
+    }
+
+    private NamespaceScope? ResolveGlobalNamespacePath(IReadOnlyList<string> path)
+    {
+        NamespaceScope? scope = null;
+        if (_libraries?.GetNamespaceScope(path[0]) is { } libraryNamespace)
+        {
+            scope = libraryNamespace;
+        }
+        else if (_libraries?.GetProgramNamespaceScope(path[0]) is { } programNamespace)
+        {
+            scope = programNamespace;
+        }
+
+        if (scope is not null)
+        {
+            for (var i = 1; i < path.Count; i++)
+            {
+                if (!scope.Namespaces.TryGetValue(path[i], out var nested))
+                {
+                    return null;
+                }
+
+                scope = nested;
+            }
+
+            return scope;
+        }
+
+        ValueSymbol? rootValue = null;
+        if (!_values.TryGetValue(path[0], out rootValue) &&
+            !(_libraries is not null && _libraries.TryGetValue(path[0], out rootValue!)))
+        {
+            return null;
+        }
+
+        var rootType = TypeRelations.Materialize(
+            _resolveValueType is not null ? _resolveValueType(rootValue) : rootValue.Type);
+        if (rootType is not ModuleNamespaceType moduleNamespace)
+        {
+            return null;
+        }
+
+        if (path.Count > 1 &&
+            moduleNamespace.Target.Module.IsDeclarationFile &&
+            moduleNamespace.Target.GetNestedNamespaceBinder(path[0]) is { } namedNestedBinder)
+        {
+            moduleNamespace = new ModuleNamespaceType(
+                namedNestedBinder,
+                moduleNamespace.IsTypeOnlyImport,
+                moduleNamespace.IsCjsModuleExports);
+        }
+
+        for (var i = 1; i < path.Count; i++)
+        {
+            var segment = path[i];
+            var lookup = moduleNamespace.Target.Context.LookupExport(moduleNamespace.Target, segment);
+            if (lookup.Status == ExportLookupStatus.Found &&
+                lookup.Binding is { ValueSymbol: { } nestedValue } binding &&
+                ResolveLinkedValueType(binding.Owner, nestedValue) is ModuleNamespaceType exportedNested)
+            {
+                moduleNamespace = exportedNested;
+                continue;
+            }
+
+            // Ambient declaration namespaces treat plain nested namespaces as exported even
+            // when the enclosing block also contains explicit `export` declarations. The
+            // binder's export table can omit that implicit edge, while the nested binder is
+            // still registered and owns the complete type scope (for example React.JSX in
+            // @types/react 18). Provenance: pinned typescript-go symbol exports include
+            // ambient module members irrespective of redundant `export` modifiers.
+            if (moduleNamespace.Target.Module.IsDeclarationFile &&
+                moduleNamespace.Target.GetNestedNamespaceBinder(segment) is { } nestedBinder)
+            {
+                moduleNamespace = new ModuleNamespaceType(
+                    nestedBinder,
+                    moduleNamespace.IsTypeOnlyImport,
+                    moduleNamespace.IsCjsModuleExports);
+                continue;
+            }
+
+            return null;
+        }
+
+        return moduleNamespace.Target.CreateExportedNamespaceScope(path[^1]);
     }
 
     internal int PushNamespaceScopes(IReadOnlyList<string> path)
@@ -2235,6 +2324,7 @@ public sealed class TypeResolver
             {
                 if (exported && !scope.ExportedValues.ContainsKey(valueSymbol.Name))
                 {
+                    EnsureDeferredNamespaceFunctionType(valueSymbol);
                     scope.ExportedValues[valueSymbol.Name] = valueSymbol;
                 }
 
@@ -2305,7 +2395,80 @@ public sealed class TypeResolver
             {
                 scope.ExportedValues[registeredValue.Name] = registeredValue;
             }
+
+            EnsureDeferredNamespaceFunctionType(registeredValue);
         }
+    }
+
+    private void EnsureDeferredNamespaceFunctionType(ValueSymbol symbol)
+    {
+        // ModuleBinder/Checker predeclare namespace functions as resolved `any` values because
+        // signatures can reference declarations later in the namespace. Preserve the symbol's
+        // real function type lazily instead of discarding its parameters, generics, return type,
+        // and type predicate. Provenance: pinned typescript-go resolveValueMembers/checker
+        // resolves a function value from all merged declarations on demand.
+        if (symbol is { IsTypeResolved: true, IsFunction: true, FunctionDeclaration: not null } &&
+            symbol.Type is PrimitiveType { IsAny: true })
+        {
+            symbol.Type = new DeferredNamespaceFunctionType(this, symbol);
+        }
+    }
+
+    private TsType ResolveNamespaceFunctionType(ValueSymbol symbol)
+    {
+        var declarations = symbol.FunctionDeclarations;
+        if (declarations.Count == 0)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var overloads = declarations.Where(static declaration => declaration.Body is null).ToArray();
+        if (overloads.Length > 1 || overloads.Length == 1 && declarations.Count > 1)
+        {
+            return new ObjectType(
+                symbol.Name,
+                callSignatures: overloads.Select(ResolveNamespaceFunctionSignature).ToArray());
+        }
+
+        return ResolveNamespaceFunctionSignature(symbol.FunctionDeclaration ?? declarations[0]);
+    }
+
+    private FunctionType ResolveNamespaceFunctionSignature(FunctionDeclarationSyntax declaration)
+    {
+        var environment = CreateTypeArgumentMap(declaration.TypeParameters);
+        var parameters = ResolveRuntimeParameters(declaration.Parameters, environment);
+        TypePredicateInfo? typePredicate = null;
+        TsType returnType;
+        if (declaration.ReturnType is TypePredicateSyntax predicate)
+        {
+            typePredicate = new TypePredicateInfo(
+                predicate.ParameterName.Value,
+                predicate.Type is null ? PrimitiveType.Unknown : ResolveType(predicate.Type, environment));
+            returnType = PrimitiveType.Boolean;
+        }
+        else if (declaration.ReturnType is not null)
+        {
+            returnType = ResolveType(declaration.ReturnType, environment);
+        }
+        else
+        {
+            returnType = InferFunctionReturnType(declaration, environment);
+        }
+
+        if ((declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator)
+        {
+            returnType = _libraries is not null && _libraries.TryGetType("Promise", out var promiseType) &&
+                promiseType is InterfaceSymbol promiseInterface
+                    ? promiseInterface.Instantiate([returnType])
+                    : new ObjectType($"Promise<{returnType.DisplayName}>");
+        }
+
+        return new FunctionType(
+            parameters,
+            returnType,
+            declaration.Name.Value,
+            typeParameters: GetTypeParameters(environment, declaration.TypeParameters),
+            typePredicate: typePredicate);
     }
 
     private static TypeSymbol MergeNamespaceTypes(TypeSymbol existingType, TypeSymbol incomingType)
@@ -2460,6 +2623,7 @@ public sealed class TypeResolver
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
             var properties = new List<TsProperty>(declaration.Members.Count);
             var indexSignatures = new List<IndexSignatureType>();
+            var inheritedIndexSignatures = new List<IndexSignatureType>();
             var callSignatures = new List<FunctionType>();
             var constructSignatures = new List<ConstructorType>();
             var inheritedOrigins = new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
@@ -2492,7 +2656,7 @@ public sealed class TypeResolver
                             baseProperty.TypeSpan);
                     }
 
-                    indexSignatures.AddRange(baseType.IndexSignatures);
+                    inheritedIndexSignatures.AddRange(baseType.IndexSignatures);
                     callSignatures.AddRange(baseType.CallSignatures);
                     constructSignatures.AddRange(baseType.ConstructSignatures);
                 }
@@ -2594,7 +2758,20 @@ public sealed class TypeResolver
                     property.TypeSpan);
             }
 
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go resolveObjectTypeMembers concatenates declared index
+            // infos before inherited ones and only appends an inherited key if no declared key
+            // already exists. Preserve that precedence so for example NodeListOf<TNode>'s own
+            // numeric index signature overrides NodeList's Node-valued signature.
             indexSignatures.AddRange(own.IndexSignatures);
+            foreach (var inherited in inheritedIndexSignatures)
+            {
+                if (!indexSignatures.Any(existing => TypeRelations.AreIdentical(existing.KeyType, inherited.KeyType)))
+                {
+                    indexSignatures.Add(inherited);
+                }
+            }
+
             callSignatures.AddRange(own.CallSignatures);
             constructSignatures.AddRange(own.ConstructSignatures);
 
@@ -3021,22 +3198,9 @@ public sealed class TypeResolver
                     _ => PrimitiveType.Any,
                 };
             case IdentifierExpressionSyntax identifier:
-                if (environment.TryGetValue(identifier.Value, out var environmentType))
-                {
-                    return environmentType;
-                }
-
-                if (_values.TryGetValue(identifier.Value, out var valueSymbol))
-                {
-                    return ResolveValueTypeForInference(valueSymbol);
-                }
-
-                if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
-                {
-                    return libraryValue.Type;
-                }
-
-                return PrimitiveType.Any;
+                return TryResolveSimpleValueType(identifier.Value, environment, out var simpleIdentifierType)
+                    ? simpleIdentifierType
+                    : PrimitiveType.Any;
             case ThisExpressionSyntax:
                 return environment.TryGetValue("this", out var thisType) ? thisType : PrimitiveType.Any;
             case PropertyAccessExpressionSyntax access:
@@ -3056,6 +3220,8 @@ public sealed class TypeResolver
                 var right = InferSimpleReturnExpressionType(binary.Right, environment);
                 return binary.OperatorToken switch
                 {
+                    SyntaxKind.BarBarToken or SyntaxKind.QuestionQuestionToken => CombineSimpleUnionTypes(left, right),
+                    SyntaxKind.AmpersandAmpersandToken => right,
                     SyntaxKind.PlusToken when IsStringLike(left) || IsStringLike(right) => PrimitiveType.String,
                     SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
                         SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or
@@ -3067,6 +3233,10 @@ public sealed class TypeResolver
                         SyntaxKind.InstanceOfKeyword => PrimitiveType.Boolean,
                     _ => PrimitiveType.Any,
                 };
+            case ConditionalExpressionSyntax conditional:
+                return CombineSimpleUnionTypes(
+                    InferSimpleReturnExpressionType(conditional.WhenTrue, environment),
+                    InferSimpleReturnExpressionType(conditional.WhenFalse, environment));
             case NonNullExpressionSyntax nonNull:
                 var nonNullType = TypeRelations.Materialize(InferSimpleReturnExpressionType(nonNull.Expression, environment));
                 return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
@@ -3188,19 +3358,9 @@ public sealed class TypeResolver
                         false));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    TsType shorthandType = PrimitiveType.Any;
-                    if (environment.TryGetValue(shorthand.Name.Value, out var environmentType))
-                    {
-                        shorthandType = environmentType;
-                    }
-                    else if (_values.TryGetValue(shorthand.Name.Value, out var valueSymbol))
-                    {
-                        shorthandType = ResolveValueTypeForInference(valueSymbol);
-                    }
-                    else if (_libraries is not null && _libraries.TryGetValue(shorthand.Name.Value, out var libraryValue))
-                    {
-                        shorthandType = libraryValue.Type;
-                    }
+                    var shorthandType = TryResolveSimpleValueType(shorthand.Name.Value, environment, out var simpleShorthandType)
+                        ? simpleShorthandType
+                        : PrimitiveType.Any;
 
                     properties.Add(new TsProperty(
                         shorthand.Name.Value,
@@ -3214,24 +3374,46 @@ public sealed class TypeResolver
         return new ObjectType(null, () => properties);
     }
 
+    private bool TryResolveSimpleValueType(
+        string name,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType type)
+    {
+        if (environment.TryGetValue(name, out type!))
+        {
+            return true;
+        }
+
+        if (LocalValueLookup?.Invoke(name) is { } localValue)
+        {
+            type = localValue.IsTypeResolved
+                ? ResolveValueTypeForInference(localValue)
+                : PrimitiveType.Any;
+            return true;
+        }
+
+        if (_values.TryGetValue(name, out var valueSymbol))
+        {
+            type = ResolveValueTypeForInference(valueSymbol);
+            return true;
+        }
+
+        if (_libraries is not null && _libraries.TryGetValue(name, out var libraryValue))
+        {
+            type = libraryValue.Type;
+            return true;
+        }
+
+        type = PrimitiveType.Any;
+        return false;
+    }
+
     private TsType InferSimpleCallReturnType(CallExpressionSyntax call, IReadOnlyDictionary<string, TsType> environment)
     {
         TsType callee;
         if (call.Expression is IdentifierExpressionSyntax identifier)
         {
-            if (environment.TryGetValue(identifier.Value, out var envType))
-            {
-                callee = envType;
-            }
-            else if (_values.TryGetValue(identifier.Value, out var valueSymbol))
-            {
-                callee = ResolveValueTypeForInference(valueSymbol);
-            }
-            else if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
-            {
-                callee = libraryValue.Type;
-            }
-            else
+            if (!TryResolveSimpleValueType(identifier.Value, environment, out callee))
             {
                 return PrimitiveType.Any;
             }
@@ -3242,12 +3424,605 @@ public sealed class TypeResolver
         }
 
         callee = TypeRelations.Materialize(callee);
-        return callee switch
+        IReadOnlyList<FunctionType> signatures = callee switch
         {
-            FunctionType function => function.ReturnType,
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures[^1].ReturnType,
-            _ => PrimitiveType.Any,
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
         };
+        if (signatures.Count == 0)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var explicitTypeArguments = call.TypeArguments
+            .Select(typeArgument => ResolveType(typeArgument, environment))
+            .ToArray();
+        var argumentTypes = new TsType[call.Arguments.Count];
+        for (var i = 0; i < argumentTypes.Length; i++)
+        {
+            var argument = call.Arguments[i];
+            if (argument is SpreadElementSyntax spread)
+            {
+                var spreadType = TypeRelations.Materialize(
+                    InferSimpleReturnExpressionType(spread.Expression, environment));
+                argumentTypes[i] = spreadType is ArrayType spreadArray
+                    ? spreadArray.ElementType
+                    : PrimitiveType.Any;
+            }
+            else
+            {
+                argumentTypes[i] = InferSimpleReturnExpressionType(argument, environment);
+            }
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go resolveCallExpression chooses the first applicable
+        // overload and instantiates its type parameters from explicit arguments, parameter
+        // inference, declared defaults, and finally constraints. Returning the final overload's
+        // uninstantiated ReturnType leaked captures such as Array.from<T, U>'s U[] into
+        // function symbols resolved before their bodies are checked.
+        TsType? fallbackReturn = null;
+        foreach (var signature in signatures)
+        {
+            if (!AcceptsSimpleConstructArgumentCount(signature.Parameters, argumentTypes.Length) ||
+                !TryBuildSimpleCallMapping(
+                    signature,
+                    explicitTypeArguments,
+                    argumentTypes,
+                    out var mapping))
+            {
+                continue;
+            }
+
+            var returnType = SubstituteSimpleType(signature.ReturnType, mapping);
+            if (IsSimpleSignatureApplicable(signature, mapping, argumentTypes))
+            {
+                return returnType;
+            }
+
+            fallbackReturn = returnType;
+        }
+
+        return fallbackReturn ?? PrimitiveType.Any;
+    }
+
+    private static bool TryBuildSimpleCallMapping(
+        FunctionType signature,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyList<TsType> argumentTypes,
+        out Dictionary<object, TsType> mapping)
+    {
+        var typeParameters = signature.TypeParameters;
+        var requiredTypeArguments = 0;
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            if (typeParameters[i].DefaultType is null &&
+                typeParameters[i].Identity is not TypeParameterSyntax { Default: not null })
+            {
+                requiredTypeArguments = i + 1;
+            }
+        }
+
+        if (explicitTypeArguments.Count > typeParameters.Count ||
+            explicitTypeArguments.Count > 0 && explicitTypeArguments.Count < requiredTypeArguments)
+        {
+            mapping = [];
+            return false;
+        }
+
+        mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < explicitTypeArguments.Count; i++)
+        {
+            mapping[typeParameters[i].Identity] = explicitTypeArguments[i];
+        }
+
+        if (typeParameters.Count == 0)
+        {
+            return true;
+        }
+
+        var targetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in typeParameters)
+        {
+            targetIdentities.Add(parameter.Identity);
+        }
+
+        var candidates = new Dictionary<object, List<TsType>>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < signature.Parameters.Count && i < argumentTypes.Count; i++)
+        {
+            var parameter = signature.Parameters[i];
+            if (parameter.IsRest && parameter.Type is ArrayType restArray)
+            {
+                for (var argumentIndex = i; argumentIndex < argumentTypes.Count; argumentIndex++)
+                {
+                    InferSimpleTypeArgumentCandidates(
+                        restArray.ElementType,
+                        argumentTypes[argumentIndex],
+                        typeParameters,
+                        targetIdentities,
+                        mapping,
+                        candidates,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                        0);
+                }
+
+                break;
+            }
+
+            InferSimpleTypeArgumentCandidates(
+                parameter.Type,
+                argumentTypes[i],
+                typeParameters,
+                targetIdentities,
+                mapping,
+                candidates,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0);
+        }
+
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            var parameter = typeParameters[i];
+            if (mapping.ContainsKey(parameter.Identity))
+            {
+                continue;
+            }
+
+            if (candidates.TryGetValue(parameter.Identity, out var values) && values.Count > 0)
+            {
+                mapping[parameter.Identity] = MergeSimpleCandidates(values);
+                continue;
+            }
+
+            if (parameter.DefaultType is { } declaredDefault)
+            {
+                mapping[parameter.Identity] = SubstituteSimpleType(declaredDefault, mapping);
+                continue;
+            }
+
+            var constraint = parameter.ActualConstraint ?? parameter.Constraint;
+            if (constraint is not null)
+            {
+                var substitutedConstraint = SubstituteSimpleType(constraint, mapping);
+                mapping[parameter.Identity] = TypeRelations.MayContainUnmappedTypeParameter(
+                    substitutedConstraint,
+                    targetIdentities,
+                    mapping,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance))
+                    ? PrimitiveType.Any
+                    : substitutedConstraint;
+                continue;
+            }
+
+            mapping[parameter.Identity] = PrimitiveType.Any;
+        }
+
+        return true;
+    }
+
+    private static void InferSimpleTypeArgumentCandidates(
+        TsType rawParameterType,
+        TsType rawArgumentType,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        HashSet<object> targetIdentities,
+        IReadOnlyDictionary<object, TsType> fixedMapping,
+        Dictionary<object, List<TsType>> candidates,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 24 || targetIdentities.Count == 0)
+        {
+            return;
+        }
+
+        if (!TypeRelations.MayContainUnmappedTypeParameter(
+                rawParameterType,
+                targetIdentities,
+                fixedMapping,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+        {
+            return;
+        }
+
+        var parameterType = TypeRelations.Materialize(rawParameterType);
+        var argumentType = TypeRelations.Materialize(rawArgumentType);
+        if (parameterType is TypeParameterType direct)
+        {
+            if (targetIdentities.Contains(direct.Identity))
+            {
+                AddSimpleTypeArgumentCandidate(
+                    direct,
+                    argumentType,
+                    typeParameters,
+                    targetIdentities,
+                    fixedMapping,
+                    candidates);
+            }
+
+            return;
+        }
+
+        if (argumentType.IsAny || argumentType is ErrorType)
+        {
+            foreach (var target in typeParameters)
+            {
+                if (fixedMapping.ContainsKey(target.Identity))
+                {
+                    continue;
+                }
+
+                var singleTarget = new HashSet<object>(ReferenceEqualityComparer.Instance) { target.Identity };
+                if (TypeRelations.MayContainUnmappedTypeParameter(
+                        parameterType,
+                        singleTarget,
+                        fixedMapping,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+                {
+                    AddSimpleTypeArgumentCandidate(
+                        target,
+                        argumentType,
+                        typeParameters,
+                        targetIdentities,
+                        fixedMapping,
+                        candidates);
+                }
+            }
+
+            return;
+        }
+
+        if (parameterType is UnionType parameterUnion)
+        {
+            foreach (var member in parameterUnion.Types)
+            {
+                InferSimpleTypeArgumentCandidates(
+                    member,
+                    argumentType,
+                    typeParameters,
+                    targetIdentities,
+                    fixedMapping,
+                    candidates,
+                    active,
+                    depth + 1);
+            }
+
+            return;
+        }
+
+        if (argumentType is UnionType argumentUnion)
+        {
+            foreach (var member in argumentUnion.Types)
+            {
+                if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+                {
+                    continue;
+                }
+
+                InferSimpleTypeArgumentCandidates(
+                    parameterType,
+                    member,
+                    typeParameters,
+                    targetIdentities,
+                    fixedMapping,
+                    candidates,
+                    active,
+                    depth + 1);
+            }
+
+            return;
+        }
+
+        if (!active.Add(parameterType))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (parameterType)
+            {
+                case ArrayType parameterArray when argumentType is ArrayType argumentArray:
+                    InferSimpleTypeArgumentCandidates(
+                        parameterArray.ElementType,
+                        argumentArray.ElementType,
+                        typeParameters,
+                        targetIdentities,
+                        fixedMapping,
+                        candidates,
+                        active,
+                        depth + 1);
+                    break;
+                case ArrayType parameterArray when argumentType is TupleType argumentTuple:
+                    foreach (var element in argumentTuple.ElementTypes)
+                    {
+                        InferSimpleTypeArgumentCandidates(
+                            parameterArray.ElementType,
+                            element,
+                            typeParameters,
+                            targetIdentities,
+                            fixedMapping,
+                            candidates,
+                            active,
+                            depth + 1);
+                    }
+
+                    break;
+                case TupleType parameterTuple when argumentType is TupleType argumentTuple:
+                    for (var i = 0; i < parameterTuple.ElementTypes.Count && i < argumentTuple.ElementTypes.Count; i++)
+                    {
+                        InferSimpleTypeArgumentCandidates(
+                            parameterTuple.ElementTypes[i],
+                            argumentTuple.ElementTypes[i],
+                            typeParameters,
+                            targetIdentities,
+                            fixedMapping,
+                            candidates,
+                            active,
+                            depth + 1);
+                    }
+
+                    break;
+                case FunctionType parameterFunction when argumentType is FunctionType argumentFunction:
+                    InferSimpleTypeArgumentCandidates(
+                        parameterFunction.ReturnType,
+                        argumentFunction.ReturnType,
+                        typeParameters,
+                        targetIdentities,
+                        fixedMapping,
+                        candidates,
+                        active,
+                        depth + 1);
+                    for (var i = 0; i < parameterFunction.Parameters.Count && i < argumentFunction.Parameters.Count; i++)
+                    {
+                        InferSimpleTypeArgumentCandidates(
+                            parameterFunction.Parameters[i].Type,
+                            argumentFunction.Parameters[i].Type,
+                            typeParameters,
+                            targetIdentities,
+                            fixedMapping,
+                            candidates,
+                            active,
+                            depth + 1);
+                    }
+
+                    break;
+                case ObjectType parameterObject when argumentType is ObjectType argumentObject:
+                    if (parameterObject.GenericSymbol is { } parameterGeneric &&
+                        ReferenceEquals(parameterGeneric, argumentObject.GenericSymbol) &&
+                        parameterObject.GenericArguments is { Count: > 0 } parameterArguments &&
+                        argumentObject.GenericArguments is { Count: > 0 } argumentArguments &&
+                        parameterArguments.Count == argumentArguments.Count)
+                    {
+                        for (var i = 0; i < parameterArguments.Count; i++)
+                        {
+                            InferSimpleTypeArgumentCandidates(
+                                parameterArguments[i],
+                                argumentArguments[i],
+                                typeParameters,
+                                targetIdentities,
+                                fixedMapping,
+                                candidates,
+                                active,
+                                depth + 1);
+                        }
+
+                        break;
+                    }
+
+                    foreach (var property in parameterObject.Properties)
+                    {
+                        var argumentProperty = argumentObject.Properties.FirstOrDefault(
+                            candidate => candidate.Name == property.Name);
+                        if (argumentProperty is not null)
+                        {
+                            InferSimpleTypeArgumentCandidates(
+                                property.Type,
+                                argumentProperty.Type,
+                                typeParameters,
+                                targetIdentities,
+                                fixedMapping,
+                                candidates,
+                                active,
+                                depth + 1);
+                        }
+                    }
+
+                    foreach (var indexSignature in parameterObject.IndexSignatures)
+                    {
+                        if (argumentObject.GetIndexValueType(indexSignature.KeyType) is { } argumentValue)
+                        {
+                            InferSimpleTypeArgumentCandidates(
+                                indexSignature.ValueType,
+                                argumentValue,
+                                typeParameters,
+                                targetIdentities,
+                                fixedMapping,
+                                candidates,
+                                active,
+                                depth + 1);
+                        }
+                    }
+
+                    if (parameterObject.IndexValueType is { } legacyIndexValue &&
+                        argumentObject.GetIndexValueType(PrimitiveType.String) is { } legacyArgumentValue)
+                    {
+                        InferSimpleTypeArgumentCandidates(
+                            legacyIndexValue,
+                            legacyArgumentValue,
+                            typeParameters,
+                            targetIdentities,
+                            fixedMapping,
+                            candidates,
+                            active,
+                            depth + 1);
+                    }
+
+                    break;
+                case ObjectType parameterObject when argumentType is ArrayType argumentArray:
+                    if (parameterObject.GetIndexValueType(PrimitiveType.Number) is { } arrayLikeValue)
+                    {
+                        InferSimpleTypeArgumentCandidates(
+                            arrayLikeValue,
+                            argumentArray.ElementType,
+                            typeParameters,
+                            targetIdentities,
+                            fixedMapping,
+                            candidates,
+                            active,
+                            depth + 1);
+                    }
+
+                    break;
+                case ObjectType parameterObject when argumentType is TupleType argumentTuple:
+                    if (parameterObject.GetIndexValueType(PrimitiveType.Number) is { } tupleLikeValue)
+                    {
+                        foreach (var element in argumentTuple.ElementTypes)
+                        {
+                            InferSimpleTypeArgumentCandidates(
+                                tupleLikeValue,
+                                element,
+                                typeParameters,
+                                targetIdentities,
+                                fixedMapping,
+                                candidates,
+                                active,
+                                depth + 1);
+                        }
+                    }
+
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(parameterType);
+        }
+    }
+
+    private static void AddSimpleTypeArgumentCandidate(
+        TypeParameterType parameter,
+        TsType argumentType,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        HashSet<object> targetIdentities,
+        IReadOnlyDictionary<object, TsType> mapping,
+        Dictionary<object, List<TsType>> candidates)
+    {
+        if (mapping.ContainsKey(parameter.Identity) || !targetIdentities.Contains(parameter.Identity))
+        {
+            return;
+        }
+
+        if (argumentType is InferTypePlaceholder ||
+            argumentType is TypeParameterType argumentParameter && targetIdentities.Contains(argumentParameter.Identity))
+        {
+            return;
+        }
+
+        if (!argumentType.IsAny && argumentType is not ErrorType && argumentType is not PrimitiveType { IsNever: true })
+        {
+            var constraint = parameter.ActualConstraint ?? parameter.Constraint;
+            if (constraint is not null)
+            {
+                var substitutedConstraint = SubstituteSimpleType(constraint, mapping);
+                if (!TypeRelations.MayContainUnmappedTypeParameter(
+                        substitutedConstraint,
+                        targetIdentities,
+                        mapping,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance)) &&
+                    !TypeRelations.IsAssignableTo(argumentType, substitutedConstraint) &&
+                    !TypeRelations.AreIdentical(argumentType, substitutedConstraint))
+                {
+                    return;
+                }
+            }
+        }
+
+        if (!candidates.TryGetValue(parameter.Identity, out var values))
+        {
+            values = [];
+            candidates[parameter.Identity] = values;
+        }
+
+        values.Add(argumentType);
+    }
+
+    private static TsType MergeSimpleCandidates(IReadOnlyList<TsType> candidates)
+    {
+        var unique = new List<TsType>(candidates.Count);
+        foreach (var candidate in candidates)
+        {
+            if (candidate.IsAny || candidate is ErrorType)
+            {
+                return PrimitiveType.Any;
+            }
+
+            if (!unique.Any(existing =>
+                    ReferenceEquals(existing, candidate) || TypeRelations.AreIdentical(existing, candidate)))
+            {
+                unique.Add(candidate);
+            }
+        }
+
+        return unique.Count switch
+        {
+            0 => PrimitiveType.Any,
+            1 => unique[0],
+            _ => UnionType.CreateFromResolvedTypes(unique.ToArray()),
+        };
+    }
+
+    private static bool IsSimpleSignatureApplicable(
+        FunctionType signature,
+        IReadOnlyDictionary<object, TsType> mapping,
+        IReadOnlyList<TsType> argumentTypes)
+    {
+        for (var i = 0; i < argumentTypes.Count; i++)
+        {
+            TsType? rawTarget = i < signature.Parameters.Count
+                ? signature.Parameters[i].IsRest && signature.Parameters[i].Type is ArrayType restArray
+                    ? restArray.ElementType
+                    : signature.Parameters[i].Type
+                : signature.Parameters.Count > 0 && signature.Parameters[^1].IsRest
+                    ? signature.Parameters[^1].Type is ArrayType trailingRest
+                        ? trailingRest.ElementType
+                        : signature.Parameters[^1].Type
+                    : null;
+            if (rawTarget is null)
+            {
+                return false;
+            }
+
+            var target = SubstituteSimpleType(rawTarget, mapping);
+            var argument = TypeRelations.Materialize(argumentTypes[i]);
+            if (argument.IsAny || argument is ErrorType || argument is PrimitiveType { IsNever: true })
+            {
+                continue;
+            }
+
+            if (!TypeRelations.IsAssignableTo(argument, target) &&
+                !TypeRelations.AreIdentical(argument, target))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static TsType SubstituteSimpleType(TsType type, IReadOnlyDictionary<object, TsType> mapping) =>
+        TypeRelations.Materialize(TypeSubstitutionHelpers.SubstituteIfAffected(type, mapping));
+
+    private static TsType CombineSimpleUnionTypes(TsType left, TsType right)
+    {
+        left = TypeRelations.Materialize(left);
+        right = TypeRelations.Materialize(right);
+        if (ReferenceEquals(left, right) || TypeRelations.AreIdentical(left, right))
+        {
+            return left;
+        }
+
+        return UnionType.CreateFromResolvedTypes([left, right]);
     }
 
     private TsType InferSimpleNewExpressionType(NewExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
@@ -3374,6 +4149,39 @@ public sealed class TypeResolver
                 return InferSimplePropertyType(parameter.Constraint, propertyName);
             case LiteralType literal:
                 return InferSimplePropertyType(literal.BaseType, propertyName);
+            case UnionType union:
+                var nonNullish = union.Types
+                    .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
+                    .ToArray();
+                if (nonNullish.Length == 0)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                var memberTypes = nonNullish
+                    .Select(member => InferSimplePropertyType(member, propertyName))
+                    .ToArray();
+                if (memberTypes.Any(static member => member.IsAny))
+                {
+                    return PrimitiveType.Any;
+                }
+
+                return memberTypes.Length == 1
+                    ? memberTypes[0]
+                    : UnionType.CreateFromResolvedTypes(memberTypes);
+            case IntersectionType intersection:
+                var intersectionTypes = intersection.Types
+                    .Select(member => InferSimplePropertyType(member, propertyName))
+                    .Where(static member => !member.IsAny)
+                    .ToArray();
+                if (intersectionTypes.Length == 0)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                return intersectionTypes.Length == 1
+                    ? intersectionTypes[0]
+                    : UnionType.CreateFromResolvedTypes(intersectionTypes);
             default:
                 return PrimitiveType.Any;
         }
@@ -4254,6 +5062,22 @@ public sealed class TypeResolver
             }
         }
 
+        if (segments.Count >= 2 &&
+            FindGlobalNamespaceScope(segments.Take(segments.Count - 1).ToArray()) is { } namespacePrefix)
+        {
+            if (namespacePrefix.ExportedTypes.TryGetValue(segments[^1], out var prefixedType))
+            {
+                return ResolveTypeSymbol(prefixedType, arguments, referenceSpan);
+            }
+
+            if (namespacePrefix.ExportedValues.TryGetValue(segments[^1], out var prefixedValue))
+            {
+                return ResolveLinkedValueType(prefixedValue) is ModuleNamespaceType
+                    ? ReportTypeOnlyNamespace(qualifiedName.Right.Span, 2709, string.Join(".", segments))
+                    : ReportTypeOnlyNamespace(qualifiedName.Right.Span, 2749, string.Join(".", segments));
+            }
+        }
+
         localScope ??= FindGlobalNamespaceScope([root]);
         if (localScope is not null)
         {
@@ -4319,6 +5143,17 @@ public sealed class TypeResolver
             var lookup = namespaceType.Target.Context.LookupExport(namespaceType.Target, segment);
             if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is not { } binding)
             {
+                if (i < segments.Count - 1 &&
+                    namespaceType.Target.Module.IsDeclarationFile &&
+                    namespaceType.Target.GetNestedNamespaceBinder(segment) is { } nestedBinder)
+                {
+                    namespaceType = new ModuleNamespaceType(
+                        nestedBinder,
+                        namespaceType.IsTypeOnlyImport,
+                        namespaceType.IsCjsModuleExports);
+                    continue;
+                }
+
                 ReportNamespaceMemberMissing(namespaceType, segment, qualifiedName.Right.Span);
                 return ErrorType.Instance;
             }
@@ -6816,6 +7651,41 @@ public sealed class TypeResolver
             TypeParameterType { Constraint: { } constraint } => ContainsNullableComputedPropertyNameType(constraint, depth + 1),
             _ => false,
         };
+    }
+
+    private sealed class DeferredNamespaceFunctionType(TypeResolver resolver, ValueSymbol symbol) : DeferredType
+    {
+        private TsType? _materialized;
+        private bool _resolving;
+
+        public override string DisplayName => $"typeof {symbol.Name}";
+
+        internal override TsType Materialize()
+        {
+            if (_materialized is not null)
+            {
+                return _materialized;
+            }
+
+            if (_resolving)
+            {
+                return PrimitiveType.Any;
+            }
+
+            _resolving = true;
+            try
+            {
+                _materialized = TypeRelations.Materialize(resolver.ResolveNamespaceFunctionType(symbol));
+                return _materialized;
+            }
+            finally
+            {
+                _resolving = false;
+            }
+        }
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) =>
+            substituter.Apply(Materialize());
     }
 
     private static string UnquotePropertyName(string name) => name.Length >= 2 && (name[0] == '\'' || name[0] == '"') ? name[1..^1] : name;
