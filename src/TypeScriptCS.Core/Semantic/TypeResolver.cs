@@ -2334,6 +2334,8 @@ public sealed class TypeResolver
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
+    public Func<string, ValueSymbol?>? ProgramGlobalValueLookup { get; set; }
+
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
@@ -10951,6 +10953,8 @@ public sealed class TypeResolver
             value = null;
         }
 
+        value ??= ProgramGlobalValueLookup?.Invoke(name);
+
         if (value is not null)
         {
             var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
@@ -11145,6 +11149,12 @@ public sealed class TypeResolver
         if (_values.TryGetValue(name, out var value))
         {
             type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
+            return true;
+        }
+
+        if (ProgramGlobalValueLookup?.Invoke(name) is { } globalValue)
+        {
+            type = _resolveValueType is not null ? _resolveValueType(globalValue) : globalValue.Type;
             return true;
         }
 

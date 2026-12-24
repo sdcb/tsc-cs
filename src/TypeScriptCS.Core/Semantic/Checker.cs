@@ -197,6 +197,7 @@ public sealed partial class Checker
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
         _resolver.LocalValueLookup = LookupLocalValue;
+        _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
@@ -222,6 +223,7 @@ public sealed partial class Checker
             libraries,
             module.UmdNamespaceTargets);
         _resolver.LocalValueLookup = LookupLocalValue;
+        _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
