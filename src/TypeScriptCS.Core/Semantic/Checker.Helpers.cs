@@ -12,6 +12,7 @@ public sealed partial class Checker
     private readonly record struct ContextCheckResult(TsType Type, bool HadError);
     private readonly record struct ObjectDestructuringKey(TsType Type, string? PropertyName, TextSpan ErrorSpan);
     private HashSet<InterfaceSymbol>? _mergedGlobalScriptInterfaces;
+    private int _objectSpreadContextDepth;
 
     // Mirrors getFeatureMap in the pinned typescript-go checker (internal/checker/utilities.go).
     // The map lets missing-property diagnostics suggest the target library that introduced a
@@ -1438,13 +1439,15 @@ public sealed partial class Checker
                     literal,
                     objectContext,
                     reportMemberErrors: reportContextualMismatches);
-                if (literal.Properties.Count == 0 &&
+                if (_objectSpreadContextDepth == 0 &&
+                    literal.Properties.Count == 0 &&
                     objectContext.CallSignatures.Count == 0 &&
                     objectContext.ConstructSignatures.Count == 0 &&
                     objectContext.Properties.All(static property => property.IsOptional))
                 {
-                    // Contextually typed `{}` under an all-optional object (for example the
-                    // `?? {}` fallback for Partial<T>) adopts that contextual object type.
+                    // Keep the existing nullish-fallback behavior for all-optional contextual
+                    // objects. Spread operands, however, treat `{}` as an empty contribution and
+                    // must not adopt the enclosing object target as a branch type.
                     return new ContextCheckResult(objectContext, result.HadError);
                 }
 
@@ -5077,7 +5080,7 @@ public sealed partial class Checker
                     continue;
                 }
 
-                var spreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                var spreadType = TypeRelations.Materialize(CheckObjectSpreadExpression(spread.Expression));
                 spreadTypes[spread] = spreadType;
                 if (spreadType.IsAny)
                 {
@@ -5606,7 +5609,7 @@ public sealed partial class Checker
                 case SpreadAssignmentSyntax spread:
                     var spreadType = spreadTypes is not null && spreadTypes.TryGetValue(spread, out var precomputedSpreadType)
                         ? precomputedSpreadType
-                        : TypeRelations.Materialize(CheckExpression(spread.Expression));
+                        : TypeRelations.Materialize(CheckObjectSpreadExpression(spread.Expression));
                     if (spreadProperties is not null &&
                         spreadProperties.TryGetValue(spread, out var spreadProps) &&
                         spreadProps is not null)
@@ -5731,12 +5734,73 @@ public sealed partial class Checker
         var collected = new List<TsProperty>();
         if (!TryCollect(rawType, collected))
         {
-            properties = [];
-            return false;
+            if (!TryCollectOptionalObjectUnion(rawType, out properties))
+            {
+                properties = [];
+                return false;
+            }
+
+            return true;
         }
 
         properties = collected;
         return true;
+
+        static bool TryCollectOptionalObjectUnion(TsType raw, out List<TsProperty> optionalProperties)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // tryMergeUnionOfObjectTypeAndEmptyObject. Spreading an object-or-nullish union
+            // drops empty constituents and makes the surviving object's properties optional.
+            optionalProperties = [];
+            if (TypeRelations.Materialize(raw) is not UnionType union)
+            {
+                return false;
+            }
+
+            TsType? spreadObject = null;
+            foreach (var rawMember in union.Types)
+            {
+                var member = TypeRelations.Materialize(rawMember);
+                if (member is PrimitiveType { DisplayName: "null" or "undefined" } ||
+                    IsEmptyObjectType(member))
+                {
+                    continue;
+                }
+
+                if (member is not (ObjectType or IntersectionType) || spreadObject is not null)
+                {
+                    return false;
+                }
+
+                spreadObject = member;
+            }
+
+            if (spreadObject is null)
+            {
+                return false;
+            }
+
+            CollectObjectSpreadProperties(spreadObject, optionalProperties);
+            for (var i = 0; i < optionalProperties.Count; i++)
+            {
+                optionalProperties[i] = optionalProperties[i] with { IsOptional = true };
+            }
+
+            return true;
+        }
+
+        static bool IsEmptyObjectType(TsType type) =>
+            type is ObjectType
+            {
+                Name: null,
+                IndexValueType: null,
+                ArrayElementType: null,
+                IsArrayDerived: false,
+            } obj &&
+            obj.Properties.Count == 0 &&
+            obj.IndexSignatures.Count == 0 &&
+            obj.CallSignatures.Count == 0 &&
+            obj.ConstructSignatures.Count == 0;
 
         static bool TryCollect(TsType raw, List<TsProperty> target)
         {
@@ -5758,6 +5822,19 @@ public sealed partial class Checker
                 default:
                     return false;
             }
+        }
+    }
+
+    private TsType CheckObjectSpreadExpression(ExpressionSyntax expression)
+    {
+        _objectSpreadContextDepth++;
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _objectSpreadContextDepth--;
         }
     }
 
