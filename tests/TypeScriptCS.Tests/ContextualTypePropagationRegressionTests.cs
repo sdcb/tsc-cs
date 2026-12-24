@@ -246,4 +246,21 @@ public sealed class ContextualTypePropagationRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void UncontextualizedBlockArrowInfersReturnTypeFromBody()
+    {
+        const string source = """
+            const add = (x: number) => {
+              return x + 1;
+            };
+            const shown: never = add;
+            const wrong: string = add(1);
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnostics(source, target: "es2022");
+        Assert.Equal([2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Contains("Type '(x: number) => number' is not assignable to type 'never'.", diagnostics[0].Message);
+        Assert.Contains("Type 'number' is not assignable to type 'string'.", diagnostics[1].Message);
+    }
 }

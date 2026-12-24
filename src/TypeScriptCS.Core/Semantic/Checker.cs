@@ -17727,8 +17727,7 @@ public sealed partial class Checker
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         var collectInferredReturns = explicitReturnType is null &&
             arrow.Body is BlockSyntax &&
-            contextualType?.ReturnType is not null &&
-            (!isAsync || contextualType.ReturnType is not { IsAny: true });
+            (!isAsync || contextualType?.ReturnType is not { IsAny: true });
         _currentReturnTypeWasInferred = collectInferredReturns;
         List<TsType>? collectedReturnTypes = null;
         if (collectInferredReturns)
