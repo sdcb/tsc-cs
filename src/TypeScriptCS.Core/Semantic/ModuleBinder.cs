@@ -325,6 +325,15 @@ internal sealed class ModuleLinkContext
             binder.ValidateBindings();
         }
 
+        // Strict-mode binding grammar is a binder concern (upstream binder.bind), so it
+        // runs alongside symbol binding. Walk only the original per-file binders: ambient
+        // module and nested namespace binders are synthetic projections of statements that
+        // the per-file walk already visits, and walking them would duplicate diagnostics.
+        for (var binderIndex = 0; binderIndex < _orderedModules.Count; binderIndex++)
+        {
+            binders[binderIndex].ValidateStrictModeBindingGrammar();
+        }
+
         _exportLookupCacheEnabled = true;
     }
 
@@ -717,7 +726,7 @@ internal sealed class ModuleLinkContext
     }
 }
 
-internal sealed class ModuleBinder
+internal sealed partial class ModuleBinder
 {
     private readonly SourceModule _module;
     private readonly TypeResolver _resolver;
