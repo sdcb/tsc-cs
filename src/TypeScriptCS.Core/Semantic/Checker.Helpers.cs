@@ -7448,7 +7448,8 @@ public sealed partial class Checker
                         Unquote(property.Name.Value),
                         propertyType,
                         property.IsOptional,
-                        (property.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        Declaration: property));
                     break;
                 case MethodDeclarationSyntax method:
                     if ((method.Modifiers & SyntaxModifiers.Static) == 0)
@@ -7494,7 +7495,8 @@ public sealed partial class Checker
                             typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters),
                             typePredicate: methodPredicate),
                         method.IsOptional,
-                        (method.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        Declaration: method));
                     break;
                 case GetAccessorDeclarationSyntax getter:
                     if ((getter.Modifiers & SyntaxModifiers.Static) == 0)
@@ -7512,7 +7514,8 @@ public sealed partial class Checker
                         Unquote(getter.Name.Value),
                         getterType,
                         IsOptional: false,
-                        IsReadonly: false));
+                        IsReadonly: false,
+                        Declaration: getter));
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     if ((setter.Modifiers & SyntaxModifiers.Static) == 0)
@@ -7542,7 +7545,8 @@ public sealed partial class Checker
                         setterName,
                         setterType,
                         IsOptional: false,
-                        IsReadonly: false));
+                        IsReadonly: false,
+                        Declaration: setter));
                     break;
             }
         }

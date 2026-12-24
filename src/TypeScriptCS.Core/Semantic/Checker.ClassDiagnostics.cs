@@ -773,40 +773,77 @@ public sealed partial class Checker
             Report(missing.Span, 2390, DiagnosticMessages.Format(2390));
         }
 
-        var methodsByName = new Dictionary<string, List<MethodDeclarationSyntax>>(StringComparer.Ordinal);
-        var methodOrder = new List<string>();
-        foreach (var method in declaration.Members.OfType<MethodDeclarationSyntax>())
+        var methodsByKey = new Dictionary<
+            (bool IsStatic, string Name),
+            List<(int MemberIndex, MethodDeclarationSyntax Method)>>();
+        var methodOrder = new List<(bool IsStatic, string Name)>();
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
         {
-            if (!TryGetDuplicateMemberName(method.Name, out var methodName) ||
-                (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+            if (declaration.Members[memberIndex] is not MethodDeclarationSyntax method ||
+                !TryGetDuplicateMemberName(method.Name, out var methodName))
             {
                 continue;
             }
 
-            if (!methodsByName.TryGetValue(methodName, out var group))
+            var key = ((method.Modifiers & SyntaxModifiers.Static) != 0, methodName);
+            if (!methodsByKey.TryGetValue(key, out var group))
             {
                 group = [];
-                methodsByName[methodName] = group;
-                methodOrder.Add(methodName);
+                methodsByKey[key] = group;
+                methodOrder.Add(key);
             }
 
-            group.Add(method);
+            group.Add((memberIndex, method));
         }
 
-        foreach (var methodName in methodOrder)
+        foreach (var key in methodOrder)
         {
-            var group = methodsByName[methodName];
-            if (group.Any(static method => method.Body is not null))
+            var group = methodsByKey[key];
+            var hasAbstract = group.Any(static entry =>
+                (entry.Method.Modifiers & SyntaxModifiers.Abstract) != 0);
+            var hasConcrete = group.Any(static entry =>
+                (entry.Method.Modifiers & SyntaxModifiers.Abstract) == 0);
+            if (hasAbstract && hasConcrete)
             {
-                continue;
+                var canonical = group.FirstOrDefault(static entry => entry.Method.Body is not null).Method ??
+                    group[0].Method;
+                var canonicalIsAbstract = (canonical.Modifiers & SyntaxModifiers.Abstract) != 0;
+                foreach (var entry in group)
+                {
+                    var isAbstract = (entry.Method.Modifiers & SyntaxModifiers.Abstract) != 0;
+                    if (isAbstract != canonicalIsAbstract)
+                    {
+                        Report(entry.Method.Name.Span, 2512, DiagnosticMessages.Format(2512));
+                    }
+                }
             }
 
-            var missing = group.LastOrDefault(static method => !method.IsOptional);
-            if (missing is not null)
+            for (var index = 1; index < group.Count; index++)
             {
-                Report(missing.Name.Span, 2391, DiagnosticMessages.Format(2391));
+                var previous = group[index - 1];
+                var current = group[index];
+                if (current.MemberIndex == previous.MemberIndex + 1)
+                {
+                    continue;
+                }
+
+                ReportMissingMethodImplementation(previous.Method);
+            }
+
+            var last = group[^1].Method;
+            if (last.Body is null &&
+                !last.IsOptional &&
+                (last.Modifiers & SyntaxModifiers.Abstract) == 0)
+            {
+                ReportMissingMethodImplementation(last);
             }
         }
+    }
+
+    private void ReportMissingMethodImplementation(MethodDeclarationSyntax method)
+    {
+        var code = (method.Modifiers & SyntaxModifiers.Abstract) != 0 ? 2516 : 2391;
+        Report(method.Name.Span, code, DiagnosticMessages.Format(code));
     }
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,

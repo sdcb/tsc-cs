@@ -1787,7 +1787,8 @@ public sealed partial class Checker
                 Unquote(getter.Name.Value),
                 getterType,
                 IsOptional: false,
-                IsReadonly: true));
+                IsReadonly: true,
+                Declaration: getter));
         }
 
         foreach (var setter in declaration.Members
@@ -1805,7 +1806,12 @@ public sealed partial class Checker
             var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } parameterType
                 ? _resolver.ResolveType(parameterType, environment)
                 : PrimitiveType.Any;
-            properties.Add(new TsProperty(setterName, setterType, IsOptional: false, IsReadonly: false));
+            properties.Add(new TsProperty(
+                setterName,
+                setterType,
+                IsOptional: false,
+                IsReadonly: false,
+                Declaration: setter));
         }
     }
 
