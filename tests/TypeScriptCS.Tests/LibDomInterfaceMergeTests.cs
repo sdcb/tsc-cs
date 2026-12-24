@@ -42,7 +42,7 @@ public sealed class LibDomInterfaceMergeTests
 
         var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, target: "es2022", strict: true, sortByFile: false);
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((3, 21, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal((3, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
         Assert.Contains("Element", diagnostic.Message);
         Assert.Contains("number", diagnostic.Message);
     }

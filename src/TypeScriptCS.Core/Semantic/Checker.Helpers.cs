@@ -7652,6 +7652,14 @@ public sealed partial class Checker
             return instanceType;
         }
 
+        // Provenance: pinned typescript-go internal/checker/jsx.go
+        // getJsxPropsTypeForSignatureFromMember returns the instance type unchanged when it
+        // is `any`, leaving class attributes unconstrained instead of reporting TS2607.
+        if (TypeRelations.Materialize(instanceType).IsAny)
+        {
+            return instanceType;
+        }
+
         if (TryFindJsxProperty(instanceType, propertiesName, out var property))
         {
             return GetJsxAssignablePropertyType(property);

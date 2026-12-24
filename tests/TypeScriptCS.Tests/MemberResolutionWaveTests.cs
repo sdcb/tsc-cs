@@ -279,7 +279,7 @@ public sealed class MemberResolutionWaveTests
             """;
 
         var diagnostic = Assert.Single(CompileCheck(source, strict: true));
-        Assert.Equal((8, 23, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal((8, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
     }
 
     [Fact]
@@ -296,7 +296,7 @@ public sealed class MemberResolutionWaveTests
             """;
 
         var diagnostic = Assert.Single(CompileCheck(source, strict: true));
-        Assert.Equal((7, 23, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal((7, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
     }
 
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(

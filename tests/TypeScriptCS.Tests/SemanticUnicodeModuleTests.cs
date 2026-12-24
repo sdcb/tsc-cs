@@ -123,7 +123,7 @@ public sealed class SemanticUnicodeModuleTests
 
         var diagnostic = Assert.Single(result.Diagnostics);
         Assert.Equal(2322, diagnostic.Code);
-        var expectedCharacter = line.IndexOf("\"x\"", StringComparison.Ordinal);
+        var expectedCharacter = line.IndexOf("bad", StringComparison.Ordinal);
         Assert.Equal(Encoding.UTF8.GetByteCount(line[..expectedCharacter]), diagnostic.Span.Start);
         Assert.Equal(new LinePosition(0, expectedCharacter), Assert.Single(result.Files).Source.GetLinePosition(diagnostic.Span.Start));
     }

@@ -1109,12 +1109,14 @@ public sealed partial class Checker
 
             if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !initializerAssignable)
             {
-                var mismatchSpan = symbol.IsConst ? declaration.Initializer!.Span : declaration.Name.Span;
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // checkVariableLikeDeclaration reports initializer mismatches on the variable
+                // declaration node (its name span in this AST), including top-level const.
                 var displayedInitializerType = GetFreshLiteralRelationDisplayType(
                     checkedInitializerType,
                     declaredType,
                     declaration.Initializer);
-                ReportRelationFailure(displayedInitializerType, declaredType, mismatchSpan, 2322);
+                ReportRelationFailure(displayedInitializerType, declaredType, declaration.Name.Span, 2322);
             }
 
             return;
@@ -5097,6 +5099,20 @@ public sealed partial class Checker
         if (expression.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or
             SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken)
         {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go checkBinaryLikeExpression equality branch and
+            // internal/checker/utilities.go isLiteralExpressionOfObject.
+            var isStrictEquality = expression.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken;
+            var isEquality = expression.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.EqualsEqualsEqualsToken;
+            if ((IsLiteralExpressionOfObject(expression.Left) || IsLiteralExpressionOfObject(expression.Right)) &&
+                (!IsJavaScriptSourceFile(_sourceFile) || isStrictEquality))
+            {
+                Report(
+                    expression.Span,
+                    2839,
+                    DiagnosticMessages.Format(2839, isEquality ? "false" : "true"));
+            }
+
             if (!AreTypesComparableForBinaryComparison(left, right))
             {
                 Report(expression.Span, 2367, DiagnosticMessages.Format(2367, left.DisplayName, right.DisplayName));
@@ -5126,6 +5142,11 @@ public sealed partial class Checker
             _ => PrimitiveType.Any,
         };
     }
+
+    // Provenance: pinned typescript-go internal/checker/utilities.go isLiteralExpressionOfObject.
+    private static bool IsLiteralExpressionOfObject(ExpressionSyntax expression) =>
+        expression is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax or RegularExpressionLiteralSyntax or
+            FunctionExpressionSyntax or ClassExpressionSyntax;
 
     private static bool IsBigIntBinaryOperand(TsType rawType) => TypeRelations.Materialize(rawType) switch
     {

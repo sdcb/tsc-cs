@@ -63,7 +63,7 @@ public sealed class ThisSubstitutionCacheRegressionTests
             """;
 
         var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal((19, 2322), diagnostic);
+        Assert.Equal((15, 2322), diagnostic);
     }
 
     [Fact]
