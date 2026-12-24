@@ -3131,6 +3131,11 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case CallExpressionSyntax call:
+                if (TryWritePrivateMethodCall(call))
+                {
+                    break;
+                }
+
                 if (!_isCommonJs && TryWriteDeepCallChain(call))
                 {
                     break;

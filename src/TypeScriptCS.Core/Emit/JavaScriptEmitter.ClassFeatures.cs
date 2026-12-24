@@ -8,6 +8,20 @@ public sealed partial class JavaScriptEmitter
 {
     private sealed record PrivateFieldPlan(string Name, bool IsStatic, string VariableName);
 
+    // Downleveled private methods and accessors (TC39 standard decorators on
+    // targets that lack private methods/accessors): accesses go through a
+    // WeakSet/class-brand state and a synthesized helper function. Provenance:
+    // matches the pinned typescript-go oracle's private accessor downlevel emit
+    // (kind "a" for getter/setter/accessor helpers, kind "m" for raw methods).
+    private sealed record PrivateAccessPlan(
+        string Name,
+        bool IsStatic,
+        string? InstanceStateName,
+        string? GetterName,
+        string? SetterName,
+        bool IsMethod,
+        bool IsDescriptorBacked);
+
     private sealed class ClassFieldPlan
     {
         public string? ClassName { get; init; }
@@ -42,6 +56,8 @@ public sealed partial class JavaScriptEmitter
 
         public bool HasDecoratedPrivateDescriptor { get; init; }
 
+        public bool HasDecoratedPrivateMember { get; init; }
+
         public bool HasStaticPrivateElement { get; init; }
 
         public bool HasStaticAutoAccessor { get; init; }
@@ -67,6 +83,8 @@ public sealed partial class JavaScriptEmitter
         public bool RequiresSuperClassTemp { get; set; }
 
         public Dictionary<string, PrivateFieldPlan> PrivateFields { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, PrivateAccessPlan> PrivateAccesses { get; } = new(StringComparer.Ordinal);
     }
 
     private Dictionary<SyntaxNode, ClassFieldPlan>? _classPlansStorage;
@@ -513,6 +531,16 @@ public sealed partial class JavaScriptEmitter
                 SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
                 _ => false,
             });
+        var hasDecoratedPrivateMember = members.Any(static member =>
+            member.HasDecorators &&
+            member switch
+            {
+                PropertyDeclarationSyntax property => IsPrivateProperty(property),
+                MethodDeclarationSyntax method => IsPrivateName(method.Name),
+                GetAccessorDeclarationSyntax getter => IsPrivateName(getter.Name),
+                SetAccessorDeclarationSyntax setter => IsPrivateName(setter.Name),
+                _ => false,
+            });
         var hasStaticPrivateElement = members.Any(static member =>
         {
             var isPrivate = member switch
@@ -624,6 +652,7 @@ public sealed partial class JavaScriptEmitter
             HasClassDecorators = node.HasDecorators,
             HasDecoratedMethodOrAccessor = hasDecoratedMethodOrAccessor,
             HasDecoratedPrivateDescriptor = hasDecoratedPrivateDescriptor,
+            HasDecoratedPrivateMember = hasDecoratedPrivateMember,
             HasStaticPrivateElement = hasStaticPrivateElement,
             HasStaticAutoAccessor = hasStaticAutoAccessor,
             HasPublicAutoAccessor = hasPublicAutoAccessor,
@@ -2244,6 +2273,25 @@ public sealed partial class JavaScriptEmitter
 
         if (!_currentClassPlan.PrivateFields.TryGetValue(access.Name.Value, out var info))
         {
+            if (_currentClassPlan.PrivateAccesses.TryGetValue(access.Name.Value, out var accessInfo))
+            {
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+                _writer.Write("(");
+                WriteExpression(access.Expression);
+                _writer.Write(", ");
+                WritePrivateAccessState(accessInfo);
+                _writer.Write(", ");
+                _writer.Write(accessInfo.IsMethod && !accessInfo.IsDescriptorBacked ? "\"m\"" : "\"a\"");
+                if (accessInfo.GetterName is not null)
+                {
+                    _writer.Write(", ");
+                    _writer.Write(accessInfo.GetterName);
+                }
+
+                _writer.Write(')');
+                return true;
+            }
+
             // Private identifiers from another class have no mapping in the current
             // transform; the oracle's printer emits the receiver access but drops
             // the private name.
@@ -2277,10 +2325,30 @@ public sealed partial class JavaScriptEmitter
         if (assignment.OperatorToken != SyntaxKind.EqualsToken ||
             assignment.Left is not PropertyAccessExpressionSyntax access ||
             _currentClassPlan?.TransformPrivate != true ||
-            !IsPrivateName(access.Name) ||
-            !_currentClassPlan.PrivateFields.TryGetValue(access.Name.Value, out var info))
+            !IsPrivateName(access.Name))
         {
             return false;
+        }
+
+        if (!_currentClassPlan.PrivateFields.TryGetValue(access.Name.Value, out var info))
+        {
+            if (!_currentClassPlan.PrivateAccesses.TryGetValue(access.Name.Value, out var accessInfo) ||
+                accessInfo.SetterName is null)
+            {
+                return false;
+            }
+
+            WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+            _writer.Write("(");
+            WriteExpression(access.Expression);
+            _writer.Write(", ");
+            WritePrivateAccessState(accessInfo);
+            _writer.Write(", ");
+            WriteExpression(assignment.Right);
+            _writer.Write(", \"a\", ");
+            _writer.Write(accessInfo.SetterName);
+            _writer.Write(')');
+            return true;
         }
 
         WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
@@ -2301,6 +2369,52 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(", ");
             WriteExpression(assignment.Right);
             _writer.Write(", \"f\"");
+        }
+
+        _writer.Write(')');
+        return true;
+    }
+
+    private void WritePrivateAccessState(PrivateAccessPlan info)
+    {
+        if (info.IsStatic)
+        {
+            _writer.Write(_currentClassPlan!.ConstructorTempName ?? _currentClassPlan.ClassName ?? "void 0");
+        }
+        else
+        {
+            _writer.Write(info.InstanceStateName!);
+        }
+    }
+
+    private bool TryWritePrivateMethodCall(CallExpressionSyntax call)
+    {
+        if (call.IsOptional ||
+            _currentClassPlan?.TransformPrivate != true ||
+            call.Expression is not PropertyAccessExpressionSyntax access ||
+            !IsPrivateName(access.Name) ||
+            !_currentClassPlan.PrivateAccesses.TryGetValue(access.Name.Value, out var info) ||
+            !info.IsMethod ||
+            info.GetterName is null)
+        {
+            return false;
+        }
+
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+        _writer.Write("(");
+        WriteExpression(access.Expression);
+        _writer.Write(", ");
+        WritePrivateAccessState(info);
+        _writer.Write(", ");
+        _writer.Write(info.IsDescriptorBacked ? "\"a\"" : "\"m\"");
+        _writer.Write(", ");
+        _writer.Write(info.GetterName);
+        _writer.Write(").call(");
+        WriteExpression(access.Expression);
+        if (call.Arguments.Count > 0)
+        {
+            _writer.Write(", ");
+            WriteExpressionList(call.Arguments, call, rewriteDynamicImportLiteral: IsDynamicImportCall(call));
         }
 
         _writer.Write(')');

@@ -1719,6 +1719,11 @@ public sealed partial class JavaScriptEmitter
                 if (function.Body is not null) CollectValueStatement(function.Body, names);
                 break;
             case ClassDeclarationSyntax classDeclaration:
+                foreach (var decorator in classDeclaration.Decorators)
+                {
+                    CollectValueExpression(decorator.Expression, names);
+                }
+
                 CollectValueClass(classDeclaration.HeritageClauses, classDeclaration.Members, names);
                 break;
             case InterfaceDeclarationSyntax interfaceDeclaration:
@@ -2069,6 +2074,11 @@ public sealed partial class JavaScriptEmitter
                 if (function.Declaration.Body is not null) CollectValueStatement(function.Declaration.Body, names);
                 break;
             case ClassExpressionSyntax classExpression:
+                foreach (var decorator in classExpression.Decorators)
+                {
+                    CollectValueExpression(decorator.Expression, names);
+                }
+
                 CollectValueClass(classExpression.HeritageClauses, classExpression.Members, names);
                 break;
             case AsExpressionSyntax asExpression:
