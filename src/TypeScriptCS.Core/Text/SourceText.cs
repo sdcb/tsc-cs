@@ -36,7 +36,10 @@ public sealed class SourceText
     /// (UTF-8 BOM removal or BOM-marked UTF-16LE/BE conversion to UTF-8) before parsing.
     /// </summary>
     public static SourceText FromFile(string filePath) =>
-        new(Path.GetFullPath(filePath), SourceTextDecoder.DecodeOwnedBytes(File.ReadAllBytes(filePath)));
+        FromFile(filePath, Path.GetFullPath(filePath));
+
+    internal static SourceText FromFile(string filePath, string normalizedPath) =>
+        new(normalizedPath, SourceTextDecoder.DecodeOwnedBytes(File.ReadAllBytes(filePath)));
 
     /// <summary>
     /// Encodes a caller-provided host string directly as UTF-8. This does not apply the VFS

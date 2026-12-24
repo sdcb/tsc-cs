@@ -144,7 +144,7 @@ internal sealed class ModuleGraph
         var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
         var source = isJson
             ? SourceText.FromString("export {};\n", filePath)
-            : SourceText.FromFile(filePath);
+            : SourceText.FromFile(filePath, filePath);
         var diagnostics = new DiagnosticBag();
         var syntax = Parser.ParseSourceFile(source, diagnostics);
         return new SourceModule(filePath, source, syntax, diagnostics)
