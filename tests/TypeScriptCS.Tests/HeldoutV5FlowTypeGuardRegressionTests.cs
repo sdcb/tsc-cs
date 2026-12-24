@@ -55,6 +55,23 @@ public sealed class HeldoutV5FlowTypeGuardRegressionTests
             CompileCheck(source, "useBeforeDeclaration_destructuring.ts"));
     }
 
+    [Fact]
+    public void KeepsAmbientTopLevelConstOutOfTheTemporalDeadZoneScope()
+    {
+        const string source = """
+            let a: number;
+            o ?? (a = 1);
+            a.toString();
+            declare const o: { x: number } | undefined;
+            """;
+
+        Assert.Equal(
+            [
+                (3, 1, 2454, "Variable 'a' is used before being assigned."),
+            ],
+            CompileCheck(source, "ambientUseBeforeDeclaration.ts"));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         string fileName)

@@ -1505,6 +1505,7 @@ public sealed partial class Checker
 
             if (symbol.VariableDeclaration is not { } lexicalDeclaration ||
                 !topLevelDeclarations.Contains(lexicalDeclaration) ||
+                (symbol.Modifiers & SyntaxModifiers.Declare) != 0 ||
                 symbol.DeclarationKind is not (SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword))
             {
                 continue;
