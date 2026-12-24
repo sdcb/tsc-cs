@@ -127,12 +127,12 @@ public sealed partial class Checker
             return CheckPrefixUnary(expression);
         }
 
-        var operators = new List<SyntaxKind>();
+        var operators = new List<PrefixUnaryExpressionSyntax>();
         ExpressionSyntax current = expression;
         while (current is PrefixUnaryExpressionSyntax prefix &&
                IsSimplePrefixUnaryOperator(prefix.OperatorToken))
         {
-            operators.Add(prefix.OperatorToken);
+            operators.Add(prefix);
             current = prefix.Operand;
         }
 
@@ -141,7 +141,13 @@ public sealed partial class Checker
             : CheckExpression(current);
         for (var i = operators.Count - 1; i >= 0; i--)
         {
-            operand = ApplySimplePrefixUnary(operators[i], operand);
+            var prefix = operators[i];
+            if (prefix.OperatorToken == SyntaxKind.ExclamationToken)
+            {
+                ReportVoidTruthiness(operand, prefix.Operand);
+            }
+
+            operand = ApplySimplePrefixUnary(prefix.OperatorToken, operand);
         }
 
         return operand;

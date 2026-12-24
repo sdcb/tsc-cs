@@ -420,8 +420,23 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckClassDecorators(IReadOnlyList<DecoratorSyntax> decorators)
+    private void CheckClassDecorators(
+        IReadOnlyList<DecoratorSyntax> decorators,
+        bool isClassExpression = false)
     {
+        // Provenance: pinned typescript-go internal/ast/utilities.go NodeCanBeDecorated
+        // and internal/checker/grammarchecks.go checkGrammarModifiers. Standard decorators
+        // may decorate class expressions; legacy decorators may only decorate declarations.
+        if (isClassExpression && Options?.EffectiveExperimentalDecorators == true)
+        {
+            foreach (var decorator in decorators)
+            {
+                Report(decorator.Span, 1206, DiagnosticMessages.Format(1206));
+            }
+
+            return;
+        }
+
         if (Options?.EffectiveExperimentalDecorators == true)
         {
             return;
@@ -443,6 +458,20 @@ public sealed partial class Checker
 
             ReportClassDecoratorSignatureError(decorator, signatures[0]);
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+    // reportObviousDecoratorErrors / checkGrammarModifiers. Only class declarations are
+    // decorator-capable statement nodes; attached decorators on every other statement are
+    // retained by the parser so the checker can report them here in source order.
+    private void CheckIllegalStatementDecorators(StatementSyntax statement)
+    {
+        if (!statement.HasDecorators || statement is ClassDeclarationSyntax)
+        {
+            return;
+        }
+
+        Report(statement.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
     }
 
     private static bool IsClassDecoratorApplicable(FunctionType signature)

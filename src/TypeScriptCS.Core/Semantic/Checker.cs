@@ -1441,6 +1441,7 @@ public sealed partial class Checker
             switch (statement)
             {
                 case FunctionDeclarationSyntax function:
+                    CheckIllegalStatementDecorators(function);
                     CheckFunctionDeclaration(function);
                     break;
                 case ClassDeclarationSyntax classDeclaration:
@@ -1448,19 +1449,23 @@ public sealed partial class Checker
                     CheckClassStaticBlocks(classDeclaration);
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
+                    CheckIllegalStatementDecorators(enumDeclaration);
                     var topLevelEnumSymbol = _types.TryGetValue(enumDeclaration.Name.Value, out var enumTypeSymbol)
                         ? enumTypeSymbol as EnumSymbol
                         : null;
                     CheckEnumDeclaration(enumDeclaration, topLevelEnumSymbol);
                     break;
                 case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
+                    CheckIllegalStatementDecorators(statement);
                     break;
                 case VariableStatementSyntax variableStatement:
+                    CheckIllegalStatementDecorators(variableStatement);
                     ResolveSecondaryTopLevelVariableStatement(variableStatement);
                     CheckTopLevelVariableStatement(variableStatement);
                     break;
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
+                    CheckIllegalStatementDecorators(moduleDeclaration);
                     CheckNamespaceBlock(namespaceBlock, [namespaceName.Value]);
                     break;
                 default:
@@ -1595,12 +1600,15 @@ public sealed partial class Checker
                 switch (statement)
                 {
                     case FunctionDeclarationSyntax functionDeclaration:
+                        CheckIllegalStatementDecorators(functionDeclaration);
                         CheckFunctionDeclaration(functionDeclaration);
                         break;
                     case VariableStatementSyntax variableStatement:
+                        CheckIllegalStatementDecorators(variableStatement);
                         CheckLocalVariableStatement(variableStatement);
                         break;
                     case EnumDeclarationSyntax enumDeclaration:
+                        CheckIllegalStatementDecorators(enumDeclaration);
                         var namespaceScope = _resolver.FindNamespaceScope(namespacePath);
                         var enumSymbol = namespaceScope is not null &&
                                          namespaceScope.Types.TryGetValue(enumDeclaration.Name.Value, out var enumType)
@@ -1616,10 +1624,12 @@ public sealed partial class Checker
                         _ = CheckStatement(statement);
                         break;
                     case ExportAssignmentSyntax exportAssignment:
+                        CheckIllegalStatementDecorators(exportAssignment);
                         _ = CheckExpression(exportAssignment.Expression);
                         break;
                     case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
                         when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
+                        CheckIllegalStatementDecorators(nestedDeclaration);
                         CheckNamespaceBlock(nestedBlock, [.. namespacePath, nestedName.Value]);
                         break;
                 }
@@ -2198,6 +2208,7 @@ public sealed partial class Checker
 
     private FlowResult CheckStatement(StatementSyntax statement)
     {
+        CheckIllegalStatementDecorators(statement);
         switch (statement)
         {
             case BlockSyntax block:
@@ -4436,6 +4447,11 @@ public sealed partial class Checker
             _ = ValidateReferenceExpression(expression.Operand, 2357, 2777);
         }
 
+        if (expression.OperatorToken == SyntaxKind.ExclamationToken)
+        {
+            ReportVoidTruthiness(operand, expression.Operand);
+        }
+
         return expression.OperatorToken switch
         {
             SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
@@ -4649,6 +4665,7 @@ public sealed partial class Checker
 
     private TsType CheckBinary(BinaryExpressionSyntax expression, TsType? contextualType = null)
     {
+        CheckNullishCoalescingParentheses(expression);
         switch (expression.OperatorToken)
         {
             case SyntaxKind.AmpersandAmpersandToken:
@@ -4828,9 +4845,13 @@ public sealed partial class Checker
             return type;
         }
 
-        var displayName = GetExpressionDisplayName(operand);
-        var code = hasUndefined && hasNull ? 18049 : hasUndefined ? 18048 : 18047;
-        Report(operand.Span, code, DiagnosticMessages.Format(code, displayName));
+        if (!TryReportNullishLiteralOperand(operand))
+        {
+            var displayName = GetExpressionDisplayName(operand);
+            var code = hasUndefined && hasNull ? 18049 : hasUndefined ? 18048 : 18047;
+            Report(operand.Span, code, DiagnosticMessages.Format(code, displayName));
+        }
+
         return RemoveNullish(type);
     }
 
@@ -4856,6 +4877,7 @@ public sealed partial class Checker
         TsType left,
         TsType? contextualType)
     {
+        ReportVoidTruthiness(left, expression.Left);
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
@@ -4910,6 +4932,7 @@ public sealed partial class Checker
         TsType left,
         TsType? contextualType)
     {
+        ReportVoidTruthiness(left, expression.Left);
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
@@ -4967,6 +4990,11 @@ public sealed partial class Checker
                 ? CheckExpressionWithContextPropagated(operands[i], contextualType).Type
                 : CheckExpression(operands[i]);
             var afterOperand = _flow.Clone();
+            if (!isLast)
+            {
+                ReportVoidTruthiness(operandType, operands[i]);
+            }
+
             accumulatedType = accumulatedType is null
                 ? operandType
                 : operatorToken == SyntaxKind.AmpersandAmpersandToken
@@ -15880,7 +15908,7 @@ public sealed partial class Checker
 
     private TsType CheckClassExpression(ClassExpressionSyntax expression)
     {
-        CheckClassDecorators(expression.Decorators);
+        CheckClassDecorators(expression.Decorators, isClassExpression: true);
         CheckLegacyClassMemberDecorators(expression.Members);
         return _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
     }
