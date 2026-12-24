@@ -3897,10 +3897,10 @@ public sealed partial class Checker
         NarrowFlowPath(state, path, type => NarrowTypeForIn(type, propertyName, whenTrue));
     }
 
-    private static TsType NarrowTypeForIn(TsType rawType, string propertyName, bool whenTrue) =>
+    private TsType NarrowTypeForIn(TsType rawType, string propertyName, bool whenTrue) =>
         NarrowTypeForIn(rawType, propertyName, whenTrue, allowUnknownPropertyIntersection: true);
 
-    private static TsType NarrowTypeForIn(
+    private TsType NarrowTypeForIn(
         TsType rawType,
         string propertyName,
         bool whenTrue,
@@ -3946,6 +3946,29 @@ public sealed partial class Checker
                 .Select(static pair => pair.Narrowed)
                 .ToArray();
             return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByInKeyword
+            // and isTypePresencePossible. Filtering an intersection by property presence keeps
+            // the whole intersection while the property is known, including optional properties;
+            // only a required synthesized property makes the false branch impossible.
+            if (whenTrue)
+            {
+                return HasKnownInProperty(intersection, propertyName)
+                    ? type
+                    : allowUnknownPropertyIntersection
+                        ? IntersectWithInferredInProperty(type, propertyName)
+                        : PrimitiveType.Never;
+            }
+
+            var intersectionProperty = _unionOrIntersectionPropertyResolver
+                .GetPropertyOfUnionOrIntersectionType(intersection, propertyName)
+                ?.Property;
+            return intersectionProperty is null || intersectionProperty.IsOptional || intersectionProperty.CheckFlags.IsPartial()
+                ? type
+                : PrimitiveType.Never;
         }
 
         if (type is not ObjectType obj)
