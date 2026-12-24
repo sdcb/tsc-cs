@@ -400,6 +400,16 @@ Artifacts from the measured run are ignored and local to the workstation:
   v1-v8 are bounded stratified samples with 113 visible skips for unsupported
   directives, removed options, and custom/embedded fixtures. Candidate parity on
   all 522 executed cases is strong evidence, not proof of complete TypeScript parity.
+- An unfrozen exploratory re-sample generated with `heldout-v8.ps1` using seed
+  `tscs-exploratory-20261225-0743` (78 sources / 105 configurations, one source
+  overlapping v8; output kept only under ignored
+  `artifacts/conformance/exploratory-v9-run/`) measured **66 passed / 25 failed /
+  14 skipped** (91 exercised, 72.5%): all 25 failed configurations had candidate
+  diagnostic mismatches and 13 also differed on exit code. Failures span classes,
+  control flow, parser, conditional, mapped, JSX, ESM, decorators, generics, and
+  type/index-signature cases. It is intentionally not frozen or counted as a gate
+  after observation; it is the clearest evidence that parity is still sample-dependent
+  despite clean pre-registered v1-v8.
 - Sixty-five retained failures across curated plus held-out (27 + 38) are retained
   oracle-versus-official discrepancies. They remain visible and must not be silently converted
   into candidate passes when official baselines change.

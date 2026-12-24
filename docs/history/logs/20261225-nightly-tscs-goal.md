@@ -130,16 +130,23 @@ thread.
   outside the frozen gates (`TS1117`, a top-level const `TS2783` suppression edge,
   and computed-key declaration-emit differences). They are documented with minimal
   repros in Experiment 0017 rather than patched during final freeze.
+- An unfrozen exploratory held-out re-sample (`heldout-v8.ps1` with a new seed) ran
+  91 configurations: **66 passed / 25 failed / 14 skipped**, with 25 candidate
+  diagnostic mismatches (13 also exit-code). It was not frozen or presented as a
+  gate and is recorded as a major remaining coverage risk.
 
 Detailed tables, competitor mode results, failed experiments, and remaining gaps
 are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verification-and-performance.md).
 
 ## Final position and next steps
 
-The wave closed every currently known candidate mismatch in the curated set,
+The wave closed every candidate mismatch in the frozen curated set, pre-registered
 held-out v1-v8, and all 16 frozen real projects. C# Native AOT is competitive with
 Go: faster on `version` and `huge-file`, about 1.15-1.20x slower on `medium` and
 `declarations`, and much lower memory than Go. Rust default/fast modes still lead
 the check-heavy workloads by about 1.6-1.7x, so the next performance wave should
 target immutable relation reuse/shared type-store work and evaluate a bounded
 parallel-checker or arena/index-handle spike before changing production code.
+Correctness parity is not general yet: the unfrozen new-seed re-sample still found
+25/91 candidate mismatches, so the next correctness wave should turn those clusters
+into pre-registered tests before claiming broader TypeScript parity.
