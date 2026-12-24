@@ -3985,7 +3985,17 @@ public sealed class Parser
             return new IdentifierExpressionSyntax(_source, token.Span);
         }
 
-        if (At(SyntaxKind.ImportKeyword) && PeekKind(1) is SyntaxKind.OpenParenToken or SyntaxKind.DotToken)
+        if (At(SyntaxKind.ImportKeyword) && PeekKind(1) == SyntaxKind.DotToken)
+        {
+            // Provenance: internal/parser/parser.go parseMemberExpressionOrHigher's
+            // nextTokenIsDot branch: `import.*` is a metaproperty expression node.
+            var metaStart = ConsumeToken().Span.Start;
+            NextToken();
+            _ = ParseIdentifierName("identifier");
+            return new MetaPropertySyntax(_source, SpanFrom(metaStart));
+        }
+
+        if (At(SyntaxKind.ImportKeyword) && PeekKind(1) == SyntaxKind.OpenParenToken)
         {
             var token = ConsumeToken();
             return new IdentifierExpressionSyntax(_source, token.Span);

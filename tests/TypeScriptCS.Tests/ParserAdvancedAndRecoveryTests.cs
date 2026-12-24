@@ -40,9 +40,8 @@ public sealed class ParserAdvancedAndRecoveryTests
 
         var url = Assert.IsType<PropertyAccessExpressionSyntax>(Assert.IsType<VariableStatementSyntax>(file.Statements[3]).DeclarationList.Declarations[0].Initializer);
         Assert.Equal("url", url.Name.Value);
-        var importMeta = Assert.IsType<PropertyAccessExpressionSyntax>(url.Expression);
-        Assert.Equal("meta", importMeta.Name.Value);
-        Assert.Equal("import", Assert.IsType<IdentifierExpressionSyntax>(importMeta.Expression).Value);
+        var importMeta = Assert.IsType<MetaPropertySyntax>(url.Expression);
+        Assert.Equal("import.meta", importMeta.Text);
     }
 
     [Fact]
