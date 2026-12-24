@@ -569,7 +569,7 @@ public sealed partial class Checker
 
         if (source is LiteralType literal)
         {
-            return ShouldPreserveLiteral(target) || IsEnumLiteralContext(target, literal)
+            return !literal.IsFresh || ShouldPreserveLiteral(target) || IsEnumLiteralContext(target, literal)
                 ? source
                 : literal.BaseType;
         }

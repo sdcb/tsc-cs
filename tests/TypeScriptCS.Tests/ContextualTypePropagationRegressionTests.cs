@@ -48,4 +48,24 @@ public sealed class ContextualTypePropagationRegressionTests
         Assert.Contains("Type 'string[]' is not assignable to type 'never'.", diagnostic.Message);
         Assert.DoesNotContain("any[]", diagnostic.Message);
     }
+
+    [Fact]
+    public void DeclaredLiteralUnionsAreNotWidenedDuringLocalAssignments()
+    {
+        const string source = """
+            interface Props {
+              focus?: boolean | 'auto' | undefined;
+            }
+            export function select(
+              { focus = 'auto' }: Props,
+              mode: 'auto' | number,
+            ) {
+              const selectedFocus: 'auto' | boolean = focus;
+              const selectedMode: 'auto' | number = mode;
+              return { selectedFocus, selectedMode };
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }
