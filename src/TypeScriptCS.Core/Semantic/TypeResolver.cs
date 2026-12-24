@@ -1199,6 +1199,7 @@ public sealed class TypeResolver
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
+    internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? ComputedPropertyNameEvaluator { get; set; }
 
     public TypeResolver(
         SourceText source,
@@ -5659,6 +5660,11 @@ public sealed class TypeResolver
 
     private TsType EvaluateComputedPropertyExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
     {
+        if (ComputedPropertyNameEvaluator is { } computedEvaluator)
+        {
+            return computedEvaluator(expression, environment) ?? ErrorType.Instance;
+        }
+
         if (HeritageExpressionEvaluator is { } evaluator)
         {
             return evaluator(expression, environment) ?? ErrorType.Instance;

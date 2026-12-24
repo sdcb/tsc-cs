@@ -115,6 +115,22 @@ public sealed class MappedAccessorSyntaxWaveTests
     }
 
     [Fact]
+    public void AllowsTypeOnlyNamespaceInTypeMemberComputedPropertyName()
+    {
+        const string source = """
+            import type * as symbols from "./symbols";
+            interface Matcher {
+                [symbols.isVariadic]?: boolean;
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source, new Dictionary<string, string>
+        {
+            ["symbols.ts"] = "export const isVariadic: unique symbol = Symbol();",
+        }));
+    }
+
+    [Fact]
     public void ReportsInvalidComputedPropertyNameKeyTypes()
     {
         const string source = """
@@ -184,8 +200,16 @@ public sealed class MappedAccessorSyntaxWaveTests
         Assert.Equal([2464, 2304, 2304], ordered.Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
-    private static IReadOnlyList<Diagnostic> CompileCheck(string source)
+    private static IReadOnlyList<Diagnostic> CompileCheck(
+        string source,
+        IReadOnlyDictionary<string, string>? additionalFiles = null)
     {
+        var files = new List<string> { "index.ts" };
+        if (additionalFiles is not null)
+        {
+            files.AddRange(additionalFiles.Keys);
+        }
+
         var config = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?>
         {
             ["compilerOptions"] = new Dictionary<string, object?>
@@ -195,7 +219,7 @@ public sealed class MappedAccessorSyntaxWaveTests
                 ["strict"] = true,
                 ["skipDefaultLibCheck"] = true,
             },
-            ["files"] = new[] { "index.ts" },
+            ["files"] = files.ToArray(),
         });
         var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-mapped-accessor-wave", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -203,6 +227,14 @@ public sealed class MappedAccessorSyntaxWaveTests
         {
             File.WriteAllText(Path.Combine(directory, "tsconfig.json"), config);
             File.WriteAllText(Path.Combine(directory, "index.ts"), source);
+            if (additionalFiles is not null)
+            {
+                foreach (var pair in additionalFiles)
+                {
+                    File.WriteAllText(Path.Combine(directory, pair.Key), pair.Value);
+                }
+            }
+
             var result = Compiler.CompileProject(ProjectLoader.Load(directory));
             return result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)

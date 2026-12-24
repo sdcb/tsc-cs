@@ -84,6 +84,7 @@ public sealed partial class Checker
     private int _topLevelInitializerFlowDepth;
     private int _nonNullOperandDepth;
     private int _functionNestingDepth;
+    private int _computedTypeMemberNameDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
     private int _suppressYieldImplicitAnyDepth;
@@ -96,6 +97,7 @@ public sealed partial class Checker
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
     private readonly UnionOrIntersectionPropertyResolver _unionOrIntersectionPropertyResolver;
     private TypeResolver? _silentDefaultTypeResolver;
@@ -116,6 +118,7 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+        _resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
@@ -132,6 +135,7 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+        _resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
@@ -162,6 +166,19 @@ public sealed partial class Checker
         {
             _flow = previousFlow;
             _typeEnvironments.Pop();
+        }
+    }
+
+    private TsType? EvaluateComputedPropertyNameExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
+    {
+        _computedTypeMemberNameDepth++;
+        try
+        {
+            return EvaluateHeritageExpression(expression, environment);
+        }
+        finally
+        {
+            _computedTypeMemberNameDepth--;
         }
     }
 
@@ -2642,14 +2659,16 @@ public sealed partial class Checker
                 var flowInitializerType = nullishInitializedEvolvingAny
                     ? initializerType
                     : WidenForAssignment(initializerType, symbol.Type);
-                if (declaredType is not null && initializerType is not null &&
-                    checkedInitializerType is not null &&
-                    !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+                if (declaredType is not null &&
+                    (TypeRelations.Materialize(initializerType).IsAny ||
+                     checkedInitializerType is not null &&
+                     !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType)))
                 {
                     // Provenance: flow analysis must not narrow an explicitly typed
-                    // declaration to an incompatible initializer type. The bad
-                    // initializer is diagnosed above, but reads of the variable keep
-                    // its declared type (matching pinned checker flow semantics).
+                    // declaration to an incompatible or any initializer type. An any
+                    // initializer is assignable to every target but does not erase the
+                    // declared type of the binding, and bad initializers are diagnosed
+                    // above while reads keep the declared type.
                     flowInitializerType = declaredType;
                 }
 
@@ -3101,7 +3120,11 @@ public sealed partial class Checker
 
             if (imported.IsTypeOnlyImport)
             {
-                Report(span, 1361, DiagnosticMessages.Format(1361, name));
+                if (_computedTypeMemberNameDepth == 0)
+                {
+                    Report(span, 1361, DiagnosticMessages.Format(1361, name));
+                }
+
                 return ErrorType.Instance;
             }
 
@@ -3119,7 +3142,11 @@ public sealed partial class Checker
         }
         else if (symbol is NamespaceValueSymbol { IsTypeOnlyImport: true, Target: not null })
         {
-            Report(span, 1361, DiagnosticMessages.Format(1361, name));
+            if (_computedTypeMemberNameDepth == 0)
+            {
+                Report(span, 1361, DiagnosticMessages.Format(1361, name));
+            }
+
             return ErrorType.Instance;
         }
 
@@ -4364,11 +4391,25 @@ public sealed partial class Checker
         }
 
         var parameterIsFunction = TypeRelations.Materialize(parameterType) is FunctionType;
+        var argumentIsTypeParameter = TypeRelations.Materialize(argumentType) is TypeParameterType;
         var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
             IsFunctionTypedInferenceCandidate(provisional));
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional)
+        // A forwarded type parameter is an argument-inference candidate with higher
+        // priority than contextual-return inference. Do not replace a provisional that
+        // already contains an outer type parameter (for example `T | T[]` inferred from
+        // the return context), because later arguments may still require that union.
+        var hasTypeParameterProvisional = argumentIsTypeParameter && mapping.Any(pair =>
+            contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+            ReferenceEquals(pair.Value, provisional) &&
+            !IsFunctionTypedInferenceCandidate(provisional) &&
+            !ContainsAnyTypeParameterIdentityCore(
+                provisional,
+                static _ => true,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0));
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -4408,7 +4449,16 @@ public sealed partial class Checker
                     !parameterIsFunction &&
                     IsFunctionTypedInferenceCandidate(provisional) &&
                     !IsFunctionTypedInferenceCandidate(pair.Value);
-                if (refineProvisionalContext || replaceFunctionProvisional)
+                var replaceTypeParameterProvisional =
+                    argumentIsTypeParameter &&
+                    !IsFunctionTypedInferenceCandidate(provisional) &&
+                    !IsFunctionTypedInferenceCandidate(pair.Value) &&
+                    !ContainsAnyTypeParameterIdentityCore(
+                        provisional,
+                        static _ => true,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                        0);
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional)
                 {
                     mapping[pair.Key] = pair.Value;
                     contextualReturnMapping.Remove(pair.Key);
@@ -4478,15 +4528,27 @@ public sealed partial class Checker
         for (var i = 0; i < arguments.Count; i++)
         {
             var argument = UnwrapParentheses(arguments[i]);
-            if (argument is not (ArrowFunctionSyntax or FunctionExpressionSyntax))
-            {
-                continue;
-            }
-
             var parameter = i < parameters.Count
                 ? parameters[i]
                 : hasRest ? parameters[^1] : null;
             if (parameter is null)
+            {
+                continue;
+            }
+
+            if (argument is ObjectLiteralExpressionSyntax objectLiteral)
+            {
+                var objectParameterType = TypeRelations.Materialize(parameter.Type);
+                if (parameter.IsRest && objectParameterType is ArrayType objectRestArray)
+                {
+                    objectParameterType = TypeRelations.Materialize(objectRestArray.ElementType);
+                }
+
+                score += ScoreObjectLiteralCompatibility(objectParameterType, objectLiteral);
+                continue;
+            }
+
+            if (argument is not (ArrowFunctionSyntax or FunctionExpressionSyntax))
             {
                 continue;
             }
@@ -4506,6 +4568,73 @@ public sealed partial class Checker
         }
 
         return score;
+    }
+
+    private static int ScoreObjectLiteralCompatibility(
+        TsType rawTarget,
+        ObjectLiteralExpressionSyntax literal)
+    {
+        var keys = new List<string>();
+        foreach (var property in literal.Properties)
+        {
+            switch (property)
+            {
+                case PropertyAssignmentSyntax assignment:
+                    keys.Add(GetPropertyName(assignment.Name));
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthand:
+                    keys.Add(shorthand.Name.Value);
+                    break;
+                default:
+                    return 0;
+            }
+        }
+
+        return keys.Count > 0 && IsObjectLiteralCompatibleWithType(rawTarget, keys)
+            ? 12 + keys.Count
+            : 0;
+    }
+
+    private static bool IsObjectLiteralCompatibleWithType(
+        TsType rawTarget,
+        IReadOnlyList<string> keys,
+        int depth = 0)
+    {
+        if (depth > 12)
+        {
+            return false;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        switch (target)
+        {
+            case UnionType union:
+                return union.Types.Any(member => IsObjectLiteralCompatibleWithType(member, keys, depth + 1));
+            case IntersectionType intersection:
+                return intersection.Types.All(member => IsObjectLiteralCompatibleWithType(member, keys, depth + 1));
+            case TypeParameterType { Constraint: { } constraint }:
+                return IsObjectLiteralCompatibleWithType(constraint, keys, depth + 1);
+            case ObjectType targetObject:
+                if (targetObject.CallSignatures.Count > 0 || targetObject.ConstructSignatures.Count > 0)
+                {
+                    return false;
+                }
+
+                var keySet = new HashSet<string>(keys, StringComparer.Ordinal);
+                if (targetObject.Properties.Any(property => !property.IsOptional && !keySet.Contains(property.Name)))
+                {
+                    return false;
+                }
+
+                if ((targetObject.GetIndexValueType(PrimitiveType.String) ?? targetObject.IndexValueType) is not null)
+                {
+                    return true;
+                }
+
+                return keys.All(key => targetObject.Properties.Any(property => property.Name == key));
+            default:
+                return false;
+        }
     }
 
     private static bool ContainsAnyTypeParameterIdentity(
@@ -5913,17 +6042,23 @@ public sealed partial class Checker
 
     private static bool IsLiteralLikeConstraint(TsType type)
     {
-        // Constraint validation is limited to concrete literal/primitive constraints
-        // where TypeRelations can decide assignability without the upstream comparer's
-        // TernaryMaybe result for unresolved or structural type variables.
+        // Constraint validation is limited to concrete literal/primitive constraints and
+        // mutable array constraints where a definite mismatch should reject or fall back.
+        // Readonly arrays and tuple constraints remain open because tuple/rest inference can
+        // leave candidates pending for contextual return inference (for example ZodTuple).
         type = TypeRelations.Materialize(type);
         return type switch
         {
             LiteralType => true,
             PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } => true,
+            ArrayType { IsReadonly: false } => true,
+            ObjectType { Name: { } name } when BaseGenericName(name) == "Array" => true,
             UnionType union => union.Types.All(static member =>
                 member is LiteralType ||
-                member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
+                member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } ||
+                member is ArrayType { IsReadonly: false } ||
+                member is ObjectType { Name: { } memberName } &&
+                    BaseGenericName(memberName) == "Array"),
             IntersectionType intersection => intersection.Types.Any(static member =>
                 member is LiteralType ||
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
@@ -6103,6 +6238,7 @@ public sealed partial class Checker
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+            resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
             _silentDefaultTypeResolver = resolver;
         }
 
@@ -8775,7 +8911,11 @@ public sealed partial class Checker
             access.Name.Span,
             access.Expression.Span,
             GetExpressionDisplayName(access.Expression));
-        if (TryGetExpandedPropertyOverloads(expressionType, access.Name.Value) is { } expandedOverloads)
+        if (TryGetExpandedClassMethodOverloads(expressionType, access.Name.Value, out var classOverloads))
+        {
+            propertyType = classOverloads;
+        }
+        else if (TryGetExpandedPropertyOverloads(expressionType, access.Name.Value) is { } expandedOverloads)
         {
             _expandedPropertyOverloads[access] = expandedOverloads;
         }
@@ -9349,6 +9489,376 @@ public sealed partial class Checker
                 propertyType = PrimitiveType.Any;
                 return false;
         }
+    }
+
+    private bool TryGetExpandedClassMethodOverloads(TsType rawOwner, string propertyName, out TsType expanded)
+    {
+        expanded = PrimitiveType.Any;
+        var owner = TypeRelations.Materialize(rawOwner);
+        if (owner is TypeParameterType { Constraint: not null } parameter)
+        {
+            return TryGetExpandedClassMethodOverloads(parameter.Constraint, propertyName, out expanded);
+        }
+
+        if (owner is not ObjectType objectType)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(objectType.Name) && string.IsNullOrEmpty(objectType.AliasDisplayName))
+        {
+            return false;
+        }
+
+        var cacheKey = (objectType, propertyName);
+        if (_classMethodOverloadCache.TryGetValue(cacheKey, out var cached))
+        {
+            if (cached is null)
+            {
+                return false;
+            }
+
+            expanded = cached;
+            return true;
+        }
+
+        if (!TryBuildExpandedClassMethodOverloads(objectType, propertyName, out var built))
+        {
+            _classMethodOverloadCache[cacheKey] = null;
+            return false;
+        }
+
+        _classMethodOverloadCache[cacheKey] = built;
+        expanded = built;
+        return true;
+    }
+
+    private bool TryBuildExpandedClassMethodOverloads(
+        ObjectType objectType,
+        string propertyName,
+        out TsType expanded)
+    {
+        // TypeResolver.ResolveClassMembersCore keeps the last declaration when a class
+        // repeats a method name. When overload declarations exist, recover their callable
+        // signatures here so property access sees the overload set rather than the
+        // implementation signature or a single ambient declaration.
+        expanded = PrimitiveType.Any;
+        var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        if (property is null ||
+            TypeRelations.Materialize(property.Type) is not (FunctionType or ObjectType { CallSignatures.Count: > 0 }))
+        {
+            return false;
+        }
+
+        if (!TryResolveClassSymbolForOwner(objectType, out var classSymbol, out var isStatic))
+        {
+            return false;
+        }
+
+        var matchingMethods = classSymbol.Declaration.Members
+            .OfType<MethodDeclarationSyntax>()
+            .Where(method =>
+                ((method.Modifiers & SyntaxModifiers.Static) != 0) == isStatic &&
+                GetPropertyName(method.Name) == propertyName)
+            .ToArray();
+        if (matchingMethods.Length <= 1)
+        {
+            return false;
+        }
+
+        var resolver = GetClassDeclarationResolver(classSymbol);
+        var classEnvironment = objectType.TypeArguments ?? EmptyTypeEnvironment;
+        var overloads = new List<FunctionType>();
+        foreach (var method in matchingMethods)
+        {
+            if (method.Body is not null)
+            {
+                continue;
+            }
+
+            var methodEnvironment = resolver.CreateTypeArgumentMap(method.TypeParameters, classEnvironment);
+            var parameters = TypeResolver.GetRuntimeParameters(method.Parameters)
+                .Select(parameter => new ParameterType(
+                    parameter.Name.Value,
+                    parameter.Type is null
+                        ? PrimitiveType.Any
+                        : resolver.ResolveType(parameter.Type, methodEnvironment),
+                    parameter.IsOptional || parameter.Initializer is not null,
+                    parameter.IsRest))
+                .ToArray();
+            TypePredicateInfo? predicate = null;
+            TsType returnType;
+            if (method.ReturnType is TypePredicateSyntax typePredicate)
+            {
+                predicate = new TypePredicateInfo(
+                    typePredicate.ParameterName.Value,
+                    typePredicate.Type is null
+                        ? PrimitiveType.Unknown
+                        : resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                returnType = PrimitiveType.Boolean;
+            }
+            else
+            {
+                returnType = method.ReturnType is null
+                    ? PrimitiveType.Any
+                    : resolver.ResolveType(method.ReturnType, methodEnvironment);
+            }
+
+            overloads.Add(new FunctionType(
+                parameters,
+                returnType,
+                typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters),
+                typePredicate: predicate));
+        }
+
+        if (overloads.Count == 0)
+        {
+            return false;
+        }
+
+        TsType result = new ObjectType(propertyName, callSignatures: overloads);
+        if (property.IsOptional)
+        {
+            result = new UnionType([result, PrimitiveType.Undefined]);
+        }
+
+        expanded = result;
+        return true;
+    }
+
+    private bool TryResolveClassSymbolForOwner(
+        ObjectType owner,
+        out ClassSymbol classSymbol,
+        out bool isStatic)
+    {
+        classSymbol = null!;
+        isStatic = false;
+        if (owner.GenericSymbol is ClassSymbol genericClass)
+        {
+            classSymbol = genericClass;
+            return true;
+        }
+
+        var name = owner.Name ?? owner.AliasDisplayName;
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+
+        if (name.StartsWith("typeof ", StringComparison.Ordinal))
+        {
+            isStatic = true;
+            name = name["typeof ".Length..];
+        }
+
+        var baseName = BaseGenericName(name);
+        if (string.IsNullOrEmpty(baseName))
+        {
+            return false;
+        }
+
+        if (TryResolveClassSymbolByName(baseName, owner, isStatic, out classSymbol))
+        {
+            return true;
+        }
+
+        var separator = baseName.LastIndexOf('.');
+        return separator >= 0 &&
+            separator + 1 < baseName.Length &&
+            TryResolveClassSymbolByName(baseName[(separator + 1)..], owner, isStatic, out classSymbol);
+    }
+
+    private bool TryResolveClassSymbolByName(
+        string name,
+        ObjectType owner,
+        bool isStatic,
+        out ClassSymbol classSymbol)
+    {
+        var candidates = new List<ClassSymbol>();
+        void AddCandidate(TypeSymbol? symbol)
+        {
+            switch (symbol)
+            {
+                case ClassSymbol candidate when string.Equals(candidate.Name, name, StringComparison.Ordinal):
+                    if (!candidates.Contains(candidate))
+                    {
+                        candidates.Add(candidate);
+                    }
+
+                    break;
+                case ImportedTypeSymbol imported:
+                    var target = imported.LookupTarget();
+                    if (target.Status == ExportLookupStatus.Found &&
+                        target.Binding?.TypeSymbol is ClassSymbol importedClass &&
+                        string.Equals(importedClass.Name, name, StringComparison.Ordinal) &&
+                        !candidates.Contains(importedClass))
+                    {
+                        candidates.Add(importedClass);
+                    }
+
+                    break;
+            }
+        }
+
+        void AddImportedValue(ImportedValueSymbol imported)
+        {
+            if (_linkContext is null)
+            {
+                return;
+            }
+
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Status == ValueResolutionStatus.Found &&
+                resolution.Symbol?.DeclarationTypeSymbol is ClassSymbol importedClass &&
+                string.Equals(importedClass.Name, name, StringComparison.Ordinal) &&
+                !candidates.Contains(importedClass))
+            {
+                candidates.Add(importedClass);
+            }
+        }
+
+        var hasLocalType = _types.TryGetValue(name, out var localType);
+        if (hasLocalType)
+        {
+            AddCandidate(localType);
+        }
+
+        if (_values.TryGetValue(name, out var localValue))
+        {
+            AddCandidate(localValue.DeclarationTypeSymbol);
+            if (localValue is ImportedValueSymbol importedValue)
+            {
+                AddImportedValue(importedValue);
+            }
+        }
+
+        if (candidates.Count == 0 && _libraries?.TryGetType(name, out var libraryType) == true)
+        {
+            AddCandidate(libraryType);
+        }
+
+        if (candidates.Count == 0 && _linkContext is not null)
+        {
+            foreach (var value in _values.Values)
+            {
+                if (value is ImportedValueSymbol importedValue)
+                {
+                    AddImportedValue(importedValue);
+                }
+            }
+
+            foreach (var type in _types.Values)
+            {
+                if (type is ImportedTypeSymbol importedType)
+                {
+                    AddCandidate(importedType);
+                }
+            }
+        }
+
+        classSymbol = candidates.FirstOrDefault(candidate => ClassSymbolMatchesOwner(candidate, owner, isStatic))!;
+        if (classSymbol is not null)
+        {
+            return true;
+        }
+
+        if (candidates.Count == 1)
+        {
+            classSymbol = candidates[0];
+            return true;
+        }
+
+        if (hasLocalType || candidates.Count > 0 || _linkContext is null)
+        {
+            return false;
+        }
+
+        ClassSymbol? unique = null;
+        foreach (var module in _linkContext.Modules)
+        {
+            if (!module.Types.TryGetValue(name, out var moduleType) ||
+                moduleType is not ClassSymbol candidate ||
+                !string.Equals(candidate.Name, name, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (unique is not null && !ReferenceEquals(unique, candidate))
+            {
+                return false;
+            }
+
+            unique = candidate;
+        }
+
+        if (unique is not null && ClassSymbolMatchesOwner(unique, owner, isStatic))
+        {
+            classSymbol = unique;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ClassSymbolMatchesOwner(ClassSymbol candidate, ObjectType owner, bool isStatic)
+    {
+        var candidateType = TypeRelations.Materialize(candidate.Type);
+        if (ReferenceEquals(candidateType, owner))
+        {
+            return true;
+        }
+
+        if (isStatic && owner.ConstructSignatures.Any(signature =>
+                ReferenceEquals(TypeRelations.Materialize(signature.InstanceType), candidateType)))
+        {
+            return true;
+        }
+
+        var ownerName = owner.Name ?? owner.AliasDisplayName;
+        if (isStatic && ownerName is not null && ownerName.StartsWith("typeof ", StringComparison.Ordinal))
+        {
+            ownerName = ownerName["typeof ".Length..];
+        }
+
+        return ownerName is not null &&
+            (string.Equals(ownerName, candidate.Name, StringComparison.Ordinal) ||
+             ownerName.StartsWith(candidate.Name + "<", StringComparison.Ordinal));
+    }
+
+    private TypeResolver GetClassDeclarationResolver(ClassSymbol classSymbol)
+    {
+        var filePath = classSymbol.Declaration.Source.FilePath;
+        if (filePath.StartsWith("<bundled>/", StringComparison.Ordinal))
+        {
+            return _resolver;
+        }
+
+        if (_linkContext is not null)
+        {
+            foreach (var module in _linkContext.Modules)
+            {
+                if (module.Types.Values.Any(type => ReferenceEquals(type, classSymbol)) && module.Checker is not null)
+                {
+                    return module.Checker.Resolver;
+                }
+            }
+
+            foreach (var module in _linkContext.AmbientModules)
+            {
+                if (module.Types.Values.Any(type => ReferenceEquals(type, classSymbol)) && module.Checker is not null)
+                {
+                    return module.Checker.Resolver;
+                }
+            }
+
+            var pathModule = _linkContext.GetModule(filePath);
+            if (pathModule?.Checker is not null)
+            {
+                return pathModule.Checker.Resolver;
+            }
+        }
+
+        return _resolver;
     }
 
     private TsType ExpandInterfaceMethodOverloads(ObjectType owner, string propertyName, TsType propertyType)

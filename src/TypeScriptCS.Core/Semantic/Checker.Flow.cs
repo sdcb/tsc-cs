@@ -1817,11 +1817,33 @@ public sealed partial class Checker
             return InstanceofRelation.MemberDerivedFromTarget;
         }
 
-        if (member is ObjectType { InstantiationIdentity.Symbol: ClassSymbol memberClass } &&
-            targetBaseName is not null &&
-            !IsClassKnownDerivedFrom(memberClass, targetBaseName, new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance)))
+        var memberClass = GetObjectClassSymbol(member);
+        var targetClass = GetObjectClassSymbol(target);
+        if (memberClass is not null && targetBaseName is not null)
         {
-            return InstanceofRelation.Unrelated;
+            var memberDerivation = GetClassDerivation(
+                memberClass,
+                targetBaseName,
+                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+            if (memberDerivation == ClassDerivation.Derived)
+            {
+                return InstanceofRelation.MemberDerivedFromTarget;
+            }
+
+            if (targetClass is not null &&
+                !ReferenceEquals(memberClass, targetClass) &&
+                GetClassDerivation(
+                    targetClass,
+                    memberClass.Name,
+                    new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance)) == ClassDerivation.Derived)
+            {
+                return InstanceofRelation.TargetDerivedFromMember;
+            }
+
+            if (memberDerivation == ClassDerivation.Unrelated)
+            {
+                return InstanceofRelation.Unrelated;
+            }
         }
 
         var memberToTarget = TypeRelations.IsAssignableTo(member, target);
@@ -1839,21 +1861,71 @@ public sealed partial class Checker
         return memberToTarget ? InstanceofRelation.Equivalent : InstanceofRelation.Unrelated;
     }
 
-    private bool IsClassKnownDerivedFrom(
+    private enum ClassDerivation
+    {
+        Unknown,
+        Derived,
+        Unrelated,
+    }
+
+    private ClassSymbol? GetObjectClassSymbol(TsType type)
+    {
+        if (type is ObjectType objectType)
+        {
+            if (objectType.InstantiationIdentity?.Symbol is ClassSymbol identityClass)
+            {
+                return identityClass;
+            }
+
+            if (objectType.GenericSymbol is ClassSymbol genericClass)
+            {
+                return genericClass;
+            }
+        }
+
+        var name = GetInstanceofBaseName(type);
+        if (name is null)
+        {
+            return null;
+        }
+
+        TypeSymbol? symbol = null;
+        if (!_types.TryGetValue(name, out symbol) &&
+            (_libraries is null || !_libraries.TryGetType(name, out symbol)))
+        {
+            return null;
+        }
+
+        while (symbol is ImportedTypeSymbol imported)
+        {
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } resolved)
+            {
+                return null;
+            }
+
+            symbol = resolved;
+        }
+
+        return symbol as ClassSymbol;
+    }
+
+    private ClassDerivation GetClassDerivation(
         ClassSymbol classSymbol,
         string targetBaseName,
         HashSet<ClassSymbol> active)
     {
         if (string.Equals(classSymbol.Name, targetBaseName, StringComparison.Ordinal))
         {
-            return true;
+            return ClassDerivation.Derived;
         }
 
         if (!active.Add(classSymbol))
         {
-            return true;
+            return ClassDerivation.Unknown;
         }
 
+        var hasUnknownClause = false;
         foreach (var clause in classSymbol.Declaration.HeritageClauses)
         {
             if (clause.Token != SyntaxKind.ExtendsKeyword)
@@ -1865,19 +1937,21 @@ public sealed partial class Checker
             {
                 if (heritage.Expression is not IdentifierExpressionSyntax identifier)
                 {
-                    return true;
+                    hasUnknownClause = true;
+                    continue;
                 }
 
                 if (string.Equals(identifier.Value, targetBaseName, StringComparison.Ordinal))
                 {
-                    return true;
+                    return ClassDerivation.Derived;
                 }
 
                 TypeSymbol? baseSymbol = null;
                 if (!_types.TryGetValue(identifier.Value, out baseSymbol) &&
                     (_libraries is null || !_libraries.TryGetType(identifier.Value, out baseSymbol)))
                 {
-                    return true;
+                    hasUnknownClause = true;
+                    continue;
                 }
 
                 while (baseSymbol is ImportedTypeSymbol imported)
@@ -1885,7 +1959,8 @@ public sealed partial class Checker
                     var result = imported.LookupTarget();
                     if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } resolvedTarget)
                     {
-                        return true;
+                        baseSymbol = null;
+                        break;
                     }
 
                     baseSymbol = resolvedTarget;
@@ -1893,17 +1968,24 @@ public sealed partial class Checker
 
                 if (baseSymbol is not ClassSymbol baseClass)
                 {
-                    return true;
+                    hasUnknownClause = true;
+                    continue;
                 }
 
-                if (IsClassKnownDerivedFrom(baseClass, targetBaseName, active))
+                var baseDerivation = GetClassDerivation(baseClass, targetBaseName, active);
+                if (baseDerivation == ClassDerivation.Derived)
                 {
-                    return true;
+                    return ClassDerivation.Derived;
+                }
+
+                if (baseDerivation == ClassDerivation.Unknown)
+                {
+                    hasUnknownClause = true;
                 }
             }
         }
 
-        return false;
+        return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
     }
 
     private static string? GetInstanceofBaseName(TsType type) =>

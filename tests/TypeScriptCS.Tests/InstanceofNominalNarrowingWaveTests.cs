@@ -29,6 +29,24 @@ public sealed class InstanceofNominalNarrowingWaveTests
             diagnostic.Message);
     }
 
+    [Fact]
+    public void NarrowsBaseClassCheckedByDerivedConstructorToDerivedType()
+    {
+        var diagnostics = CompileCheck("""
+            class Base<T> { def!: { value: T }; }
+            class Derived<T> extends Base<T> { override def!: { value: T; extra: number }; }
+            function inspect(value: Base<string>) {
+              if (value instanceof Derived) {
+                const extra: number = value.def.extra;
+                const derived: Derived<string> = value;
+                void extra; void derived;
+              }
+            }
+            """);
+
+        Assert.Empty(diagnostics);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

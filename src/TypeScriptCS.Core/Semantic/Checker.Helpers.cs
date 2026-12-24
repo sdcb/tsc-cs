@@ -1512,10 +1512,348 @@ public sealed partial class Checker
     private FlowState NarrowStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
         var narrowed = NarrowState(state, condition, whenTrue);
+        if (ConditionContainsTypeofCondition(condition))
+        {
+            var epoch = _flowMutationEpoch;
+            var lastNarrowEpoch = _lastNarrowStateEpoch;
+            var corrected = state.Clone();
+            if (ApplyIntrinsicFunctionNarrowing(corrected, condition, whenTrue))
+            {
+                CopyFlowStateMaps(corrected, narrowed);
+            }
+
+            _flowMutationEpoch = epoch;
+            _lastNarrowStateEpoch = lastNarrowEpoch;
+        }
+
         NarrowRootWhenFinalDiscriminantBranchIsImpossible(narrowed, condition, whenTrue);
         NarrowUnknownTypeofCondition(narrowed, condition, whenTrue);
         NarrowTupleLengthCondition(narrowed, condition, whenTrue);
         return narrowed;
+    }
+
+    private bool ConditionContainsTypeofCondition(ExpressionSyntax condition, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        while (condition is ParenthesizedExpressionSyntax parenthesized)
+        {
+            condition = parenthesized.Expression;
+        }
+
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            return ConditionContainsTypeofCondition(negated.Operand, depth + 1);
+        }
+
+        if (condition is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
+            _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition))
+        {
+            return ConditionContainsTypeofCondition(aliasedCondition, depth + 1);
+        }
+
+        if (condition is not BinaryExpressionSyntax binary)
+        {
+            return false;
+        }
+
+        if (binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken)
+        {
+            return ConditionContainsTypeofCondition(binary.Left, depth + 1) ||
+                ConditionContainsTypeofCondition(binary.Right, depth + 1);
+        }
+
+        return ContainsTypeofExpression(binary.Left) || ContainsTypeofExpression(binary.Right);
+    }
+
+    private static bool ContainsTypeofExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.TypeOfKeyword };
+    }
+
+    private bool ApplyIntrinsicFunctionNarrowing(
+        FlowState state,
+        ExpressionSyntax condition,
+        bool whenTrue)
+    {
+        while (condition is ParenthesizedExpressionSyntax parenthesized)
+        {
+            condition = parenthesized.Expression;
+        }
+
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            return ApplyIntrinsicFunctionNarrowing(state, negated.Operand, !whenTrue);
+        }
+
+        if (condition is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
+            _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition))
+        {
+            if (!_activeNarrowingConditionAliases.Add(aliasSymbol))
+            {
+                return false;
+            }
+
+            try
+            {
+                return ApplyIntrinsicFunctionNarrowing(state, aliasedCondition, whenTrue);
+            }
+            finally
+            {
+                _activeNarrowingConditionAliases.Remove(aliasSymbol);
+            }
+        }
+
+        if (condition is not BinaryExpressionSyntax binary)
+        {
+            ApplyNarrowing(state, condition, whenTrue);
+            return false;
+        }
+
+        if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken)
+        {
+            MarkExecutedAssignments(state, binary);
+            if (whenTrue)
+            {
+                var leftApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Left, true);
+                var rightApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Right, true);
+                return leftApplied || rightApplied;
+            }
+
+            var leftFalse = state.Clone();
+            var leftFalseApplied = ApplyIntrinsicFunctionNarrowing(leftFalse, binary.Left, false);
+            var rightFalse = state.Clone();
+            var leftTrueApplied = ApplyIntrinsicFunctionNarrowing(rightFalse, binary.Left, true);
+            var rightFalseApplied = ApplyIntrinsicFunctionNarrowing(rightFalse, binary.Right, false);
+            MergeLogicalAlternativeStatesWithoutEpoch(state, leftFalse, rightFalse);
+            return leftFalseApplied || leftTrueApplied || rightFalseApplied;
+        }
+
+        if (binary.OperatorToken == SyntaxKind.BarBarToken)
+        {
+            MarkExecutedAssignments(state, binary);
+            if (!whenTrue)
+            {
+                var leftApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Left, false);
+                var rightApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Right, false);
+                return leftApplied || rightApplied;
+            }
+
+            if (IsFalseLiteral(binary.Left))
+            {
+                return ApplyIntrinsicFunctionNarrowing(state, binary.Right, true);
+            }
+
+            if (IsFalseLiteral(binary.Right))
+            {
+                return ApplyIntrinsicFunctionNarrowing(state, binary.Left, true);
+            }
+
+            var leftTrue = state.Clone();
+            var leftTrueApplied = ApplyIntrinsicFunctionNarrowing(leftTrue, binary.Left, true);
+            var rightTrue = state.Clone();
+            var leftFalseApplied = ApplyIntrinsicFunctionNarrowing(rightTrue, binary.Left, false);
+            var rightTrueApplied = ApplyIntrinsicFunctionNarrowing(rightTrue, binary.Right, true);
+            MergeLogicalAlternativeStatesWithoutEpoch(state, leftTrue, rightTrue);
+            return leftTrueApplied || leftFalseApplied || rightTrueApplied;
+        }
+
+        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+        var isInequality = binary.OperatorToken is SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+        if ((!isEquality && !isInequality) ||
+            !TryGetIntrinsicFunctionTypeofOperand(state, binary, out var operand, out var kind) ||
+            !TryGetStructuralFlowPath(operand, out var path) || path.Root is null)
+        {
+            ApplyNarrowing(state, condition, whenTrue);
+            return false;
+        }
+
+        MarkExecutedAssignments(state, binary);
+        ApplyNarrowingToPath(
+            state,
+            operand,
+            (type, keep) => NarrowTypeForTypeofWithIntrinsicFunction(type, kind, keep),
+            whenTrue == isEquality);
+        return true;
+    }
+
+    private bool TryGetIntrinsicFunctionTypeofOperand(
+        FlowState state,
+        BinaryExpressionSyntax binary,
+        out ExpressionSyntax operand,
+        out string kind)
+    {
+        operand = null!;
+        kind = string.Empty;
+        if (!(TryUnwrapTypeof(binary.Left, out operand) && TryGetTypeofLiteral(binary.Right, out kind)) &&
+            !(TryUnwrapTypeof(binary.Right, out operand) && TryGetTypeofLiteral(binary.Left, out kind)))
+        {
+            return false;
+        }
+
+        if (!TryGetStructuralFlowPath(operand, out var path) || path.Root is null)
+        {
+            return false;
+        }
+
+        var rootType = GetFlowType(state, path.Root);
+        var currentType = path.Property is null
+            ? rootType
+            : GetPropertyPathTypeForNarrowing(rootType, path.Property, out _);
+        return ContainsIntrinsicFunctionType(currentType);
+    }
+
+    private void MergeLogicalAlternativeStatesWithoutEpoch(
+        FlowState target,
+        FlowState first,
+        FlowState second)
+    {
+        target.IsUnreachable = first.IsUnreachable;
+        target.JumpKind = first.JumpKind;
+        target.Owner = this;
+        target.Assigned.Clear();
+        foreach (var pair in first.Assigned)
+        {
+            target.Assigned[pair.Key] = pair.Value;
+        }
+
+        target.Narrowed.Clear();
+        foreach (var pair in first.Narrowed)
+        {
+            target.Narrowed[pair.Key] = pair.Value;
+        }
+
+        target.Paths.Clear();
+        foreach (var pair in first.Paths)
+        {
+            target.Paths[pair.Key] = pair.Value;
+        }
+
+        target.Conditions.Clear();
+        target.Conditions.AddRange(first.Conditions);
+        MergeFlowStateMaps(target, second);
+    }
+
+    private void CopyFlowStateMaps(FlowState source, FlowState destination)
+    {
+        destination.Assigned.Clear();
+        foreach (var pair in source.Assigned)
+        {
+            destination.Assigned[pair.Key] = pair.Value;
+        }
+
+        destination.Narrowed.Clear();
+        foreach (var pair in source.Narrowed)
+        {
+            destination.Narrowed[pair.Key] = pair.Value;
+        }
+
+        destination.Paths.Clear();
+        foreach (var pair in source.Paths)
+        {
+            destination.Paths[pair.Key] = pair.Value;
+        }
+    }
+
+    private bool IsIntrinsicFunctionType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not ObjectType functionObject ||
+            (functionObject.Name != "Function" && functionObject.AliasDisplayName != "Function"))
+        {
+            return false;
+        }
+
+        if (_libraries is null || !_libraries.TryGetType("Function", out var librarySymbol))
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(type, TypeRelations.Materialize(librarySymbol.Type)))
+        {
+            return true;
+        }
+
+        return !_types.ContainsKey("Function") &&
+            functionObject.CallSignatures.Count == 0 &&
+            functionObject.ConstructSignatures.Count == 0;
+    }
+
+    private bool ContainsIntrinsicFunctionType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (IsIntrinsicFunctionType(type))
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(member => ContainsIntrinsicFunctionType(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } =>
+                ContainsIntrinsicFunctionType(constraint, depth + 1),
+            _ => false,
+        };
+    }
+
+    private TsType NarrowTypeForTypeofWithIntrinsicFunction(TsType rawType, string kind, bool keep)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (IsIntrinsicFunctionType(type))
+        {
+            var matches = string.Equals(kind, "function", StringComparison.Ordinal);
+            if (keep)
+            {
+                return matches ? type : PrimitiveType.Never;
+            }
+
+            return matches ? PrimitiveType.Never : type;
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var narrowedMember = NarrowTypeForTypeofWithIntrinsicFunction(member, kind, keep);
+                if (narrowedMember is not PrimitiveType { IsNever: true })
+                {
+                    kept.Add(narrowedMember);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
+        }
+
+        if (type is TypeParameterType parameter && parameter.Constraint is not null)
+        {
+            var narrowedConstraint = NarrowTypeForTypeofWithIntrinsicFunction(parameter.Constraint, kind, keep);
+            return narrowedConstraint is PrimitiveType { IsNever: true }
+                ? PrimitiveType.Never
+                : parameter.Narrow(narrowedConstraint);
+        }
+
+        return NarrowTypeForTypeof(type, kind, keep);
     }
 
     private void NarrowRootWhenFinalDiscriminantBranchIsImpossible(
