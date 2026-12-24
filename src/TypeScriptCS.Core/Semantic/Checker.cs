@@ -16114,14 +16114,16 @@ public sealed partial class Checker
 
     private TsType CheckClassExpression(ClassExpressionSyntax expression)
     {
+        CheckClassHeritageExpressions(expression.HeritageClauses);
         CheckClassDecorators(expression.Decorators, isClassExpression: true);
         CheckLegacyClassMemberDecorators(expression.Members);
-        if (_checkedClassExpressionSuperCalls.Add(expression))
+        if (_diagnosticSuppressionDepth == 0 && _checkedClassExpressionSuperCalls.Add(expression))
         {
             CheckDerivedClassConstructorSuperCalls(expression.HeritageClauses, expression.Members);
         }
 
         var constructor = _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
+        CheckClassExpressionMethodBodies(expression, constructor);
         if ((expression.Modifiers & SyntaxModifiers.Abstract) != 0)
         {
             ClassConstructSignatureMetadataStore.MarkAbstract(constructor);
