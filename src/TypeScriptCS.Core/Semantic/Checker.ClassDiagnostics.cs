@@ -6,6 +6,438 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private readonly HashSet<ClassDeclarationSyntax> _rewrittenClassScopeMissingMemberDeclarations =
+        new(ReferenceEqualityComparer.Instance);
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // onFailedToResolveSymbol / checkAndReportErrorForMissingPrefix. A bare identifier
+    // that fails to resolve inside a class body suggests a matching static member
+    // (TS2662) or, when the nearest non-arrow this container is an instance member,
+    // a matching instance member (TS2663).
+    private void RewriteClassScopeMissingMemberDiagnostics(ClassDeclarationSyntax declaration)
+    {
+        if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
+            _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            _diagnostics.Count == 0 ||
+            !_rewrittenClassScopeMissingMemberDeclarations.Add(declaration))
+        {
+            return;
+        }
+
+        var className = declaration.Name?.Value;
+        if (string.IsNullOrEmpty(className))
+        {
+            return;
+        }
+
+        var instanceAllowedByStart = new Dictionary<int, bool>();
+        CollectClassMemberBodyIdentifiers(declaration, instanceAllowedByStart);
+        if (instanceAllowedByStart.Count == 0)
+        {
+            return;
+        }
+
+        var diagnostics = _diagnostics.Diagnostics;
+        HashSet<string>? staticMemberNames = null;
+        HashSet<string>? instanceMemberNames = null;
+        var replacements = new Dictionary<int, (int Code, string Message)>();
+        var firstChanged = -1;
+        for (var i = 0; i < diagnostics.Count; i++)
+        {
+            var diagnostic = diagnostics[i];
+            if (diagnostic.Code is not (2304 or 2552) ||
+                !instanceAllowedByStart.TryGetValue(diagnostic.Span.Start, out var allowInstance))
+            {
+                continue;
+            }
+
+            var name = _sourceFile.Source.ToString(diagnostic.Span);
+            if (string.IsNullOrEmpty(name))
+            {
+                continue;
+            }
+
+            staticMemberNames ??= CollectClassStaticMemberNames(declaration);
+            if (staticMemberNames.Contains(name))
+            {
+                replacements[i] = (2662, DiagnosticMessages.Format(2662, name, className));
+                firstChanged = firstChanged < 0 ? i : firstChanged;
+                continue;
+            }
+
+            if (!allowInstance)
+            {
+                continue;
+            }
+
+            instanceMemberNames ??= CollectClassInstanceMemberNames(declaration);
+            if (instanceMemberNames.Contains(name))
+            {
+                replacements[i] = (2663, DiagnosticMessages.Format(2663, name));
+                firstChanged = firstChanged < 0 ? i : firstChanged;
+            }
+        }
+
+        if (firstChanged < 0)
+        {
+            return;
+        }
+
+        var tail = new List<Diagnostic>(diagnostics.Count - firstChanged);
+        for (var i = firstChanged; i < diagnostics.Count; i++)
+        {
+            var diagnostic = diagnostics[i];
+            if (!string.Equals(diagnostic.FilePath, _sourceFile.Source.FilePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            tail.Add(replacements.TryGetValue(i, out var replacement)
+                ? diagnostic with { Code = replacement.Code, Message = replacement.Message }
+                : diagnostic);
+        }
+
+        _diagnostics.Truncate(firstChanged);
+        foreach (var diagnostic in tail)
+        {
+            _diagnostics.Report(
+                _sourceFile.Source,
+                diagnostic.Span,
+                diagnostic.Severity,
+                diagnostic.Code,
+                diagnostic.Message);
+        }
+    }
+
+    private HashSet<string> CollectClassStaticMemberNames(ClassDeclarationSyntax declaration)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var environment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var staticType = TypeRelations.Materialize(ResolveClassStaticThisType(declaration, environment));
+        if (staticType is ObjectType objectType)
+        {
+            foreach (var property in objectType.Properties)
+            {
+                names.Add(property.Name);
+            }
+        }
+
+        return names;
+    }
+
+    private HashSet<string> CollectClassInstanceMemberNames(ClassDeclarationSyntax declaration)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        ClassSymbol? classSymbol = null;
+        if (declaration.Name is { } name)
+        {
+            if (_types.TryGetValue(name.Value, out var typeSymbol) &&
+                typeSymbol is ClassSymbol candidate &&
+                ReferenceEquals(candidate.Declaration, declaration))
+            {
+                classSymbol = candidate;
+            }
+            else if (TryLookupValueIncludingGlobals(name.Value, out var valueSymbol) &&
+                     valueSymbol.DeclarationTypeSymbol is ClassSymbol resolved)
+            {
+                classSymbol = resolved;
+            }
+        }
+
+        if (classSymbol is not null &&
+            TypeRelations.Materialize(classSymbol.Type) is ObjectType instanceType)
+        {
+            foreach (var property in instanceType.Properties)
+            {
+                names.Add(property.Name);
+            }
+        }
+
+        return names;
+    }
+
+    private static bool IsStaticClassElement(ClassElementSyntax member) => member switch
+    {
+        MethodDeclarationSyntax method => (method.Modifiers & SyntaxModifiers.Static) != 0,
+        GetAccessorDeclarationSyntax getter => (getter.Modifiers & SyntaxModifiers.Static) != 0,
+        SetAccessorDeclarationSyntax setter => (setter.Modifiers & SyntaxModifiers.Static) != 0,
+        PropertyDeclarationSyntax property => (property.Modifiers & SyntaxModifiers.Static) != 0,
+        ClassStaticBlockDeclarationSyntax => true,
+        _ => false,
+    };
+
+    private void CollectClassMemberBodyIdentifiers(
+        ClassDeclarationSyntax declaration,
+        Dictionary<int, bool> instanceAllowedByStart)
+    {
+        foreach (var member in declaration.Members)
+        {
+            var allowInstance = !IsStaticClassElement(member);
+            switch (member)
+            {
+                case MethodDeclarationSyntax { Body: { } methodBody }:
+                    CollectClassBodyIdentifiers(methodBody, allowInstance, instanceAllowedByStart);
+                    break;
+                case ConstructorDeclarationSyntax { Body: { } constructorBody }:
+                    CollectClassBodyIdentifiers(constructorBody, allowInstance, instanceAllowedByStart);
+                    break;
+                case GetAccessorDeclarationSyntax { Body: { } getterBody }:
+                    CollectClassBodyIdentifiers(getterBody, allowInstance, instanceAllowedByStart);
+                    break;
+                case SetAccessorDeclarationSyntax { Body: { } setterBody }:
+                    CollectClassBodyIdentifiers(setterBody, allowInstance, instanceAllowedByStart);
+                    break;
+                case ClassStaticBlockDeclarationSyntax { Body: { } staticBlockBody }:
+                    CollectClassBodyIdentifiers(staticBlockBody, allowInstance, instanceAllowedByStart);
+                    break;
+                case PropertyDeclarationSyntax { Initializer: { } initializer }:
+                    CollectClassExpressionIdentifiers(initializer, allowInstance, instanceAllowedByStart);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectClassBodyIdentifiers(
+        BlockSyntax block,
+        bool allowInstance,
+        Dictionary<int, bool> instanceAllowedByStart)
+    {
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case BlockSyntax nestedBlock:
+                    CollectClassBodyIdentifiers(nestedBlock, allowInstance, instanceAllowedByStart);
+                    break;
+                case ExpressionStatementSyntax expressionStatement:
+                    CollectClassExpressionIdentifiers(expressionStatement.Expression, allowInstance, instanceAllowedByStart);
+                    break;
+                case ReturnStatementSyntax { Expression: { } returnExpression }:
+                    CollectClassExpressionIdentifiers(returnExpression, allowInstance, instanceAllowedByStart);
+                    break;
+                case ThrowStatementSyntax throwStatement:
+                    CollectClassExpressionIdentifiers(throwStatement.Expression, allowInstance, instanceAllowedByStart);
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (declaration.Initializer is not null)
+                        {
+                            CollectClassExpressionIdentifiers(declaration.Initializer, allowInstance, instanceAllowedByStart);
+                        }
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax { Body: { } nestedBody }:
+                    // A nested non-arrow function is its own this container; only static
+                    // members of the enclosing class remain eligible suggestions.
+                    CollectClassBodyIdentifiers(nestedBody, allowInstance: false, instanceAllowedByStart);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectClassExpressionIdentifiers(
+        ExpressionSyntax expression,
+        bool allowInstance,
+        Dictionary<int, bool> instanceAllowedByStart)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                instanceAllowedByStart.TryAdd(identifier.Span.Start, allowInstance);
+                return;
+            case ParenthesizedExpressionSyntax parenthesized:
+                CollectClassExpressionIdentifiers(parenthesized.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case CallExpressionSyntax call:
+                CollectClassExpressionIdentifiers(call.Expression, allowInstance, instanceAllowedByStart);
+                foreach (var argument in call.Arguments)
+                {
+                    CollectClassExpressionIdentifiers(argument, allowInstance, instanceAllowedByStart);
+                }
+
+                return;
+            case ArrowFunctionSyntax arrow:
+                // Arrow functions capture their enclosing this container.
+                foreach (var parameter in arrow.Parameters)
+                {
+                    if (parameter.Initializer is not null)
+                    {
+                        CollectClassExpressionIdentifiers(parameter.Initializer, allowInstance, instanceAllowedByStart);
+                    }
+                }
+
+                if (arrow.Body is ExpressionSyntax arrowExpression)
+                {
+                    CollectClassExpressionIdentifiers(arrowExpression, allowInstance, instanceAllowedByStart);
+                }
+                else if (arrow.Body is BlockSyntax arrowBlock)
+                {
+                    CollectClassBodyIdentifiers(arrowBlock, allowInstance, instanceAllowedByStart);
+                }
+
+                return;
+            case FunctionExpressionSyntax functionExpression:
+                CollectClassFunctionIdentifiers(functionExpression.Declaration, allowInstance: false, instanceAllowedByStart);
+                return;
+            case PropertyAccessExpressionSyntax propertyAccess:
+                CollectClassExpressionIdentifiers(propertyAccess.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case ElementAccessExpressionSyntax elementAccess:
+                CollectClassExpressionIdentifiers(elementAccess.Expression, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(elementAccess.ArgumentExpression, allowInstance, instanceAllowedByStart);
+                return;
+            case NewExpressionSyntax newExpression:
+                CollectClassExpressionIdentifiers(newExpression.Expression, allowInstance, instanceAllowedByStart);
+                foreach (var argument in newExpression.Arguments)
+                {
+                    CollectClassExpressionIdentifiers(argument, allowInstance, instanceAllowedByStart);
+                }
+
+                return;
+            case BinaryExpressionSyntax binary:
+                CollectClassExpressionIdentifiers(binary.Left, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(binary.Right, allowInstance, instanceAllowedByStart);
+                return;
+            case AssignmentExpressionSyntax assignment:
+                CollectClassExpressionIdentifiers(assignment.Left, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(assignment.Right, allowInstance, instanceAllowedByStart);
+                return;
+            case ConditionalExpressionSyntax conditional:
+                CollectClassExpressionIdentifiers(conditional.Condition, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(conditional.WhenTrue, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(conditional.WhenFalse, allowInstance, instanceAllowedByStart);
+                return;
+            case PrefixUnaryExpressionSyntax prefix:
+                CollectClassExpressionIdentifiers(prefix.Operand, allowInstance, instanceAllowedByStart);
+                return;
+            case PostfixUnaryExpressionSyntax postfix:
+                CollectClassExpressionIdentifiers(postfix.Operand, allowInstance, instanceAllowedByStart);
+                return;
+            case AsExpressionSyntax asExpression:
+                CollectClassExpressionIdentifiers(asExpression.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                CollectClassExpressionIdentifiers(typeAssertion.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                CollectClassExpressionIdentifiers(nonNull.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case InstantiationExpressionSyntax instantiation:
+                CollectClassExpressionIdentifiers(instantiation.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case SpreadElementSyntax spread:
+                CollectClassExpressionIdentifiers(spread.Expression, allowInstance, instanceAllowedByStart);
+                return;
+            case YieldExpressionSyntax { Expression: { } yielded }:
+                CollectClassExpressionIdentifiers(yielded, allowInstance, instanceAllowedByStart);
+                return;
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var element in array.Elements)
+                {
+                    CollectClassExpressionIdentifiers(element, allowInstance, instanceAllowedByStart);
+                }
+
+                return;
+            case ObjectLiteralExpressionSyntax literal:
+                foreach (var property in literal.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            if (assignment.Name is ComputedPropertyNameSyntax computed)
+                            {
+                                CollectClassExpressionIdentifiers(computed.Expression, allowInstance, instanceAllowedByStart);
+                            }
+
+                            CollectClassExpressionIdentifiers(assignment.Initializer, allowInstance, instanceAllowedByStart);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            instanceAllowedByStart.TryAdd(shorthand.Name.Span.Start, allowInstance);
+                            if (shorthand.Initializer is not null)
+                            {
+                                CollectClassExpressionIdentifiers(shorthand.Initializer, allowInstance, instanceAllowedByStart);
+                            }
+
+                            break;
+                        case SpreadAssignmentSyntax spreadAssignment:
+                            CollectClassExpressionIdentifiers(spreadAssignment.Expression, allowInstance, instanceAllowedByStart);
+                            break;
+                        case MethodDeclarationSyntax method:
+                            if (method.Name is ComputedPropertyNameSyntax methodComputed)
+                            {
+                                CollectClassExpressionIdentifiers(methodComputed.Expression, allowInstance, instanceAllowedByStart);
+                            }
+
+                            if (method.Body is not null)
+                            {
+                                CollectClassBodyIdentifiers(method.Body, allowInstance: false, instanceAllowedByStart);
+                            }
+
+                            break;
+                        case GetAccessorDeclarationSyntax getter:
+                            if (getter.Name is ComputedPropertyNameSyntax getterComputed)
+                            {
+                                CollectClassExpressionIdentifiers(getterComputed.Expression, allowInstance, instanceAllowedByStart);
+                            }
+
+                            if (getter.Body is not null)
+                            {
+                                CollectClassBodyIdentifiers(getter.Body, allowInstance: false, instanceAllowedByStart);
+                            }
+
+                            break;
+                        case SetAccessorDeclarationSyntax setter:
+                            if (setter.Name is ComputedPropertyNameSyntax setterComputed)
+                            {
+                                CollectClassExpressionIdentifiers(setterComputed.Expression, allowInstance, instanceAllowedByStart);
+                            }
+
+                            if (setter.Body is not null)
+                            {
+                                CollectClassBodyIdentifiers(setter.Body, allowInstance: false, instanceAllowedByStart);
+                            }
+
+                            break;
+                    }
+                }
+
+                return;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    CollectClassExpressionIdentifiers(span.Expression, allowInstance, instanceAllowedByStart);
+                }
+
+                return;
+            case TaggedTemplateExpressionSyntax tagged:
+                CollectClassExpressionIdentifiers(tagged.Tag, allowInstance, instanceAllowedByStart);
+                CollectClassExpressionIdentifiers(tagged.Template, allowInstance, instanceAllowedByStart);
+                return;
+        }
+    }
+
+    private static void CollectClassFunctionIdentifiers(
+        FunctionDeclarationSyntax function,
+        bool allowInstance,
+        Dictionary<int, bool> instanceAllowedByStart)
+    {
+        foreach (var parameter in function.Parameters)
+        {
+            if (parameter.Initializer is not null)
+            {
+                CollectClassExpressionIdentifiers(parameter.Initializer, allowInstance, instanceAllowedByStart);
+            }
+        }
+
+        if (function.Body is not null)
+        {
+            CollectClassBodyIdentifiers(function.Body, allowInstance, instanceAllowedByStart);
+        }
+    }
+
     internal enum DuplicateMemberKind
     {
         Property,

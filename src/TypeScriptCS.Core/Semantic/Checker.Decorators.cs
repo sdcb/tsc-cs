@@ -1,10 +1,358 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private readonly HashSet<ClassDeclarationSyntax> _checkedClassDecoratorScopes =
+        new(ReferenceEqualityComparer.Instance);
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkResolvedBlockScopedVariable / isBlockScopedNameDeclaredBeforeUse.
+    // Class decorators and class member decorators evaluate before the class binding is
+    // initialized; direct references (including immediately invoked functions) report TS2449,
+    // while deferred references inside non-IIFE functions are allowed.
+    private void CheckClassDecoratorUseBeforeDeclaration(ClassDeclarationSyntax declaration, bool inAmbientContext)
+    {
+        if (!_checkedClassDecoratorScopes.Add(declaration) ||
+            inAmbientContext ||
+            (declaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
+            _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (var decorator in declaration.Decorators)
+        {
+            WalkDecoratorExpression(
+                declaration,
+                decorator.Expression,
+                new HashSet<string>(StringComparer.Ordinal));
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            foreach (var decorator in member.Decorators)
+            {
+                WalkDecoratorExpression(
+                    declaration,
+                    decorator.Expression,
+                    new HashSet<string>(StringComparer.Ordinal));
+            }
+        }
+    }
+
+    private void CheckDecoratorIdentifierUse(
+        ClassDeclarationSyntax currentClass,
+        string name,
+        TextSpan span,
+        IReadOnlySet<string> shadowed)
+    {
+        if (shadowed.Contains(name) || !TryLookupValueIncludingGlobals(name, out var symbol))
+        {
+            return;
+        }
+
+        var target = symbol.ClassDeclaration ??
+            (symbol.DeclarationTypeSymbol as ClassSymbol)?.Declaration;
+        if (target is null ||
+            !ReferenceEquals(target.Source, _sourceFile.Source) ||
+            (target.Modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(target, currentClass))
+        {
+            // Legacy decorators do not report self references in their own decorators.
+            if (Options?.EffectiveExperimentalDecorators == true)
+            {
+                return;
+            }
+        }
+        else if (target.Span.Start <= span.Start || _functionNestingDepth > 0)
+        {
+            return;
+        }
+
+        Report(span, 2449, DiagnosticMessages.Format(2449, name));
+    }
+
+    private void WalkDecoratorExpression(
+        ClassDeclarationSyntax currentClass,
+        ExpressionSyntax expression,
+        IReadOnlySet<string> shadowed)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                CheckDecoratorIdentifierUse(currentClass, identifier.Value, identifier.Span, shadowed);
+                return;
+            case ParenthesizedExpressionSyntax parenthesized:
+                WalkDecoratorExpression(currentClass, parenthesized.Expression, shadowed);
+                return;
+            case CallExpressionSyntax call:
+                var callee = UnwrapParentheses(call.Expression);
+                if (callee is ArrowFunctionSyntax arrow)
+                {
+                    WalkInvokedDecoratorArrow(currentClass, arrow, shadowed);
+                }
+                else if (callee is FunctionExpressionSyntax functionExpression)
+                {
+                    WalkInvokedDecoratorFunction(currentClass, functionExpression, shadowed);
+                }
+                else
+                {
+                    WalkDecoratorExpression(currentClass, call.Expression, shadowed);
+                }
+
+                foreach (var argument in call.Arguments)
+                {
+                    WalkDecoratorExpression(currentClass, argument, shadowed);
+                }
+
+                return;
+            case ArrowFunctionSyntax:
+            case FunctionExpressionSyntax:
+                // Non-IIFE function bodies are deferred until invoked later.
+                return;
+            case PropertyAccessExpressionSyntax propertyAccess:
+                WalkDecoratorExpression(currentClass, propertyAccess.Expression, shadowed);
+                return;
+            case ElementAccessExpressionSyntax elementAccess:
+                WalkDecoratorExpression(currentClass, elementAccess.Expression, shadowed);
+                WalkDecoratorExpression(currentClass, elementAccess.ArgumentExpression, shadowed);
+                return;
+            case NewExpressionSyntax newExpression:
+                WalkDecoratorExpression(currentClass, newExpression.Expression, shadowed);
+                foreach (var argument in newExpression.Arguments)
+                {
+                    WalkDecoratorExpression(currentClass, argument, shadowed);
+                }
+
+                return;
+            case BinaryExpressionSyntax binary:
+                WalkDecoratorExpression(currentClass, binary.Left, shadowed);
+                WalkDecoratorExpression(currentClass, binary.Right, shadowed);
+                return;
+            case AssignmentExpressionSyntax assignment:
+                WalkDecoratorExpression(currentClass, assignment.Left, shadowed);
+                WalkDecoratorExpression(currentClass, assignment.Right, shadowed);
+                return;
+            case ConditionalExpressionSyntax conditional:
+                WalkDecoratorExpression(currentClass, conditional.Condition, shadowed);
+                WalkDecoratorExpression(currentClass, conditional.WhenTrue, shadowed);
+                WalkDecoratorExpression(currentClass, conditional.WhenFalse, shadowed);
+                return;
+            case PrefixUnaryExpressionSyntax prefix:
+                WalkDecoratorExpression(currentClass, prefix.Operand, shadowed);
+                return;
+            case PostfixUnaryExpressionSyntax postfix:
+                WalkDecoratorExpression(currentClass, postfix.Operand, shadowed);
+                return;
+            case AsExpressionSyntax asExpression:
+                WalkDecoratorExpression(currentClass, asExpression.Expression, shadowed);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                WalkDecoratorExpression(currentClass, typeAssertion.Expression, shadowed);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                WalkDecoratorExpression(currentClass, nonNull.Expression, shadowed);
+                return;
+            case InstantiationExpressionSyntax instantiation:
+                WalkDecoratorExpression(currentClass, instantiation.Expression, shadowed);
+                return;
+            case SpreadElementSyntax spread:
+                WalkDecoratorExpression(currentClass, spread.Expression, shadowed);
+                return;
+            case YieldExpressionSyntax { Expression: { } yielded }:
+                WalkDecoratorExpression(currentClass, yielded, shadowed);
+                return;
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var element in array.Elements)
+                {
+                    WalkDecoratorExpression(currentClass, element, shadowed);
+                }
+
+                return;
+            case ObjectLiteralExpressionSyntax literal:
+                foreach (var property in literal.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            if (assignment.Name is ComputedPropertyNameSyntax computed)
+                            {
+                                WalkDecoratorExpression(currentClass, computed.Expression, shadowed);
+                            }
+
+                            WalkDecoratorExpression(currentClass, assignment.Initializer, shadowed);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            CheckDecoratorIdentifierUse(
+                                currentClass,
+                                shorthand.Name.Value,
+                                shorthand.Name.Span,
+                                shadowed);
+                            if (shorthand.Initializer is not null)
+                            {
+                                WalkDecoratorExpression(currentClass, shorthand.Initializer, shadowed);
+                            }
+
+                            break;
+                        case SpreadAssignmentSyntax spreadAssignment:
+                            WalkDecoratorExpression(currentClass, spreadAssignment.Expression, shadowed);
+                            break;
+                        case MethodDeclarationSyntax method:
+                            if (method.Name is ComputedPropertyNameSyntax methodComputed)
+                            {
+                                WalkDecoratorExpression(currentClass, methodComputed.Expression, shadowed);
+                            }
+
+                            break;
+                        case GetAccessorDeclarationSyntax getter:
+                            if (getter.Name is ComputedPropertyNameSyntax getterComputed)
+                            {
+                                WalkDecoratorExpression(currentClass, getterComputed.Expression, shadowed);
+                            }
+
+                            break;
+                        case SetAccessorDeclarationSyntax setter:
+                            if (setter.Name is ComputedPropertyNameSyntax setterComputed)
+                            {
+                                WalkDecoratorExpression(currentClass, setterComputed.Expression, shadowed);
+                            }
+
+                            break;
+                    }
+                }
+
+                return;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    WalkDecoratorExpression(currentClass, span.Expression, shadowed);
+                }
+
+                return;
+            case TaggedTemplateExpressionSyntax tagged:
+                WalkDecoratorExpression(currentClass, tagged.Tag, shadowed);
+                WalkDecoratorExpression(currentClass, tagged.Template, shadowed);
+                return;
+        }
+    }
+
+    private void WalkInvokedDecoratorArrow(
+        ClassDeclarationSyntax currentClass,
+        ArrowFunctionSyntax arrow,
+        IReadOnlySet<string> shadowed)
+    {
+        var inner = new HashSet<string>(shadowed, StringComparer.Ordinal);
+        foreach (var parameter in arrow.Parameters)
+        {
+            CollectBindingNames(parameter.Name, inner);
+        }
+
+        foreach (var parameter in arrow.Parameters)
+        {
+            if (parameter.Initializer is not null)
+            {
+                WalkDecoratorExpression(currentClass, parameter.Initializer, inner);
+            }
+        }
+
+        if (arrow.Body is ExpressionSyntax bodyExpression)
+        {
+            WalkDecoratorExpression(currentClass, bodyExpression, inner);
+        }
+        else if (arrow.Body is BlockSyntax bodyBlock)
+        {
+            WalkDecoratorBlock(currentClass, bodyBlock, inner);
+        }
+    }
+
+    private void WalkInvokedDecoratorFunction(
+        ClassDeclarationSyntax currentClass,
+        FunctionExpressionSyntax expression,
+        IReadOnlySet<string> shadowed)
+    {
+        var declaration = expression.Declaration;
+        var inner = new HashSet<string>(shadowed, StringComparer.Ordinal);
+        foreach (var parameter in declaration.Parameters)
+        {
+            CollectBindingNames(parameter.Name, inner);
+        }
+
+        if (declaration.Name.Value.Length > 0)
+        {
+            inner.Add(declaration.Name.Value);
+        }
+
+        if (declaration.Body is not null)
+        {
+            WalkDecoratorBlock(currentClass, declaration.Body, inner);
+        }
+    }
+
+    private void WalkDecoratorBlock(
+        ClassDeclarationSyntax currentClass,
+        BlockSyntax block,
+        IReadOnlySet<string> shadowed)
+    {
+        var inner = new HashSet<string>(shadowed, StringComparer.Ordinal);
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        CollectBindingNames(declaration.Name, inner);
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax function:
+                    inner.Add(function.Name.Value);
+                    break;
+                case ClassDeclarationSyntax { Name: { } className }:
+                    inner.Add(className.Value);
+                    break;
+            }
+        }
+
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case BlockSyntax nestedBlock:
+                    WalkDecoratorBlock(currentClass, nestedBlock, inner);
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (declaration.Initializer is not null)
+                        {
+                            WalkDecoratorExpression(currentClass, declaration.Initializer, inner);
+                        }
+                    }
+
+                    break;
+                case ExpressionStatementSyntax expressionStatement:
+                    WalkDecoratorExpression(currentClass, expressionStatement.Expression, inner);
+                    break;
+                case ReturnStatementSyntax { Expression: { } returnExpression }:
+                    WalkDecoratorExpression(currentClass, returnExpression, inner);
+                    break;
+                case ThrowStatementSyntax throwStatement:
+                    WalkDecoratorExpression(currentClass, throwStatement.Expression, inner);
+                    break;
+            }
+        }
+    }
+
     private void CheckStandardParameterDecorators(IReadOnlyList<ClassElementSyntax> members)
     {
         foreach (var member in members)

@@ -179,6 +179,8 @@ public sealed partial class Checker
 
     private void CheckClassStaticBlocks(ClassDeclarationSyntax classDeclaration)
     {
+        RewriteClassScopeMissingMemberDiagnostics(classDeclaration);
+        CheckClassDecoratorUseBeforeDeclaration(classDeclaration, inAmbientContext: false);
         CheckInstanceFieldInitializerPropertyAccesses(classDeclaration);
         var staticBlocks = classDeclaration.Members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
         if (staticBlocks.Length == 0)
@@ -1760,6 +1762,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
+        CheckClassDecoratorUseBeforeDeclaration(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
         CheckLegacyConstructorParameterDecorators(declaration);
         CheckClassMemberDuplicates(declaration);
