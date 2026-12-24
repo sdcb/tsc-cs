@@ -1,0 +1,865 @@
+{
+  "schemaVersion": 1,
+  "name": "heldout-20261224-stratified-v7",
+  "description": "Independent seventh held-out stratified sample of 78 official TypeScript compiler/conformance source cases selected before execution from the pinned inventory outside the frozen curated manifest and held-out v1-v6. Seed: tscs-heldout-v7-20261224-52f81d5. Exclusions: union of source paths in benchmarks/conformance/manifest.json and heldout-20261223-stratified.json plus heldout-20261224-stratified-v2.json through heldout-20261224-stratified-v6.json (519 unique paths; sorted newline-joined SHA-256 84655495adfa25be11f0367d0b202da596dec21cc55f2b579e58edcbcfc1471f). Eligible unused cases have an official diagnostics or types baseline and directives statically compatible with the pinned oracle runner option catalog. Stratum priority: module-resolution, nodenext, decorators, jsx, conditional, mapped, generics, esm-modules, control-flow, classes, parser, declarations, types. Within each disjoint stratum take the six lowest SHA-256(seed + '|' + source path) values. Pinned oracle: microsoft/typescript-go@89d5d5b2849a0db0957065889ca58536fa6d2e4a (TypeScript submodule 5848bc5157b22ff7f4e3369f4645a514a433b15f). Mode check compares diagnostics against the pinned oracle; runner skips remain visible.",
+  "cases": [
+    {
+      "id": "heldout7/module-resolution/namespacenotmergedwithfunctiondefaultexport-051cc05d",
+      "source": "tests/cases/compiler/namespaceNotMergedWithFunctionDefaultExport.ts",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/module-resolution/esmnosynthesizeddefault-0641b15d",
+      "source": "tests/cases/compiler/esmNoSynthesizedDefault.ts",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/module-resolution/correctlymarkaliasasreferences3-06b11b07",
+      "source": "tests/cases/conformance/jsx/correctlyMarkAliasAsReferences3.tsx",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/module-resolution/moduleresolutionwithoutextension7-0ea1f076",
+      "source": "tests/cases/conformance/externalModules/moduleResolutionWithoutExtension7.ts",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/module-resolution/untypedmoduleimportwithaugmentation-0faaae41",
+      "source": "tests/cases/conformance/moduleResolution/untypedModuleImport_withAugmentation.ts",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/module-resolution/isolateddeclarationerrortypes1-1be7e92e",
+      "source": "tests/cases/compiler/isolatedDeclarationErrorTypes1.ts",
+      "mode": "check",
+      "cluster": "module-resolution",
+      "tags": [
+        "held-out",
+        "checking",
+        "module-resolution"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/nodemodulesexportssourcets-03f0850a",
+      "source": "tests/cases/conformance/node/nodeModulesExportsSourceTs.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/dynamicimportdefer-041840ae",
+      "source": "tests/cases/conformance/importDefer/dynamicImportDefer.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/nodemodulesjson-07d14ef1",
+      "source": "tests/cases/conformance/node/nodeModulesJson.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/nodemodulestoplevelawait-0d9cf722",
+      "source": "tests/cases/conformance/node/nodeModulesTopLevelAwait.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/tslibreexporthelpers2-106c2b7f",
+      "source": "tests/cases/compiler/tslibReExportHelpers2.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/nodenext/nodemodulestripleslashreferencemodedeclarationemit7-1276eb46",
+      "source": "tests/cases/conformance/node/nodeModulesTripleSlashReferenceModeDeclarationEmit7.ts",
+      "mode": "check",
+      "cluster": "nodenext",
+      "tags": [
+        "held-out",
+        "checking",
+        "nodenext"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/decoratormetadatawithtypeonlyimport-018c66f3",
+      "source": "tests/cases/conformance/decorators/decoratorMetadataWithTypeOnlyImport.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/missingdecoratortype-02e5c977",
+      "source": "tests/cases/conformance/decorators/missingDecoratorType.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/usingdeclarationswithesclassdecorators12-03050dda",
+      "source": "tests/cases/conformance/statements/VariableStatements/usingDeclarations/usingDeclarationsWithESClassDecorators.12.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/decoratoronclass3es6-040dc811",
+      "source": "tests/cases/conformance/es6/decorators/class/decoratorOnClass3.es6.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/esdecoratorsclassdeclarationmethodsnonstaticabstract-04bd6b74",
+      "source": "tests/cases/conformance/esDecorators/classDeclaration/methods/esDecorators-classDeclaration-methods-nonStaticAbstract.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/decorators/decoratormetadatawithimportdeclarationnamecollision7-078768e4",
+      "source": "tests/cases/compiler/decoratorMetadataWithImportDeclarationNameCollision7.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxdiscriminantpropertyinference-00962555",
+      "source": "tests/cases/compiler/tsxDiscriminantPropertyInference.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxresolveexternalmoduleexportstypes-01e6cfb7",
+      "source": "tests/cases/compiler/tsxResolveExternalModuleExportsTypes.ts",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxattributeresolution4-02ea63e2",
+      "source": "tests/cases/conformance/jsx/tsxAttributeResolution4.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxspreadattributesresolution3-04ec522e",
+      "source": "tests/cases/conformance/jsx/tsxSpreadAttributesResolution3.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxreactpropsinferencesucceedsonintersections-05fcbb3c",
+      "source": "tests/cases/compiler/tsxReactPropsInferenceSucceedsOnIntersections.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/jsx/tsxattributeresolution14-060077b9",
+      "source": "tests/cases/conformance/jsx/tsxAttributeResolution14.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/recursiveconditionalcrash4-0206e591",
+      "source": "tests/cases/compiler/recursiveConditionalCrash4.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/infertypesinvalidextendsdeclaration-02076ff2",
+      "source": "tests/cases/conformance/types/conditional/inferTypesInvalidExtendsDeclaration.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/circularlysimplifyingconditionaltypesnocrash-02b4a0a8",
+      "source": "tests/cases/compiler/circularlySimplifyingConditionalTypesNoCrash.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/inferfromnestedsameshapetuple-0df6c136",
+      "source": "tests/cases/compiler/inferFromNestedSameShapeTuple.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/infertypes2-0e73aa81",
+      "source": "tests/cases/conformance/types/conditional/inferTypes2.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/conditional/recursivetypealiaswithspreadconditionalreturnnotcircular-1276341a",
+      "source": "tests/cases/compiler/recursiveTypeAliasWithSpreadConditionalReturnNotCircular.ts",
+      "mode": "check",
+      "cluster": "conditional",
+      "tags": [
+        "held-out",
+        "checking",
+        "conditional"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/circularinlinemappedgenerictupletypenocrash-006c489b",
+      "source": "tests/cases/compiler/circularInlineMappedGenericTupleTypeNoCrash.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/mappedtypenestedgenericinstantiation-056e1c16",
+      "source": "tests/cases/compiler/mappedTypeNestedGenericInstantiation.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/mappedtypesarraystuples-0b3b5938",
+      "source": "tests/cases/conformance/types/mapped/mappedTypesArraysTuples.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/homomorphicmappedtypenesting-0b7b3626",
+      "source": "tests/cases/compiler/homomorphicMappedTypeNesting.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/declarationemitmappedtypepropertyfromnumericstringkey-0ea878a4",
+      "source": "tests/cases/compiler/declarationEmitMappedTypePropertyFromNumericStringKey.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/mapped/mappedtypeoverarraywithbareanyrestcanbeusedasrestparam1-0f660cf8",
+      "source": "tests/cases/compiler/mappedTypeOverArrayWithBareAnyRestCanBeUsedAsRestParam1.ts",
+      "mode": "check",
+      "cluster": "mapped",
+      "tags": [
+        "held-out",
+        "checking",
+        "mapped"
+      ]
+    },
+    {
+      "id": "heldout7/generics/typeparameterassignmentcompat1-000d26a2",
+      "source": "tests/cases/compiler/typeParameterAssignmentCompat1.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/generics/parsergenericconstraint1-0050ed1f",
+      "source": "tests/cases/conformance/parser/ecmascript5/Generics/parserGenericConstraint1.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/generics/genericrecursiveimplicitconstructorerrors2-0099a89a",
+      "source": "tests/cases/compiler/genericRecursiveImplicitConstructorErrors2.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/generics/comparisonoperatorwithtypeparameter-00ada348",
+      "source": "tests/cases/conformance/expressions/binaryOperators/comparisonOperator/comparisonOperatorWithTypeParameter.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/generics/classaccessorinitializationinferencewithelementaccess1-00e5a84f",
+      "source": "tests/cases/compiler/classAccessorInitializationInferenceWithElementAccess1.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/generics/declarationemittypealiaswithtypeparameters3-011b544f",
+      "source": "tests/cases/compiler/declarationEmitTypeAliasWithTypeParameters3.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/importattributes1-0032dcfe",
+      "source": "tests/cases/conformance/importAttributes/importAttributes1.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/importcallexpressionnestedes2020-00426892",
+      "source": "tests/cases/conformance/dynamicImport/importCallExpressionNestedES2020.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/toplevelawait2-00ee1d85",
+      "source": "tests/cases/conformance/externalModules/topLevelAwait.2.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/importdeferinvalidnamed-0422ee61",
+      "source": "tests/cases/conformance/importDefer/importDeferInvalidNamed.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/importcallexpression1es2020-05c9120c",
+      "source": "tests/cases/conformance/dynamicImport/importCallExpression1ES2020.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/esm-modules/esnextmodulekindwithes5target9-09775773",
+      "source": "tests/cases/conformance/externalModules/esnext/esnextmodulekindWithES5Target9.ts",
+      "mode": "check",
+      "cluster": "esm-modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "esm-modules"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/typeguardnarrowsindexedaccessofknownproperty9-003de0c8",
+      "source": "tests/cases/compiler/typeGuardNarrowsIndexedAccessOfKnownProperty9.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/partiallydiscriminantedunions-010ba2eb",
+      "source": "tests/cases/compiler/partiallyDiscriminantedUnions.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/typeguardsasassertions-0255d9d4",
+      "source": "tests/cases/conformance/controlFlow/typeGuardsAsAssertions.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/partialtypenarrowedtobytypeguard-02db030b",
+      "source": "tests/cases/compiler/partialTypeNarrowedToByTypeGuard.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/controlflowforcompoundassignmenttothismember-0410d203",
+      "source": "tests/cases/compiler/controlFlowForCompoundAssignmentToThisMember.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/control-flow/intersectionofunionnarrowing-0580c45f",
+      "source": "tests/cases/conformance/types/intersection/intersectionOfUnionNarrowing.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout7/classes/classstaticblock7-00ec1343",
+      "source": "tests/cases/conformance/classes/classStaticBlock/classStaticBlock7.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/classes/classextendsitselfindirectly2-00f095a1",
+      "source": "tests/cases/conformance/classes/classDeclarations/classHeritageSpecification/classExtendsItselfIndirectly2.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/classes/classdeclarationblockscoping1-01c872b2",
+      "source": "tests/cases/compiler/classDeclarationBlockScoping1.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/classes/supercallbeforethisaccessing6-01cfa997",
+      "source": "tests/cases/conformance/es6/classDeclaration/superCallBeforeThisAccessing6.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/classes/classpropertyispublicbydefault-01f6810a",
+      "source": "tests/cases/conformance/classes/members/accessibility/classPropertyIsPublicByDefault.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/classes/classextendsclauseclassmergedwithmodulenotreferingconstructor-0270f0f5",
+      "source": "tests/cases/compiler/classExtendsClauseClassMergedWithModuleNotReferingConstructor.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout7/parser/tupletype3-00825d32",
+      "source": "tests/cases/conformance/parser/ecmascript5/TupleTypes/TupleType3.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/parser/parsererrorrecoveryblock3-00c446a7",
+      "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/Blocks/parserErrorRecovery_Block3.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/parser/parsertypequery8-017ec23f",
+      "source": "tests/cases/conformance/parser/ecmascript5/Types/parserTypeQuery8.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/parser/parserforinstatement5-01ac0eac",
+      "source": "tests/cases/conformance/parser/ecmascript5/Statements/parserForInStatement5.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/parser/parsercontinuenotiniterationstatement3-01c2e680",
+      "source": "tests/cases/conformance/parser/ecmascript5/Statements/ContinueStatements/parser_continueNotInIterationStatement3.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/parser/parser6423311-0231e3f6",
+      "source": "tests/cases/conformance/parser/ecmascript5/RegressionTests/parser642331_1.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitbindingpatternsunused-01715f6e",
+      "source": "tests/cases/compiler/declarationEmitBindingPatternsUnused.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitnameconflictswithalias-01d317de",
+      "source": "tests/cases/compiler/declarationEmitNameConflictsWithAlias.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitdetachedcomment1-027ec932",
+      "source": "tests/cases/compiler/declarationEmitDetachedComment1.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitdestructuringarraypattern4-02b1f04d",
+      "source": "tests/cases/compiler/declarationEmitDestructuringArrayPattern4.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitcomputednamecausesimporttobepainted-039d00ff",
+      "source": "tests/cases/compiler/declarationEmitComputedNameCausesImportToBePainted.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/declarations/declarationemitprivateasync-03d734d1",
+      "source": "tests/cases/compiler/declarationEmitPrivateAsync.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout7/types/emptytuplestypeassertion01-001b28c9",
+      "source": "tests/cases/conformance/types/tuple/emptyTuples/emptyTuplesTypeAssertion01.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout7/types/thistypeinfunctionsnegative-003dad29",
+      "source": "tests/cases/conformance/types/thisType/thisTypeInFunctionsNegative.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout7/types/subtypingwithcallsignatures3-00761b50",
+      "source": "tests/cases/conformance/types/typeRelationships/subtypesAndSuperTypes/subtypingWithCallSignatures3.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout7/types/callsignatureassignabilityininheritance3-017dff71",
+      "source": "tests/cases/conformance/types/typeRelationships/assignmentCompatibility/callSignatureAssignabilityInInheritance3.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout7/types/nonprimitiverhssideofinexpression-028e8f26",
+      "source": "tests/cases/conformance/types/nonPrimitive/nonPrimitiveRhsSideOfInExpression.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout7/types/anyassignabletoeverytype-03749db9",
+      "source": "tests/cases/conformance/types/typeRelationships/assignmentCompatibility/anyAssignableToEveryType.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    }
+  ]
+}
