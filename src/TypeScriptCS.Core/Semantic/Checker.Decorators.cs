@@ -5,6 +5,46 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private void CheckLegacyAccessorDecoratorConflicts(ClassDeclarationSyntax declaration)
+    {
+        if (Options?.EffectiveExperimentalDecorators != true)
+        {
+            return;
+        }
+
+        var getters = new Dictionary<(bool IsStatic, string Name), bool>();
+        var setters = new Dictionary<(bool IsStatic, string Name), bool>();
+        foreach (var member in declaration.Members.OrderBy(static member => member.Span.Start))
+        {
+            if (member is GetAccessorDeclarationSyntax getter)
+            {
+                var key = ((getter.Modifiers & SyntaxModifiers.Static) != 0, Unquote(getter.Name.Value));
+                var decorated = getter.Decorators.Count > 0;
+                if (decorated &&
+                    setters.TryGetValue(key, out var setterDecorated) &&
+                    setterDecorated)
+                {
+                    Report(getter.Decorators[0].Span, 1207, DiagnosticMessages.Format(1207));
+                }
+
+                getters.TryAdd(key, decorated);
+            }
+            else if (member is SetAccessorDeclarationSyntax setter)
+            {
+                var key = ((setter.Modifiers & SyntaxModifiers.Static) != 0, Unquote(setter.Name.Value));
+                var decorated = setter.Decorators.Count > 0;
+                if (decorated &&
+                    getters.TryGetValue(key, out var getterDecorated) &&
+                    getterDecorated)
+                {
+                    Report(setter.Decorators[0].Span, 1207, DiagnosticMessages.Format(1207));
+                }
+
+                setters.TryAdd(key, decorated);
+            }
+        }
+    }
+
     private void CheckClassDecorators(IReadOnlyList<DecoratorSyntax> decorators)
     {
         if (Options?.EffectiveExperimentalDecorators == true)

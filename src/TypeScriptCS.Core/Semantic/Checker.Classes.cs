@@ -1050,6 +1050,7 @@ public sealed partial class Checker
         {
             case ClassDeclarationSyntax classDeclaration:
                 _classDeclarationNamespacePaths[classDeclaration] = namespacePath;
+                CheckLegacyAccessorDecoratorConflicts(classDeclaration);
                 CheckClassFunctionDeclarationMerge(classDeclaration, namespacePath, inAmbientContext);
                 var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
                 var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
