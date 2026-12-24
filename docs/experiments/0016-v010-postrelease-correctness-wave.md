@@ -149,9 +149,8 @@ Native AOT remains essential for competitive CLI throughput and startup.
 
 ## Performance probes not retained
 
-All probes below ran in isolated worktrees and passed the full xUnit suite
-before timing; none showed a repeatable improvement larger than paired noise,
-and most trended slower, so they were not merged:
+All probes below ran in isolated worktrees; none showed a repeatable improvement
+larger than paired noise, and most trended slower, so they were not merged:
 
 - Declaration source-map token-scan guards when declaration maps are disabled:
   no repeatable medium/declarations gain.
