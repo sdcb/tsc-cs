@@ -3463,7 +3463,9 @@ public sealed class Parser
                     {
                         isTypeOnly = true;
                         propertyName = firstAs;
-                        name = ParseModuleExportName(isImport ? "imported name" : "export name");
+                        name = isImport
+                            ? ParseImportLocalName()
+                            : ParseModuleExportName("export name");
                         canParseAsKeyword = false;
                     }
                     else
@@ -3477,7 +3479,9 @@ public sealed class Parser
                 {
                     propertyName = first;
                     canParseAsKeyword = false;
-                    name = ParseModuleExportName(isImport ? "imported name" : "export name");
+                    name = isImport
+                        ? ParseImportLocalName()
+                        : ParseModuleExportName("export name");
                 }
                 else
                 {
@@ -3488,7 +3492,9 @@ public sealed class Parser
             else if (CanParseModuleExportName())
             {
                 isTypeOnly = true;
-                name = ParseModuleExportName(isImport ? "imported name" : "export name");
+                name = isImport
+                    ? ParseImportLocalName()
+                    : ParseModuleExportName("export name");
             }
         }
 
@@ -3496,7 +3502,9 @@ public sealed class Parser
         {
             propertyName = name;
             NextToken();
-            name = ParseModuleExportName(isImport ? "local import name" : "export alias");
+            name = isImport
+                ? ParseImportLocalName()
+                : ParseModuleExportName("export alias");
         }
 
         if (isImport && name is not IdentifierNameSyntax)
@@ -3506,6 +3514,19 @@ public sealed class Parser
         }
 
         return (isTypeOnly, propertyName ?? name, name);
+    }
+
+    private NameSyntax ParseImportLocalName()
+    {
+        var isReservedWord = _current.Kind.IsReservedWord();
+        var span = _current.Span;
+        var name = ParseModuleExportName("local import name");
+        if (isReservedWord)
+        {
+            _diagnostics.ReportError(_source, span, 1003, "Identifier expected.");
+        }
+
+        return name;
     }
 
     private NameSyntax ParseModuleExportName(string expected)
