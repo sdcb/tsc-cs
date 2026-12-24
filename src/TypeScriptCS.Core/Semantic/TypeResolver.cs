@@ -5985,6 +5985,7 @@ public sealed class TypeResolver
     public TsType ResolveFunctionType(FunctionTypeSyntax function, IReadOnlyDictionary<string, TsType>? environment = null)
     {
         environment ??= EmptyEnvironment;
+        using var deferredBoundary = new DeferredAliasBoundary();
         var functionEnvironment = CreateMethodEnvironment(environment, function.TypeParameters);
         var parameters = ResolveRuntimeParameters(
             function.Parameters,
@@ -6224,6 +6225,13 @@ public sealed class TypeResolver
 
         if (symbol is TypeAliasSymbol alias)
         {
+            if (alias.IsResolving &&
+                !TypeAliasSymbol.HasDeferredBoundarySince(alias) &&
+                IsDirectAliasResolutionCycle(alias))
+            {
+                MarkCircularTypeAliases(alias);
+            }
+
             return TypeRelations.WithInstantiationIdentity(
                 alias.Instantiate(arguments),
                 alias,
@@ -7529,6 +7537,18 @@ public sealed class TypeResolver
             indexSignatures: members.IndexSignatures);
     }
 
+    // Provenance: pinned typescript-go resolves object/function type members and mapped
+    // name/template types lazily (resolveObjectTypeMembers, getTemplateTypeFromMappedType).
+    // This resolver resolves those positions eagerly while tracking which alias-resolution
+    // frames are inside a deferred boundary so recursive alias references across them remain
+    // legal.
+    private readonly struct DeferredAliasBoundary : IDisposable
+    {
+        public DeferredAliasBoundary() => TypeAliasSymbol.EnterDeferredBoundary();
+
+        public void Dispose() => TypeAliasSymbol.ExitDeferredBoundary();
+    }
+
     private TsType ResolveMappedType(MappedTypeSyntax mapped, IReadOnlyDictionary<string, TsType> environment)
     {
         TypeAliasSymbol? referencedAlias = null;
@@ -7536,16 +7556,20 @@ public sealed class TypeResolver
             keyReference.TypeArguments.Count == 0 &&
             _types.TryGetValue(keyReference.TypeName.Value, out var keySymbol))
         {
-            referencedAlias = keySymbol as TypeAliasSymbol;
+            referencedAlias = TryUnwrapReferencedTypeAlias(keySymbol);
         }
 
-        if (referencedAlias is not null && referencedAlias.IsResolving)
+        if (referencedAlias is not null &&
+            referencedAlias.IsResolving &&
+            !TypeAliasSymbol.HasDeferredBoundarySince(referencedAlias))
         {
             MarkCircularTypeAliases(referencedAlias);
         }
 
         var constraint = ResolveType(mapped.Constraint, environment);
-        if (referencedAlias is not null && (referencedAlias.IsCircular || referencedAlias.IsResolving))
+        if (referencedAlias is not null &&
+            (referencedAlias.IsCircular ||
+             (referencedAlias.IsResolving && !TypeAliasSymbol.HasDeferredBoundarySince(referencedAlias))))
         {
             ReportCircularMappedConstraint(mapped);
         }
@@ -7621,8 +7645,14 @@ public sealed class TypeResolver
 
         var parameter = new TypeParameterType(mapped.TypeParameterName.Value, constraint, identity: mapped);
         builder[mapped.TypeParameterName.Value] = parameter;
-        var nameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, builder);
-        var valueType = mapped.Type is null ? PrimitiveType.Any : ResolveType(mapped.Type, builder);
+        TsType? nameType;
+        TsType valueType;
+        using (new DeferredAliasBoundary())
+        {
+            nameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, builder);
+            valueType = mapped.Type is null ? PrimitiveType.Any : ResolveType(mapped.Type, builder);
+        }
+
         CheckMappedTypeKeyConstraint(
             mapped,
             constraint,
@@ -7642,8 +7672,11 @@ public sealed class TypeResolver
             var rebindableBuilder = builder.ToImmutable().ToBuilder();
             rebindableBuilder[templateOperandName] = rebindableSourceParameter;
             var rebindableEnvironment = rebindableBuilder.ToImmutable();
-            rebindableNameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, rebindableEnvironment);
-            rebindableValueType = mapped.Type is null ? null : ResolveType(mapped.Type, rebindableEnvironment);
+            using (new DeferredAliasBoundary())
+            {
+                rebindableNameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, rebindableEnvironment);
+                rebindableValueType = mapped.Type is null ? null : ResolveType(mapped.Type, rebindableEnvironment);
+            }
         }
 
         var isReadonly = (mapped.Modifiers & SyntaxModifiers.Readonly) != 0;
@@ -7757,7 +7790,7 @@ public sealed class TypeResolver
         var startIndex = -1;
         for (var i = stack.Count - 1; i >= 0; i--)
         {
-            if (ReferenceEquals(stack[i], referencedAlias))
+            if (ReferenceEquals(stack[i].Alias, referencedAlias))
             {
                 startIndex = i;
                 break;
@@ -7768,16 +7801,79 @@ public sealed class TypeResolver
         {
             for (var i = startIndex; i < stack.Count; i++)
             {
-                ReportCircularTypeAlias(stack[i]);
+                var alias = stack[i].Alias;
+                alias.Resolver.ReportCircularTypeAlias(alias);
             }
         }
         else
         {
-            ReportCircularTypeAlias(referencedAlias);
+            referencedAlias.Resolver.ReportCircularTypeAlias(referencedAlias);
         }
     }
 
-    private void ReportCircularTypeAlias(TypeAliasSymbol alias)
+    private static bool IsDirectAliasResolutionCycle(TypeAliasSymbol referencedAlias)
+    {
+        var stack = TypeAliasSymbol.ResolutionStack;
+        var startIndex = -1;
+        for (var i = stack.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(stack[i].Alias, referencedAlias))
+            {
+                startIndex = i;
+                break;
+            }
+        }
+
+        if (startIndex < 0)
+        {
+            return false;
+        }
+
+        for (var i = startIndex; i < stack.Count; i++)
+        {
+            if (!IsDirectAliasReference(stack[i].Alias.Declaration.Type))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsDirectAliasReference(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type is TypeReferenceSyntax { TypeName: IdentifierNameSyntax, TypeArguments.Count: 0 };
+    }
+
+    private static TypeAliasSymbol? TryUnwrapReferencedTypeAlias(TypeSymbol? symbol)
+    {
+        HashSet<ImportedTypeSymbol>? visited = null;
+        while (symbol is ImportedTypeSymbol imported)
+        {
+            visited ??= new HashSet<ImportedTypeSymbol>(ReferenceEqualityComparer.Instance);
+            if (!visited.Add(imported))
+            {
+                return null;
+            }
+
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } target)
+            {
+                return null;
+            }
+
+            symbol = target;
+        }
+
+        return symbol as TypeAliasSymbol;
+    }
+
+    internal void ReportCircularTypeAlias(TypeAliasSymbol alias)
     {
         alias.IsCircular = true;
         if (alias.CircularityReported)
@@ -8793,7 +8889,10 @@ public sealed class TypeResolver
                         _resolvingPropertySignatures.Push(property);
                         try
                         {
-                            propertyType = ResolveType(property.Type, environment);
+                            using (new DeferredAliasBoundary())
+                            {
+                                propertyType = ResolveType(property.Type, environment);
+                            }
                         }
                         finally
                         {
@@ -8818,7 +8917,12 @@ public sealed class TypeResolver
                     ValidateComputedPropertyName(method.Name, environment);
                     if (method.AccessorKind == AccessorKind.Get)
                     {
-                        var getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
+                        TsType getterType;
+                        using (new DeferredAliasBoundary())
+                        {
+                            getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
+                        }
+
                         properties ??= new List<TsProperty>(members.Count);
                         AddOrMergeMemberProperty(properties, new TsProperty(
                             ResolvePropertyName(method.Name),
@@ -8835,11 +8939,14 @@ public sealed class TypeResolver
                         if (method.Parameters.Count > 0)
                         {
                             var setterBindings = CreateTypeQueryBindings();
-                            setterType = ResolveParameterWithTypeQueryBindings(
-                                method.Parameters[0],
-                                environment,
-                                setterBindings,
-                                reportUnusedRenames: true).Type;
+                            using (new DeferredAliasBoundary())
+                            {
+                                setterType = ResolveParameterWithTypeQueryBindings(
+                                    method.Parameters[0],
+                                    environment,
+                                    setterBindings,
+                                    reportUnusedRenames: true).Type;
+                            }
                         }
                         var setterName = ResolvePropertyName(method.Name);
                         var hasSetter = false;
@@ -8869,28 +8976,33 @@ public sealed class TypeResolver
                         break;
                     }
 
-                    var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
-                    var parameters = ResolveRuntimeParameters(
-                        method.Parameters,
-                        methodEnvironment,
-                        reportUnusedRenames: true,
-                        out var methodValueBindings);
+                    IReadOnlyDictionary<string, TsType> methodEnvironment;
+                    ParameterType[] parameters;
                     TypePredicateInfo? methodPredicate = null;
                     TsType methodReturnType;
-                    if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
+                    using (new DeferredAliasBoundary())
                     {
-                        methodPredicate = TypePredicateInfo.FromSyntax(
-                            methodTypePredicate,
-                            methodTypePredicate.Type is null
-                                ? null
-                                : ResolveTypeWithTypeQueryBindings(methodTypePredicate.Type, methodEnvironment, methodValueBindings));
-                        methodReturnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
-                    }
-                    else
-                    {
-                        methodReturnType = method.ReturnType is null
-                            ? PrimitiveType.Any
-                            : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
+                        methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
+                        parameters = ResolveRuntimeParameters(
+                            method.Parameters,
+                            methodEnvironment,
+                            reportUnusedRenames: true,
+                            out var methodValueBindings);
+                        if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
+                        {
+                            methodPredicate = TypePredicateInfo.FromSyntax(
+                                methodTypePredicate,
+                                methodTypePredicate.Type is null
+                                    ? null
+                                    : ResolveTypeWithTypeQueryBindings(methodTypePredicate.Type, methodEnvironment, methodValueBindings));
+                            methodReturnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
+                        }
+                        else
+                        {
+                            methodReturnType = method.ReturnType is null
+                                ? PrimitiveType.Any
+                                : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
+                        }
                     }
 
                     properties ??= new List<TsProperty>(members.Count);
@@ -8914,28 +9026,33 @@ public sealed class TypeResolver
                         (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
                     break;
                 case CallSignatureSyntax callSignature:
-                    var callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
-                    var callParameters = ResolveRuntimeParameters(
-                        callSignature.Parameters,
-                        callEnvironment,
-                        reportUnusedRenames: true,
-                        out var callValueBindings);
+                    IReadOnlyDictionary<string, TsType> callEnvironment;
+                    ParameterType[] callParameters;
                     TypePredicateInfo? callPredicate = null;
                     TsType callReturnType;
-                    if (callSignature.ReturnType is TypePredicateSyntax callTypePredicate)
+                    using (new DeferredAliasBoundary())
                     {
-                        callPredicate = TypePredicateInfo.FromSyntax(
-                            callTypePredicate,
-                            callTypePredicate.Type is null
-                                ? null
-                                : ResolveTypeWithTypeQueryBindings(callTypePredicate.Type, callEnvironment, callValueBindings));
-                        callReturnType = callTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
-                    }
-                    else
-                    {
-                        callReturnType = callSignature.ReturnType is null
-                            ? PrimitiveType.Any
-                            : ResolveTypeWithTypeQueryBindings(callSignature.ReturnType, callEnvironment, callValueBindings);
+                        callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
+                        callParameters = ResolveRuntimeParameters(
+                            callSignature.Parameters,
+                            callEnvironment,
+                            reportUnusedRenames: true,
+                            out var callValueBindings);
+                        if (callSignature.ReturnType is TypePredicateSyntax callTypePredicate)
+                        {
+                            callPredicate = TypePredicateInfo.FromSyntax(
+                                callTypePredicate,
+                                callTypePredicate.Type is null
+                                    ? null
+                                    : ResolveTypeWithTypeQueryBindings(callTypePredicate.Type, callEnvironment, callValueBindings));
+                            callReturnType = callTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
+                        }
+                        else
+                        {
+                            callReturnType = callSignature.ReturnType is null
+                                ? PrimitiveType.Any
+                                : ResolveTypeWithTypeQueryBindings(callSignature.ReturnType, callEnvironment, callValueBindings);
+                        }
                     }
 
                     (callSignatures ??= new List<FunctionType>()).Add(new FunctionType(
@@ -8945,15 +9062,21 @@ public sealed class TypeResolver
                         typePredicate: callPredicate));
                     break;
                 case ConstructSignatureSyntax constructSignature:
-                    var constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
-                    var constructParameters = ResolveRuntimeParameters(
-                        constructSignature.Parameters,
-                        constructEnvironment,
-                        reportUnusedRenames: true,
-                        out var constructValueBindings);
-                    var constructReturnType = constructSignature.ReturnType is null
-                        ? PrimitiveType.Any
-                        : ResolveTypeWithTypeQueryBindings(constructSignature.ReturnType, constructEnvironment, constructValueBindings);
+                    IReadOnlyDictionary<string, TsType> constructEnvironment;
+                    ParameterType[] constructParameters;
+                    TsType constructReturnType;
+                    using (new DeferredAliasBoundary())
+                    {
+                        constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
+                        constructParameters = ResolveRuntimeParameters(
+                            constructSignature.Parameters,
+                            constructEnvironment,
+                            reportUnusedRenames: true,
+                            out var constructValueBindings);
+                        constructReturnType = constructSignature.ReturnType is null
+                            ? PrimitiveType.Any
+                            : ResolveTypeWithTypeQueryBindings(constructSignature.ReturnType, constructEnvironment, constructValueBindings);
+                    }
                     (constructSignatures ??= new List<ConstructorType>()).Add(new ConstructorType(
                         constructParameters,
                         constructReturnType,

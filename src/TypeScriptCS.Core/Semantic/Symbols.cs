@@ -596,11 +596,16 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private readonly TypeAliasDeclarationSyntax _declaration;
     private readonly bool _allowsReentrantInstantiation;
 
+    internal readonly record struct ResolutionFrame(TypeAliasSymbol Alias, int DeferredBoundaryDepth);
+
     [ThreadStatic]
     private static HashSet<(TypeAliasSymbol Symbol, string ArgumentsKey)>? t_activeInstantiations;
 
     [ThreadStatic]
-    private static List<TypeAliasSymbol>? t_resolutionStack;
+    private static List<ResolutionFrame>? t_resolutionStack;
+
+    [ThreadStatic]
+    private static int t_deferredBoundaryDepth;
 
     public TypeAliasSymbol(TypeAliasDeclarationSyntax declaration, TypeResolver resolver)
         : base(declaration.Name.Value, declaration.Name.Span)
@@ -614,11 +619,48 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
 
+    internal TypeResolver Resolver => _resolver;
+
     /// <summary>Checker-owned memoized type and instantiation state for this alias.</summary>
     public TypeAliasLinks Links { get; } = new();
 
-    internal static IReadOnlyList<TypeAliasSymbol> ResolutionStack =>
+    internal static IReadOnlyList<ResolutionFrame> ResolutionStack =>
         t_resolutionStack is null ? [] : t_resolutionStack;
+
+    internal static void EnterDeferredBoundary() => t_deferredBoundaryDepth++;
+
+    internal static void ExitDeferredBoundary()
+    {
+        if (t_deferredBoundaryDepth > 0)
+        {
+            t_deferredBoundaryDepth--;
+        }
+    }
+
+    /// <summary>
+    /// True when a deferred (lazily resolved) type position has been entered since
+    /// <paramref name="alias"/> began resolving. In the pinned checker such positions do not
+    /// resolve until the alias's declared type is complete, so a recursive reference back to the
+    /// alias is legal rather than circular.
+    /// </summary>
+    internal static bool HasDeferredBoundarySince(TypeAliasSymbol alias)
+    {
+        var stack = t_resolutionStack;
+        if (stack is null)
+        {
+            return false;
+        }
+
+        for (var i = stack.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(stack[i].Alias, alias))
+            {
+                return stack[i].DeferredBoundaryDepth < t_deferredBoundaryDepth;
+            }
+        }
+
+        return false;
+    }
 
     internal bool IsResolving => Links.IsResolving;
 
@@ -650,7 +692,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
             Links.IsResolving = true;
             var stack = t_resolutionStack ??= [];
-            stack.Add(this);
+            stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
             try
             {
                 var environment = _resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
@@ -771,7 +813,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
         }
 
         var stack = t_resolutionStack ??= [];
-        stack.Add(this);
+        stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
         try
         {
             var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
