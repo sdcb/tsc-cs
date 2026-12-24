@@ -3673,6 +3673,55 @@ public sealed partial class Checker
         var inferenceIdentities = typeParameters.Count > 0
             ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
             : null;
+        if (inferenceIdentities is not null)
+        {
+            // Contextual callbacks can mention an unresolved callee type parameter in both
+            // their parameters and inferred return type (for example reduce's accumulator U).
+            // Bind from context-independent arguments that follow the callback before
+            // checking it so the callback receives the concrete parameter type rather than a
+            // circular candidate such as `number | U`.
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var parameter = i < parameters.Count ? parameters[i] : null;
+                if (parameter is null ||
+                    parameter.IsRest ||
+                    !ContainsAnyTypeParameterIdentity(parameter.Type, typeParameters) ||
+                    !NeedsContextualParameterInference(arguments[i], parameter.Type, typeParameters))
+                {
+                    continue;
+                }
+
+                for (var deferredIndex = i + 1; deferredIndex < arguments.Count && deferredIndex < parameters.Count; deferredIndex++)
+                {
+                    var deferredParameter = parameters[deferredIndex];
+                    if (deferredParameter.IsRest ||
+                        !ContainsAnyTypeParameterIdentity(deferredParameter.Type, typeParameters) ||
+                        !IsContextIndependentArgument(arguments[deferredIndex]))
+                    {
+                        continue;
+                    }
+
+                    TsType deferredType;
+                    _diagnosticSuppressionDepth++;
+                    try
+                    {
+                        deferredType = CheckExpression(arguments[deferredIndex]);
+                    }
+                    finally
+                    {
+                        _diagnosticSuppressionDepth--;
+                    }
+
+                    InferArgumentTypeArguments(
+                        deferredParameter.Type,
+                        deferredType,
+                        mapping,
+                        contextualReturnMapping,
+                        typeParameters);
+                }
+            }
+        }
+
         var argumentTypes = new TsType[arguments.Count];
         for (var i = 0; i < arguments.Count; i++)
         {
@@ -4052,6 +4101,47 @@ public sealed partial class Checker
         }
 
         return type is UnionType union && union.Types.Any(IsFunctionTypedInferenceCandidate);
+    }
+
+    private static bool NeedsContextualParameterInference(
+        ExpressionSyntax argument,
+        TsType parameterType,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        var expression = UnwrapParentheses(argument);
+        IReadOnlyList<ParameterSyntax> callbackParameters = expression switch
+        {
+            ArrowFunctionSyntax arrow => arrow.Parameters,
+            FunctionExpressionSyntax function => function.Declaration.Parameters,
+            _ => [],
+        };
+        if (callbackParameters.Count == 0 || callbackParameters[0].Type is not null ||
+            FindContextualFunctionType(parameterType) is not { Parameters.Count: > 0 } contextualFunction)
+        {
+            return false;
+        }
+
+        return ContainsAnyTypeParameterIdentity(contextualFunction.Parameters[0].Type, typeParameters);
+    }
+
+    private static bool IsContextIndependentArgument(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            LiteralExpressionSyntax or IdentifierExpressionSyntax => true,
+            AsExpressionSyntax or TypeAssertionExpressionSyntax => true,
+            PropertyAccessExpressionSyntax propertyAccess => IsContextIndependentArgument(propertyAccess.Expression),
+            ElementAccessExpressionSyntax elementAccess => IsContextIndependentArgument(elementAccess.Expression),
+            NonNullExpressionSyntax nonNull => IsContextIndependentArgument(nonNull.Expression),
+            ObjectLiteralExpressionSyntax objectLiteral => objectLiteral.Properties.All(static property =>
+                property is PropertyAssignmentSyntax assignment &&
+                IsContextIndependentArgument(assignment.Initializer)),
+            ArrayLiteralExpressionSyntax { Elements.Count: > 0 } arrayLiteral => arrayLiteral.Elements.All(static element =>
+                element is not SpreadElementSyntax and not OmittedExpressionSyntax &&
+                IsContextIndependentArgument(element)),
+            _ => false,
+        };
     }
 
     private static int ScoreOverloadCandidate(

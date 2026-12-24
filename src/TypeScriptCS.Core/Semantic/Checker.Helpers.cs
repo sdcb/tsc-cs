@@ -3400,6 +3400,16 @@ public sealed partial class Checker
             return true;
         }
 
+        if (target is ArrayType array)
+        {
+            return ShouldPreserveJsxLiteral(array.ElementType);
+        }
+
+        if (target is TupleType tuple)
+        {
+            return tuple.ElementTypes.Any(ShouldPreserveJsxLiteral);
+        }
+
         if (target is UnionType union)
         {
             return union.Types.Any(member => ShouldPreserveJsxLiteral(TypeRelations.Materialize(member)));
