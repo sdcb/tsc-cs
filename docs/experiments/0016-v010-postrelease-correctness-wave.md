@@ -67,12 +67,23 @@ Canonical projects (`20261223`):
 
 Frozen real-project batch `20261224-r3`:
 
+- Inputs: sonner `0d32cb4cdab9bba16d373bd2b73450c1ae4a321b` (236 files,
+  10,350,466 bytes), tsyringe `78222334f49265ea2874fac2c73284345c1124d9`
+  (71 files, 375,470 bytes), class-transformer
+  `a2734a5d154c9b0beb9a10555a04416bc371de06` (181 files, 4,066,659 bytes),
+  tsdoc `b314616a1ac607fab11b5197992550d47b49c76e` (60 files, 412,373 bytes).
 - Check: sonner, tsyringe, class-transformer, tsdoc — all PASS, 0 missing/extra.
 - Emit: sonner 5/5, tsyringe 41/41, class-transformer 68/68, tsdoc 59/59 —
   all byte-identical.
 
 Frozen real-project batch `20261224-r4`:
 
+- Inputs: valtio `26d8ca8cb6e5bb3b9516d429e50bc5aab1f42e0d` (116 files,
+  2,378,178 bytes), is `e9c026c611c1160eaad50da00be4e676b626018f` (185
+  files, 4,153,859 bytes), cmdk
+  `dd2250ed608443e8f32bafc5fa2d1d07a3746aa3` (593 files, 6,639,618 bytes),
+  floating-ui `799dfa3c01a50f6e777ea5bf543e5d9865f4cc9c` (401 files,
+  11,595,538 bytes).
 - Check: valtio, is, cmdk PASS; floating-ui remains 67 extra candidate
   diagnostics versus oracle exit 0.
 - Emit: valtio 14/14, is 3/3, cmdk 2/2 PASS; floating-ui emits 97/97
@@ -87,6 +98,8 @@ pwsh ./eng/conformance.ps1 -Mode run -NoBuild -Candidate artifacts/publish/win-x
 pwsh ./eng/conformance.ps1 -Mode run -Manifest benchmarks/conformance/heldout-20261224-stratified-v5.json -Candidate artifacts/publish/win-x64-aot/tsc-cs.exe -Oracle artifacts/tools/tsgo.exe -OutputDirectory artifacts/session-20261224/final3-v5-all -NoBuild -Baseline ''
 pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant check -OutputDirectory artifacts/session-20261224/canonical-final-check
 pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant emit -OutputDirectory artifacts/session-20261224/canonical-final-emit
+pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261224-r3 -ProjectRoot C:\Users\sdfly\scratch\tsc-cs-real-projects-20261224 -Variant check -OutputDirectory artifacts/session-20261224/r3-final-check
+pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261224-r4 -ProjectRoot C:\Users\sdfly\scratch\tsc-cs-real-projects-20261224-r4 -Variant check -OutputDirectory artifacts/session-20261224/r4-final-check
 ```
 
 ## Native AOT paired benchmark
