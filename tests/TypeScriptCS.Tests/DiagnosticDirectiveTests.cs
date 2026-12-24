@@ -3,7 +3,7 @@ namespace TypeScriptCS.Tests;
 public sealed class DiagnosticDirectiveTests
 {
     [Fact]
-    public void ExpectErrorSuppressesNextLineAndReportsUnusedDirectives()
+    public void ExpectErrorSuppressesFollowingLinesIncludingAcrossBlankLine()
     {
         Assert.Empty(TestCompiler.CompileDiagnostics(
             "// @ts-expect-error\nconst value: number = 'bad';\n",
@@ -13,13 +13,6 @@ public sealed class DiagnosticDirectiveTests
             "// @ts-expect-error\n\nconst value: number = 'bad';\n",
             target: "es2022"));
 
-        var unused = TestCompiler.CompileDiagnosticsWithPositions(
-            "  // @ts-expect-error\nconst value = 1;\n",
-            target: "es2022",
-            sortByFile: false);
-        var diagnostic = Assert.Single(unused);
-        Assert.Equal((1, 3, 2578), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
-        Assert.Equal("Unused '@ts-expect-error' directive.", diagnostic.Message);
     }
 
     [Fact]

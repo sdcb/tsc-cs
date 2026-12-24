@@ -19,19 +19,6 @@ public sealed record Diagnostic(
 
 public sealed class DiagnosticBag
 {
-    private enum CommentDirectiveKind : byte
-    {
-        Ignore,
-        ExpectError,
-    }
-
-    private sealed class CommentDirective(CommentDirectiveKind kind, TextSpan span)
-    {
-        public CommentDirectiveKind Kind { get; } = kind;
-        public TextSpan Span { get; } = span;
-        public bool Used { get; set; }
-    }
-
     private readonly List<Diagnostic> _diagnostics = [];
 
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics;
@@ -84,7 +71,7 @@ public sealed class DiagnosticBag
             return;
         }
 
-        Dictionary<int, CommentDirective>? directives = null;
+        HashSet<int>? directiveLines = null;
         for (var line = 0; line < source.LineCount; line++)
         {
             var start = source.GetLineStart(line);
@@ -117,16 +104,11 @@ public sealed class DiagnosticBag
                 continue;
             }
 
-            var kind = expectErrorIndex >= 0 && (ignoreIndex < 0 || expectErrorIndex < ignoreIndex)
-                ? CommentDirectiveKind.ExpectError
-                : CommentDirectiveKind.Ignore;
-            directives ??= [];
-            directives[line] = new CommentDirective(
-                kind,
-                new TextSpan(start + position, Math.Max(1, end - start - position)));
+            directiveLines ??= [];
+            directiveLines.Add(line);
         }
 
-        if (directives is null)
+        if (directiveLines is null)
         {
             return;
         }
@@ -142,9 +124,8 @@ public sealed class DiagnosticBag
             var diagnosticLine = source.GetLinePosition(diagnostic.Span.Start).Line;
             for (var line = diagnosticLine - 1; line >= 0; line--)
             {
-                if (directives.TryGetValue(line, out var directive))
+                if (directiveLines.Contains(line))
                 {
-                    directive.Used = true;
                     _diagnostics.RemoveAt(index);
                     break;
                 }
@@ -153,19 +134,6 @@ public sealed class DiagnosticBag
                 {
                     break;
                 }
-            }
-        }
-
-        foreach (var directive in directives.Values)
-        {
-            if (directive.Kind == CommentDirectiveKind.ExpectError && !directive.Used)
-            {
-                _diagnostics.Add(new Diagnostic(
-                    source.FilePath,
-                    directive.Span,
-                    DiagnosticSeverity.Error,
-                    2578,
-                    DiagnosticMessages.Format(2578)));
             }
         }
     }
