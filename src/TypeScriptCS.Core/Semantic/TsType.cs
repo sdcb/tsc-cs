@@ -2633,7 +2633,18 @@ public static class TypeRelations
                 {
                     if (sourceArray.ElementType is UnionType { FreshLiteralElements: { } literalElements })
                     {
-                        if (literalElements.Count != targetTuple.ElementTypes.Count)
+                        var missingRequiredElement = false;
+                        for (var missingIndex = literalElements.Count; missingIndex < targetTuple.ElementTypes.Count; missingIndex++)
+                        {
+                            if (!targetTuple.IsOptionalElement(missingIndex) &&
+                                !(missingIndex == targetTuple.ElementTypes.Count - 1 && targetTuple.ElementTypes[missingIndex] is ArrayType))
+                            {
+                                missingRequiredElement = true;
+                                break;
+                            }
+                        }
+
+                        if (literalElements.Count > targetTuple.ElementTypes.Count || missingRequiredElement)
                         {
                             failure = literalElements.Count < targetTuple.ElementTypes.Count
                                 ? new RelationFailure(
@@ -2721,7 +2732,16 @@ public static class TypeRelations
 
                 if (target is TupleType targetTuple)
                 {
-                    if (sourceTuple.ElementTypes.Count < targetTuple.ElementTypes.Count)
+                    var requiredTargetCount = 0;
+                    for (var requiredIndex = 0; requiredIndex < targetTuple.ElementTypes.Count; requiredIndex++)
+                    {
+                        if (!targetTuple.IsOptionalElement(requiredIndex))
+                        {
+                            requiredTargetCount++;
+                        }
+                    }
+
+                    if (sourceTuple.ElementTypes.Count < requiredTargetCount)
                     {
                         failure = new RelationFailure(
                             Mismatch(source, target).Message,

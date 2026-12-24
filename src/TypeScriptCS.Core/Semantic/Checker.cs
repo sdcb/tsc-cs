@@ -11380,7 +11380,10 @@ public sealed partial class Checker
 
             if (int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count)
             {
-                return tuple.ElementTypes[position];
+                var elementType = tuple.ElementTypes[position];
+                return position == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray
+                    ? restArray.ElementType
+                    : elementType;
             }
         }
 

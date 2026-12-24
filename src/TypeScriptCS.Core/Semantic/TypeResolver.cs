@@ -1797,6 +1797,9 @@ public sealed class TypeResolver
             ThisTypeSyntax => environment.TryGetValue("this", out var thisType) ? thisType : ThisType,
             RestTypeSyntax rest => ResolveType(rest.Type, environment),
             OptionalTypeSyntax optional => new UnionType([ResolveType(optional.Type, environment), PrimitiveType.Undefined]),
+            NamedTupleMemberSyntax named => named.IsOptional
+                ? new UnionType([ResolveType(named.Type, environment), PrimitiveType.Undefined])
+                : ResolveType(named.Type, environment),
             TypePredicateSyntax => PrimitiveType.Boolean,
             TemplateLiteralTypeSyntax template => ResolveTemplateLiteralType(template, environment),
             ImportTypeSyntax => ErrorType.Instance,
@@ -1934,10 +1937,10 @@ public sealed class TypeResolver
                 inner = optional.Type;
                 isOptional = true;
             }
-            else if (element is NamedTupleMemberSyntax named && named.IsOptional)
+            else if (element is NamedTupleMemberSyntax named)
             {
                 inner = named.Type;
-                isOptional = true;
+                isOptional = named.IsOptional;
             }
 
             if (element is RestTypeSyntax rest)
