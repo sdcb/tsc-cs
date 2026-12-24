@@ -2396,6 +2396,7 @@ public sealed partial class Checker
                 ArrayType array => array.ElementType,
                 TupleType tuple when tuple.ElementTypes.Count > 0 => new UnionType(tuple.ElementTypes),
                 PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
+                _ when TryGetIterableElementType(collectionType, out var iterableElement) => iterableElement,
                 _ => PrimitiveType.Any,
             };
 
