@@ -4435,11 +4435,17 @@ public sealed class TypeResolver
         values.Add(argumentType);
     }
 
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/inference.go getCommonSupertype / getSingleCommonSupertype /
+    // literalTypesWithSameBaseType. Non-combining argument inference strips nullable
+    // constituents from every candidate before selecting a common supertype (or a union
+    // of literals sharing one base type), then restores the combined nullable flags.
     private static TsType MergeSimpleCandidates(IReadOnlyList<TsType> candidates)
     {
         var unique = new List<TsType>(candidates.Count);
-        foreach (var candidate in candidates)
+        foreach (var rawCandidate in candidates)
         {
+            var candidate = TypeRelations.Materialize(rawCandidate);
             if (candidate.IsAny || candidate is ErrorType)
             {
                 return PrimitiveType.Any;
@@ -4452,13 +4458,180 @@ public sealed class TypeResolver
             }
         }
 
-        return unique.Count switch
+        if (unique.Count == 0)
         {
-            0 => PrimitiveType.Any,
-            1 => unique[0],
-            _ => UnionType.CreateFromResolvedTypes(unique.ToArray()),
-        };
+            return PrimitiveType.Any;
+        }
+
+        if (unique.Count == 1)
+        {
+            return unique[0];
+        }
+
+        var hasNull = false;
+        var hasUndefined = false;
+        foreach (var candidate in unique)
+        {
+            CollectSimpleNullableFlags(candidate, ref hasNull, ref hasUndefined);
+        }
+
+        var primary = new TsType[unique.Count];
+        for (var i = 0; i < unique.Count; i++)
+        {
+            primary[i] = TypeRelations.StrictNullChecks
+                ? RemoveSimpleNullish(unique[i])
+                : unique[i];
+        }
+
+        TsType supertype;
+        if (primary.All(static type => type.IsNever))
+        {
+            supertype = PrimitiveType.Never;
+        }
+        else if (SimpleLiteralTypesWithSameBaseType(primary))
+        {
+            supertype = UnionType.CreateFromResolvedTypes(primary);
+        }
+        else
+        {
+            supertype = FindSimpleCommonSupertype(primary);
+        }
+
+        if (!hasNull && !hasUndefined)
+        {
+            return supertype;
+        }
+
+        var nullable = new List<TsType>(3) { supertype };
+        if (hasNull)
+        {
+            nullable.Add(PrimitiveType.Null);
+        }
+
+        if (hasUndefined)
+        {
+            nullable.Add(PrimitiveType.Undefined);
+        }
+
+        return UnionType.CreateFromResolvedTypes(nullable.ToArray());
     }
+
+    private static void CollectSimpleNullableFlags(TsType rawType, ref bool hasNull, ref bool hasUndefined)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    CollectSimpleNullableFlags(member, ref hasNull, ref hasUndefined);
+                }
+
+                break;
+            case PrimitiveType { DisplayName: "null" }:
+                hasNull = true;
+                break;
+            case PrimitiveType { DisplayName: "undefined" }:
+                hasUndefined = true;
+                break;
+        }
+    }
+
+    private static TsType RemoveSimpleNullish(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var narrowed = RemoveSimpleNullish(member);
+                if (!narrowed.IsNever)
+                {
+                    kept.Add(narrowed);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
+            };
+        }
+
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        return type;
+    }
+
+    private static bool SimpleLiteralTypesWithSameBaseType(IReadOnlyList<TsType> types)
+    {
+        PrimitiveType? commonBaseType = null;
+        foreach (var rawType in types)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type.IsNever)
+            {
+                continue;
+            }
+
+            if (type is not LiteralType literal)
+            {
+                return false;
+            }
+
+            if (commonBaseType is null)
+            {
+                commonBaseType = literal.BaseType;
+                continue;
+            }
+
+            if (!ReferenceEquals(literal.BaseType, commonBaseType) &&
+                !TypeRelations.AreIdentical(literal.BaseType, commonBaseType))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static TsType FindSimpleCommonSupertype(IReadOnlyList<TsType> types)
+    {
+        var candidate = FindLeftmostSimpleType(types, SimpleIsStrictSubtypeOf);
+        if (types.All(type =>
+                ReferenceEquals(type, candidate) ||
+                TypeRelations.AreIdentical(type, candidate) ||
+                SimpleIsStrictSubtypeOf(type, candidate)))
+        {
+            return candidate;
+        }
+
+        return FindLeftmostSimpleType(types, TypeRelations.IsAssignableTo);
+    }
+
+    private static TsType FindLeftmostSimpleType(IReadOnlyList<TsType> types, Func<TsType, TsType, bool> related)
+    {
+        TsType? candidate = null;
+        foreach (var type in types)
+        {
+            if (candidate is null || related(candidate, type))
+            {
+                candidate = type;
+            }
+        }
+
+        return candidate ?? PrimitiveType.Never;
+    }
+
+    private static bool SimpleIsStrictSubtypeOf(TsType source, TsType target) =>
+        !ReferenceEquals(source, target) &&
+        !TypeRelations.AreIdentical(source, target) &&
+        TypeRelations.IsAssignableTo(source, target);
 
     private static bool IsSimpleSignatureApplicable(
         FunctionType signature,

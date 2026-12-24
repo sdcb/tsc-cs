@@ -5874,6 +5874,26 @@ public sealed partial class Checker
         var inferenceIdentities = typeParameters.Count > 0
             ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
             : null;
+        var argumentInferredIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        void InferArgument(TsType parameterType, TsType argumentType, bool replaceReturnIntersectionProvisional = false)
+        {
+            var existingKeys = new HashSet<object>(mapping.Keys, ReferenceEqualityComparer.Instance);
+            InferArgumentTypeArguments(
+                parameterType,
+                argumentType,
+                mapping,
+                contextualReturnMapping,
+                typeParameters,
+                replaceReturnIntersectionProvisional,
+                argumentInferredIdentities);
+            foreach (var key in mapping.Keys)
+            {
+                if (!existingKeys.Contains(key))
+                {
+                    argumentInferredIdentities.Add(key);
+                }
+            }
+        }
         if (!useTwoPassInference && inferenceIdentities is not null)
         {
             // Contextual callbacks can mention an unresolved callee type parameter in both
@@ -5913,12 +5933,7 @@ public sealed partial class Checker
                         _diagnosticSuppressionDepth--;
                     }
 
-                    InferArgumentTypeArguments(
-                        deferredParameter.Type,
-                        deferredType,
-                        mapping,
-                        contextualReturnMapping,
-                        typeParameters);
+                    InferArgument(deferredParameter.Type, deferredType);
                 }
             }
         }
@@ -5945,12 +5960,7 @@ public sealed partial class Checker
 
                 if (parameter is not null && typeParameters.Count > 0)
                 {
-                    InferArgumentTypeArguments(
-                        parameter.Type,
-                        new TupleType(argumentTypes[i..]),
-                        mapping,
-                        contextualReturnMapping,
-                        typeParameters);
+                    InferArgument(parameter.Type, new TupleType(argumentTypes[i..]));
                 }
 
                 break;
@@ -6037,7 +6047,7 @@ public sealed partial class Checker
                     argumentTypes[i] = new TupleType(tupleElements);
                     if (parameter is not null && typeParameters.Count > 0)
                     {
-                        InferArgumentTypeArguments(parameter.Type, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
+                        InferArgument(parameter.Type, argumentTypes[i]);
                     }
 
                     continue;
@@ -6210,13 +6220,7 @@ public sealed partial class Checker
                                     var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                                         ? restArray.ElementType
                                         : parameter.Type;
-                                    InferArgumentTypeArguments(
-                                        inferenceTarget,
-                                        argumentTypes[i],
-                                        mapping,
-                                        contextualReturnMapping,
-                                        typeParameters,
-                                        replaceReturnIntersectionProvisional);
+                                    InferArgument(inferenceTarget, argumentTypes[i], replaceReturnIntersectionProvisional);
                                 }
 
                                 continue;
@@ -6306,13 +6310,7 @@ public sealed partial class Checker
                     continue;
                 }
 
-                InferArgumentTypeArguments(
-                    inferenceTarget,
-                    argumentTypes[i],
-                    mapping,
-                    contextualReturnMapping,
-                    typeParameters,
-                    replaceReturnIntersectionProvisional);
+                InferArgument(inferenceTarget, argumentTypes[i], replaceReturnIntersectionProvisional);
             }
         }
 
@@ -6722,10 +6720,26 @@ public sealed partial class Checker
         Dictionary<object, TsType> mapping,
         Dictionary<object, TsType> contextualReturnMapping,
         IReadOnlyList<TypeParameterType> typeParameters,
-        bool replaceReturnIntersectionProvisional = false)
+        bool replaceReturnIntersectionProvisional = false,
+        HashSet<object>? argumentInferredIdentities = null)
     {
         if (contextualReturnMapping.Count == 0)
         {
+            // Provenance: pinned typescript-go internal/checker/checker.go inferTypeArguments
+            // accumulates candidates across all arguments and combines them later with
+            // getCovariantInference. The eager mapping path used Mapping.ContainsKey to stop
+            // after the first argument; when a direct type parameter was already inferred
+            // from an earlier argument in this call, merge the next argument through the
+            // same common-supertype/nullish path instead of discarding it.
+            if (argumentInferredIdentities is not null &&
+                TypeRelations.Materialize(parameterType) is TypeParameterType directTarget &&
+                argumentInferredIdentities.Contains(directTarget.Identity) &&
+                mapping.TryGetValue(directTarget.Identity, out var previousCandidate))
+            {
+                mapping[directTarget.Identity] = CombineInferenceCandidates([previousCandidate, argumentType]);
+                return;
+            }
+
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
         }
@@ -10076,6 +10090,11 @@ public sealed partial class Checker
         };
     }
 
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/inference.go getCommonSupertype / getSingleCommonSupertype /
+    // literalTypesWithSameBaseType. Non-combining inference strips nullish constituents
+    // from each candidate before selecting a common supertype (or a same-base literal
+    // union), then restores the combined nullable flags.
     private static TsType CombineInferenceCandidates(IReadOnlyList<TsType> candidates)
     {
         if (candidates.Count == 0)
@@ -10093,30 +10112,185 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
-        if (candidates.All(static candidate => candidate is LiteralType) &&
-            candidates.All(candidate =>
-                ((LiteralType)candidates[0]).BaseType.DisplayName == ((LiteralType)candidate).BaseType.DisplayName))
+        var unique = new List<TsType>(candidates.Count);
+        foreach (var rawCandidate in candidates)
         {
-            return new UnionType(candidates);
+            var candidate = TypeRelations.Materialize(rawCandidate);
+            if (candidate.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            if (!unique.Any(existing =>
+                    ReferenceEquals(existing, candidate) || AreKnownIdentical(existing, candidate)))
+            {
+                unique.Add(candidate);
+            }
         }
 
-        var combined = candidates[0];
-        for (var i = 1; i < candidates.Count; i++)
+        if (unique.Count == 1)
         {
-            var next = candidates[i];
-            if (AreKnownIdentical(combined, next))
+            return unique[0];
+        }
+
+        var hasNull = false;
+        var hasUndefined = false;
+        foreach (var candidate in unique)
+        {
+            CollectInferenceNullableFlags(candidate, ref hasNull, ref hasUndefined);
+        }
+
+        var primary = new TsType[unique.Count];
+        for (var i = 0; i < unique.Count; i++)
+        {
+            primary[i] = TypeRelations.StrictNullChecks
+                ? RemoveInferenceNullish(unique[i])
+                : unique[i];
+        }
+
+        TsType supertype;
+        if (primary.All(static type => type.IsNever))
+        {
+            supertype = PrimitiveType.Never;
+        }
+        else if (InferenceLiteralTypesWithSameBaseType(primary))
+        {
+            supertype = new UnionType(primary);
+        }
+        else
+        {
+            var candidate = FindLeftmostInferenceType(primary, IsStrictSubtypeForInference);
+            if (primary.All(type =>
+                    ReferenceEquals(type, candidate) ||
+                    AreKnownIdentical(type, candidate) ||
+                    IsStrictSubtypeForInference(type, candidate)))
+            {
+                supertype = candidate;
+            }
+            else
+            {
+                supertype = FindLeftmostInferenceType(primary, TypeRelations.IsAssignableTo);
+            }
+        }
+
+        if (!hasNull && !hasUndefined)
+        {
+            return supertype;
+        }
+
+        var members = new List<TsType>(3) { supertype };
+        if (hasNull)
+        {
+            members.Add(PrimitiveType.Null);
+        }
+
+        if (hasUndefined)
+        {
+            members.Add(PrimitiveType.Undefined);
+        }
+
+        return new UnionType(members);
+    }
+
+    private static void CollectInferenceNullableFlags(TsType rawType, ref bool hasNull, ref bool hasUndefined)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    CollectInferenceNullableFlags(member, ref hasNull, ref hasUndefined);
+                }
+
+                break;
+            case PrimitiveType { DisplayName: "null" }:
+                hasNull = true;
+                break;
+            case PrimitiveType { DisplayName: "undefined" }:
+                hasUndefined = true;
+                break;
+        }
+    }
+
+    private static TsType RemoveInferenceNullish(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var narrowed = RemoveInferenceNullish(member);
+                if (!narrowed.IsNever)
+                {
+                    kept.Add(narrowed);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
+        }
+
+        return type is PrimitiveType { DisplayName: "null" or "undefined" }
+            ? PrimitiveType.Never
+            : type;
+    }
+
+    private static bool InferenceLiteralTypesWithSameBaseType(IReadOnlyList<TsType> types)
+    {
+        PrimitiveType? commonBaseType = null;
+        foreach (var rawType in types)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type.IsNever)
             {
                 continue;
             }
 
-            if (TypeRelations.IsAssignableTo(combined, next))
+            if (type is not LiteralType literal)
             {
-                combined = next;
+                return false;
+            }
+
+            if (commonBaseType is null)
+            {
+                commonBaseType = literal.BaseType;
+                continue;
+            }
+
+            if (!ReferenceEquals(literal.BaseType, commonBaseType) &&
+                !TypeRelations.AreIdentical(literal.BaseType, commonBaseType))
+            {
+                return false;
             }
         }
 
-        return combined;
+        return true;
     }
+
+    private static TsType FindLeftmostInferenceType(IReadOnlyList<TsType> types, Func<TsType, TsType, bool> related)
+    {
+        TsType? candidate = null;
+        foreach (var type in types)
+        {
+            if (candidate is null || related(candidate, type))
+            {
+                candidate = type;
+            }
+        }
+
+        return candidate ?? PrimitiveType.Never;
+    }
+
+    private static bool IsStrictSubtypeForInference(TsType source, TsType target) =>
+        !ReferenceEquals(source, target) &&
+        !AreKnownIdentical(source, target) &&
+        TypeRelations.IsAssignableTo(source, target);
 
     private static void InferFromIntersectionArgument(
         TsType parameterType,
@@ -16511,6 +16685,14 @@ public sealed partial class Checker
         if (target is UnionType targetUnion)
         {
             return targetUnion.Types.Any(member => TypesOverlapForAssertion(source, member));
+        }
+
+        // Provenance: upstream isTypeComparableTo uses the comparable relation, where
+        // never is comparable to every type in both directions. Only null/undefined
+        // themselves are restricted to matching display names.
+        if (source.IsNever || target.IsNever)
+        {
+            return true;
         }
 
         if (source is PrimitiveType { DisplayName: "null" or "undefined" } || target is PrimitiveType { DisplayName: "null" or "undefined" })
