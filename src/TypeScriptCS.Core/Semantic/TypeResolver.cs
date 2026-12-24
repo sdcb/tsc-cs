@@ -3219,11 +3219,15 @@ public sealed class TypeResolver
 
             var inferenceEnvironment = builder.ToImmutable();
             TsType? inferred = null;
+            var sawReturnStatement = false;
+            var sawBareReturn = false;
             foreach (var returnStatement in EnumerateReturnStatements(declaration.Body))
             {
+                sawReturnStatement = true;
                 if (returnStatement.Expression is not { } returnExpression)
                 {
-                    return PrimitiveType.Any;
+                    sawBareReturn = true;
+                    continue;
                 }
 
                 var returnType = InferSimpleReturnExpressionType(returnExpression, inferenceEnvironment);
@@ -3235,7 +3239,14 @@ public sealed class TypeResolver
                 inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
             }
 
-            return inferred ?? PrimitiveType.Any;
+            if (!sawReturnStatement || inferred is null)
+            {
+                return PrimitiveType.Void;
+            }
+
+            return sawBareReturn
+                ? new UnionType([inferred, PrimitiveType.Undefined])
+                : inferred;
         }
         finally
         {

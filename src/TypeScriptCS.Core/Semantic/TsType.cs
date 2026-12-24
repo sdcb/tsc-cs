@@ -2919,6 +2919,22 @@ public static class TypeRelations
                     out failure);
             }
 
+            if (source is FunctionType &&
+                target is ObjectType targetConstructable &&
+                targetConstructable.ConstructSignatures.Count > 0 &&
+                targetConstructable.Properties.Count == 0 &&
+                targetConstructable.IndexSignatures.Count == 0 &&
+                targetConstructable.CallSignatures.Count == 0)
+            {
+                // Provenance: internal/checker/relater.go signaturesRelatedTo. A callable-only
+                // source provides no construct signature for a pure constructable object target.
+                var targetSignature = targetConstructable.ConstructSignatures[0];
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{source.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(targetSignature)}'."]);
+                return false;
+            }
+
             if (source is ConstructorType sourceConstructorType &&
                 target is ObjectType targetConstructableObject &&
                 targetConstructableObject.ConstructSignatures.Count > 0)
