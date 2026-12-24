@@ -3493,6 +3493,34 @@ public sealed class TypeResolver
         }
     }
 
+    internal void PushNamespaceScope(NamespaceScope scope)
+    {
+        _namespaceScopes.Push(scope);
+    }
+
+    internal int PushDeclarationNamespaceScopes(ValueSymbol symbol)
+    {
+        SyntaxNode? declaration = (SyntaxNode?)symbol.VariableDeclaration ?? symbol.FunctionDeclaration;
+        if (declaration is null ||
+            !_declarationNamespaces.TryGetValue(declaration, out var scope))
+        {
+            return 0;
+        }
+
+        var chain = new List<NamespaceScope>();
+        for (var current = scope; current is not null; current = current.Parent)
+        {
+            chain.Add(current);
+        }
+
+        for (var i = chain.Count - 1; i >= 0; i--)
+        {
+            _namespaceScopes.Push(chain[i]);
+        }
+
+        return chain.Count;
+    }
+
     internal void RegisterNestedNamespace(IReadOnlyList<string> namespacePath, bool isExported)
     {
         var scope = GetOrCreateNamespace(namespacePath[0]);
@@ -3668,6 +3696,7 @@ public sealed class TypeResolver
 
         if (valueSymbol is not null && !skipValueRegistration)
         {
+            RegisterValueDeclarationNamespaces(scope, valueSymbol);
             if (registerValueForExportOnly)
             {
                 if (exported && !scope.ExportedValues.ContainsKey(valueSymbol.Name))
@@ -3744,7 +3773,21 @@ public sealed class TypeResolver
                 scope.ExportedValues[registeredValue.Name] = registeredValue;
             }
 
+            RegisterValueDeclarationNamespaces(scope, registeredValue);
             EnsureDeferredNamespaceFunctionType(registeredValue);
+        }
+    }
+
+    private void RegisterValueDeclarationNamespaces(NamespaceScope scope, ValueSymbol symbol)
+    {
+        if (symbol.VariableDeclaration is { } variableDeclaration)
+        {
+            _declarationNamespaces[variableDeclaration] = scope;
+        }
+
+        foreach (var functionDeclaration in symbol.FunctionDeclarations)
+        {
+            _declarationNamespaces[functionDeclaration] = scope;
         }
     }
 

@@ -565,9 +565,10 @@ public sealed partial class Checker
     private ValueSymbol CreateNamespaceValueSymbol(IdentifierNameSyntax name, ModuleBlockSyntax block, bool isAmbient = false)
     {
         ObjectType? namespaceType = null;
+        var namespacePath = new[] { name.Value };
         ObjectType ResolveNamespaceType() => namespaceType ??= new ObjectType(
             name.Value,
-            () => CreateNamespaceProperties(block, isAmbient));
+            () => CreateNamespaceProperties(block, isAmbient, namespacePath));
 
         return new ValueSymbol(name.Value, name.Span)
         {
@@ -577,7 +578,26 @@ public sealed partial class Checker
         };
     }
 
-    private IReadOnlyList<TsProperty> CreateNamespaceProperties(ModuleBlockSyntax block, bool isAmbient)
+    private IReadOnlyList<TsProperty> CreateNamespaceProperties(
+        ModuleBlockSyntax block,
+        bool isAmbient,
+        IReadOnlyList<string> namespacePath)
+    {
+        var namespaceScopeCount = _resolver.PushNamespaceScopes(namespacePath);
+        try
+        {
+            return CreateNamespacePropertiesCore(block, isAmbient, namespacePath);
+        }
+        finally
+        {
+            _resolver.PopNamespaceScopes(namespaceScopeCount);
+        }
+    }
+
+    private IReadOnlyList<TsProperty> CreateNamespacePropertiesCore(
+        ModuleBlockSyntax block,
+        bool isAmbient,
+        IReadOnlyList<string> namespacePath)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var properties = new List<TsProperty>();
@@ -636,7 +656,10 @@ public sealed partial class Checker
                 case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                     var nestedAmbient = isAmbient || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
-                    var nestedProperties = CreateNamespaceProperties(nestedBlock, nestedAmbient);
+                    var nestedProperties = CreateNamespaceProperties(
+                        nestedBlock,
+                        nestedAmbient,
+                        [.. namespacePath, nestedName.Value]);
                     properties.Add(new TsProperty(
                         nestedName.Value,
                         new ObjectType(nestedName.Value, () => nestedProperties),
@@ -1009,10 +1032,18 @@ public sealed partial class Checker
         }
 
         symbol.IsTypeResolved = true;
-        ResolveValueSymbolTypeCore(symbol, topLevel);
-        if (symbol.HasMergedNamespaces)
+        var namespaceScopeCount = _resolver.PushDeclarationNamespaceScopes(symbol);
+        try
         {
-            symbol.Type = symbol.ApplyMergedNamespaces(symbol.Type);
+            ResolveValueSymbolTypeCore(symbol, topLevel);
+            if (symbol.HasMergedNamespaces)
+            {
+                symbol.Type = symbol.ApplyMergedNamespaces(symbol.Type);
+            }
+        }
+        finally
+        {
+            _resolver.PopNamespaceScopes(namespaceScopeCount);
         }
     }
 
@@ -16347,7 +16378,15 @@ public sealed partial class Checker
                 namespaceType.Target.Module.FilePath.Contains("::", StringComparison.Ordinal) &&
                 valueSymbol.VariableDeclaration is { Type: { } nestedTypeSyntax })
             {
-                return _resolver.ResolveType(nestedTypeSyntax, CurrentTypeEnvironment);
+                _resolver.PushNamespaceScope(namespaceType.Target.CreateExportedNamespaceScope(namespaceType.DisplayName));
+                try
+                {
+                    return _resolver.ResolveType(nestedTypeSyntax, CurrentTypeEnvironment);
+                }
+                finally
+                {
+                    _resolver.PopNamespaceScopes(1);
+                }
             }
 
             owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
