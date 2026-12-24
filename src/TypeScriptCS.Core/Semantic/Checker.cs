@@ -14454,10 +14454,88 @@ public sealed partial class Checker
                 out usedUnconstrainedFallbackTypeParameter);
         }
 
+        void InferParameterTypes()
+        {
+            var parameterHasRest = parameterFunction.Parameters.LastOrDefault()?.IsRest == true;
+            var parameterRestIndex = parameterHasRest ? parameterFunction.Parameters.Count - 1 : parameterFunction.Parameters.Count;
+            for (var i = 0; i < parameterRestIndex && i < instantiatedArgument.Parameters.Count; i++)
+            {
+                if (state.IsComplete || state.RemainingSteps <= 0)
+                {
+                    return;
+                }
+
+                InferTypeArgumentsCore(parameterFunction.Parameters[i].Type, instantiatedArgument.Parameters[i].Type, state, depth + 1);
+            }
+
+            if (!parameterHasRest || state.IsComplete || state.RemainingSteps <= 0)
+            {
+                return;
+            }
+
+            var restParameter = parameterFunction.Parameters[parameterRestIndex];
+            var remainingArguments = instantiatedArgument.Parameters.Skip(parameterRestIndex).ToArray();
+            if (remainingArguments.Length == 1 && remainingArguments[0].IsRest)
+            {
+                InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
+                return;
+            }
+
+            if (remainingArguments.Length == 1 &&
+                !remainingArguments[0].IsRest &&
+                restParameter.Type is TypeParameterType)
+            {
+                InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
+                return;
+            }
+
+            if (restParameter.Type is ArrayType restArray)
+            {
+                foreach (var remainingArgument in remainingArguments)
+                {
+                    if (state.IsComplete || state.RemainingSteps <= 0)
+                    {
+                        break;
+                    }
+
+                    InferTypeArgumentsCore(restArray.ElementType, remainingArgument.Type, state, depth + 1);
+                }
+
+                return;
+            }
+
+            var tupleElements = new List<TsType>(remainingArguments.Length);
+            for (var i = 0; i < remainingArguments.Length; i++)
+            {
+                var remainingArgument = remainingArguments[i];
+                if (remainingArgument.IsRest && remainingArgument.Type is TupleType argumentRestTuple)
+                {
+                    tupleElements.AddRange(argumentRestTuple.ElementTypes);
+                }
+                else if (remainingArgument.IsRest && remainingArgument.Type is ArrayType argumentRestArray)
+                {
+                    tupleElements.Add(new ArrayType(argumentRestArray.ElementType, argumentRestArray.IsReadonly));
+                }
+                else
+                {
+                    tupleElements.Add(remainingArgument.Type);
+                }
+            }
+
+            InferTypeArgumentsCore(restParameter.Type, new TupleType(tupleElements), state, depth + 1);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromSignature
+        // applies parameter inference before return-type inference. Keeping that order prevents
+        // large recursive return types (for example ReactNode) from consuming the inference
+        // step budget before the callable's own parameter type parameters are inferred.
+        InferParameterTypes();
+
         if (!usedUnconstrainedFallbackTypeParameter)
         {
             InferTypeArgumentsCore(parameterFunction.ReturnType, instantiatedArgument.ReturnType, state, depth + 1);
         }
+
         if (parameterFunction.TypePredicate is { } parameterPredicate &&
             instantiatedArgument.TypePredicate is { } argumentPredicate)
         {
@@ -14467,74 +14545,6 @@ public sealed partial class Checker
                 state,
                 depth + 1);
         }
-
-        var parameterHasRest = parameterFunction.Parameters.LastOrDefault()?.IsRest == true;
-        var parameterRestIndex = parameterHasRest ? parameterFunction.Parameters.Count - 1 : parameterFunction.Parameters.Count;
-        for (var i = 0; i < parameterRestIndex && i < instantiatedArgument.Parameters.Count; i++)
-        {
-            if (state.IsComplete || state.RemainingSteps <= 0)
-            {
-                return;
-            }
-
-            InferTypeArgumentsCore(parameterFunction.Parameters[i].Type, instantiatedArgument.Parameters[i].Type, state, depth + 1);
-        }
-
-        if (!parameterHasRest || state.IsComplete || state.RemainingSteps <= 0)
-        {
-            return;
-        }
-
-        var restParameter = parameterFunction.Parameters[parameterRestIndex];
-        var remainingArguments = instantiatedArgument.Parameters.Skip(parameterRestIndex).ToArray();
-        if (remainingArguments.Length == 1 && remainingArguments[0].IsRest)
-        {
-            InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
-            return;
-        }
-
-        if (remainingArguments.Length == 1 &&
-            !remainingArguments[0].IsRest &&
-            restParameter.Type is TypeParameterType)
-        {
-            InferTypeArgumentsCore(restParameter.Type, remainingArguments[0].Type, state, depth + 1);
-            return;
-        }
-
-        if (restParameter.Type is ArrayType restArray)
-        {
-            foreach (var remainingArgument in remainingArguments)
-            {
-                if (state.IsComplete || state.RemainingSteps <= 0)
-                {
-                    break;
-                }
-
-                InferTypeArgumentsCore(restArray.ElementType, remainingArgument.Type, state, depth + 1);
-            }
-
-            return;
-        }
-
-        var tupleElements = new List<TsType>(remainingArguments.Length);
-        for (var i = 0; i < remainingArguments.Length; i++)
-        {
-            var remainingArgument = remainingArguments[i];
-            if (remainingArgument.IsRest && remainingArgument.Type is TupleType argumentRestTuple)
-            {
-                tupleElements.AddRange(argumentRestTuple.ElementTypes);
-            }
-            else if (remainingArgument.IsRest && remainingArgument.Type is ArrayType argumentRestArray)
-            {
-                tupleElements.Add(new ArrayType(argumentRestArray.ElementType, argumentRestArray.IsReadonly));
-            }
-            else
-            {
-                tupleElements.Add(remainingArgument.Type);
-            }
-        }
-
-        InferTypeArgumentsCore(restParameter.Type, new TupleType(tupleElements), state, depth + 1);
     }
 
     private static FunctionType EraseInferenceSignatureTypeParameters(

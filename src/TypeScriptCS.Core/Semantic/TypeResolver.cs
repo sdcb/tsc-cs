@@ -2319,6 +2319,9 @@ public sealed class TypeResolver
     [ThreadStatic]
     private static int t_objectPropertyTypeBoundaryDepth;
 
+    [ThreadStatic]
+    private static int t_typeParameterConstraintBoundaryDepth;
+
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
@@ -6988,7 +6991,7 @@ public sealed class TypeResolver
         return symbol.Type;
     }
 
-    private TsType InstantiateTypeAlias(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments)
+    internal TsType InstantiateTypeAlias(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments)
     {
         if (arguments.Count == 0 ||
             alias.Declaration.TypeParameters.Count == 0)
@@ -7067,7 +7070,17 @@ public sealed class TypeResolver
             // otherwise hit TypeAliasSymbol.Instantiate's active-argument guard before the
             // outer cache entry exists. Keep mapped-materialization cycles on the existing
             // circular-property/TS2589 path instead of converting them to lazy references.
-            if (t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth &&
+            //
+            // The same applies while eagerly recording an alias's declared type-parameter
+            // constraints. For `Shared<A, B extends Shared<A, B>>`, instantiating Shared<A, B>
+            // resolves B's constraint and re-enters Shared<A, B> with identical arguments before
+            // the outer mapped body is cached. The pinned checker defers that self-constraint;
+            // retain a lazy alias reference here while keeping direct conditional and mapped
+            // expansion cycles on the TS2589 path.
+            var constraintDeferralAllowed = t_typeParameterConstraintBoundaryDepth > frame.TypeParameterConstraintBoundaryDepth &&
+                !ContainsUnexpandedActiveAlias(arguments);
+            if ((t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth ||
+                 constraintDeferralAllowed) &&
                 TypeOperations.ActiveMapped is null)
             {
                 return TypeRelations.WithInstantiationIdentity(
@@ -7080,7 +7093,11 @@ public sealed class TypeResolver
             break;
         }
 
-        active.Add(new ActiveAliasInstantiation(alias, argumentsKey, t_objectPropertyTypeBoundaryDepth));
+        active.Add(new ActiveAliasInstantiation(
+            alias,
+            argumentsKey,
+            t_objectPropertyTypeBoundaryDepth,
+            t_typeParameterConstraintBoundaryDepth));
         try
         {
             return TypeRelations.WithInstantiationIdentity(
@@ -7098,7 +7115,47 @@ public sealed class TypeResolver
     private readonly record struct ActiveAliasInstantiation(
         TypeAliasSymbol Alias,
         string ArgumentsKey,
-        int ObjectPropertyTypeBoundaryDepth);
+        int ObjectPropertyTypeBoundaryDepth,
+        int TypeParameterConstraintBoundaryDepth);
+
+    private static bool ContainsUnexpandedActiveAlias(IReadOnlyList<TsType> arguments, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        foreach (var argument in arguments)
+        {
+            switch (argument)
+            {
+                case TypeAliasReference reference when reference.Alias.IsResolving:
+                    if (!TypeAliasSymbol.HasDeferredBoundarySince(reference.Alias))
+                    {
+                        return true;
+                    }
+
+                    if (ContainsUnexpandedActiveAlias(reference.Arguments, depth + 1))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case TypeAliasReference reference when ContainsUnexpandedActiveAlias(reference.Arguments, depth + 1):
+                    return true;
+                case UnionType union when ContainsUnexpandedActiveAlias(union.Types, depth + 1):
+                    return true;
+                case IntersectionType intersection when ContainsUnexpandedActiveAlias(intersection.Types, depth + 1):
+                    return true;
+                case ArrayType array when ContainsUnexpandedActiveAlias([array.ElementType], depth + 1):
+                    return true;
+                case TupleType tuple when ContainsUnexpandedActiveAlias(tuple.ElementTypes, depth + 1):
+                    return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool IsArrayWrapperAliasDeclaration(TypeSyntax type)
     {
@@ -8816,6 +8873,13 @@ public sealed class TypeResolver
         public DeferredObjectPropertyTypeBoundary() => t_objectPropertyTypeBoundaryDepth++;
 
         public void Dispose() => t_objectPropertyTypeBoundaryDepth--;
+    }
+
+    private readonly struct DeferredTypeParameterConstraintBoundary : IDisposable
+    {
+        public DeferredTypeParameterConstraintBoundary() => t_typeParameterConstraintBoundaryDepth++;
+
+        public void Dispose() => t_typeParameterConstraintBoundaryDepth--;
     }
 
     private TsType ResolveMappedType(MappedTypeSyntax mapped, IReadOnlyDictionary<string, TsType> environment)
@@ -11969,10 +12033,13 @@ public sealed class TypeResolver
             {
                 try
                 {
-                    environment[name] = ApplyResolvedConstraint(
-                        placeholder,
-                        ResolveType(syntax.Constraint, environment),
-                        defaultType: null);
+                    using (new DeferredTypeParameterConstraintBoundary())
+                    {
+                        environment[name] = ApplyResolvedConstraint(
+                            placeholder,
+                            ResolveType(syntax.Constraint, environment),
+                            defaultType: null);
+                    }
                 }
                 finally
                 {
@@ -11995,7 +12062,10 @@ public sealed class TypeResolver
             {
                 try
                 {
-                    declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
+                    using (new DeferredTypeParameterConstraintBoundary())
+                    {
+                        declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, environment);
+                    }
                 }
                 finally
                 {

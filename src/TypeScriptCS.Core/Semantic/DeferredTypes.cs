@@ -21,7 +21,9 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
 
     internal override TsType Materialize()
     {
-        var instantiated = Alias.Instantiate(Arguments);
+        // Route lazy alias materialization through the resolver so an in-progress instantiation
+        // participates in the same active-frame/deferred-cycle tracking as direct references.
+        var instantiated = Alias.Resolver.InstantiateTypeAlias(Alias, Arguments);
         if (instantiated is TypeAliasReference reference &&
             ReferenceEquals(reference.Alias, Alias) &&
             reference.Arguments.Count == Arguments.Count)
@@ -1036,6 +1038,14 @@ internal static class TypeOperations
     {
         var checkType = TypeRelations.Materialize(conditional.CheckType);
         var extendsType = TypeRelations.Materialize(conditional.ExtendsType);
+        // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType /
+        // isDeferredType. An `any` or `unknown` check only needs the extends operand's top-level
+        // generic shape. A concrete object/intersection that contains polymorphic `this` members
+        // (for example DOM element interfaces) is already instantiated and must not be deferred
+        // merely because ContainsUnresolved walks its members.
+        var extendsTypeUnresolved = checkType is PrimitiveType { DisplayName: "any" or "unknown" }
+            ? IsGenericConditionalExtendsOperand(extendsType)
+            : ContainsUnresolved(extendsType);
         // EvaluateConditionalBranch defers naked type parameters and symbolic unions, but
         // reading conditional.TrueType/FalseType forces their lazy resolvers with the
         // un-narrowed environment. Reject those operands first so the diagnostic-only
@@ -1044,7 +1054,7 @@ internal static class TypeOperations
         // surfaces as any for intrinsic string operations) must stay deferred as well.
         if ((checkType is DeferredType && checkType is not TemplateLiteralType) ||
             (extendsType is DeferredType && extendsType is not TemplateLiteralType) ||
-            ContainsUnresolved(extendsType) ||
+            extendsTypeUnresolved ||
             checkType is TypeParameterType or InferTypePlaceholder ||
             checkType is UnionType checkUnion &&
             checkUnion.Types.Any(static member =>
@@ -1112,6 +1122,27 @@ internal static class TypeOperations
         }
 
         return EvaluateConditionalBranch(checkType, extendsType, conditional.TrueType, conditional.FalseType);
+    }
+
+    private static bool IsGenericConditionalExtendsOperand(TsType type)
+    {
+        switch (type)
+        {
+            case TemplateLiteralType templateLiteral:
+                return ContainsUnresolved(templateLiteral);
+            case TypeParameterType:
+            case InferTypePlaceholder:
+            case DeferredType:
+                return true;
+            case NoInferType noInfer:
+                return IsGenericConditionalExtendsOperand(noInfer.Inner);
+            case UnionType union:
+                return union.Types.Any(IsGenericConditionalExtendsOperand);
+            case IntersectionType intersection:
+                return intersection.Types.Any(IsGenericConditionalExtendsOperand);
+            default:
+                return false;
+        }
     }
 
     private static TsType? EvaluateConditionalBranch(TsType checkType, TsType extendsType, TsType trueType, TsType falseType)
