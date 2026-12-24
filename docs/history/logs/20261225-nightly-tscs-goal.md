@@ -94,6 +94,8 @@ thread.
 ## Final verification at `e19b8cf`
 
 - xUnit: **2,096 passed / 0 failed / 0 skipped** (19 s).
+- Fresh detached worktree at `e19b8cf`: clean restore/build and **2,096/2,096
+  tests passed** in 15 s, confirming no dependency on main-worktree artifacts.
 - Conformance runner self-checks: **30/30 PASS**.
 - Curated gate: **PASS**, 179 passed / 27 retained oracle-baseline discrepancies /
   3 skipped; 0 candidate regressions, 0 new skips, 0 missing, 0 integrity failures.

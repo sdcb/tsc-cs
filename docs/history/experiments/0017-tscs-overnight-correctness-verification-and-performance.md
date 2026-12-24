@@ -108,6 +108,9 @@ oracle-versus-official-baseline discrepancies. None is a candidate-versus-pinned
 oracle mismatch. The frozen v1-v6 cohort now executes 337/337 candidate-clean
 configurations; v7/v8 add another 185/185.
 
+Clean-checkout reproducibility: a fresh detached worktree at `e19b8cf` restored
+all projects from scratch, built, and passed the same **2,096 tests** (15 s).
+
 ### Real projects
 
 All four frozen batches were re-run at `e19b8cf` with per-batch check then emit.
