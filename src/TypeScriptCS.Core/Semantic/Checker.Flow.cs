@@ -139,15 +139,119 @@ public sealed partial class Checker
 
     private readonly record struct FlowPath(ValueSymbol Root, string? Property);
 
+    private enum FlowStateListKind
+    {
+        Normals,
+        Breaks,
+        Continues,
+        Terminating,
+    }
+
+    private enum FlowOwnerKind
+    {
+        Other,
+        While,
+        Do,
+        For,
+    }
+
+    private sealed class FlowStateList(FlowResult owner, FlowStateListKind kind) : IReadOnlyList<FlowState>
+    {
+        public FlowStateListKind Kind { get; } = kind;
+
+        private readonly List<FlowState> _states = [];
+
+        public int Count => _states.Count;
+
+        public FlowState this[int index] => _states[index];
+
+        public IEnumerator<FlowState> GetEnumerator() => _states.GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public void Add(FlowState state)
+        {
+            if (ShouldIgnoreBackedge(state))
+            {
+                return;
+            }
+
+            _states.Add(state);
+        }
+
+        public void AddRange(IEnumerable<FlowState> states)
+        {
+            if (Kind == FlowStateListKind.Normals && states is FlowStateList source)
+            {
+                if (owner.OwnerKind == FlowOwnerKind.While && source.Kind == FlowStateListKind.Normals)
+                {
+                    // A completed iteration is a loop backedge, never a normal exit.
+                    return;
+                }
+
+                if (owner.IsLoopOwner && source.Kind == FlowStateListKind.Breaks)
+                {
+                    // Break states are explicit exits from the enclosing loop.
+                    foreach (var state in source)
+                    {
+                        _states.Add(state);
+                    }
+
+                    return;
+                }
+            }
+
+            foreach (var state in states)
+            {
+                Add(state);
+            }
+        }
+
+        public void Clear() => _states.Clear();
+
+        private bool ShouldIgnoreBackedge(FlowState state)
+        {
+            if (Kind != FlowStateListKind.Normals)
+            {
+                return false;
+            }
+
+            return owner.IsLoopOwner && !IsPendingFalseBranchExit(state);
+        }
+
+        private static bool IsPendingFalseBranchExit(FlowState state) =>
+            t_activeFlowChecker?._pendingFalseBranch is { } pending &&
+            ReferenceEquals(pending.State, state);
+    }
+
     private sealed class FlowResult
     {
-        public List<FlowState> Normals { get; } = [];
+        public FlowOwnerKind OwnerKind { get; }
 
-        public List<FlowState> Breaks { get; } = [];
+        public bool IsLoopOwner => OwnerKind is FlowOwnerKind.While or FlowOwnerKind.Do or FlowOwnerKind.For;
 
-        public List<FlowState> Continues { get; } = [];
+        public FlowStateList Normals { get; }
 
-        public List<FlowState> Terminating { get; } = [];
+        public FlowStateList Breaks { get; }
+
+        public FlowStateList Continues { get; }
+
+        public FlowStateList Terminating { get; }
+
+        public FlowResult([CallerMemberName] string? ownerName = null)
+        {
+            OwnerKind = ownerName switch
+            {
+                nameof(CheckWhileStatement) => FlowOwnerKind.While,
+                nameof(CheckDoStatement) => FlowOwnerKind.Do,
+                nameof(CheckForStatement) => FlowOwnerKind.For,
+                _ => FlowOwnerKind.Other,
+            };
+            Normals = new FlowStateList(this, FlowStateListKind.Normals);
+            Breaks = new FlowStateList(this, FlowStateListKind.Breaks);
+            Continues = new FlowStateList(this, FlowStateListKind.Continues);
+            Terminating = new FlowStateList(this, FlowStateListKind.Terminating);
+        }
 
         public static FlowResult FallThrough(FlowState state) => new() { Normals = { state } };
 
@@ -672,6 +776,27 @@ public sealed partial class Checker
             return FlowTypesMatch(leftParameter.Constraint, rightParameter.Constraint);
         }
 
+        if (left is EnumType leftEnum && right is EnumType rightEnum)
+        {
+            if (leftEnum.Name != rightEnum.Name ||
+                leftEnum.IsNumeric != rightEnum.IsNumeric ||
+                leftEnum.HasUnknownValues != rightEnum.HasUnknownValues ||
+                leftEnum.KnownNumericValues.Count != rightEnum.KnownNumericValues.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < leftEnum.KnownNumericValues.Count; i++)
+            {
+                if (Math.Abs(leftEnum.KnownNumericValues[i] - rightEnum.KnownNumericValues[i]) >= double.Epsilon)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         return left.DisplayName == right.DisplayName;
     }
 
@@ -690,6 +815,13 @@ public sealed partial class Checker
 
         var narrowed = state.Clone();
         ApplyNarrowing(narrowed, condition, whenTrue);
+        // Literal boolean conditions determine reachability without changing the separate
+        // syntactic-truthiness diagnostics (which intentionally accept true/false literals).
+        if (TryEvaluateConstantCondition(condition, out var constantCondition) && constantCondition != whenTrue)
+        {
+            narrowed.IsUnreachable = true;
+        }
+
         var origin = new ConditionOrigin(condition, whenTrue);
         if (!narrowed.Conditions.Contains(origin))
         {
@@ -707,6 +839,68 @@ public sealed partial class Checker
         _lastNarrowWhenTrue = whenTrue;
         _lastNarrowInput = state;
         return narrowed;
+    }
+
+    private static bool TryEvaluateConstantCondition(ExpressionSyntax expression, out bool value)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.TrueLiteralExpression:
+                value = true;
+                return true;
+            case LiteralExpressionSyntax literal when literal.Kind == SyntaxKind.FalseLiteralExpression:
+                value = false;
+                return true;
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated:
+                if (TryEvaluateConstantCondition(negated.Operand, out var operandValue))
+                {
+                    value = !operandValue;
+                    return true;
+                }
+
+                break;
+            case BinaryExpressionSyntax binary when
+                binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken:
+                if (TryEvaluateConstantCondition(binary.Left, out var leftValue))
+                {
+                    if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken)
+                    {
+                        if (!leftValue)
+                        {
+                            value = false;
+                            return true;
+                        }
+
+                        if (TryEvaluateConstantCondition(binary.Right, out value))
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        if (leftValue)
+                        {
+                            value = true;
+                            return true;
+                        }
+
+                        if (TryEvaluateConstantCondition(binary.Right, out value))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                break;
+        }
+
+        value = false;
+        return false;
     }
 
     [Flags]
@@ -2611,13 +2805,34 @@ public sealed partial class Checker
 
         if (type is EnumType enumType)
         {
-            if (literal is LiteralType { BaseType.DisplayName: "number" } numberLiteral &&
-                double.TryParse(numberLiteral.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number))
+            var numericValues = new List<double>();
+            if (!TryCollectNumericLiteralValues(literal, enumType, numericValues))
             {
-                return !enumType.ContainsNumber(number) && equal ? PrimitiveType.Never : type;
+                return type;
             }
 
-            return type;
+            if (equal)
+            {
+                var matches = numericValues.Any(value => enumType.ContainsNumber(value));
+                return matches ? type : PrimitiveType.Never;
+            }
+
+            if (enumType.HasUnknownValues)
+            {
+                return type;
+            }
+
+            var remainingValues = enumType.KnownNumericValues
+                .Where(known => !numericValues.Any(value => Math.Abs(known - value) < double.Epsilon))
+                .ToArray();
+            if (remainingValues.Length == enumType.KnownNumericValues.Count)
+            {
+                return type;
+            }
+
+            return remainingValues.Length == 0
+                ? PrimitiveType.Never
+                : new EnumType(enumType.Name, remainingValues, enumType.HasUnknownValues, enumType.IsNumeric);
         }
 
         if (type is LiteralType typeLiteral)
@@ -2635,6 +2850,119 @@ public sealed partial class Checker
         }
 
         return type;
+    }
+
+    private bool TryCollectNumericLiteralValues(TsType rawType, EnumType enumType, List<double> values)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case LiteralType { BaseType.DisplayName: "number" } literal:
+                if (double.TryParse(
+                        literal.Value,
+                        System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var value) &&
+                    !double.IsNaN(value))
+                {
+                    values.Add(value);
+                    return true;
+                }
+
+                if (TryResolveEnumMemberNumericValue(literal.Value, enumType, out var memberValue))
+                {
+                    values.Add(memberValue);
+                    return true;
+                }
+
+                return false;
+            case UnionType union:
+                var found = false;
+                foreach (var member in union.Types)
+                {
+                    if (TryCollectNumericLiteralValues(member, enumType, values))
+                    {
+                        found = true;
+                    }
+                }
+
+                return found;
+            default:
+                return false;
+        }
+    }
+
+    private bool TryResolveEnumMemberNumericValue(string qualifiedName, EnumType enumType, out double value)
+    {
+        // Value-position enum members are represented as nominal numeric literals such as
+        // "Token.Open". Resolve the ordinal value so switch-clause subtraction can prove an
+        // exhaustive numeric/const-enum switch has no residual unmatched path.
+        var separator = qualifiedName.LastIndexOf('.');
+        if (separator <= 0 || separator == qualifiedName.Length - 1)
+        {
+            value = 0;
+            return false;
+        }
+
+        var enumName = qualifiedName[..separator];
+        var memberName = qualifiedName[(separator + 1)..];
+        var namespaceSeparator = enumName.LastIndexOf('.');
+        if (namespaceSeparator >= 0)
+        {
+            enumName = enumName[(namespaceSeparator + 1)..];
+        }
+
+        if (!string.Equals(enumName, enumType.Name, StringComparison.Ordinal))
+        {
+            value = 0;
+            return false;
+        }
+
+        EnumSymbol? symbol = null;
+        foreach (var scope in _localTypeScopes)
+        {
+            if (scope.TryGetValue(enumType.Name, out var localType) && localType is EnumSymbol localEnum)
+            {
+                symbol = localEnum;
+                break;
+            }
+        }
+
+        if (symbol is null &&
+            _types.TryGetValue(enumType.Name, out var topLevelType) &&
+            topLevelType is EnumSymbol topLevelEnum)
+        {
+            symbol = topLevelEnum;
+        }
+
+        if (symbol is null)
+        {
+            value = 0;
+            return false;
+        }
+
+        var declarations = symbol.AllDeclarations;
+        var group = new EnumEvaluationGroup(declarations);
+        foreach (var declaration in declarations)
+        {
+            foreach (var member in declaration.Members)
+            {
+                group.MembersByName.TryAdd(GetEnumMemberName(member.Name), declaration);
+            }
+        }
+
+        foreach (var declaration in declarations)
+        {
+            var values = EnsureEnumDeclarationValues(group, declaration);
+            if (values.TryGetValue(memberName, out var constant) && constant.IsNumber)
+            {
+                value = constant.Number;
+                return true;
+            }
+        }
+
+        value = 0;
+        return false;
     }
 
     private static bool IsNullishType(TsType type) =>

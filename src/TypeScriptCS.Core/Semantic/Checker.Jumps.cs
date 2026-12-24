@@ -95,15 +95,22 @@ public sealed partial class Checker
                     result.Terminating.AddRange(childResult.Terminating);
                     result.Breaks.AddRange(childResult.Breaks);
                     result.Continues.AddRange(childResult.Continues);
-                    clauseNormals = childResult.Normals;
+                    clauseNormals = childResult.Normals.ToList();
                     if (clauseNormals.Count == 0)
                     {
                         break;
                     }
                 }
 
-                result.Normals.AddRange(clauseNormals);
                 fallthrough = MergeStates(clauseNormals);
+            }
+
+            // Only normal completion of the final clause (including fallthrough from earlier
+            // clauses) reaches the statement after the switch. Empty case labels are merely
+            // entry labels for the next clause and must not become switch exits by themselves.
+            if (fallthrough is not null)
+            {
+                result.Normals.Add(fallthrough);
             }
 
             foreach (var breakState in result.Breaks)
