@@ -4601,9 +4601,12 @@ public sealed partial class Checker
 
         var looseNullish = loose && literal is PrimitiveType { DisplayName: "null" or "undefined" };
         var strictNullish = IsNullishType(literal);
-        if (type is PrimitiveType { DisplayName: "null" or "undefined" } nullishType)
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" or "void" } nullishType)
         {
-            var matches = looseNullish || strictNullish && nullishType.DisplayName == literal.DisplayName;
+            var matches = looseNullish ||
+                strictNullish && (
+                    nullishType.DisplayName == literal.DisplayName ||
+                    nullishType.DisplayName == "void" && literal.DisplayName == "undefined");
             return matches == equal ? type : PrimitiveType.Never;
         }
 
