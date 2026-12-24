@@ -8,6 +8,7 @@ namespace TypeScriptCS.Semantic;
 public sealed partial class Checker
 {
     private const char FlowPathSeparator = '\u001F';
+    private const char FlowPathPropertyEscape = '\u001E';
     private const string OptionalFlowPathProperty = "$optional";
 
     private readonly Dictionary<TsType, ValueSymbol> _flowThisSymbols = new(ReferenceEqualityComparer.Instance);
@@ -43,6 +44,9 @@ public sealed partial class Checker
     private readonly Dictionary<ValueSymbol, DestructuredBindingAlias> _destructuredBindingAliases = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, ExpressionSyntax> _narrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _activeNarrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, string> _flowElementKeyTokens = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, ValueSymbol> _flowElementKeySymbols = new(StringComparer.Ordinal);
+    private int _nextFlowElementKeyToken;
 
     // Arrow checks allocate their own FlowState; this thread-local bridge lets the
     // constructor seed it with the enclosing checker's already-narrowed const bindings.
@@ -915,7 +919,8 @@ public sealed partial class Checker
             }
 
             var firstSeparator = propertyPath.IndexOf(FlowPathSeparator);
-            var firstProperty = firstSeparator < 0 ? propertyPath : propertyPath[..firstSeparator];
+            var firstProperty = DecodeFlowPathProperty(
+                firstSeparator < 0 ? propertyPath : propertyPath[..firstSeparator]);
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == firstProperty);
             if (property is { IsOptional: false })
             {
@@ -3038,13 +3043,13 @@ public sealed partial class Checker
     {
         if (!propertyPath.Contains(FlowPathSeparator))
         {
-            return GetPropertyTypeForNarrowing(type, propertyPath, out exists);
+            return GetFlowPathSegmentTypeForNarrowing(type, propertyPath, out exists);
         }
 
         var current = type;
         foreach (var segment in propertyPath.Split(FlowPathSeparator))
         {
-            current = GetPropertyTypeForNarrowing(current, segment, out var segmentExists);
+            current = GetFlowPathSegmentTypeForNarrowing(current, segment, out var segmentExists);
             if (!segmentExists)
             {
                 exists = false;
@@ -3054,6 +3059,106 @@ public sealed partial class Checker
 
         exists = true;
         return current;
+    }
+
+    private TsType GetFlowPathSegmentTypeForNarrowing(TsType type, string segment, out bool exists)
+    {
+        if (_flowElementKeySymbols.TryGetValue(segment, out var keySymbol))
+        {
+            if (!keySymbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(keySymbol, topLevel: false);
+            }
+
+            return GetElementAccessTypeForNarrowing(type, keySymbol.Type, out exists);
+        }
+
+        return GetPropertyTypeForNarrowing(type, DecodeFlowPathProperty(segment), out exists);
+    }
+
+    private TsType GetElementAccessTypeForNarrowing(TsType rawType, TsType rawIndexType, out bool exists)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        while (indexType is TypeParameterType { Constraint: not null } constrainedIndex)
+        {
+            indexType = TypeRelations.Materialize(constrainedIndex.Constraint);
+        }
+
+        if (indexType is UnionType indexUnion)
+        {
+            var indexed = new List<TsType>();
+            foreach (var member in FlattenUnionMembers(indexUnion))
+            {
+                var memberType = GetElementAccessTypeForNarrowing(type, member, out var memberExists);
+                if (memberExists)
+                {
+                    indexed.Add(memberType);
+                }
+            }
+
+            exists = indexed.Count > 0;
+            return CombineFlowTypes(indexed);
+        }
+
+        if (type is UnionType union)
+        {
+            var indexed = new List<TsType>();
+            foreach (var member in FlattenUnionMembers(union))
+            {
+                if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+                {
+                    continue;
+                }
+
+                var memberType = GetElementAccessTypeForNarrowing(member, indexType, out var memberExists);
+                if (memberExists)
+                {
+                    indexed.Add(memberType);
+                }
+            }
+
+            exists = indexed.Count > 0;
+            return CombineFlowTypes(indexed);
+        }
+
+        if (type is TypeParameterType { Constraint: not null } constrainedType)
+        {
+            return GetElementAccessTypeForNarrowing(constrainedType.Constraint, indexType, out exists);
+        }
+
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            exists = false;
+            return PrimitiveType.Undefined;
+        }
+
+        if (type is ObjectType obj)
+        {
+            if (TypeOperations.TryGetLiteralKey(indexType, out var propertyName))
+            {
+                var propertyType = GetPropertyTypeForNarrowing(obj, propertyName, out exists);
+                if (!exists && obj.GetIndexValueType(indexType) is { } literalIndexType)
+                {
+                    exists = true;
+                    return literalIndexType;
+                }
+
+                return propertyType;
+            }
+
+            if (obj.GetIndexValueType(indexType) is { } indexValueType)
+            {
+                exists = true;
+                return indexValueType;
+            }
+
+            exists = false;
+            return PrimitiveType.Undefined;
+        }
+
+        exists = true;
+        return ResolveElementAccessType(type, indexType);
     }
 
     private void ApplyInNarrowing(FlowState state, BinaryExpressionSyntax binary, bool whenTrue)
@@ -3864,6 +3969,24 @@ public sealed partial class Checker
             return true;
         }
 
+        // Provenance: internal/checker/flow.go tryGetNameFromEntityNameExpression.
+        // Resolve literal element keys from the constant binding's declared type as well.
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+            symbol.IsConst &&
+            symbol.VariableDeclaration is not null)
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            if (TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(symbol.Type), out name))
+            {
+                return true;
+            }
+        }
+
         name = string.Empty;
         return false;
     }
@@ -4362,13 +4485,12 @@ public sealed partial class Checker
                     return false;
                 }
 
-                properties.Add(access.Name.Value);
+                properties.Add(EncodeFlowPathProperty(access.Name.Value));
                 expression = access.Expression;
                 continue;
             }
 
-            if (expression is ElementAccessExpressionSyntax element &&
-                TryEvalPropertyKey(element.ArgumentExpression, out var propertyName))
+            if (expression is ElementAccessExpressionSyntax element)
             {
                 if (properties.Count >= 256)
                 {
@@ -4376,7 +4498,20 @@ public sealed partial class Checker
                     return false;
                 }
 
-                properties.Add(propertyName);
+                if (TryEvalPropertyKey(element.ArgumentExpression, out var propertyName))
+                {
+                    properties.Add(EncodeFlowPathProperty(propertyName));
+                }
+                else if (TryGetFlowElementKeySegment(element.ArgumentExpression, out var keySegment))
+                {
+                    properties.Add(keySegment);
+                }
+                else
+                {
+                    path = default;
+                    return false;
+                }
+
                 expression = element.Expression;
                 continue;
             }
@@ -4634,8 +4769,50 @@ public sealed partial class Checker
         return symbol;
     }
 
-    private static string AppendFlowPathProperty(string? existing, string property) =>
-        existing is null ? property : existing + FlowPathSeparator + property;
+    private bool TryGetFlowElementKeySegment(ExpressionSyntax expression, out string segment)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        // Provenance: internal/checker/flow.go isMatchingReference. Non-literal element
+        // keys can still match by symbol identity.
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+            (symbol.IsConst ||
+             symbol.DeclarationKind == SyntaxKind.LetKeyword && symbol.VariableDeclaration is not null))
+        {
+            if (!_flowElementKeyTokens.TryGetValue(symbol, out segment!))
+            {
+                segment = FlowPathPropertyEscape + "k" +
+                    (++_nextFlowElementKeyToken).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                _flowElementKeyTokens[symbol] = segment;
+                _flowElementKeySymbols[segment] = symbol;
+            }
+
+            return true;
+        }
+
+        segment = string.Empty;
+        return false;
+    }
+
+    private static string EncodeFlowPathProperty(string property) =>
+        property.Length > 0 && property[0] == FlowPathPropertyEscape
+            ? FlowPathPropertyEscape + "p" + property
+            : property;
+
+    private static string DecodeFlowPathProperty(string property) =>
+        property.Length >= 2 && property[0] == FlowPathPropertyEscape && property[1] == 'p'
+            ? property[2..]
+            : property;
+
+    private static string AppendFlowPathProperty(string? existing, string property)
+    {
+        property = EncodeFlowPathProperty(property);
+        return existing is null ? property : existing + FlowPathSeparator + property;
+    }
 
     private bool TryGetDiscriminantTarget(ExpressionSyntax expression, out FlowPath path)
     {
