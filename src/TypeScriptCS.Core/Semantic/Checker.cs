@@ -1409,9 +1409,21 @@ public sealed partial class Checker
 
         var initializer = UnwrapParentheses(declaration.Initializer);
         if (initializer is not CallExpressionSyntax call ||
-            call.TypeArguments.Count > 0 ||
-            call.Arguments.Count > 1 ||
-            UnwrapParentheses(call.Expression) is not IdentifierExpressionSyntax { Value: "Symbol" } ||
+            call.TypeArguments.Count > 0)
+        {
+            return false;
+        }
+
+        var callee = UnwrapParentheses(call.Expression);
+        var isSymbolCall = callee is IdentifierExpressionSyntax { Value: "Symbol" };
+        var isSymbolForCall = callee is PropertyAccessExpressionSyntax
+        {
+            Name.Value: "for",
+            Expression: IdentifierExpressionSyntax { Value: "Symbol" }
+        };
+        if ((!isSymbolCall && !isSymbolForCall) ||
+            (isSymbolCall && call.Arguments.Count > 1) ||
+            (isSymbolForCall && call.Arguments.Count != 1) ||
             !TryLookupValueIncludingGlobals("Symbol", out var symbolValue) ||
             _libraries is null ||
             !_libraries.TryGetValue("Symbol", out var librarySymbol))

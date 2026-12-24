@@ -1092,6 +1092,11 @@ internal sealed class IntersectionAwareIndexedAccess(
 
     internal override TsType Materialize()
     {
+        if (ObjectType is PrimitiveType { DisplayName: "never" })
+        {
+            return PrimitiveType.Never;
+        }
+
         var obj = TypeRelations.Materialize(ObjectType);
         var index = TypeRelations.Materialize(IndexType);
         if (obj is IntersectionType rawIntersection)
@@ -1125,11 +1130,6 @@ internal sealed class IntersectionAwareIndexedAccess(
                 1 => members[0],
                 _ => new UnionType(members),
             };
-        }
-
-        if (obj is PrimitiveType { IsNever: true })
-        {
-            return PrimitiveType.Never;
         }
 
         if (obj is IntersectionType intersection)
