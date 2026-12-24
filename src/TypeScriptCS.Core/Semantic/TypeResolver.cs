@@ -1773,6 +1773,20 @@ internal sealed class InferenceConditionalType(
     }
 }
 
+internal sealed class SyntaxIdentityComparer<T> : IEqualityComparer<T>
+    where T : SyntaxNode
+{
+    public static readonly SyntaxIdentityComparer<T> Instance = new();
+
+    private SyntaxIdentityComparer()
+    {
+    }
+
+    public bool Equals(T? left, T? right) => ReferenceEquals(left, right);
+
+    public int GetHashCode(T node) => node.GetHashCode();
+}
+
 public sealed class TypeResolver
 {
     internal static readonly object ThisTypeIdentity = new();
@@ -1786,22 +1800,22 @@ public sealed class TypeResolver
     private readonly Func<ValueSymbol, TsType>? _resolveValueType;
     private readonly BundledLibraryLoader? _libraries;
     private readonly IReadOnlyDictionary<string, ModuleBinder>? _umdNamespaceTargets;
-    private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
-    private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly Dictionary<string, NamespaceScope?> _globalNamespaceScopes = new(StringComparer.Ordinal);
-    private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<TypeParameterSyntax> _reportedCircularConstraints = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<SyntaxNode> _checkedDuplicateMemberContainers = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
+    private readonly HashSet<TypeParameterSyntax> _reportedCircularConstraints = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
+    private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
+    private readonly HashSet<SyntaxNode> _checkedDuplicateMemberContainers = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
-    private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private TextSpan? _currentTypeReferenceSpan;
 
     internal bool PreferLibraryTypes =>
@@ -2844,13 +2858,14 @@ public sealed class TypeResolver
         try
         {
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
-            var properties = new List<TsProperty>(declaration.Members.Count);
-            var indexSignatures = new List<IndexSignatureType>();
+            List<TsProperty>? properties = null;
+            List<IndexSignatureType>? indexSignatures = null;
             List<IndexSignatureType>? inheritedIndexSignatures = null;
-            var callSignatures = new List<FunctionType>();
-            var constructSignatures = new List<ConstructorType>();
+            List<FunctionType>? callSignatures = null;
+            List<ConstructorType>? constructSignatures = null;
             Dictionary<string, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
             List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
+            var recordInheritedOrigins = declaration.Extends.Count > 1;
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
                 var extended = declaration.Extends[extendIndex];
@@ -2858,21 +2873,31 @@ public sealed class TypeResolver
                 if (resolvedBase is ObjectType baseType)
                 {
                     var baseProperties = baseType.Properties;
+                    if (baseProperties.Count > 0 && properties is null)
+                    {
+                        properties = new List<TsProperty>(baseProperties.Count + declaration.Members.Count);
+                    }
+
                     for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
                     {
                         var baseProperty = baseProperties[propertyIndex];
-                        inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
-                        if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
+                        if (recordInheritedOrigins)
                         {
-                            (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
-                        }
-                        else
-                        {
-                            inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
+                            inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(
+                                baseProperties.Count,
+                                StringComparer.Ordinal);
+                            if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
+                            {
+                                (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
+                            }
+                            else
+                            {
+                                inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
+                            }
                         }
 
                         AddOrReplaceProperty(
-                            properties,
+                            properties!,
                             baseProperty.Name,
                             baseProperty.Type,
                             baseProperty.IsOptional,
@@ -2891,16 +2916,17 @@ public sealed class TypeResolver
 
                     if (baseType.CallSignatures.Count > 0)
                     {
-                        callSignatures.AddRange(baseType.CallSignatures);
+                        (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
                     }
 
                     if (baseType.ConstructSignatures.Count > 0)
                     {
-                        constructSignatures.AddRange(baseType.ConstructSignatures);
+                        (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
                     }
                 }
                 else if (resolvedBase is ArrayType arrayBase)
                 {
+                    properties ??= new List<TsProperty>(declaration.Members.Count + 1);
                     AddArrayHeritageMembers(arrayBase, properties);
                 }
                 else if (resolvedBase is TypeParameterType or UnionType)
@@ -2973,31 +2999,37 @@ public sealed class TypeResolver
                 // Inherited members must not keep an unwrapped self-reference to the derived
                 // declaration. Check them before adding own members so each own property is
                 // tested once instead of being walked again after insertion.
-                for (var i = 0; i < properties.Count; i++)
+                if (properties is not null)
                 {
-                    var property = properties[i];
-                    if (property.Type is not DeferredType &&
-                        TypeSubstitutionHelpers.ReferencesNamedType(property.Type, declaration.Name.Value))
+                    for (var i = 0; i < properties.Count; i++)
                     {
-                        properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                        var property = properties[i];
+                        if (property.Type is not DeferredType &&
+                            TypeSubstitutionHelpers.ReferencesNamedType(property.Type, declaration.Name.Value))
+                        {
+                            properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                        }
                     }
                 }
             }
 
-            for (var propertyIndex = 0; propertyIndex < own.Properties.Count; propertyIndex++)
+            if (properties is not null)
             {
-                var property = own.Properties[propertyIndex];
-                AddOrReplaceProperty(
-                    properties,
-                    property.Name,
-                    property.Type,
-                    property.IsOptional,
-                    property.IsReadonly,
-                    property.CheckFlags,
-                    property.DeclarationName,
-                    property.NameSpan,
-                    property.TypeSpan,
-                    declaration: property.Declaration);
+                for (var propertyIndex = 0; propertyIndex < own.Properties.Count; propertyIndex++)
+                {
+                    var property = own.Properties[propertyIndex];
+                    AddOrReplaceProperty(
+                        properties,
+                        property.Name,
+                        property.Type,
+                        property.IsOptional,
+                        property.IsReadonly,
+                        property.CheckFlags,
+                        property.DeclarationName,
+                        property.NameSpan,
+                        property.TypeSpan,
+                        declaration: property.Declaration);
+                }
             }
 
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
@@ -3005,23 +3037,62 @@ public sealed class TypeResolver
             // infos before inherited ones and only appends an inherited key if no declared key
             // already exists. Preserve that precedence so for example NodeListOf<TNode>'s own
             // numeric index signature overrides NodeList's Node-valued signature.
-            indexSignatures.AddRange(own.IndexSignatures);
+            if (own.IndexSignatures.Count > 0)
+            {
+                (indexSignatures ??= new List<IndexSignatureType>(own.IndexSignatures.Count)).AddRange(own.IndexSignatures);
+            }
+
             if (inheritedIndexSignatures is not null)
             {
                 for (var inheritedIndex = 0; inheritedIndex < inheritedIndexSignatures.Count; inheritedIndex++)
                 {
                     var inherited = inheritedIndexSignatures[inheritedIndex];
-                    if (!indexSignatures.Any(existing => TypeRelations.AreIdentical(existing.KeyType, inherited.KeyType)))
+                    var hasIdenticalKey = false;
+                    if (indexSignatures is not null)
                     {
-                        indexSignatures.Add(inherited);
+                        for (var existingIndex = 0; existingIndex < indexSignatures.Count; existingIndex++)
+                        {
+                            if (TypeRelations.AreIdentical(indexSignatures[existingIndex].KeyType, inherited.KeyType))
+                            {
+                                hasIdenticalKey = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!hasIdenticalKey)
+                    {
+                        (indexSignatures ??= new List<IndexSignatureType>()).Add(inherited);
                     }
                 }
             }
 
-            callSignatures.AddRange(own.CallSignatures);
-            constructSignatures.AddRange(own.ConstructSignatures);
+            if (own.CallSignatures.Count > 0)
+            {
+                (callSignatures ??= new List<FunctionType>(own.CallSignatures.Count)).AddRange(own.CallSignatures);
+            }
 
-            return new ResolvedObjectMembers(properties, indexSignatures, callSignatures, constructSignatures);
+            if (own.ConstructSignatures.Count > 0)
+            {
+                (constructSignatures ??= new List<ConstructorType>(own.ConstructSignatures.Count)).AddRange(own.ConstructSignatures);
+            }
+
+            IReadOnlyList<TsProperty> resolvedProperties = properties is null ? own.Properties : properties;
+            IReadOnlyList<IndexSignatureType> resolvedIndexSignatures = indexSignatures is null
+                ? Array.Empty<IndexSignatureType>()
+                : indexSignatures;
+            IReadOnlyList<FunctionType> resolvedCallSignatures = callSignatures is null
+                ? Array.Empty<FunctionType>()
+                : callSignatures;
+            IReadOnlyList<ConstructorType> resolvedConstructSignatures = constructSignatures is null
+                ? Array.Empty<ConstructorType>()
+                : constructSignatures;
+
+            return new ResolvedObjectMembers(
+                resolvedProperties,
+                resolvedIndexSignatures,
+                resolvedCallSignatures,
+                resolvedConstructSignatures);
         }
         finally
         {
@@ -3113,26 +3184,34 @@ public sealed class TypeResolver
 
     private ResolvedObjectMembers ResolveClassMembersCore(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
-            var properties = new List<TsProperty>();
-            var indexSignatures = new List<IndexSignatureType>();
-            var callSignatures = new List<FunctionType>();
-            var constructSignatures = new List<ConstructorType>();
-            foreach (var clause in declaration.HeritageClauses)
+            List<TsProperty>? properties = null;
+            List<IndexSignatureType>? indexSignatures = null;
+            List<FunctionType>? callSignatures = null;
+            List<ConstructorType>? constructSignatures = null;
+            for (var clauseIndex = 0; clauseIndex < declaration.HeritageClauses.Count; clauseIndex++)
             {
+                var clause = declaration.HeritageClauses[clauseIndex];
                 if (clause.Token != SyntaxKind.ExtendsKeyword)
                 {
                     continue;
                 }
 
-                foreach (var heritage in clause.Types)
+                for (var heritageIndex = 0; heritageIndex < clause.Types.Count; heritageIndex++)
                 {
+                    var heritage = clause.Types[heritageIndex];
                     var resolvedBase = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
                     if (resolvedBase is ObjectType baseType)
                     {
-                        foreach (var baseProperty in baseType.Properties)
+                        if (baseType.Properties.Count > 0 && properties is null)
                         {
+                            properties = new List<TsProperty>(baseType.Properties.Count + declaration.Members.Count);
+                        }
+
+                        for (var propertyIndex = 0; propertyIndex < baseType.Properties.Count; propertyIndex++)
+                        {
+                            var baseProperty = baseType.Properties[propertyIndex];
                             AddOrReplaceProperty(
-                                properties,
+                                properties!,
                                 baseProperty.Name,
                                 baseProperty.Type,
                                 baseProperty.IsOptional,
@@ -3144,19 +3223,32 @@ public sealed class TypeResolver
                                 declaration: baseProperty.Declaration);
                         }
 
-                        indexSignatures.AddRange(baseType.IndexSignatures);
-                        callSignatures.AddRange(baseType.CallSignatures);
-                        constructSignatures.AddRange(baseType.ConstructSignatures);
+                        if (baseType.IndexSignatures.Count > 0)
+                        {
+                            (indexSignatures ??= new List<IndexSignatureType>(baseType.IndexSignatures.Count)).AddRange(baseType.IndexSignatures);
+                        }
+
+                        if (baseType.CallSignatures.Count > 0)
+                        {
+                            (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
+                        }
+
+                        if (baseType.ConstructSignatures.Count > 0)
+                        {
+                            (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
+                        }
                     }
                     else if (resolvedBase is ArrayType arrayType)
                     {
+                        properties ??= new List<TsProperty>(declaration.Members.Count + 1);
                         AddArrayHeritageMembers(arrayType, properties);
                     }
                 }
             }
 
-            foreach (var member in declaration.Members)
+            for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
             {
+                var member = declaration.Members[memberIndex];
                 switch (member)
                 {
                     case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
@@ -3167,6 +3259,7 @@ public sealed class TypeResolver
                                 : property.Initializer is not null
                                     ? Checker.WidenType(InferSimpleReturnExpressionType(property.Initializer, environment))
                                     : PrimitiveType.Any;
+                        properties ??= new List<TsProperty>(declaration.Members.Count);
                         AddOrReplaceProperty(
                             properties,
                             ResolvePropertyName(property.Name),
@@ -3199,6 +3292,7 @@ public sealed class TypeResolver
                                 : ResolveType(method.ReturnType, methodEnvironment);
                         }
 
+                        properties ??= new List<TsProperty>(declaration.Members.Count);
                         AddOrReplaceProperty(
                             properties,
                             ResolvePropertyName(method.Name),
@@ -3215,6 +3309,8 @@ public sealed class TypeResolver
                             declaration: method);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
+                        properties ??= new List<TsProperty>(declaration.Members.Count);
+                        indexSignatures ??= [];
                         var getterType = getter.ReturnType is null
                             ? InferGetterReturnType(getter, environment, properties, indexSignatures)
                             : ResolveType(getter.ReturnType, environment);
@@ -3234,8 +3330,22 @@ public sealed class TypeResolver
                             ? ResolveType(setterParameterType, environment)
                             : PrimitiveType.Any;
                         var setterName = ResolvePropertyName(setter.Name);
-                        if (!properties.Any(property => property.Name == setterName))
+                        var hasExistingProperty = false;
+                        if (properties is not null)
                         {
+                            for (var propertyIndex = 0; propertyIndex < properties.Count; propertyIndex++)
+                            {
+                                if (properties[propertyIndex].Name == setterName)
+                                {
+                                    hasExistingProperty = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!hasExistingProperty)
+                        {
+                            properties ??= new List<TsProperty>(declaration.Members.Count);
                             properties.Add(new TsProperty(
                                 setterName,
                                 setterType,
@@ -3254,7 +3364,7 @@ public sealed class TypeResolver
                         ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, classIndexKeyType);
                         if ((indexSignature.Modifiers & SyntaxModifiers.Static) == 0)
                         {
-                            indexSignatures.Add(new IndexSignatureType(
+                            (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
                                 classIndexKeyType,
                                 classIndexValueType,
                                 (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
@@ -3262,8 +3372,9 @@ public sealed class TypeResolver
 
                         break;
                     case ConstructorDeclarationSyntax constructor:
-                        foreach (var parameter in constructor.Parameters)
+                        for (var parameterIndex = 0; parameterIndex < constructor.Parameters.Count; parameterIndex++)
                         {
+                            var parameter = constructor.Parameters[parameterIndex];
                             if (parameter.Name is not IdentifierNameSyntax parameterName ||
                                 (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) == 0)
                             {
@@ -3273,6 +3384,7 @@ public sealed class TypeResolver
                             var parameterType = parameter.Type is null
                                 ? InferSimpleInitializerType(parameter.Initializer)
                                 : ResolveType(parameter.Type, environment);
+                            properties ??= new List<TsProperty>(declaration.Members.Count);
                             AddOrReplaceProperty(
                                 properties,
                                 parameterName.Value,
@@ -3291,18 +3403,38 @@ public sealed class TypeResolver
 
             if (declaration.Name is { Value.Length: > 0 } classDeclarationName)
             {
-                for (var i = 0; i < properties.Count; i++)
+                if (properties is not null)
                 {
-                    var property = properties[i];
-                    if (property.Type is not DeferredType &&
-                        TypeSubstitutionHelpers.ReferencesNamedType(property.Type, classDeclarationName.Value))
+                    for (var i = 0; i < properties.Count; i++)
                     {
-                        properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                        var property = properties[i];
+                        if (property.Type is not DeferredType &&
+                            TypeSubstitutionHelpers.ReferencesNamedType(property.Type, classDeclarationName.Value))
+                        {
+                            properties[i] = property with { Type = new DeferredTypeReference(property.Type) };
+                        }
                     }
                 }
             }
 
-            return new ResolvedObjectMembers(properties, indexSignatures, callSignatures, constructSignatures);
+            IReadOnlyList<TsProperty> resolvedProperties = properties is null
+                ? Array.Empty<TsProperty>()
+                : properties;
+            IReadOnlyList<IndexSignatureType> resolvedIndexSignatures = indexSignatures is null
+                ? Array.Empty<IndexSignatureType>()
+                : indexSignatures;
+            IReadOnlyList<FunctionType> resolvedCallSignatures = callSignatures is null
+                ? Array.Empty<FunctionType>()
+                : callSignatures;
+            IReadOnlyList<ConstructorType> resolvedConstructSignatures = constructSignatures is null
+                ? Array.Empty<ConstructorType>()
+                : constructSignatures;
+
+            return new ResolvedObjectMembers(
+                resolvedProperties,
+                resolvedIndexSignatures,
+                resolvedCallSignatures,
+                resolvedConstructSignatures);
     }
 
     internal IReadOnlyList<IndexSignatureType> ResolveClassStaticIndexSignatures(
@@ -3407,7 +3539,7 @@ public sealed class TypeResolver
             }
         }
 
-        var active = t_inferringFunctions ??= new HashSet<FunctionDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+        var active = t_inferringFunctions ??= new HashSet<FunctionDeclarationSyntax>(SyntaxIdentityComparer<FunctionDeclarationSyntax>.Instance);
         if (!active.Add(declaration))
         {
             return PrimitiveType.Any;
@@ -6380,12 +6512,13 @@ public sealed class TypeResolver
 
     private ResolvedObjectMembers ResolveMembers(IReadOnlyList<TypeElementSyntax> members, IReadOnlyDictionary<string, TsType> environment)
     {
-        var properties = new List<TsProperty>(members.Count);
-        var indexSignatures = new List<IndexSignatureType>();
-        var callSignatures = new List<FunctionType>();
-        var constructSignatures = new List<ConstructorType>();
-        foreach (var member in members)
+        List<TsProperty>? properties = null;
+        List<IndexSignatureType>? indexSignatures = null;
+        List<FunctionType>? callSignatures = null;
+        List<ConstructorType>? constructSignatures = null;
+        for (var memberIndex = 0; memberIndex < members.Count; memberIndex++)
         {
+            var member = members[memberIndex];
             switch (member)
             {
                 case PropertySignatureSyntax property:
@@ -6410,7 +6543,8 @@ public sealed class TypeResolver
 
                     var resolvedName = ResolvePropertyName(property.Name);
                     var declaredName = property.Name is LiteralNameSyntax ? property.Name.Value : resolvedName;
-                    properties.Add(new TsProperty(
+                    properties ??= new List<TsProperty>(members.Count);
+                    AddOrMergeMemberProperty(properties, new TsProperty(
                         resolvedName,
                         propertyType,
                         property.IsOptional,
@@ -6425,7 +6559,8 @@ public sealed class TypeResolver
                     if (method.AccessorKind == AccessorKind.Get)
                     {
                         var getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
-                        properties.Add(new TsProperty(
+                        properties ??= new List<TsProperty>(members.Count);
+                        AddOrMergeMemberProperty(properties, new TsProperty(
                             ResolvePropertyName(method.Name),
                             getterType,
                             method.IsOptional,
@@ -6441,17 +6576,21 @@ public sealed class TypeResolver
                             : PrimitiveType.Any;
                         var setterName = ResolvePropertyName(method.Name);
                         var hasSetter = false;
-                        for (var i = 0; i < properties.Count; i++)
+                        if (properties is not null)
                         {
-                            if (properties[i].Name == setterName)
+                            for (var i = 0; i < properties.Count; i++)
                             {
-                                hasSetter = true;
-                                break;
+                                if (properties[i].Name == setterName)
+                                {
+                                    hasSetter = true;
+                                    break;
+                                }
                             }
                         }
 
                         if (!hasSetter)
                         {
+                            properties ??= new List<TsProperty>(members.Count);
                             properties.Add(new TsProperty(
                                 setterName,
                                 setterType,
@@ -6479,7 +6618,8 @@ public sealed class TypeResolver
                         methodReturnType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, methodEnvironment);
                     }
 
-                    properties.Add(new TsProperty(
+                    properties ??= new List<TsProperty>(members.Count);
+                    AddOrMergeMemberProperty(properties, new TsProperty(
                         ResolvePropertyName(method.Name),
                         new FunctionType(
                             parameters,
@@ -6493,7 +6633,7 @@ public sealed class TypeResolver
                 case IndexSignatureSyntax indexSignature:
                     var indexKeyType = ResolveType(indexSignature.KeyType, environment);
                     ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, indexKeyType);
-                    indexSignatures.Add(new IndexSignatureType(
+                    (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
                         indexKeyType,
                         ResolveType(indexSignature.ValueType, environment),
                         (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
@@ -6515,7 +6655,7 @@ public sealed class TypeResolver
                         callReturnType = callSignature.ReturnType is null ? PrimitiveType.Any : ResolveType(callSignature.ReturnType, callEnvironment);
                     }
 
-                    callSignatures.Add(new FunctionType(
+                    (callSignatures ??= new List<FunctionType>()).Add(new FunctionType(
                         callParameters,
                         callReturnType,
                         typeParameters: GetTypeParameters(callEnvironment, callSignature.TypeParameters),
@@ -6525,7 +6665,7 @@ public sealed class TypeResolver
                     var constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
                     var constructParameters = ResolveRuntimeParameters(constructSignature.Parameters, constructEnvironment);
                     var constructReturnType = constructSignature.ReturnType is null ? PrimitiveType.Any : ResolveType(constructSignature.ReturnType, constructEnvironment);
-                    constructSignatures.Add(new ConstructorType(
+                    (constructSignatures ??= new List<ConstructorType>()).Add(new ConstructorType(
                         constructParameters,
                         constructReturnType,
                         typeParameters: GetTypeParameters(constructEnvironment, constructSignature.TypeParameters)));
@@ -6533,49 +6673,65 @@ public sealed class TypeResolver
             }
         }
 
-        var mergedProperties = new List<TsProperty>(properties.Count);
-        foreach (var property in properties)
+        IReadOnlyList<TsProperty> resolvedProperties = properties is null
+            ? Array.Empty<TsProperty>()
+            : properties;
+        IReadOnlyList<IndexSignatureType> resolvedIndexSignatures = indexSignatures is null
+            ? Array.Empty<IndexSignatureType>()
+            : indexSignatures;
+        IReadOnlyList<FunctionType> resolvedCallSignatures = callSignatures is null
+            ? Array.Empty<FunctionType>()
+            : callSignatures;
+        IReadOnlyList<ConstructorType> resolvedConstructSignatures = constructSignatures is null
+            ? Array.Empty<ConstructorType>()
+            : constructSignatures;
+
+        return new ResolvedObjectMembers(
+            resolvedProperties,
+            resolvedIndexSignatures,
+            resolvedCallSignatures,
+            resolvedConstructSignatures);
+    }
+
+    private static void AddOrMergeMemberProperty(List<TsProperty> properties, TsProperty property)
+    {
+        var existingIndex = -1;
+        for (var i = 0; i < properties.Count; i++)
         {
-            var existingIndex = -1;
-            for (var i = 0; i < mergedProperties.Count; i++)
+            if (properties[i].Name == property.Name)
             {
-                if (mergedProperties[i].Name == property.Name)
-                {
-                    existingIndex = i;
-                    break;
-                }
-            }
-
-            if (existingIndex < 0)
-            {
-                mergedProperties.Add(property);
-                continue;
-            }
-
-            var existingOverloads = GetMethodOverloads(mergedProperties[existingIndex].Type);
-            var incomingOverloads = GetMethodOverloads(property.Type);
-            if (existingOverloads is not null && incomingOverloads is not null &&
-                (existingOverloads.Any(HasTypePredicateSignature) ||
-                 incomingOverloads.Any(HasTypePredicateSignature) ||
-                 ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
-            {
-                mergedProperties[existingIndex] = property with
-                {
-                    Type = new ObjectType(
-                        property.Name,
-                        callSignatures: OrderMergedOverloads([.. existingOverloads, .. incomingOverloads]))
-                    {
-                        IsSyntheticOverloadHolder = true,
-                    },
-                };
-            }
-            else
-            {
-                mergedProperties[existingIndex] = property;
+                existingIndex = i;
+                break;
             }
         }
 
-        return new ResolvedObjectMembers(mergedProperties, indexSignatures, callSignatures, constructSignatures);
+        if (existingIndex < 0)
+        {
+            properties.Add(property);
+            return;
+        }
+
+        var existingOverloads = GetMethodOverloads(properties[existingIndex].Type);
+        var incomingOverloads = GetMethodOverloads(property.Type);
+        if (existingOverloads is not null && incomingOverloads is not null &&
+            (existingOverloads.Any(HasTypePredicateSignature) ||
+             incomingOverloads.Any(HasTypePredicateSignature) ||
+             ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
+        {
+            properties[existingIndex] = property with
+            {
+                Type = new ObjectType(
+                    property.Name,
+                    callSignatures: OrderMergedOverloads([.. existingOverloads, .. incomingOverloads]))
+                {
+                    IsSyntheticOverloadHolder = true,
+                },
+            };
+        }
+        else
+        {
+            properties[existingIndex] = property;
+        }
     }
 
     internal static bool ShouldPreserveOverloadSet(
@@ -7003,7 +7159,7 @@ public sealed class TypeResolver
                 continue;
             }
 
-            (circular ??= new HashSet<TypeParameterSyntax>(ReferenceEqualityComparer.Instance)).Add(parameter);
+            (circular ??= new HashSet<TypeParameterSyntax>(SyntaxIdentityComparer<TypeParameterSyntax>.Instance)).Add(parameter);
         }
 
         if (circular is null)
@@ -7613,14 +7769,20 @@ public sealed class TypeResolver
 
     private void CheckDuplicateObjectTypeMembers(ObjectTypeSyntax type)
     {
+        if (type.Members.Count < 2)
+        {
+            return;
+        }
+
         if (!_checkedDuplicateMemberContainers.Add(type))
         {
             return;
         }
 
-        var members = new List<Checker.DuplicateMemberDeclaration>();
-        foreach (var member in type.Members)
+        var members = new List<Checker.DuplicateMemberDeclaration>(type.Members.Count);
+        for (var memberIndex = 0; memberIndex < type.Members.Count; memberIndex++)
         {
+            var member = type.Members[memberIndex];
             switch (member)
             {
                 case PropertySignatureSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):

@@ -7,7 +7,7 @@ namespace TypeScriptCS.Semantic;
 public sealed partial class Checker
 {
     private readonly HashSet<ClassDeclarationSyntax> _rewrittenClassScopeMissingMemberDeclarations =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
 
     // Provenance: pinned typescript-go internal/checker/checker.go
     // onFailedToResolveSymbol / checkAndReportErrorForMissingPrefix. A bare identifier
@@ -452,6 +452,8 @@ public sealed partial class Checker
         bool IsStatic,
         AccessorKind AccessorKind = AccessorKind.None);
 
+    private const int PairwiseDuplicateMemberScanLimit = 8;
+
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go checkObjectTypeForDuplicateDeclarations /
     // reportDuplicateMemberErrors and internal/binder/binder.go declareSymbolEx.
@@ -460,56 +462,180 @@ public sealed partial class Checker
         DiagnosticBag diagnostics,
         IReadOnlyList<DuplicateMemberDeclaration> members)
     {
-        var groups = new Dictionary<(bool IsStatic, string Name), List<DuplicateMemberDeclaration>>();
-        var keys = new List<(bool IsStatic, string Name)>();
-        foreach (var member in members)
+        var memberCount = members.Count;
+        if (memberCount < 2)
         {
-            var key = (member.IsStatic, member.Name);
-            if (!groups.TryGetValue(key, out var group))
-            {
-                group = [];
-                groups[key] = group;
-                keys.Add(key);
-            }
-
-            group.Add(member);
+            return;
         }
 
-        foreach (var key in keys)
+        if (memberCount <= PairwiseDuplicateMemberScanLimit)
         {
-            var group = groups[key];
-            if (group.Count < 2 || IsCompatibleMemberGroup(group))
+            ReportDuplicateMembersPairwise(source, diagnostics, members);
+            return;
+        }
+
+        ReportDuplicateMembersGrouped(source, diagnostics, members, memberCount);
+    }
+
+    private static void ReportDuplicateMembersPairwise(
+        SourceText source,
+        DiagnosticBag diagnostics,
+        IReadOnlyList<DuplicateMemberDeclaration> members)
+    {
+        var memberCount = members.Count;
+        for (var firstIndex = 0; firstIndex < memberCount; firstIndex++)
+        {
+            var first = members[firstIndex];
+            var hasEarlierMatch = false;
+            for (var priorIndex = 0; priorIndex < firstIndex; priorIndex++)
+            {
+                if (IsSameMemberGroup(first, members[priorIndex]))
+                {
+                    hasEarlierMatch = true;
+                    break;
+                }
+            }
+
+            if (hasEarlierMatch)
+            {
+                continue;
+            }
+
+            var matchCount = 1;
+            var allMethods = first.Kind == DuplicateMemberKind.Method;
+            var allAccessors = first.Kind == DuplicateMemberKind.Accessor;
+            var hasGetter = first.AccessorKind == AccessorKind.Get;
+            var hasSetter = first.AccessorKind == AccessorKind.Set;
+            for (var matchIndex = firstIndex + 1; matchIndex < memberCount; matchIndex++)
+            {
+                var candidate = members[matchIndex];
+                if (!IsSameMemberGroup(first, candidate))
+                {
+                    continue;
+                }
+
+                matchCount++;
+                allMethods &= candidate.Kind == DuplicateMemberKind.Method;
+                allAccessors &= candidate.Kind == DuplicateMemberKind.Accessor;
+                hasGetter |= candidate.AccessorKind == AccessorKind.Get;
+                hasSetter |= candidate.AccessorKind == AccessorKind.Set;
+            }
+
+            if (matchCount < 2 ||
+                allMethods ||
+                (matchCount == 2 && allAccessors && hasGetter && hasSetter))
+            {
+                continue;
+            }
+
+            var message = DiagnosticMessages.Format(2300, first.Name);
+            for (var matchIndex = firstIndex; matchIndex < memberCount; matchIndex++)
+            {
+                var candidate = members[matchIndex];
+                if (IsSameMemberGroup(first, candidate))
+                {
+                    diagnostics.ReportError(source, candidate.NameSpan, 2300, message);
+                }
+            }
+        }
+    }
+
+    private static void ReportDuplicateMembersGrouped(
+        SourceText source,
+        DiagnosticBag diagnostics,
+        IReadOnlyList<DuplicateMemberDeclaration> members,
+        int memberCount)
+    {
+        var groupsByKey = new Dictionary<
+            (bool IsStatic, string Name),
+            (int FirstIndex, List<DuplicateMemberDeclaration>? Members)>(memberCount);
+        List<(int FirstIndex, bool IsStatic, string Name)>? duplicateKeys = null;
+        for (var memberIndex = 0; memberIndex < memberCount; memberIndex++)
+        {
+            var member = members[memberIndex];
+            var key = (member.IsStatic, member.Name);
+            if (!groupsByKey.TryGetValue(key, out var entry))
+            {
+                groupsByKey.Add(key, (memberIndex, null));
+                continue;
+            }
+
+            if (entry.Members is null)
+            {
+                var group = new List<DuplicateMemberDeclaration>(2)
+                {
+                    members[entry.FirstIndex],
+                    member,
+                };
+                groupsByKey[key] = (entry.FirstIndex, group);
+                (duplicateKeys ??= []).Add((entry.FirstIndex, key.IsStatic, key.Name));
+            }
+            else
+            {
+                entry.Members.Add(member);
+            }
+        }
+
+        if (duplicateKeys is null)
+        {
+            return;
+        }
+
+        duplicateKeys.Sort(static (left, right) => left.FirstIndex.CompareTo(right.FirstIndex));
+        for (var keyIndex = 0; keyIndex < duplicateKeys.Count; keyIndex++)
+        {
+            var key = duplicateKeys[keyIndex];
+            var group = groupsByKey[(key.IsStatic, key.Name)].Members!;
+            if (IsCompatibleMemberGroup(group))
             {
                 continue;
             }
 
             var message = DiagnosticMessages.Format(2300, key.Name);
-            foreach (var member in group)
+            for (var memberIndex = 0; memberIndex < group.Count; memberIndex++)
             {
-                diagnostics.ReportError(source, member.NameSpan, 2300, message);
+                diagnostics.ReportError(source, group[memberIndex].NameSpan, 2300, message);
             }
         }
     }
 
+    private static bool IsSameMemberGroup(
+        DuplicateMemberDeclaration left,
+        DuplicateMemberDeclaration right) =>
+        left.IsStatic == right.IsStatic && left.Name == right.Name;
+
     private static bool IsCompatibleMemberGroup(List<DuplicateMemberDeclaration> group)
     {
         // Methods merge as overloads; a single getter/setter pair is also legal.
-        if (group.All(static member => member.Kind == DuplicateMemberKind.Method))
+        var allMethods = true;
+        var allAccessors = true;
+        var hasGetter = false;
+        var hasSetter = false;
+        for (var i = 0; i < group.Count; i++)
         {
-            return true;
+            var member = group[i];
+            allMethods &= member.Kind == DuplicateMemberKind.Method;
+            allAccessors &= member.Kind == DuplicateMemberKind.Accessor;
+            hasGetter |= member.AccessorKind == AccessorKind.Get;
+            hasSetter |= member.AccessorKind == AccessorKind.Set;
         }
 
-        return group.Count == 2 &&
-               group.All(static member => member.Kind == DuplicateMemberKind.Accessor) &&
-               group.Any(static member => member.AccessorKind == AccessorKind.Get) &&
-               group.Any(static member => member.AccessorKind == AccessorKind.Set);
+        return allMethods ||
+               (group.Count == 2 && allAccessors && hasGetter && hasSetter);
     }
 
     private void CheckClassMemberDuplicates(ClassDeclarationSyntax declaration)
     {
-        var members = new List<DuplicateMemberDeclaration>();
-        foreach (var member in declaration.Members)
+        if (declaration.Members.Count == 0 ||
+            (declaration.Members.Count == 1 && declaration.Members[0] is not ConstructorDeclarationSyntax))
         {
+            return;
+        }
+
+        var members = new List<DuplicateMemberDeclaration>(declaration.Members.Count);
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+        {
+            var member = declaration.Members[memberIndex];
             switch (member)
             {
                 case PropertyDeclarationSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):
@@ -569,9 +695,15 @@ public sealed partial class Checker
 
     private void CheckInterfaceMemberDuplicates(InterfaceDeclarationSyntax declaration)
     {
-        var members = new List<DuplicateMemberDeclaration>();
-        foreach (var member in declaration.Members)
+        if (declaration.Members.Count < 2)
         {
+            return;
+        }
+
+        var members = new List<DuplicateMemberDeclaration>(declaration.Members.Count);
+        for (var memberIndex = 0; memberIndex < declaration.Members.Count; memberIndex++)
+        {
+            var member = declaration.Members[memberIndex];
             switch (member)
             {
                 case PropertySignatureSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):

@@ -6,11 +6,11 @@ namespace TypeScriptCS.Semantic;
 public sealed partial class Checker
 {
     private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<string>> _classDeclarationNamespacePaths =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassStaticThisProperties =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceFieldInitializerDiagnostics =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private int _activeClassBodyDepth;
 
     private void CheckClassDeclarations()
@@ -1523,7 +1523,7 @@ public sealed partial class Checker
                 namespacePath,
                 valueType,
                 properties,
-                new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance));
+                new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance));
             return properties;
         }
         finally
@@ -2435,7 +2435,7 @@ public sealed partial class Checker
         }
 
         var abstractMembers = new List<string>();
-        CollectAbstractMembers(baseClassSymbol.Declaration, abstractMembers, new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance));
+        CollectAbstractMembers(baseClassSymbol.Declaration, abstractMembers, new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance));
         if (abstractMembers.Count == 0)
         {
             return;
