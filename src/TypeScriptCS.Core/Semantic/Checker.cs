@@ -138,6 +138,8 @@ public sealed partial class Checker
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
     private readonly HashSet<GetAccessorDeclarationSyntax> _checkedObjectLiteralGetters =
         new(SyntaxIdentityComparer<GetAccessorDeclarationSyntax>.Instance);
+    private readonly Dictionary<ComputedPropertyNameSyntax, TsType> _bindingComputedPropertyKeyTypes =
+        new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, ValueSymbol>> _lexicalDeclarationScopes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads =
@@ -8104,7 +8106,7 @@ public sealed partial class Checker
                 {
                     if (element.PropertyName is ComputedPropertyNameSyntax computed)
                     {
-                        CheckExpression(computed.Expression);
+                        _ = EvaluateBindingComputedPropertyName(computed);
                     }
 
                     if (element.Initializer is { } initializer)
@@ -17423,10 +17425,37 @@ public sealed partial class Checker
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
-            foreach (var element in objectPattern.Elements)
+            var keys = new ObjectDestructuringKey?[objectPattern.Elements.Count];
+            var excludedKeys = new List<ObjectDestructuringKey>(objectPattern.Elements.Count);
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
             {
-                var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
-                var elementType = ResolveObjectBindingElementType(type, propertyName);
+                var element = objectPattern.Elements[index];
+                if (element.IsRest)
+                {
+                    continue;
+                }
+
+                var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+                keys[index] = key;
+                excludedKeys.Add(key);
+            }
+
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
+            {
+                var element = objectPattern.Elements[index];
+                TsType elementType;
+                string? propertyName = null;
+                if (element.IsRest)
+                {
+                    elementType = GetObjectRestType(type, excludedKeys);
+                }
+                else
+                {
+                    var key = keys[index]!.Value;
+                    propertyName = key.PropertyName;
+                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                }
+
                 if (element.Initializer is not null)
                 {
                     elementType = RemoveUndefinedType(elementType);
@@ -17440,7 +17469,9 @@ public sealed partial class Checker
                     flow,
                     isConst,
                     isNestedPattern ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName),
+                    isNestedPattern || propertyName is null
+                        ? null
+                        : AppendFlowPathProperty(propertyPath, propertyName),
                     declaration,
                     declarationKind);
             }
@@ -17476,16 +17507,40 @@ public sealed partial class Checker
         }
 
         ValueSymbol simple;
+        var hasExistingScopeSymbol = scope.TryGetValue(name.Value, out var existingScopeSymbol);
         if (declaration is not null &&
-            scope.TryGetValue(name.Value, out var predeclared) &&
-            ReferenceEquals(predeclared.VariableDeclaration, declaration) &&
-            predeclared.Span == name.Span &&
-            predeclared.DeclarationKind == declarationKind)
+            hasExistingScopeSymbol &&
+            existingScopeSymbol is not null &&
+            ReferenceEquals(existingScopeSymbol.VariableDeclaration, declaration) &&
+            existingScopeSymbol.Span == name.Span &&
+            existingScopeSymbol.DeclarationKind == declarationKind)
         {
-            simple = predeclared;
+            simple = existingScopeSymbol;
             _predeclaredLexicalTypeResolvers.Remove(simple);
             simple.Type = type;
             simple.IsTypeResolved = true;
+        }
+        else if (declaration is not null &&
+                 declarationKind == SyntaxKind.VarKeyword &&
+                 hasExistingScopeSymbol &&
+                 existingScopeSymbol is not null &&
+                 existingScopeSymbol.DeclarationKind == SyntaxKind.VarKeyword &&
+                 existingScopeSymbol.VariableDeclaration is not null &&
+                 !ReferenceEquals(existingScopeSymbol.VariableDeclaration, declaration))
+        {
+            var primaryType = TypeRelations.Materialize(existingScopeSymbol.Type);
+            var nextType = TypeRelations.Materialize(type);
+            if (primaryType is not ErrorType &&
+                nextType is not ErrorType &&
+                !AreSecondaryDeclarationTypesIdentical(primaryType, nextType))
+            {
+                Report(
+                    name.Span,
+                    2403,
+                    DiagnosticMessages.Format(2403, name.Value, primaryType.DisplayName, nextType.DisplayName));
+            }
+
+            simple = existingScopeSymbol;
         }
         else
         {
@@ -18841,10 +18896,37 @@ public sealed partial class Checker
     {
         if (pattern is ObjectBindingPatternSyntax objectPattern)
         {
-            foreach (var element in objectPattern.Elements)
+            var keys = new ObjectDestructuringKey?[objectPattern.Elements.Count];
+            var excludedKeys = new List<ObjectDestructuringKey>(objectPattern.Elements.Count);
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
             {
-                var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
-                var elementType = ResolveObjectBindingElementType(type, propertyName);
+                var element = objectPattern.Elements[index];
+                if (element.IsRest)
+                {
+                    continue;
+                }
+
+                var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+                keys[index] = key;
+                excludedKeys.Add(key);
+            }
+
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
+            {
+                var element = objectPattern.Elements[index];
+                TsType elementType;
+                string? propertyName = null;
+                if (element.IsRest)
+                {
+                    elementType = GetObjectRestType(type, excludedKeys);
+                }
+                else
+                {
+                    var key = keys[index]!.Value;
+                    propertyName = key.PropertyName;
+                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                }
+
                 if (element.Initializer is not null)
                 {
                     elementType = RemoveUndefinedType(elementType);
@@ -18858,7 +18940,9 @@ public sealed partial class Checker
                     isConst,
                     declaration,
                     isNestedPattern ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName));
+                    isNestedPattern || propertyName is null
+                        ? null
+                        : AppendFlowPathProperty(propertyPath, propertyName));
             }
 
             return;
@@ -18902,6 +18986,31 @@ public sealed partial class Checker
             symbol = existing;
             symbol.Type = type;
             symbol.IsTypeResolved = true;
+        }
+        else if (existing is not null &&
+                 declarationKind == SyntaxKind.VarKeyword &&
+                 existing.DeclarationKind == SyntaxKind.VarKeyword &&
+                 existing.VariableDeclaration is not null &&
+                 !ReferenceEquals(existing.VariableDeclaration, declaration))
+        {
+            if (!existing.IsTypeResolved)
+            {
+                ResolveValueSymbolType(existing, topLevel: false);
+            }
+
+            var primaryType = TypeRelations.Materialize(existing.Type);
+            var nextType = TypeRelations.Materialize(type);
+            if (primaryType is not ErrorType &&
+                nextType is not ErrorType &&
+                !AreSecondaryDeclarationTypesIdentical(primaryType, nextType))
+            {
+                Report(
+                    identifier.Span,
+                    2403,
+                    DiagnosticMessages.Format(2403, identifier.Value, primaryType.DisplayName, nextType.DisplayName));
+            }
+
+            return;
         }
         else
         {

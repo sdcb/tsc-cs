@@ -18,7 +18,8 @@ public sealed partial class Checker
     private void CheckDestructuringAssignmentPattern(
         ExpressionSyntax pattern,
         TsType sourceType,
-        ExpressionSyntax? sourceExpression)
+        ExpressionSyntax? sourceExpression,
+        TextSpan? errorSpanOverride = null)
     {
         while (pattern is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -38,17 +39,17 @@ public sealed partial class Checker
                 var effectiveType = CombineDestructuringTypes(
                     RemoveUndefinedFromDestructuringType(sourceType),
                     defaultValueType);
-                CheckDestructuringAssignmentPattern(defaultPattern.Left, effectiveType, defaultPattern.Right);
+                CheckDestructuringAssignmentPattern(defaultPattern.Left, effectiveType, defaultPattern.Right, errorSpanOverride);
                 break;
             case IdentifierExpressionSyntax identifier:
                 BindDestructuringAssignmentIdentifier(
                     identifier.Value,
                     identifier.Span,
                     sourceType,
-                    sourceExpression?.Span ?? identifier.Span);
+                    errorSpanOverride ?? sourceExpression?.Span ?? identifier.Span);
                 break;
             case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
-                CheckDestructuringAssignmentTarget(pattern, sourceType, sourceExpression);
+                CheckDestructuringAssignmentTarget(pattern, sourceType, sourceExpression, errorSpanOverride);
                 break;
             default:
                 _ = CheckExpression(pattern);
@@ -87,24 +88,30 @@ public sealed partial class Checker
         ExpressionSyntax? sourceExpression)
     {
         var materializedSource = TypeRelations.Materialize(sourceType);
+        var nonRestKeys = new List<ObjectDestructuringKey>(pattern.Properties.Count);
         foreach (var property in pattern.Properties)
         {
             switch (property)
             {
                 case PropertyAssignmentSyntax assignment:
-                    if (assignment.Name is ComputedPropertyNameSyntax computed)
-                    {
-                        _ = CheckExpression(computed.Expression);
-                    }
-
-                    var propertyName = GetPropertyName(assignment.Name);
+                    var propertyKey = ResolveObjectDestructuringKey(assignment.Name);
+                    nonRestKeys.Add(propertyKey);
+                    var propertyType = ResolveObjectBindingElementTypeForKey(
+                        materializedSource,
+                        propertyKey,
+                        reportErrors: true);
                     CheckDestructuringAssignmentPattern(
                         assignment.Initializer,
-                        GetDestructuringPropertyType(materializedSource, propertyName),
+                        propertyType,
                         sourceExpression);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
-                    var shorthandType = GetDestructuringPropertyType(materializedSource, shorthand.Name.Value);
+                    var shorthandKey = ResolveObjectDestructuringKey(shorthand.Name);
+                    nonRestKeys.Add(shorthandKey);
+                    var shorthandType = ResolveObjectBindingElementTypeForKey(
+                        materializedSource,
+                        shorthandKey,
+                        reportErrors: true);
                     if (shorthand.Initializer is { } initializer)
                     {
                         var defaultType = CheckExpression(initializer);
@@ -120,7 +127,12 @@ public sealed partial class Checker
                         sourceExpression?.Span ?? shorthand.Span);
                     break;
                 case SpreadAssignmentSyntax spread:
-                    CheckDestructuringAssignmentPattern(spread.Expression, materializedSource, sourceExpression);
+                    var restType = GetObjectRestType(materializedSource, nonRestKeys);
+                    CheckDestructuringAssignmentPattern(
+                        spread.Expression,
+                        restType,
+                        sourceExpression,
+                        errorSpanOverride: spread.Expression.Span);
                     break;
             }
         }
@@ -129,7 +141,8 @@ public sealed partial class Checker
     private void CheckDestructuringAssignmentTarget(
         ExpressionSyntax target,
         TsType sourceType,
-        ExpressionSyntax? sourceExpression)
+        ExpressionSyntax? sourceExpression,
+        TextSpan? errorSpanOverride = null)
     {
         var resolved = ResolveAssignmentTarget(target);
         if (resolved.Type is null || resolved.Type is ErrorType)
@@ -141,7 +154,7 @@ public sealed partial class Checker
         if (!TypeRelations.IsAssignableTo(checkedType, resolved.Type))
         {
             var displayed = GetFreshLiteralRelationDisplayType(checkedType, resolved.Type, sourceExpression);
-            ReportRelationFailure(displayed, resolved.Type, sourceExpression?.Span ?? target.Span, 2322);
+            ReportRelationFailure(displayed, resolved.Type, errorSpanOverride ?? sourceExpression?.Span ?? target.Span, 2322);
             return;
         }
 

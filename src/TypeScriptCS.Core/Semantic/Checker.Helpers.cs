@@ -10,6 +10,7 @@ namespace TypeScriptCS.Semantic;
 public sealed partial class Checker
 {
     private readonly record struct ContextCheckResult(TsType Type, bool HadError);
+    private readonly record struct ObjectDestructuringKey(TsType Type, string? PropertyName, TextSpan ErrorSpan);
     private HashSet<InterfaceSymbol>? _mergedGlobalScriptInterfaces;
 
     // Mirrors getFeatureMap in the pinned typescript-go checker (internal/checker/utilities.go).
@@ -4757,7 +4758,7 @@ public sealed partial class Checker
             switch (TypeRelations.Materialize(raw))
             {
                 case ObjectType obj:
-                    target.AddRange(obj.Properties);
+                    target.AddRange(obj.Properties.Where(IsSpreadableProperty));
                     return true;
                 case IntersectionType intersection:
                     foreach (var member in intersection.Types)
@@ -5002,10 +5003,37 @@ public sealed partial class Checker
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
-            foreach (var element in objectPattern.Elements)
+            var keys = new ObjectDestructuringKey?[objectPattern.Elements.Count];
+            var excludedKeys = new List<ObjectDestructuringKey>(objectPattern.Elements.Count);
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
             {
-                var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
-                var elementType = ResolveObjectBindingElementType(type, propertyName);
+                var element = objectPattern.Elements[index];
+                if (element.IsRest)
+                {
+                    continue;
+                }
+
+                var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+                keys[index] = key;
+                excludedKeys.Add(key);
+            }
+
+            for (var index = 0; index < objectPattern.Elements.Count; index++)
+            {
+                var element = objectPattern.Elements[index];
+                TsType elementType;
+                string? propertyName = null;
+                if (element.IsRest)
+                {
+                    elementType = GetObjectRestType(type, excludedKeys);
+                }
+                else
+                {
+                    var key = keys[index]!.Value;
+                    propertyName = key.PropertyName;
+                    elementType = ResolveObjectBindingElementTypeForKey(type, key, reportErrors: true);
+                }
+
                 if (element.Initializer is not null)
                 {
                     elementType = RemoveUndefinedType(elementType);
@@ -5018,7 +5046,9 @@ public sealed partial class Checker
                     scope,
                     flow,
                     isNestedPattern ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName));
+                    isNestedPattern || propertyName is null
+                        ? null
+                        : AppendFlowPathProperty(propertyPath, propertyName));
             }
 
             return;
@@ -5117,7 +5147,9 @@ public sealed partial class Checker
         switch (TypeRelations.Materialize(rawType))
         {
             case ObjectType obj:
-                properties.AddRange(obj.Properties.Select(NormalizeDistributedSpreadProperty));
+                properties.AddRange(obj.Properties
+                    .Where(IsSpreadableProperty)
+                    .Select(NormalizeDistributedSpreadProperty));
                 break;
             case IntersectionType intersection:
                 foreach (var member in intersection.Types)
@@ -5128,6 +5160,40 @@ public sealed partial class Checker
                 break;
         }
     }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // isSpreadableProperty. Class methods/accessors live on the prototype and are not own
+    // properties, whereas methods/accessors on interfaces and object literals are retained.
+    // C# records class accessibility flags on TsProperty, so those flags distinguish class
+    // declarations from otherwise-identical object/interface method declarations.
+    private static bool IsSpreadableProperty(TsProperty property)
+    {
+        if (property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected))
+        {
+            return false;
+        }
+
+        if (IsPrivateIdentifierClassElement(property.Declaration))
+        {
+            return false;
+        }
+
+        return property.Declaration is not (MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax) ||
+            !property.CheckFlags.HasAny(
+                CheckFlags.ContainsPublic |
+                CheckFlags.ContainsProtected |
+                CheckFlags.ContainsPrivate |
+                CheckFlags.ContainsStatic);
+    }
+
+    private static bool IsPrivateIdentifierClassElement(SyntaxNode? declaration) => declaration switch
+    {
+        PropertyDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } => true,
+        MethodDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } => true,
+        GetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } => true,
+        SetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } => true,
+        _ => false,
+    };
 
     private static TsProperty NormalizeDistributedSpreadProperty(TsProperty property)
     {
@@ -5279,6 +5345,292 @@ public sealed partial class Checker
         {
             _ = CheckExpression(computed.Expression);
         }
+    }
+
+    private TsType EvaluateBindingComputedPropertyName(ComputedPropertyNameSyntax computed)
+    {
+        if (_bindingComputedPropertyKeyTypes.TryGetValue(computed, out var cached))
+        {
+            return cached;
+        }
+
+        // Seed the cache before evaluating so a self-referential computed key cannot recurse.
+        _bindingComputedPropertyKeyTypes[computed] = PrimitiveType.Any;
+        var type = TypeRelations.Materialize(CheckExpression(computed.Expression));
+        _bindingComputedPropertyKeyTypes[computed] = type;
+        return type;
+    }
+
+    private ObjectDestructuringKey ResolveObjectDestructuringKey(NameSyntax name)
+    {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            var keyType = EvaluateBindingComputedPropertyName(computed);
+            return new ObjectDestructuringKey(
+                keyType,
+                TryGetStaticPropertyNameFromKeyType(keyType),
+                computed.Expression.Span);
+        }
+
+        var propertyName = GetPropertyName(name);
+        var staticKeyType = name is LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral }
+            ? new LiteralType(new ExpressionSyntaxValue(propertyName), PrimitiveType.Number)
+            : new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(propertyName)), PrimitiveType.String);
+        return new ObjectDestructuringKey(staticKeyType, propertyName, name.Span);
+    }
+
+    private static string? TryGetStaticPropertyNameFromKeyType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is LiteralType { BaseType.DisplayName: "string" or "number" } literal
+            ? Unquote(literal.Value)
+            : null;
+    }
+
+    private TsType ResolveObjectBindingElementTypeForKey(
+        TsType rawSource,
+        ObjectDestructuringKey key,
+        bool reportErrors)
+    {
+        if (key.PropertyName is { } propertyName)
+        {
+            return ResolveObjectBindingElementType(rawSource, propertyName);
+        }
+
+        return ResolveDynamicObjectBindingElementType(rawSource, key, reportErrors, out _);
+    }
+
+    private TsType ResolveDynamicObjectBindingElementType(
+        TsType rawSource,
+        ObjectDestructuringKey key,
+        bool reportErrors,
+        out bool matched)
+    {
+        matched = false;
+        var source = TypeRelations.Materialize(rawSource);
+        if (source.IsAny || source is ErrorType)
+        {
+            matched = true;
+            return PrimitiveType.Any;
+        }
+
+        if (source is TypeParameterType { Constraint: not null } parameter)
+        {
+            return ResolveDynamicObjectBindingElementType(parameter.Constraint, key, reportErrors, out matched);
+        }
+
+        if (source is UnionType union)
+        {
+            var parts = new List<TsType>(union.Types.Count);
+            var anyMatched = false;
+            foreach (var member in union.Types)
+            {
+                var materializedMember = TypeRelations.Materialize(member);
+                if (materializedMember is PrimitiveType { DisplayName: "null" or "undefined" })
+                {
+                    continue;
+                }
+
+                var part = ResolveDynamicObjectBindingElementType(materializedMember, key, reportErrors: false, out var memberMatched);
+                anyMatched |= memberMatched;
+                if (!part.IsNever)
+                {
+                    parts.Add(part);
+                }
+            }
+
+            matched = anyMatched;
+            if (reportErrors && !matched)
+            {
+                ReportMissingObjectIndexSignature(source, key);
+            }
+
+            return parts.Count switch
+            {
+                0 => PrimitiveType.Any,
+                1 => parts[0],
+                _ => new UnionType(parts),
+            };
+        }
+
+        if (source is ObjectType objectType)
+        {
+            var keyType = TypeRelations.Materialize(key.Type);
+            if (keyType.IsAny)
+            {
+                matched = true;
+                return PrimitiveType.Any;
+            }
+
+            if (objectType.GetIndexValueType(keyType) is { } indexValueType)
+            {
+                matched = true;
+                return indexValueType;
+            }
+
+            if (reportErrors)
+            {
+                ReportMissingObjectIndexSignature(objectType, key);
+            }
+
+            return PrimitiveType.Any;
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private void ReportMissingObjectIndexSignature(TsType source, ObjectDestructuringKey key)
+    {
+        var keyType = TypeRelations.Materialize(key.Type);
+        if (keyType is PrimitiveType { DisplayName: "string" or "number" })
+        {
+            Report(
+                key.ErrorSpan,
+                2537,
+                DiagnosticMessages.Format(2537, source.DisplayName, keyType.DisplayName));
+        }
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go getRestType.
+    // Object rest keeps spreadable own properties whose literal keys are not assignable to
+    // the omitted key type, and maps the operation across union constituents.
+    private TsType GetObjectRestType(TsType rawSource, IReadOnlyList<ObjectDestructuringKey> excludedKeys)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        if (source.IsAny || source is ErrorType)
+        {
+            return source;
+        }
+
+        if (source is UnionType union)
+        {
+            var restMembers = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var materializedMember = TypeRelations.Materialize(member);
+                if (materializedMember is PrimitiveType { DisplayName: "null" or "undefined" or "never" })
+                {
+                    continue;
+                }
+
+                var restMember = GetObjectRestType(materializedMember, excludedKeys);
+                if (restMember is PrimitiveType { IsAny: true })
+                {
+                    return PrimitiveType.Any;
+                }
+
+                if (!restMember.IsNever)
+                {
+                    restMembers.Add(restMember);
+                }
+            }
+
+            return restMembers.Count switch
+            {
+                0 => new ObjectType(null),
+                1 => restMembers[0],
+                _ => new UnionType(restMembers),
+            };
+        }
+
+        if (source is PrimitiveType { IsNever: true })
+        {
+            return new ObjectType(null);
+        }
+
+        if (source is not (ObjectType or IntersectionType))
+        {
+            return PrimitiveType.Any;
+        }
+
+        var sourceProperties = new List<TsProperty>();
+        CollectRestSourceProperties(source, sourceProperties);
+        var retainedProperties = new List<TsProperty>();
+        foreach (var property in sourceProperties)
+        {
+            if (!IsSpreadableProperty(property) || IsExcludedFromObjectRest(property, excludedKeys))
+            {
+                continue;
+            }
+
+            var retained = property with
+            {
+                IsReadonly = false,
+                CheckFlags = property.CheckFlags & ~CheckFlags.Readonly,
+                IsObjectLiteralDirectProperty = false,
+            };
+            var existingIndex = retainedProperties.FindIndex(candidate => candidate.Name == retained.Name);
+            if (existingIndex >= 0)
+            {
+                retainedProperties[existingIndex] = retained;
+            }
+            else
+            {
+                retainedProperties.Add(retained);
+            }
+        }
+
+        var indexSignatures = source is ObjectType objectType
+            ? objectType.IndexSignatures
+            : Array.Empty<IndexSignatureType>();
+        return new ObjectType(null, () => retainedProperties, indexSignatures: indexSignatures);
+    }
+
+    private static void CollectRestSourceProperties(TsType source, List<TsProperty> properties)
+    {
+        switch (TypeRelations.Materialize(source))
+        {
+            case ObjectType objectType:
+                properties.AddRange(objectType.Properties);
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectRestSourceProperties(member, properties);
+                }
+
+                break;
+        }
+    }
+
+    private static bool IsExcludedFromObjectRest(
+        TsProperty property,
+        IReadOnlyList<ObjectDestructuringKey> excludedKeys)
+    {
+        var propertyKeyType = GetObjectRestPropertyKeyType(property);
+        foreach (var excluded in excludedKeys)
+        {
+            if (excluded.PropertyName is { } propertyName &&
+                string.Equals(propertyName, property.Name, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (TypeRelations.IsAssignableTo(propertyKeyType, TypeRelations.Materialize(excluded.Type)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static TsType GetObjectRestPropertyKeyType(TsProperty property)
+    {
+        var isNumeric = property.Declaration switch
+        {
+            PropertyDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            MethodDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            GetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            SetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            PropertySignatureSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            MethodSignatureSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            PropertyAssignmentSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } } => true,
+            _ => false,
+        };
+        return isNumeric
+            ? new LiteralType(new ExpressionSyntaxValue(property.Name), PrimitiveType.Number)
+            : new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(property.Name)), PrimitiveType.String);
     }
 
     // Provenance: pinned typescript-go internal/checker/grammarchecks.go
