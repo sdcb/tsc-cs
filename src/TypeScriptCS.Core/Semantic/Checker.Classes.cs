@@ -1940,7 +1940,8 @@ public sealed partial class Checker
                     typeEnvironment,
                     thisType: isStatic
                         ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
-                        : instanceType);
+                        : instanceType,
+                    isMethod: true);
             }
 
             foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
@@ -2837,7 +2838,7 @@ public sealed partial class Checker
                     TypeResolver.GetRuntimeParameters(method.Parameters),
                     method.ReturnType,
                     method.Body);
-                CheckFunctionDeclaration(function, typeEnvironment, thisType: constructor.InstanceType);
+                CheckFunctionDeclaration(function, typeEnvironment, thisType: constructor.InstanceType, isMethod: true);
             }
 
             foreach (var memberConstructor in expression.Members.OfType<ConstructorDeclarationSyntax>())

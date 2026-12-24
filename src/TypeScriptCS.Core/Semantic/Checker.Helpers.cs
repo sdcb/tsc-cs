@@ -10064,7 +10064,7 @@ public sealed partial class Checker
         var thisType = isStatic
             ? staticThisType ??= ResolveClassStaticThisType(declaringClass, typeEnvironment)
             : instanceType;
-        CheckFunctionDeclaration(function, typeEnvironment, contextualType, thisType);
+        CheckFunctionDeclaration(function, typeEnvironment, contextualType, thisType, isMethod: true);
     }
 
     // Candidate's ResolveIdentifier treats uninitialized top-level named object/tuple bindings

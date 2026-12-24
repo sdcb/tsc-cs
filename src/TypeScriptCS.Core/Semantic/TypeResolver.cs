@@ -1891,6 +1891,91 @@ internal sealed class InferenceConditionalType(
                     depth + 1);
             }
         }
+
+        if (pattern is ConstructorType patternConstructor)
+        {
+            // `new (...) => R` extends patterns are represented as ConstructorType, not
+            // FunctionType/ObjectType. Match both standalone constructor types and the construct
+            // signatures carried by `typeof Class` values so infer placeholders in patterns such
+            // as InstanceType<T> and ConstructorParameters<T> receive their concrete types.
+            if (check is ConstructorType checkConstructor)
+            {
+                BindConstructorInferTypes(
+                    patternConstructor,
+                    checkConstructor,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth);
+            }
+            else if (check is ObjectType { ConstructSignatures.Count: > 0 } checkConstructable)
+            {
+                foreach (var checkSignature in checkConstructable.ConstructSignatures)
+                {
+                    BindConstructorInferTypes(
+                        patternConstructor,
+                        checkSignature,
+                        bindings,
+                        visited,
+                        requiredIdentities,
+                        depth);
+                    if (requiredIdentities.All(bindings.ContainsKey))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void BindConstructorInferTypes(
+        ConstructorType patternConstructor,
+        ConstructorType checkConstructor,
+        Dictionary<object, TsType> bindings,
+        HashSet<(object, object)> visited,
+        IReadOnlyCollection<object> requiredIdentities,
+        int depth)
+    {
+        BindInferTypes(
+            checkConstructor.InstanceType,
+            patternConstructor.InstanceType,
+            bindings,
+            visited,
+            requiredIdentities,
+            depth + 1);
+        for (var i = 0; i < patternConstructor.Parameters.Count; i++)
+        {
+            if (requiredIdentities.All(bindings.ContainsKey))
+            {
+                return;
+            }
+
+            var patternParameter = patternConstructor.Parameters[i];
+            if (patternParameter.IsRest)
+            {
+                BindInferTypes(
+                    CreateRestParameterInferenceType(checkConstructor.Parameters, i),
+                    patternParameter.Type,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth + 1);
+                break;
+            }
+
+            if (i >= checkConstructor.Parameters.Count)
+            {
+                break;
+            }
+
+            BindInferTypes(
+                checkConstructor.Parameters[i].Type,
+                patternParameter.Type,
+                bindings,
+                visited,
+                requiredIdentities,
+                depth + 1);
+        }
     }
 
     private static TsType CreateRestParameterInferenceType(
@@ -4591,7 +4676,7 @@ public sealed class TypeResolver
                             : property.Initializer is ClassExpressionSyntax classInitializer
                                 ? ResolveClassExpressionConstructor(classInitializer, environment)
                                 : property.Initializer is not null
-                                    ? Checker.WidenType(InferSimpleReturnExpressionType(property.Initializer, environment))
+                                    ? InferClassPropertyInitializerType(property, environment)
                                     : PrimitiveType.Any;
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         AddOrReplaceProperty(
@@ -4781,6 +4866,42 @@ public sealed class TypeResolver
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
                 resolvedConstructSignatures);
+    }
+
+    private TsType InferClassPropertyInitializerType(
+        PropertyDeclarationSyntax property,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var initializer = property.Initializer!;
+        while (initializer is ParenthesizedExpressionSyntax parenthesized)
+        {
+            initializer = parenthesized.Expression;
+        }
+
+        // Readonly instance fields retain literal initializer types (for example an override
+        // whose value is a `const` numeric literal), while mutable fields widen as usual.
+        var preservesLiteral = (property.Modifiers & SyntaxModifiers.Readonly) != 0;
+        if (preservesLiteral)
+        {
+            if (initializer is LiteralExpressionSyntax literal)
+            {
+                return ResolveLiteralType(literal);
+            }
+
+            if (initializer is PrefixUnaryExpressionSyntax
+                {
+                    OperatorToken: SyntaxKind.MinusToken,
+                    Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } numeric,
+                })
+            {
+                return new LiteralType(
+                    new ExpressionSyntaxValue("-" + (numeric.Text ?? string.Empty)),
+                    PrimitiveType.Number);
+            }
+        }
+
+        var inferred = InferSimpleReturnExpressionType(initializer, environment);
+        return preservesLiteral ? inferred : Checker.WidenType(inferred);
     }
 
     internal IReadOnlyList<IndexSignatureType> ResolveClassStaticIndexSignatures(

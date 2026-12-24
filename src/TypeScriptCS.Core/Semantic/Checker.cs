@@ -1470,6 +1470,12 @@ public sealed partial class Checker
             // destructured top-level bindings first so exported initializers and their nested
             // arrows resolve against the same lexical names as ordinary checking.
             EnsureTopLevelBindingPatternValuesRegistered();
+            // Registration projects the winning property type onto each destructured binding.
+            // Do not resolve the whole pattern initializer over that projected type below.
+            if (symbol.IsTypeResolved)
+            {
+                return;
+            }
         }
 
         if (_predeclaredLexicalTypeResolvers.TryGetValue(symbol, out var lexicalTypeResolver))
@@ -2569,7 +2575,8 @@ public sealed partial class Checker
         FunctionType? contextualType = null,
         TsType? thisType = null,
         bool isConstructor = false,
-        bool isFunctionExpression = false)
+        bool isFunctionExpression = false,
+        bool isMethod = false)
     {
         if (declaration.Body is null)
         {
@@ -2628,7 +2635,10 @@ public sealed partial class Checker
             declaration.ReturnType is null &&
             contextualType is null;
         ValueSymbol? inferredFunctionSymbol = null;
-        if (collectInferredReturns && declaration.Name.Value.Length > 0)
+        // Class member names are not lexical bindings in method bodies. Skip outer-symbol
+        // lookup for methods so an inferred method return type cannot replace a same-named
+        // imported or module-level value used by other members.
+        if (collectInferredReturns && !isMethod && declaration.Name.Value.Length > 0)
         {
             if (TryLookupLocalValue(declaration.Name.Value, out var localFunction) &&
                 !IsLocalEnumValueSymbol(localFunction))
