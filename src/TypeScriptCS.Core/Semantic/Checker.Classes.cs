@@ -18,6 +18,9 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassExpressionSyntax> _checkedClassExpressionMethodBodies =
         new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
+    private readonly List<SyntaxNode> _enclosingClassBodies = [];
+    private readonly Dictionary<SyntaxNode, SyntaxNode> _classBodiesByMember =
+        new(ReferenceEqualityComparer.Instance);
     private int _activeClassBodyDepth;
 
     private void CheckClassDeclarations()
@@ -211,7 +214,9 @@ public sealed partial class Checker
             _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters));
 
         var previousActiveClassBodyDepth = _activeClassBodyDepth;
+        var previousClassBodyCount = _enclosingClassBodies.Count;
         _activeClassBodyDepth++;
+        _enclosingClassBodies.Add(classDeclaration);
         try
         {
             foreach (var staticBlock in staticBlocks)
@@ -244,6 +249,9 @@ public sealed partial class Checker
         }
         finally
         {
+            _enclosingClassBodies.RemoveRange(
+                previousClassBodyCount,
+                _enclosingClassBodies.Count - previousClassBodyCount);
             _activeClassBodyDepth = previousActiveClassBodyDepth;
         }
     }
@@ -309,7 +317,7 @@ public sealed partial class Checker
         // in the pinned typescript-go checker: any-like receivers outside class bodies report
         // TS18016 before ordinary property lookup, while declared class types continue to TS2339.
         var type = TypeRelations.Materialize(expressionType);
-        if (_activeClassBodyDepth == 0 && IsAnyLikePrivateIdentifierReceiver(type))
+        if (_enclosingClassBodies.Count == 0 && IsAnyLikePrivateIdentifierReceiver(type))
         {
             Report(
                 access.Name.Span,
@@ -318,17 +326,29 @@ public sealed partial class Checker
             return;
         }
 
-        if (_currentStaticBlockClass is not { Name: { } className })
+        if (type is not ObjectType objectType)
         {
             return;
         }
 
-        var staticClassName = $"typeof {className.Value}";
-        if (type is not ObjectType objectType ||
-            objectType.Name is null ||
-            objectType.Name == className.Value ||
-            objectType.Name == staticClassName ||
-            !objectType.Properties.Any(property => property.Name == access.Name.Value))
+        var declaredProperty = objectType.Properties.FirstOrDefault(
+            property => property.Name == access.Name.Value);
+        if (declaredProperty is null)
+        {
+            return;
+        }
+
+        var declaringClassBody = declaredProperty.Declaration is { } declaration
+            ? FindPrivateIdentifierDeclaringClassBody(declaration)
+            : null;
+        if (declaringClassBody is not null &&
+            _enclosingClassBodies.Any(body => ReferenceEquals(body, declaringClassBody)))
+        {
+            return;
+        }
+
+        var declaringClassName = GetClassBodyName(declaringClassBody) ?? objectType.Name;
+        if (declaringClassName is null)
         {
             return;
         }
@@ -336,8 +356,36 @@ public sealed partial class Checker
         Report(
             access.Name.Span,
             18013,
-            DiagnosticMessages.Format(18013, access.Name.Value, objectType.Name));
+            DiagnosticMessages.Format(18013, access.Name.Value, declaringClassName));
     }
+
+    private SyntaxNode? FindPrivateIdentifierDeclaringClassBody(SyntaxNode memberDeclaration)
+    {
+        if (_classBodiesByMember.TryGetValue(memberDeclaration, out var classBody))
+        {
+            return classBody;
+        }
+
+        if (_classHeritageDeclarationOrder is { } declarations)
+        {
+            foreach (var declaration in declarations)
+            {
+                if (declaration.Members.Any(member => ReferenceEquals(member, memberDeclaration)))
+                {
+                    return declaration;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? GetClassBodyName(SyntaxNode? classBody) => classBody switch
+    {
+        ClassDeclarationSyntax declaration => declaration.Name?.Value,
+        ClassExpressionSyntax expression => expression.Name?.Value,
+        _ => null,
+    };
 
     private bool IsAnyLikePrivateIdentifierReceiver(TsType type) =>
         type.IsAny || type is ErrorType || ContainsAnyType(type);
@@ -1784,6 +1832,11 @@ public sealed partial class Checker
 
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
+        foreach (var member in declaration.Members)
+        {
+            _classBodiesByMember[member] = declaration;
+        }
+
         CheckClassHeritageDeclarationDiagnostics(declaration);
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassExtendsConstructorTypes(declaration);
@@ -1840,7 +1893,9 @@ public sealed partial class Checker
         CheckAbstractMemberImplementations(declaration);
 
         var previousActiveClassBodyDepth = _activeClassBodyDepth;
+        var previousClassBodyCount = _enclosingClassBodies.Count;
         _activeClassBodyDepth++;
+        _enclosingClassBodies.Add(declaration);
         try
         {
             foreach (var method in declaration.Members.OfType<MethodDeclarationSyntax>())
@@ -1925,6 +1980,9 @@ public sealed partial class Checker
         }
         finally
         {
+            _enclosingClassBodies.RemoveRange(
+                previousClassBodyCount,
+                _enclosingClassBodies.Count - previousClassBodyCount);
             _activeClassBodyDepth = previousActiveClassBodyDepth;
         }
     }
@@ -2613,8 +2671,15 @@ public sealed partial class Checker
         }
 
         var typeEnvironment = _resolver.CreateTypeArgumentMap(expression.TypeParameters);
+        foreach (var member in expression.Members)
+        {
+            _classBodiesByMember[member] = expression;
+        }
+
         var previousActiveClassBodyDepth = _activeClassBodyDepth;
+        var previousClassBodyCount = _enclosingClassBodies.Count;
         _activeClassBodyDepth++;
+        _enclosingClassBodies.Add(expression);
         try
         {
             foreach (var method in expression.Members.OfType<MethodDeclarationSyntax>())
@@ -2666,6 +2731,9 @@ public sealed partial class Checker
         }
         finally
         {
+            _enclosingClassBodies.RemoveRange(
+                previousClassBodyCount,
+                _enclosingClassBodies.Count - previousClassBodyCount);
             _activeClassBodyDepth = previousActiveClassBodyDepth;
         }
     }
