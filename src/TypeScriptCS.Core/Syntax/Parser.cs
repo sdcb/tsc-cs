@@ -18,6 +18,7 @@ public sealed class Parser
     private int _functionBodyDepth;
     private bool _inModuleElementContext;
     private bool _inNamespaceBlock;
+    private bool _nextBlockOpensAnonymousModuleBody;
     private bool _currentClassIsAbstract;
     private int _diagnosticCountAtStart;
     private List<TextSpan>? _pendingReservedWordDiagnostics;
@@ -2359,12 +2360,14 @@ public sealed class Parser
     private BlockSyntax ParseBlock()
     {
         var start = _current.Start;
+        var opensAnonymousModuleBody = _nextBlockOpensAnonymousModuleBody;
+        _nextBlockOpensAnonymousModuleBody = false;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
         var previousNamespaceBlock = _inNamespaceBlock;
-        _inModuleElementContext = false;
-        _inNamespaceBlock = false;
+        _inModuleElementContext = opensAnonymousModuleBody;
+        _inNamespaceBlock = opensAnonymousModuleBody;
         try
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -2872,6 +2875,13 @@ public sealed class Parser
         if (At(tokenIfBlankName))
         {
             _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), blankCode, DiagnosticMessages.Format(blankCode));
+            if (blankCode == 1437 && tokenIfBlankName == SyntaxKind.OpenBraceToken)
+            {
+                // Pinned parser recovery leaves the anonymous namespace body to parse as
+                // an enclosing block. Its exports are accepted like module-block members;
+                // grammar checks are skipped for the file because TS1437 is a parse error.
+                _nextBlockOpensAnonymousModuleBody = true;
+            }
         }
         else
         {
@@ -3811,6 +3821,22 @@ public sealed class Parser
 
             if (!startsWithIdentifier && (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken)))
             {
+                // Provenance: pinned parser parseTypeMember/parseDelimitedList(PCTypeParameters)
+                // reports TS1139 at the first token of an invalid type-parameter list and
+                // aborts the member. A unary token before the closing brace is then seen as
+                // expression recovery, producing TS1109 at that brace.
+                if (At(SyntaxKind.LessThanToken) &&
+                    !IsTypeParameterListStart(PeekKind(1)) &&
+                    PeekKind(2) == closeToken)
+                {
+                    var invalidToken = PeekToken(1);
+                    _diagnostics.ReportError(_source, invalidToken.Span, 1139, DiagnosticMessages.Format(1139));
+                    NextToken();
+                    NextToken();
+                    _diagnostics.ReportError(_source, _current.Span, 1109, DiagnosticMessages.Format(1109));
+                    break;
+                }
+
                 var typeParameters = ParseTypeParameters();
                 var parameters = ParseParameters();
                 TypeSyntax? returnType = null;
@@ -4519,7 +4545,7 @@ public sealed class Parser
         return left;
     }
 
-    private ExpressionSyntax ParseUnaryExpression()
+    private ExpressionSyntax ParseUnaryExpression(bool checkExponentiationLeftOperand = true)
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
@@ -4528,8 +4554,14 @@ public sealed class Parser
             NextToken();
             var type = ParseType();
             ExpectGreaterThan();
-            var assertedExpression = ParseUnaryExpression();
-            return new TypeAssertionExpressionSyntax(_source, SpanFrom(start), type, assertedExpression);
+            var assertedExpression = ParseUnaryExpression(checkExponentiationLeftOperand: false);
+            var assertion = new TypeAssertionExpressionSyntax(_source, SpanFrom(start), type, assertedExpression);
+            if (checkExponentiationLeftOperand)
+            {
+                ReportInvalidExponentiationLeftOperand(assertion, SyntaxKind.LessThanToken, isTypeAssertion: true);
+            }
+
+            return assertion;
         }
 
         if (At(SyntaxKind.YieldKeyword) && IsYieldExpression())
@@ -4549,8 +4581,14 @@ public sealed class Parser
         {
             var operatorToken = _current.Kind;
             NextToken();
-            var operand = ParseUnaryExpression();
-            return new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+            var operand = ParseUnaryExpression(checkExponentiationLeftOperand: false);
+            var expression = new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+            if (checkExponentiationLeftOperand)
+            {
+                ReportInvalidExponentiationLeftOperand(expression, operatorToken);
+            }
+
+            return expression;
         }
 
         if (_current.Kind is SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.ExclamationToken or
@@ -4558,12 +4596,49 @@ public sealed class Parser
         {
             var operatorToken = _current.Kind;
             NextToken();
-            var operand = ParseUnaryExpression();
-            return new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+            var operand = ParseUnaryExpression(checkExponentiationLeftOperand: false);
+            var expression = new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+            if (checkExponentiationLeftOperand &&
+                operatorToken is not (SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken))
+            {
+                ReportInvalidExponentiationLeftOperand(expression, operatorToken);
+            }
+
+            return expression;
         }
 
         return ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
     }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go
+    // parseUnaryExpressionOrHigher. An exponentiation left-hand side may be an
+    // UpdateExpression, but not a prefix unary expression or type assertion.
+    private void ReportInvalidExponentiationLeftOperand(
+        ExpressionSyntax expression,
+        SyntaxKind operatorToken,
+        bool isTypeAssertion = false)
+    {
+        if (!At(SyntaxKind.AsteriskAsteriskToken))
+        {
+            return;
+        }
+
+        if (isTypeAssertion)
+        {
+            _diagnostics.ReportError(_source, expression.Span, 17007, DiagnosticMessages.Format(17007));
+            return;
+        }
+
+        _diagnostics.ReportError(
+            _source,
+            expression.Span,
+            17006,
+            DiagnosticMessages.Format(17006, operatorToken.GetText()));
+    }
+
+    private static bool IsTypeParameterListStart(SyntaxKind kind) =>
+        kind is SyntaxKind.InKeyword or SyntaxKind.OutKeyword or SyntaxKind.ConstKeyword or SyntaxKind.GreaterThanToken ||
+        IsIdentifierToken(kind);
 
     private ExpressionSyntax ParseNewExpression()
     {

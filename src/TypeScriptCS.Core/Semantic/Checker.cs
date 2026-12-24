@@ -111,6 +111,7 @@ public sealed partial class Checker
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
+    private readonly HashSet<GetAccessorDeclarationSyntax> _checkedObjectLiteralGetters = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, ValueSymbol>> _lexicalDeclarationScopes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
@@ -3030,6 +3031,8 @@ public sealed partial class Checker
                 CheckExpression(forStatement.InitializerExpression);
             }
 
+            var loopEntry = ComputeForLoopEntry(_flow.Clone(), forStatement);
+            _flow = loopEntry.Clone();
             if (forStatement.Condition is not null)
             {
                 CheckExpression(forStatement.Condition);

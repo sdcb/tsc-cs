@@ -1052,6 +1052,79 @@ public sealed partial class Checker
         return narrowed;
     }
 
+    private FlowState ComputeForLoopEntry(FlowState entryState, ForStatementSyntax forStatement)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkForStatement.
+        // The loop condition and body may be reached again after the incrementor assigns
+        // loop-carried variables, so compute a bounded fixed point before checking the body
+        // with real diagnostics.
+        var probeEntry = entryState.Clone();
+        var savedFlow = _flow;
+        var savedHasReturnValue = _hasReturnValue;
+        var savedReturnType = _currentReturnType;
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            for (var iteration = 0; iteration < 8; iteration++)
+            {
+                _flow = probeEntry.Clone();
+                if (forStatement.Condition is not null)
+                {
+                    CheckExpression(forStatement.Condition);
+                }
+
+                var afterCondition = _flow.Clone();
+                _flow = forStatement.Condition is null
+                    ? afterCondition
+                    : NarrowCheckerStateForCondition(afterCondition, forStatement.Condition, true);
+                var bodyResult = CheckStatement(forStatement.Statement);
+                var backStates = new List<FlowState>();
+                foreach (var state in bodyResult.Normals.Concat(bodyResult.Continues))
+                {
+                    if (state.IsUnreachable)
+                    {
+                        continue;
+                    }
+
+                    _flow = state.Clone();
+                    if (forStatement.Incrementor is not null)
+                    {
+                        CheckExpression(forStatement.Incrementor);
+                    }
+
+                    if (forStatement.Condition is not null)
+                    {
+                        CheckExpression(forStatement.Condition);
+                    }
+
+                    backStates.Add(_flow.Clone());
+                }
+
+                if (backStates.Count == 0)
+                {
+                    break;
+                }
+
+                var nextEntry = JoinLoopFlowStates(probeEntry, backStates);
+                var converged = FlowStatesEquivalent(probeEntry, nextEntry);
+                probeEntry = nextEntry;
+                if (converged)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _flow = savedFlow;
+            _hasReturnValue = savedHasReturnValue;
+            _currentReturnType = savedReturnType;
+            _diagnosticSuppressionDepth--;
+        }
+
+        return probeEntry;
+    }
+
     private static bool TryEvaluateConstantCondition(ExpressionSyntax expression, out bool value)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)

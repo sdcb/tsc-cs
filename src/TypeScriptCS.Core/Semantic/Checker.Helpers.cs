@@ -3463,6 +3463,11 @@ public sealed partial class Checker
                     }
                 case GetAccessorDeclarationSyntax getter:
                     var getterName = GetPropertyName(getter.Name);
+                    if (_checkedObjectLiteralGetters.Add(getter))
+                    {
+                        CheckObjectLiteralGetterDiagnostics(getter);
+                    }
+
                     var getterType = getter.ReturnType is null
                         ? PrimitiveType.Any
                         : _resolver.ResolveType(getter.ReturnType, CurrentTypeEnvironment);
@@ -4121,6 +4126,136 @@ public sealed partial class Checker
     {
         ComputedPropertyNameSyntax computed when computed.Expression is LiteralExpressionSyntax literal => Unquote(literal.Text ?? string.Empty),
         _ => Unquote(name.Value),
+    };
+
+    // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+    // checkGrammarObjectLiteralExpression and checker.go checkAccessorDeclaration.
+    private void CheckObjectLiteralGetterDiagnostics(GetAccessorDeclarationSyntax getter)
+    {
+        ReportInvalidObjectLiteralGetterModifiers(getter);
+
+        if (getter.Name is ComputedPropertyNameSyntax computed)
+        {
+            _ = CheckExpression(computed.Expression);
+        }
+
+        if (getter.Body is not null &&
+            !BlockContainsExplicitReturn(getter.Body) &&
+            !BlockAlwaysThrows(getter.Body))
+        {
+            Report(getter.Name.Span, 2378, DiagnosticMessages.Format(2378));
+        }
+    }
+
+    private void ReportInvalidObjectLiteralGetterModifiers(GetAccessorDeclarationSyntax getter)
+    {
+        if (getter.Modifiers == SyntaxModifiers.None)
+        {
+            return;
+        }
+
+        var words = new List<(string Text, TextSpan Span)>();
+        var bytes = _sourceFile.Source.Bytes;
+        var position = Math.Clamp(getter.Span.Start, 0, bytes.Length);
+        var limit = Math.Clamp(getter.Name.Span.Start, position, bytes.Length);
+        while (position < limit)
+        {
+            if (!IsAsciiIdentifierStart(bytes[position]))
+            {
+                position++;
+                continue;
+            }
+
+            var wordStart = position;
+            while (position < limit && IsAsciiIdentifierPart(bytes[position]))
+            {
+                position++;
+            }
+
+            words.Add((_sourceFile.Source.ToString(wordStart, position - wordStart), new TextSpan(wordStart, position - wordStart)));
+        }
+
+        var modifierKinds = new (SyntaxModifiers Flag, string Text)[]
+        {
+            (SyntaxModifiers.Public, "public"),
+            (SyntaxModifiers.Private, "private"),
+            (SyntaxModifiers.Protected, "protected"),
+            (SyntaxModifiers.Static, "static"),
+            (SyntaxModifiers.Readonly, "readonly"),
+            (SyntaxModifiers.Abstract, "abstract"),
+            (SyntaxModifiers.Override, "override"),
+            (SyntaxModifiers.Declare, "declare"),
+            (SyntaxModifiers.Accessor, "accessor"),
+            (SyntaxModifiers.Async, "async"),
+        };
+        foreach (var (flag, text) in modifierKinds)
+        {
+            if ((getter.Modifiers & flag) == 0)
+            {
+                continue;
+            }
+
+            var span = new TextSpan(getter.Span.Start, Math.Min(text.Length, getter.Span.Length));
+            foreach (var word in words)
+            {
+                if (word.Text == text)
+                {
+                    span = word.Span;
+                    break;
+                }
+            }
+
+            Report(span, 1042, DiagnosticMessages.Format(1042, text));
+        }
+    }
+
+    private static bool IsAsciiIdentifierStart(byte value) =>
+        value >= (byte)'a' && value <= (byte)'z' ||
+        value >= (byte)'A' && value <= (byte)'Z' ||
+        value == (byte)'_' || value == (byte)'$';
+
+    private static bool IsAsciiIdentifierPart(byte value) =>
+        IsAsciiIdentifierStart(value) || value >= (byte)'0' && value <= (byte)'9';
+
+    private static bool BlockContainsExplicitReturn(BlockSyntax block) =>
+        block.Statements.Any(StatementContainsExplicitReturn);
+
+    private static bool StatementContainsExplicitReturn(StatementSyntax statement) => statement switch
+    {
+        ReturnStatementSyntax => true,
+        BlockSyntax block => BlockContainsExplicitReturn(block),
+        IfStatementSyntax ifStatement => StatementContainsExplicitReturn(ifStatement.ThenStatement) ||
+            ifStatement.ElseStatement is not null && StatementContainsExplicitReturn(ifStatement.ElseStatement),
+        WhileStatementSyntax whileStatement => StatementContainsExplicitReturn(whileStatement.Statement),
+        DoStatementSyntax doStatement => StatementContainsExplicitReturn(doStatement.Statement),
+        ForStatementSyntax forStatement => StatementContainsExplicitReturn(forStatement.Statement),
+        ForInStatementSyntax forInStatement => StatementContainsExplicitReturn(forInStatement.Statement),
+        ForOfStatementSyntax forOfStatement => StatementContainsExplicitReturn(forOfStatement.Statement),
+        SwitchStatementSyntax switchStatement => switchStatement.Clauses.Any(static clause =>
+            clause.Statements.Any(StatementContainsExplicitReturn)),
+        TryStatementSyntax tryStatement => BlockContainsExplicitReturn(tryStatement.TryBlock) ||
+            tryStatement.CatchClause is not null && BlockContainsExplicitReturn(tryStatement.CatchClause.Block) ||
+            tryStatement.FinallyBlock is not null && BlockContainsExplicitReturn(tryStatement.FinallyBlock),
+        LabeledStatementSyntax labeledStatement => StatementContainsExplicitReturn(labeledStatement.Statement),
+        WithStatementSyntax withStatement => StatementContainsExplicitReturn(withStatement.Statement),
+        _ => false,
+    };
+
+    private static bool BlockAlwaysThrows(BlockSyntax block) =>
+        block.Statements.Any(StatementAlwaysThrows);
+
+    private static bool StatementAlwaysThrows(StatementSyntax statement) => statement switch
+    {
+        ThrowStatementSyntax => true,
+        BlockSyntax block => BlockAlwaysThrows(block),
+        IfStatementSyntax { ElseStatement: { } elseStatement } ifStatement =>
+            StatementAlwaysThrows(ifStatement.ThenStatement) && StatementAlwaysThrows(elseStatement),
+        TryStatementSyntax tryStatement => BlockAlwaysThrows(tryStatement.TryBlock) &&
+            (tryStatement.CatchClause is null || BlockAlwaysThrows(tryStatement.CatchClause.Block)) &&
+            (tryStatement.FinallyBlock is null || BlockAlwaysThrows(tryStatement.FinallyBlock)),
+        LabeledStatementSyntax labeledStatement => StatementAlwaysThrows(labeledStatement.Statement),
+        WithStatementSyntax withStatement => StatementAlwaysThrows(withStatement.Statement),
+        _ => false,
     };
 
     private static TsType? GetContextualIndexValueType(ObjectType context, NameSyntax propertyName)
