@@ -14814,6 +14814,7 @@ public sealed partial class Checker
     {
         var expressionType = CheckExpression(access.Expression);
         var indexType = CheckExpression(access.ArgumentExpression);
+        ReportTupleIndexOutOfRange(expressionType, indexType, access.ArgumentExpression.Span);
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null;
         if (hasFlowPath &&
             flowPath.Property is not null &&
@@ -14841,6 +14842,38 @@ public sealed partial class Checker
         }
 
         return CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+    }
+
+    private void ReportTupleIndexOutOfRange(TsType rawExpressionType, TsType rawIndexType, TextSpan indexSpan)
+    {
+        var expressionType = TypeRelations.Materialize(rawExpressionType);
+        if (expressionType is not TupleType tuple ||
+            TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(rawIndexType), out var key) is false ||
+            !int.TryParse(
+                key,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var index) ||
+            index < 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsRestElement(i) || i == tuple.ElementTypes.Count - 1 && tuple.ElementTypes[i] is ArrayType)
+            {
+                return;
+            }
+        }
+
+        if (index >= tuple.ElementTypes.Count)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getPropertyTypeForIndexType reports TS2493 for fixed tuples without a
+            // variable/rest element.
+            Report(indexSpan, 2493, DiagnosticMessages.Format(2493, tuple.DisplayName, tuple.ElementTypes.Count, key));
+        }
     }
 
     private bool TryResolveFlowNarrowedTupleElement(
