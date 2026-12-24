@@ -468,7 +468,7 @@ public sealed class Compiler
             if (project.Options.SourceMap)
             {
                 var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
-                var emitResult = new JavaScriptEmitter(javaScriptOptions).EmitWithSourceMap(
+                var emitResult = new JavaScriptEmitter(javaScriptOptions, file.Semantics).EmitWithSourceMap(
                     file.Syntax,
                     generatedFileName,
                     sourcePathInMap,
@@ -484,7 +484,7 @@ public sealed class Compiler
             {
                 artifacts.Add(new EmitArtifact(
                     javaScriptPath,
-                    new JavaScriptEmitter(javaScriptOptions).Emit(file.Syntax),
+                    new JavaScriptEmitter(javaScriptOptions, file.Semantics).Emit(file.Syntax),
                     Bytes: null));
             }
         }

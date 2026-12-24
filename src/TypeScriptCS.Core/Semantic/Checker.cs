@@ -16,13 +16,15 @@ public sealed class SemanticModel
         IReadOnlyDictionary<string, TypeSymbol> types,
         IReadOnlyDictionary<string, ValueSymbol> values,
         DiagnosticBag diagnostics,
-        IReadOnlyList<ModuleImport>? imports = null)
+        IReadOnlyList<ModuleImport>? imports = null,
+        IReadOnlySet<ExportSpecifierSyntax>? runtimeExportSpecifiers = null)
     {
         SourceFile = sourceFile;
         Types = types;
         Values = values;
         Diagnostics = diagnostics;
         Imports = imports ?? [];
+        RuntimeExportSpecifiers = runtimeExportSpecifiers;
     }
 
     public SourceFileSyntax SourceFile { get; }
@@ -34,6 +36,13 @@ public sealed class SemanticModel
     public DiagnosticBag Diagnostics { get; }
 
     public IReadOnlyList<ModuleImport> Imports { get; }
+
+    /// <summary>
+    /// Export specifiers that emit runtime bindings according to module binding and alias
+    /// resolution. Null means semantic elision data is unavailable (for example, parse-only
+    /// models or verbatimModuleSyntax, where emit keeps syntactically non-type-only exports).
+    /// </summary>
+    internal IReadOnlySet<ExportSpecifierSyntax>? RuntimeExportSpecifiers { get; }
 }
 
 internal sealed class NonNullReturnFunctionMetadata(IEnumerable<object> parameterIdentities)
@@ -198,7 +207,22 @@ public sealed partial class Checker
                 CheckTopLevelStatements();
             }
 
-            return new SemanticModel(_sourceFile, _types, _values, _diagnostics, _module?.Imports);
+            IReadOnlySet<ExportSpecifierSyntax>? runtimeExportSpecifiers = null;
+            if (_module is not null &&
+                _linkContext is not null &&
+                !_linkContext.Options.EffectiveVerbatimModuleSyntax &&
+                !IsJavaScriptSourceFile(_sourceFile))
+            {
+                runtimeExportSpecifiers = _module.Binder.GetRuntimeValueExportSpecifiers();
+            }
+
+            return new SemanticModel(
+                _sourceFile,
+                _types,
+                _values,
+                _diagnostics,
+                _module?.Imports,
+                runtimeExportSpecifiers);
         }
         finally
         {
@@ -206,6 +230,15 @@ public sealed partial class Checker
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             SemanticDiagnosticContext.Restore(previousContext);
         }
+    }
+
+    private static bool IsJavaScriptSourceFile(SourceFileSyntax sourceFile)
+    {
+        var path = sourceFile.Source.FilePath;
+        return path.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".jsx", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase);
     }
 
     private void RegisterTypeDeclarations()

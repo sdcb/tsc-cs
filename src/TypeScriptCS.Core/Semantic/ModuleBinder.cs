@@ -532,6 +532,83 @@ internal sealed class ModuleLinkContext
         }
     }
 
+    /// <summary>
+    /// Resolves whether an exported binding has a runtime value meaning after following
+    /// import aliases. Mirrors the pinned oracle's isAliasResolvedToValue semantics:
+    /// type-only aliases/exports carry no runtime value, unresolved identities are retained,
+    /// and const enums are erased unless preserveConstEnums/isolatedModules keeps them.
+    /// </summary>
+    internal bool IsRuntimeValueExport(ExportBinding binding)
+    {
+        var visitedAliases = new HashSet<ImportedValueSymbol>(ReferenceEqualityComparer.Instance);
+        var current = binding;
+        while (true)
+        {
+            if (current.IsTypeOnly)
+            {
+                return false;
+            }
+
+            switch (current.ValueSymbol)
+            {
+                case null:
+                    return false;
+                case NamespaceValueSymbol namespaceValue:
+                    return !namespaceValue.IsTypeOnlyImport;
+                case ImportedValueSymbol imported:
+                    if (imported.IsTypeOnlyImport)
+                    {
+                        return false;
+                    }
+
+                    if (imported.UseNodeCjsDefaultWrapper ||
+                        imported.UseSyntheticDefault ||
+                        imported.Target is null)
+                    {
+                        return true;
+                    }
+
+                    if (!visitedAliases.Add(imported))
+                    {
+                        return true;
+                    }
+
+                    var lookup = LookupExport(imported.Target, imported.ExportName);
+                    if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is null)
+                    {
+                        // The checker treats an unresolved alias target as unknown rather than
+                        // type-only; retain it to match the oracle's conservative erasure.
+                        return true;
+                    }
+
+                    current = lookup.Binding;
+                    continue;
+                default:
+                    var flags = SymbolFlagsAdapter.GetFlags(current.ValueSymbol);
+                    if (flags.IsNone())
+                    {
+                        // Synthetic value symbols without declaration metadata represent
+                        // unknown/export= expansions and must stay emitted.
+                        return true;
+                    }
+
+                    if (!flags.IsValue())
+                    {
+                        return false;
+                    }
+
+                    if (flags.HasAny(SymbolFlags.ConstEnum) &&
+                        Options.PreserveConstEnums != true &&
+                        !Options.EffectiveIsolatedModules)
+                    {
+                        return false;
+                    }
+
+                    return true;
+            }
+        }
+    }
+
     private static void ReportCrossFileNamespaceMerges(IReadOnlyList<ModuleBinder> binders)
     {
         var scriptBinders = binders.Where(static binder => !binder.Module.Syntax.IsExternalModule).ToArray();
@@ -2090,6 +2167,7 @@ internal sealed class ModuleBinder
                     }
 
                     _localExports.Add(new LocalExportDirective(
+                        specifier,
                         specifier.LocalName.Value,
                         specifier.ExportedName.Value,
                         export.IsTypeOnly || specifier.IsTypeOnly,
@@ -2607,21 +2685,40 @@ internal sealed class ModuleBinder
 
             var starMatch = default(ExportLookupResult);
             var hasStarMatch = false;
+            var starMatchIsTypeOnly = false;
             var sawCycle = false;
             foreach (var star in _starExports)
             {
                 var result = star.Target.ResolveExportCore(exportName, active);
-                if (result.Status == ExportLookupStatus.Found && result.Binding is { } starBinding && star.IsTypeOnly)
+                if (result.Status == ExportLookupStatus.Found && result.Binding is { } starBinding)
                 {
-                    result = new ExportLookupResult(
-                        ExportLookupStatus.Found,
-                        new ExportBinding(starBinding.Owner, starBinding.TypeSymbol, starBinding.ValueSymbol, isTypeOnly: true));
-                }
+                    var isTypeOnly = star.IsTypeOnly || starBinding.IsTypeOnly;
+                    if (isTypeOnly && !starBinding.IsTypeOnly)
+                    {
+                        result = new ExportLookupResult(
+                            ExportLookupStatus.Found,
+                            new ExportBinding(starBinding.Owner, starBinding.TypeSymbol, starBinding.ValueSymbol, isTypeOnly: true));
+                    }
 
-                if (result.Status == ExportLookupStatus.Found && !hasStarMatch)
-                {
-                    starMatch = result;
-                    hasStarMatch = true;
+                    if (!hasStarMatch)
+                    {
+                        starMatch = result;
+                        hasStarMatch = true;
+                        starMatchIsTypeOnly = isTypeOnly;
+                    }
+                    else if (starMatchIsTypeOnly && !isTypeOnly)
+                    {
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // getExportsOfModuleWorker removes names reached through any non-type-only
+                        // export star from typeOnlyExportStarMap, independent of declaration order.
+                        starMatchIsTypeOnly = false;
+                        if (starMatch.Binding is { } matched)
+                        {
+                            starMatch = new ExportLookupResult(
+                                ExportLookupStatus.Found,
+                                new ExportBinding(matched.Owner, matched.TypeSymbol, matched.ValueSymbol, isTypeOnly: false));
+                        }
+                    }
                 }
                 else if (result.Status == ExportLookupStatus.Circular)
                 {
@@ -2640,6 +2737,72 @@ internal sealed class ModuleBinder
         {
             active.Remove(key);
         }
+    }
+
+    /// <summary>
+    /// Returns the syntactically non-type-only export specifiers whose resolved bindings
+    /// carry a runtime value. Unresolved identities remain present so emitter behavior stays
+    /// conservative when diagnostics prevent complete linking.
+    /// </summary>
+    internal IReadOnlySet<ExportSpecifierSyntax> GetRuntimeValueExportSpecifiers()
+    {
+        var runtimeSpecifiers = new HashSet<ExportSpecifierSyntax>(ReferenceEqualityComparer.Instance);
+        foreach (var statement in _module.Syntax.Statements)
+        {
+            if (statement is not ExportDeclarationSyntax exportDeclaration || exportDeclaration.IsTypeOnly)
+            {
+                continue;
+            }
+
+            foreach (var specifier in exportDeclaration.NamedExports)
+            {
+                if (!specifier.IsTypeOnly)
+                {
+                    runtimeSpecifiers.Add(specifier);
+                }
+            }
+        }
+
+        foreach (var directive in _localExports)
+        {
+            if (directive.IsTypeOnly)
+            {
+                runtimeSpecifiers.Remove(directive.Specifier);
+                continue;
+            }
+
+            var typeSymbol = _module.Types.GetValueOrDefault(directive.LocalName);
+            var valueSymbol = _module.Values.GetValueOrDefault(directive.LocalName);
+            if (typeSymbol is null && valueSymbol is null)
+            {
+                continue;
+            }
+
+            var binding = new ExportBinding(this, typeSymbol, valueSymbol, directive.IsTypeOnly);
+            if (!Context.IsRuntimeValueExport(binding))
+            {
+                runtimeSpecifiers.Remove(directive.Specifier);
+            }
+        }
+
+        foreach (var directive in _moduleExports)
+        {
+            if (directive.IsTypeOnly)
+            {
+                runtimeSpecifiers.Remove(directive.Specifier);
+                continue;
+            }
+
+            var lookup = Context.LookupExport(directive.Target, directive.ImportedName);
+            if (lookup.Status == ExportLookupStatus.Found &&
+                lookup.Binding is { } binding &&
+                !Context.IsRuntimeValueExport(binding))
+            {
+                runtimeSpecifiers.Remove(directive.Specifier);
+            }
+        }
+
+        return runtimeSpecifiers;
     }
 
     internal IReadOnlyList<string> GetNamedExportNames()
@@ -3754,7 +3917,12 @@ internal sealed class ModuleBinder
 
     private static string Quote(string value) => $"\"{value}\"";
 
-    private sealed record LocalExportDirective(string LocalName, string ExportedName, bool IsTypeOnly, TextSpan Span);
+    private sealed record LocalExportDirective(
+        ExportSpecifierSyntax Specifier,
+        string LocalName,
+        string ExportedName,
+        bool IsTypeOnly,
+        TextSpan Span);
 
     private sealed record ModuleExportDirective(
         ModuleBinder Target,

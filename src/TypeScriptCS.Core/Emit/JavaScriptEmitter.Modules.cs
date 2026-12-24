@@ -1,6 +1,7 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Semantic;
 using System.Text;
 
 namespace TypeScriptCS.Emit;
@@ -39,6 +40,8 @@ public sealed partial class JavaScriptEmitter
         public required ExportDeclarationSyntax Declaration { get; init; }
 
         public string? ModuleTempName { get; set; }
+
+        public List<ExportSpecifierSyntax> ValueSpecifiers { get; } = [];
     }
 
     private sealed class CjsModulePlan
@@ -90,8 +93,20 @@ public sealed partial class JavaScriptEmitter
     }
 
     private CjsModulePlan? _cjsPlan;
+    private readonly IReadOnlySet<ExportSpecifierSyntax>? _runtimeExportSpecifiers;
     private readonly Stack<HashSet<string>> _cjsShadowScopes = new();
     private readonly Dictionary<string, CjsBindingRecord> _cjsBindings = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Compilation passes the module binder's resolved runtime-export specifiers through the
+    /// semantic model. Direct emitter callers leave this null and keep syntactic elision.
+    /// </summary>
+    public JavaScriptEmitter(JavaScriptEmitOptions options, SemanticModel semantics)
+        : this(options)
+    {
+        ArgumentNullException.ThrowIfNull(semantics);
+        _runtimeExportSpecifiers = semantics.RuntimeExportSpecifiers;
+    }
 
     private void PrepareCommonJsModule(SourceFileSyntax sourceFile)
     {
@@ -285,7 +300,7 @@ public sealed partial class JavaScriptEmitter
                     plan.SkipStatements.Add(exportDeclaration);
                     foreach (var specifier in exportDeclaration.NamedExports)
                     {
-                        if (specifier.IsTypeOnly) continue;
+                        if (!ShouldEmitExportSpecifier(exportDeclaration, specifier)) continue;
                         var localName = specifier.LocalName.Value;
                         var exportName = ToExportName(specifier.ExportedName);
                         if (importBindingToInfo.TryGetValue(localName, out var importBinding))
@@ -445,13 +460,16 @@ public sealed partial class JavaScriptEmitter
         }
         else
         {
-            var valueSpecifiers = exportDeclaration.NamedExports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
+            var valueSpecifiers = exportDeclaration.NamedExports
+                .Where(specifier => ShouldEmitExportSpecifier(exportDeclaration, specifier))
+                .ToArray();
             if (valueSpecifiers.Length == 0)
             {
                 plan.SkipStatements.Add(exportDeclaration);
                 return;
             }
 
+            info.ValueSpecifiers.AddRange(valueSpecifiers);
             info.ModuleTempName = AllocateModuleTempName(exportDeclaration.ModuleSpecifier!);
             foreach (var specifier in valueSpecifiers)
             {
@@ -507,6 +525,13 @@ public sealed partial class JavaScriptEmitter
         : new CjsExportName(name.Value, false);
 
     private static bool IsDefaultModuleExportName(NameSyntax name) => GetModuleExportNameText(name) == "default";
+
+    private bool ShouldEmitExportSpecifier(
+        ExportDeclarationSyntax exportDeclaration,
+        ExportSpecifierSyntax specifier) =>
+        !exportDeclaration.IsTypeOnly &&
+        !specifier.IsTypeOnly &&
+        (_runtimeExportSpecifiers?.Contains(specifier) ?? true);
 
     private static void AddQualifiedImportEqualsValueDependencies(
         SourceFileSyntax sourceFile,
@@ -942,9 +967,8 @@ public sealed partial class JavaScriptEmitter
         _writer.Write(" = require(");
         _writer.Write(specifier);
         _writer.WriteLine(");");
-        foreach (var exportSpecifier in exportDeclaration.NamedExports)
+        foreach (var exportSpecifier in info.ValueSpecifiers)
         {
-            if (exportSpecifier.IsTypeOnly) continue;
             var importedName = GetModuleExportNameText(exportSpecifier.LocalName);
             var value = IsDefaultModuleExportName(exportSpecifier.LocalName)
                 ? GetHelperReference(EmitHelperKind.ImportDefault) + "(" + info.ModuleTempName! + ").default"
@@ -1256,11 +1280,24 @@ public sealed partial class JavaScriptEmitter
         return names;
     }
 
-    private static HashSet<string> GetValueIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
+    private HashSet<string> GetValueIdentifierNamesOutsideImports(SourceFileSyntax sourceFile)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var statement in sourceFile.Statements)
         {
+            if (statement is ExportDeclarationSyntax { ModuleSpecifier: null } exportDeclaration)
+            {
+                foreach (var specifier in exportDeclaration.NamedExports)
+                {
+                    if (ShouldEmitExportSpecifier(exportDeclaration, specifier))
+                    {
+                        names.Add(specifier.LocalName.Value);
+                    }
+                }
+
+                continue;
+            }
+
             CollectValueStatement(statement, names);
         }
 
