@@ -2,6 +2,7 @@ using TypeScriptCS;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
+using System.Diagnostics;
 
 if (args is ["--version"] or ["-v"])
 {
@@ -21,7 +22,9 @@ if (!CommandLineOptions.TryParse(args, out var commandLine, out var parseError))
     return CompilerExitCodes.UsageOrConfigurationError;
 }
 
+var cliStarted = Stopwatch.GetTimestamp();
 CompilerProject project;
+var projectLoadStarted = Stopwatch.GetTimestamp();
 try
 {
     if (commandLine.Project is not null)
@@ -49,12 +52,14 @@ catch (Exception exception) when (exception is IOException or UnauthorizedAccess
     Console.Error.WriteLine(exception.Message);
     return CompilerExitCodes.UsageOrConfigurationError;
 }
+var projectLoadElapsed = Stopwatch.GetElapsedTime(projectLoadStarted);
 
 commandLine.ApplyTo(project.Options);
 CompilationResult result;
+CompilationPhaseTimings phaseTimings;
 try
 {
-    result = Compiler.CompileProject(project);
+    result = Compiler.CompileProject(project, emit: true, out phaseTimings);
 }
 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
 {
@@ -65,6 +70,13 @@ catch (Exception exception) when (exception is IOException or UnauthorizedAccess
 foreach (var diagnostic in result.Diagnostics.OrderBy(static item => item.FilePath, StringComparer.Ordinal).ThenBy(static item => item.Span.Start))
 {
     WriteDiagnostic(diagnostic, project.Directory);
+}
+
+if (commandLine.PhaseTimings)
+{
+    var cliElapsed = Stopwatch.GetElapsedTime(cliStarted);
+    Console.Error.WriteLine(
+        $"phases load={projectLoadElapsed.TotalMilliseconds:F3}ms {phaseTimings.Format()} cli={cliElapsed.TotalMilliseconds:F3}ms");
 }
 
 return CompilerExitCodes.FromResult(result, project.Options);
@@ -125,6 +137,7 @@ internal sealed class CommandLineOptions
     public bool? SourceMap { get; private set; }
     public bool? InlineSources { get; private set; }
     public bool? NoEmitOnError { get; private set; }
+    public bool PhaseTimings { get; private set; }
 
     public bool? NoEmitHelpers { get; private set; }
     public bool? Strict { get; private set; }
@@ -192,6 +205,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--noEmitOnError":
                     options.NoEmitOnError = true;
+                    break;
+                case "--phaseTimings":
+                    options.PhaseTimings = true;
                     break;
                 case "--noEmitHelpers":
                     options.NoEmitHelpers = true;

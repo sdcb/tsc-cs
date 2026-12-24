@@ -33,6 +33,8 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
     private readonly List<string> _loadedFileNames = [];
     private readonly Dictionary<string, TypeSymbol> _mergedTypes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<TypeSymbol>> _programTypes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ValueSymbol> _programValues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, NamespaceScope> _programNamespaceScopes = new(StringComparer.Ordinal);
     private Dictionary<string, List<string>>? _declarationIndex;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
@@ -54,6 +56,41 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             }
         }
     }
+
+    internal void AddProgramValue(ValueSymbol symbol) =>
+        _programValues.TryAdd(symbol.Name, symbol);
+
+    internal void MergeProgramNamespace(string name, NamespaceScope source)
+    {
+        if (!_programNamespaceScopes.TryGetValue(name, out var target))
+        {
+            target = new NamespaceScope(name);
+            _programNamespaceScopes[name] = target;
+        }
+
+        foreach (var pair in source.Types)
+        {
+            target.Types.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in source.ExportedTypes)
+        {
+            target.ExportedTypes.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in source.Values)
+        {
+            target.Values.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in source.ExportedValues)
+        {
+            target.ExportedValues.TryAdd(pair.Key, pair.Value);
+        }
+    }
+
+    internal NamespaceScope? GetProgramNamespaceScope(string name) =>
+        _programNamespaceScopes.GetValueOrDefault(name);
 
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
@@ -103,6 +140,11 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
                 library.Checker.ResolveValueSymbolType(symbol, topLevel: false);
             }
 
+            return true;
+        }
+
+        if (_programValues.TryGetValue(name, out symbol!))
+        {
             return true;
         }
 

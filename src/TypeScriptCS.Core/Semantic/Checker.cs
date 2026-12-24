@@ -411,6 +411,7 @@ public sealed partial class Checker
 
     private IReadOnlyList<TsProperty> CreateNamespaceProperties(ModuleBlockSyntax block, bool isAmbient)
     {
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var properties = new List<TsProperty>();
         var functions = new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
         var functionOrder = new List<string>();
@@ -2442,7 +2443,9 @@ public sealed partial class Checker
 
     private TsType CheckExpression(ExpressionSyntax expression, TsType? contextualType)
     {
-        if (contextualType is null && _contextualExpressionTypes.TryGetValue(expression, out var registeredContext))
+        if (contextualType is null &&
+            CanUseRegisteredContextualType(expression) &&
+            _contextualExpressionTypes.TryGetValue(expression, out var registeredContext))
         {
             contextualType = registeredContext;
         }
@@ -2494,6 +2497,21 @@ public sealed partial class Checker
         };
     }
 
+    private static bool CanUseRegisteredContextualType(ExpressionSyntax expression) =>
+        // These are the only non-parenthesized CheckExpression arms that receive
+        // contextualType; registration unwraps parentheses before storing keys.
+        expression is ObjectLiteralExpressionSyntax or
+            BinaryExpressionSyntax or
+            ConditionalExpressionSyntax or
+            CallExpressionSyntax or
+            NewExpressionSyntax or
+            AssignmentExpressionSyntax or
+            ArrowFunctionSyntax or
+            AsExpressionSyntax or
+            FunctionExpressionSyntax or
+            YieldExpressionSyntax or
+            SpreadElementSyntax;
+
     private ContextCheckResult CheckExpressionWithContextPropagated(
         ExpressionSyntax expression,
         TsType? context,
@@ -2503,7 +2521,10 @@ public sealed partial class Checker
         return CheckExpressionWithContextResult(expression, context, reportContextualMismatches);
     }
 
-    private void RegisterContextualExpressionTypes(ExpressionSyntax expression, TsType? rawContext)
+    private void RegisterContextualExpressionTypes(
+        ExpressionSyntax expression,
+        TsType? rawContext,
+        bool registerExpression = true)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -2521,7 +2542,11 @@ public sealed partial class Checker
             return;
         }
 
-        _contextualExpressionTypes[expression] = context;
+        if (registerExpression && CanUseRegisteredContextualType(expression))
+        {
+            _contextualExpressionTypes[expression] = context;
+        }
+
         var contextualObject = TryGetContextualObjectType(context, out var objectContext)
             ? objectContext
             : null;
@@ -3787,7 +3812,7 @@ public sealed partial class Checker
                         }
                     }
 
-                    RegisterContextualExpressionTypes(aggregateArgument, aggregateContext);
+                    RegisterContextualExpressionTypes(aggregateArgument, aggregateContext, registerExpression: false);
                     _contextualExpressionTypes.Remove(aggregateArgument);
                     if (isNew && aggregateArgument is ArrayLiteralExpressionSyntax)
                     {
@@ -7979,6 +8004,13 @@ public sealed partial class Checker
             return null;
         }
 
+        if (type is ModuleNamespaceType moduleNamespace)
+        {
+            return TryGetNamespaceMemberType(moduleNamespace, propertyName, out var namespaceMemberType)
+                ? new TsProperty(propertyName, namespaceMemberType, false, false)
+                : null;
+        }
+
         if (type is MappedType mappedType &&
             TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty))
         {
@@ -8111,6 +8143,14 @@ public sealed partial class Checker
                 if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
                 {
                     propertyType = indexValueType;
+                    return true;
+                }
+
+                propertyType = PrimitiveType.Any;
+                return false;
+            case ModuleNamespaceType moduleNamespace:
+                if (TryGetNamespaceMemberType(moduleNamespace, propertyName, out propertyType))
+                {
                     return true;
                 }
 
@@ -8743,6 +8783,61 @@ public sealed partial class Checker
 
         Report(access.Name.Span, 2339, DiagnosticMessages.Format(2339, access.Name.Value, namespaceType.DisplayName));
         return ErrorType.Instance;
+    }
+
+    private bool TryGetNamespaceMemberType(
+        ModuleNamespaceType namespaceType,
+        string memberName,
+        out TsType memberType)
+    {
+        var result = _linkContext?.LookupExport(namespaceType.Target, memberName);
+        if (result.HasValue &&
+            result.Value.Status == ExportLookupStatus.Found &&
+            result.Value.Binding is { IsTypeOnly: false, ValueSymbol: { } valueSymbol, Owner: { } owner })
+        {
+            if (namespaceType.Target.Module.IsGeneratedLibrary &&
+                namespaceType.Target.Module.FilePath.Contains("::", StringComparison.Ordinal) &&
+                valueSymbol.VariableDeclaration is { Type: { } nestedTypeSyntax })
+            {
+                memberType = _resolver.ResolveType(nestedTypeSyntax, CurrentTypeEnvironment);
+                return true;
+            }
+
+            owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            if (valueSymbol is ImportedValueSymbol { Issue: not ImportedValueIssue.None })
+            {
+                memberType = ErrorType.Instance;
+                return false;
+            }
+
+            memberType = valueSymbol.Type;
+            return true;
+        }
+
+        if (namespaceType.Target.Module.IsAmbientContext &&
+            namespaceType.Target.Module.ImplicitExportStatements is null)
+        {
+            var targetModule = namespaceType.Target.Module;
+            if (targetModule.Values.TryGetValue(memberName, out var ambientValue))
+            {
+                if (!ambientValue.IsTypeResolved)
+                {
+                    targetModule.Checker.ResolveValueSymbolType(ambientValue, topLevel: false);
+                }
+
+                memberType = ambientValue.Type;
+                return true;
+            }
+
+            if (targetModule.Types.TryGetValue(memberName, out var ambientType))
+            {
+                memberType = ambientType.Type;
+                return true;
+            }
+        }
+
+        memberType = PrimitiveType.Any;
+        return false;
     }
 
     private bool ShouldTreatDefaultNamespacePropertyAsCjsExports(ModuleNamespaceType namespaceType) =>
@@ -10321,6 +10416,41 @@ public sealed partial class Checker
 
         if (_libraries is not null && _libraries.TryGetValue(name, out symbol!))
         {
+            if (TryLookupProgramGlobalValue(name, out var augmentedGlobal) &&
+                !ReferenceEquals(symbol, augmentedGlobal))
+            {
+                var scope = GetProgramGlobalScope();
+                if (!scope.MergedValues.TryGetValue(name, out var merged))
+                {
+                    var programSignatures = CollectGlobalCallSignatures(augmentedGlobal.Type);
+                    var librarySignatures = CollectGlobalCallSignatures(symbol.Type);
+                    if (programSignatures.Count > 0)
+                    {
+                        var signatures = programSignatures.Concat(librarySignatures).ToArray();
+                        merged = new ValueSymbol(name, augmentedGlobal.Span)
+                        {
+                            Type = new ObjectType(name, callSignatures: signatures),
+                            IsTypeResolved = true,
+                        };
+                        scope.MergedValues[name] = merged;
+                    }
+                    else if (symbol.Type is ModuleNamespaceType || augmentedGlobal.Type is ModuleNamespaceType)
+                    {
+                        merged = new ValueSymbol(name, augmentedGlobal.Span)
+                        {
+                            Type = new IntersectionType([symbol.Type, augmentedGlobal.Type]),
+                            IsTypeResolved = true,
+                        };
+                        scope.MergedValues[name] = merged;
+                    }
+                }
+
+                if (merged is not null)
+                {
+                    symbol = merged;
+                }
+            }
+
             return true;
         }
 
@@ -10334,6 +10464,38 @@ public sealed partial class Checker
         return false;
     }
 
+    private static List<FunctionType> CollectGlobalCallSignatures(TsType rawType)
+    {
+        var result = new List<FunctionType>();
+        Collect(TypeRelations.Materialize(rawType), result, depth: 0);
+        return result;
+
+        static void Collect(TsType type, List<FunctionType> signatures, int depth)
+        {
+            if (depth > 8)
+            {
+                return;
+            }
+
+            switch (type)
+            {
+                case FunctionType function:
+                    signatures.Add(function);
+                    break;
+                case ObjectType { CallSignatures.Count: > 0 } callable:
+                    signatures.AddRange(callable.CallSignatures);
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        Collect(TypeRelations.Materialize(member), signatures, depth + 1);
+                    }
+
+                    break;
+            }
+        }
+    }
+
     private sealed class ProgramGlobalScope
     {
         public bool Initialized { get; set; }
@@ -10341,6 +10503,8 @@ public sealed partial class Checker
         public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, ValueSymbol> MergedValues { get; } = new(StringComparer.Ordinal);
     }
 
     private ProgramGlobalScope GetProgramGlobalScope()
@@ -10357,8 +10521,22 @@ public sealed partial class Checker
         }
 
         scope.Initialized = true;
-        foreach (var module in _linkContext.Modules)
+        var globalModules = new List<SourceModule>(_linkContext.Modules.Count + _linkContext.AmbientModules.Count);
+        globalModules.AddRange(_linkContext.Modules);
+        globalModules.AddRange(_linkContext.AmbientModules);
+        foreach (var module in globalModules)
         {
+            if (!module.Syntax.IsExternalModule && module.IsDeclarationFile)
+            {
+                foreach (var globalStatement in module.Syntax.Statements)
+                {
+                    if (globalStatement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword })
+                    {
+                        RegisterProgramGlobalStatement(scope, module, globalStatement);
+                    }
+                }
+            }
+
             foreach (var statement in module.Syntax.Statements)
             {
                 if (statement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword, ModuleBlock: { } block })
@@ -10393,6 +10571,14 @@ public sealed partial class Checker
         _libraries?.AddProgramType(symbol);
     }
 
+    private void AddProgramGlobalValue(ProgramGlobalScope scope, ValueSymbol symbol)
+    {
+        if (scope.Values.TryAdd(symbol.Name, symbol))
+        {
+            _libraries?.AddProgramValue(symbol);
+        }
+    }
+
     private void RegisterProgramGlobalStatement(ProgramGlobalScope scope, SourceModule module, StatementSyntax statement)
     {
         var resolver = module.Checker?.Resolver ?? _resolver;
@@ -10424,7 +10610,26 @@ public sealed partial class Checker
                     DeclarationTypeSymbol = enumSymbol,
                 });
                 break;
+            case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName }:
+                var namespaceBinder = module.Binder?.GetNestedNamespaceBinder(namespaceName.Value) ??
+                    module.Binder?.GetNestedNamespaceBinder("global")?.GetNestedNamespaceBinder(namespaceName.Value);
+                if (namespaceBinder is not null)
+                {
+                    _libraries?.MergeProgramNamespace(
+                        namespaceName.Value,
+                        namespaceBinder.CreateExportedNamespaceScope(namespaceName.Value));
+                    AddProgramGlobalValue(
+                        scope,
+                        new ValueSymbol(namespaceName.Value, namespaceName.Span)
+                        {
+                            Type = new ModuleNamespaceType(namespaceBinder, isTypeOnlyImport: false),
+                            IsTypeResolved = true,
+                        });
+                }
+
+                break;
             case FunctionDeclarationSyntax functionDeclaration:
+                ValueSymbol functionSymbol;
                 if (scope.Values.TryGetValue(functionDeclaration.Name.Value, out var existingFunction) &&
                     existingFunction is { IsFunction: true, FunctionDeclaration: not null })
                 {
@@ -10434,15 +10639,24 @@ public sealed partial class Checker
                         existingFunction.FunctionDeclaration = functionDeclaration;
                     }
 
-                    break;
+                    functionSymbol = existingFunction;
+                }
+                else
+                {
+                    functionSymbol = new ValueSymbol(functionDeclaration.Name.Value, functionDeclaration.Name.Span)
+                    {
+                        Modifiers = functionDeclaration.Modifiers,
+                        IsFunction = true,
+                        FunctionDeclaration = functionDeclaration,
+                    };
+                    scope.Values.TryAdd(functionSymbol.Name, functionSymbol);
                 }
 
-                scope.Values.TryAdd(functionDeclaration.Name.Value, new ValueSymbol(functionDeclaration.Name.Value, functionDeclaration.Name.Span)
+                if (module.Checker is not null && !functionSymbol.IsTypeResolved)
                 {
-                    Modifiers = functionDeclaration.Modifiers,
-                    IsFunction = true,
-                    FunctionDeclaration = functionDeclaration,
-                });
+                    module.Checker.ResolveValueSymbolType(functionSymbol, topLevel: false);
+                }
+
                 break;
             case VariableStatementSyntax variableStatement:
                 var isConst = variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword;

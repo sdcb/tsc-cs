@@ -5,6 +5,11 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<string>> _classDeclarationNamespacePaths =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingClassStaticThisProperties =
+        new(ReferenceEqualityComparer.Instance);
+
     private void CheckClassDeclarations()
     {
         CheckInterfaceMethodImplicitAnyReturnTypes(_sourceFile.Statements);
@@ -62,24 +67,9 @@ public sealed partial class Checker
             return;
         }
 
-        ObjectType? staticType = null;
-        if (classDeclaration.Name is { } className)
-        {
-            var environment = _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters);
-            var staticProperties = classDeclaration.Members
-                .OfType<PropertyDeclarationSyntax>()
-                .Where(static property => (property.Modifiers & SyntaxModifiers.Static) != 0)
-                .Select(property => new TsProperty(
-                    Unquote(property.Name.Value),
-                    property.Type is null ? PrimitiveType.Any : _resolver.ResolveType(property.Type, environment),
-                    property.IsOptional,
-                    (property.Modifiers & SyntaxModifiers.Readonly) != 0))
-                .ToArray();
-            staticType = new ObjectType(
-                $"typeof {className.Value}",
-                () => staticProperties,
-                environment);
-        }
+        var staticType = ResolveClassStaticThisType(
+            classDeclaration,
+            _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters));
 
         foreach (var staticBlock in staticBlocks)
         {
@@ -89,7 +79,7 @@ public sealed partial class Checker
             var previousStaticBlockClass = _currentStaticBlockClass;
             var previousStaticBlockControlContext = _inStaticBlockControlContext;
             var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
-            _currentThisType = staticType ?? previousThis;
+            _currentThisType = staticType;
             _currentStaticBlockClass = classDeclaration;
             _inStaticBlockControlContext = true;
             _inEnumMemberInitializerContext = false;
@@ -193,6 +183,7 @@ public sealed partial class Checker
         switch (statement)
         {
             case ClassDeclarationSyntax classDeclaration:
+                _classDeclarationNamespacePaths[classDeclaration] = namespacePath;
                 CheckClassFunctionDeclarationMerge(classDeclaration, namespacePath, inAmbientContext);
                 var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
                 var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
@@ -310,6 +301,326 @@ public sealed partial class Checker
             : null;
     }
 
+    // Static methods and static blocks bind `this` to the constructor-side value type,
+    // while instance methods and constructors keep using the instance object type.
+    private TsType ResolveClassStaticThisType(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : [];
+        ValueSymbol? classValue = null;
+        if (declaration.Name is { } className)
+        {
+            if (TryLookupValueIncludingGlobals(className.Value, out var candidate) &&
+                IsClassValueForDeclaration(candidate, declaration))
+            {
+                classValue = candidate;
+            }
+            else if (TryResolveClassValueSymbol(namespacePath, className.Value, out candidate) &&
+                     IsClassValueForDeclaration(candidate, declaration))
+            {
+                classValue = candidate;
+            }
+        }
+
+        var classSymbol = classValue?.DeclarationTypeSymbol as ClassSymbol ??
+            ResolveClassSymbol(namespacePath, declaration);
+        if (classSymbol is not null && !ReferenceEquals(classSymbol.Declaration, declaration))
+        {
+            classSymbol = null;
+        }
+
+        if (classValue is not null && !classValue.IsTypeResolved)
+        {
+            ResolveValueSymbolType(classValue, topLevel: false);
+        }
+
+        var effectiveEnvironment = classSymbol?.Type is ObjectType { TypeArguments: { } instanceEnvironment }
+            ? instanceEnvironment
+            : environment;
+        var valueType = classValue is not null
+            ? TypeRelations.Materialize(classValue.Type) as ObjectType
+            : null;
+        var constructSignatures = valueType?.ConstructSignatures ?? [];
+        if (constructSignatures.Count == 0 && classSymbol is not null)
+        {
+            constructSignatures =
+            [
+                new ConstructorType(
+                    ResolveClassConstructorParameters(declaration, effectiveEnvironment, null),
+                    classSymbol.Type,
+                    classSymbol.Name,
+                    TypeResolver.GetTypeParameters(effectiveEnvironment, declaration.TypeParameters)),
+            ];
+        }
+
+        var displayName = classSymbol?.Name ?? declaration.Name?.Value ?? "anonymous";
+        return new ObjectType(
+            $"typeof {displayName}",
+            () => ResolveClassStaticThisProperties(
+                declaration,
+                effectiveEnvironment,
+                namespacePath,
+                valueType),
+            effectiveEnvironment,
+            constructSignatures: constructSignatures,
+            callSignatures: valueType?.CallSignatures,
+            indexSignatures: valueType?.IndexSignatures);
+    }
+
+    private static bool IsClassValueForDeclaration(ValueSymbol value, ClassDeclarationSyntax declaration) =>
+        ReferenceEquals(value.ClassDeclaration, declaration) ||
+        value.DeclarationTypeSymbol is ClassSymbol classSymbol &&
+        ReferenceEquals(classSymbol.Declaration, declaration);
+
+    private IReadOnlyList<TsProperty> ResolveClassStaticThisProperties(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        ObjectType? valueType)
+    {
+        if (!_resolvingClassStaticThisProperties.Add(declaration))
+        {
+            return [];
+        }
+
+        // Static member inference can re-enter this lazy resolver through `this`; suspend
+        // the caller's `this` while the member set is being materialized.
+        var previousThis = _currentThisType;
+        _currentThisType = null;
+        try
+        {
+            var properties = new List<TsProperty>();
+            AppendClassStaticMembers(
+                declaration,
+                environment,
+                namespacePath,
+                valueType,
+                properties,
+                new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance));
+            return properties;
+        }
+        finally
+        {
+            _currentThisType = previousThis;
+            _resolvingClassStaticThisProperties.Remove(declaration);
+        }
+    }
+
+    private void AppendClassStaticMembers(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        ObjectType? valueType,
+        List<TsProperty> properties,
+        HashSet<ClassDeclarationSyntax> visited)
+    {
+        if (!visited.Add(declaration))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var heritage in declaration.HeritageClauses
+                .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+                .SelectMany(static clause => clause.Types))
+            {
+                var baseInfo = ResolveClassStaticBase(heritage, namespacePath);
+                if (baseInfo is null)
+                {
+                    continue;
+                }
+
+                if (baseInfo.Declaration is not null)
+                {
+                    var baseArguments = heritage.TypeArguments
+                        .Select(argument => _resolver.ResolveType(argument, environment))
+                        .ToArray();
+                    var baseEnvironment = baseInfo.Checker._resolver.CreateEnvironment(
+                        baseInfo.Declaration.TypeParameters,
+                        baseArguments);
+                    baseInfo.Checker.AppendClassStaticMembers(
+                        baseInfo.Declaration,
+                        baseEnvironment,
+                        baseInfo.NamespacePath,
+                        baseInfo.ValueType,
+                        properties,
+                        visited);
+                }
+                else if (baseInfo.ValueType is { } baseValueType)
+                {
+                    foreach (var baseProperty in baseValueType.Properties)
+                    {
+                        SetClassStaticProperty(properties, baseProperty);
+                    }
+                }
+            }
+
+            var ownProperties = valueType is not null
+                ? valueType.Properties
+                : ResolveClassStaticProperties(declaration, environment);
+            foreach (var property in ownProperties)
+            {
+                SetClassStaticProperty(properties, property);
+            }
+
+            AppendClassStaticAccessors(declaration, environment, properties);
+        }
+        finally
+        {
+            visited.Remove(declaration);
+        }
+    }
+
+    private ResolvedClassStaticBase? ResolveClassStaticBase(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (heritage.Expression is not IdentifierExpressionSyntax identifier)
+        {
+            return null;
+        }
+
+        var name = identifier.Value;
+        for (var length = namespacePath.Count; length > 0; length--)
+        {
+            var scopedPath = namespacePath.Take(length).ToArray();
+            var scope = _resolver.FindNamespaceScope(scopedPath);
+            if (scope is not null && scope.Values.TryGetValue(name, out var namespaceValue))
+            {
+                return ResolveClassStaticBaseValue(namespaceValue, currentChecker: true, scopedPath);
+            }
+        }
+
+        if (_values.TryGetValue(name, out var topLevelValue))
+        {
+            return ResolveClassStaticBaseValue(topLevelValue, currentChecker: true, []);
+        }
+
+        if (_libraries is not null && _libraries.TryGetValue(name, out var libraryValue))
+        {
+            return ResolveClassStaticBaseValue(libraryValue, currentChecker: false, []);
+        }
+
+        if (TryLookupProgramGlobalValue(name, out var globalValue))
+        {
+            return ResolveClassStaticBaseValue(globalValue, currentChecker: false, []);
+        }
+
+        return null;
+    }
+
+    private ResolvedClassStaticBase? ResolveClassStaticBaseValue(
+        ValueSymbol value,
+        bool currentChecker,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (currentChecker && value is ImportedValueSymbol imported && _linkContext is not null)
+        {
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Owner is { } owner && resolution.Symbol is { } resolvedValue)
+            {
+                var ownerChecker = owner.Module.Checker;
+                ownerChecker.ResolveValueSymbolType(resolvedValue, topLevel: false);
+                var importedClass = resolvedValue.DeclarationTypeSymbol as ClassSymbol;
+                var importedDeclaration = importedClass is not null
+                    ? resolvedValue.ClassDeclaration ?? importedClass.Declaration
+                    : null;
+                var importedType = TypeRelations.Materialize(resolvedValue.Type) as ObjectType;
+                return new ResolvedClassStaticBase(
+                    ownerChecker,
+                    importedDeclaration,
+                    [],
+                    importedType);
+            }
+
+            var importedFallbackType = TypeRelations.Materialize(imported.Type) as ObjectType;
+            return importedFallbackType is null
+                ? null
+                : new ResolvedClassStaticBase(this, null, [], importedFallbackType);
+        }
+
+        if (!currentChecker)
+        {
+            var externalType = TypeRelations.Materialize(value.Type) as ObjectType;
+            return externalType is null
+                ? null
+                : new ResolvedClassStaticBase(this, null, [], externalType);
+        }
+
+        var classSymbol = value.DeclarationTypeSymbol as ClassSymbol;
+        var declaration = value.ClassDeclaration ?? classSymbol?.Declaration;
+        var valueType = TypeRelations.Materialize(value.Type) as ObjectType;
+        return new ResolvedClassStaticBase(
+            this,
+            declaration,
+            namespacePath,
+            valueType);
+    }
+
+    private static void SetClassStaticProperty(List<TsProperty> properties, TsProperty property)
+    {
+        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        if (index < 0)
+        {
+            properties.Add(property);
+        }
+        else
+        {
+            properties[index] = property;
+        }
+    }
+
+    private void AppendClassStaticAccessors(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        List<TsProperty> properties)
+    {
+        foreach (var getter in declaration.Members
+            .OfType<GetAccessorDeclarationSyntax>()
+            .Where(static getter => (getter.Modifiers & SyntaxModifiers.Static) != 0))
+        {
+            var getterType = getter.ReturnType is not null
+                ? _resolver.ResolveType(getter.ReturnType, environment)
+                : getter.Body is { Statements.Count: 1 } body &&
+                  body.Statements[0] is ReturnStatementSyntax { Expression: { } expression }
+                    ? _resolver.InferSimpleExpressionReturnType(expression, environment)
+                    : PrimitiveType.Any;
+            SetClassStaticProperty(properties, new TsProperty(
+                Unquote(getter.Name.Value),
+                getterType,
+                IsOptional: false,
+                IsReadonly: true));
+        }
+
+        foreach (var setter in declaration.Members
+            .OfType<SetAccessorDeclarationSyntax>()
+            .Where(static setter => (setter.Modifiers & SyntaxModifiers.Static) != 0))
+        {
+            var setterName = Unquote(setter.Name.Value);
+            var existingIndex = properties.FindIndex(property => property.Name == setterName);
+            if (existingIndex >= 0)
+            {
+                properties[existingIndex] = properties[existingIndex] with { IsReadonly = false };
+                continue;
+            }
+
+            var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } parameterType
+                ? _resolver.ResolveType(parameterType, environment)
+                : PrimitiveType.Any;
+            properties.Add(new TsProperty(setterName, setterType, IsOptional: false, IsReadonly: false));
+        }
+    }
+
+    private sealed record ResolvedClassStaticBase(
+        Checker Checker,
+        ClassDeclarationSyntax? Declaration,
+        IReadOnlyList<string> NamespacePath,
+        ObjectType? ValueType);
+
     private static void CheckAmbientClassDeclarationStatement(StatementSyntax statement)
     {
         // Ambient namespaces inherit the declare modifier for all nested declarations.
@@ -350,6 +661,7 @@ public sealed partial class Checker
         }
 
         var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        TsType? staticThisType = null;
         if (Strict)
         {
             foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
@@ -407,7 +719,13 @@ public sealed partial class Checker
                 TypeResolver.GetRuntimeParameters(method.Parameters),
                 method.ReturnType,
                 method.Body);
-            CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType);
+            var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
+            CheckFunctionDeclaration(
+                function,
+                typeEnvironment,
+                thisType: isStatic
+                    ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
+                    : instanceType);
         }
 
         foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())

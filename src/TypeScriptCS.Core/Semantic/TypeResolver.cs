@@ -1184,6 +1184,7 @@ public sealed class TypeResolver
     private readonly Dictionary<string, NamespaceScope> _namespaces = new(StringComparer.Ordinal);
     private readonly Stack<NamespaceScope> _namespaceScopes = new();
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, NamespaceScope?> _globalNamespaceScopes = new(StringComparer.Ordinal);
     private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
@@ -1225,6 +1226,7 @@ public sealed class TypeResolver
 
     public TsType ResolveType(TypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)
     {
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         environment ??= EmptyEnvironment;
         return type switch
         {
@@ -1417,6 +1419,41 @@ public sealed class TypeResolver
         }
 
         return scope;
+    }
+
+    internal NamespaceScope? FindGlobalNamespaceScope(IReadOnlyList<string> path)
+    {
+        var local = FindNamespaceScope(path);
+        if (local is not null || path.Count != 1)
+        {
+            return local;
+        }
+
+        var name = path[0];
+        if (_globalNamespaceScopes.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        NamespaceScope? resolved = null;
+        if (_libraries?.GetProgramNamespaceScope(name) is { } programNamespace)
+        {
+            resolved = programNamespace;
+        }
+
+        if (resolved is null && _libraries is not null &&
+            _libraries.TryGetValue(name, out var globalValue) &&
+            globalValue.Type is ModuleNamespaceType namespaceType)
+        {
+            resolved = namespaceType.Target.CreateExportedNamespaceScope(name);
+        }
+
+        if (resolved is not null)
+        {
+            _globalNamespaceScopes[name] = resolved;
+        }
+
+        return resolved;
     }
 
     internal int PushNamespaceScopes(IReadOnlyList<string> path)
@@ -3497,6 +3534,31 @@ public sealed class TypeResolver
             }
         }
 
+        localScope ??= FindGlobalNamespaceScope([root]);
+        if (localScope is not null)
+        {
+            for (var i = 1; i < segments.Count; i++)
+            {
+                var segment = segments[i];
+                if (i == segments.Count - 1)
+                {
+                    if (localScope.ExportedTypes.TryGetValue(segment, out var globalType))
+                    {
+                        return ResolveTypeSymbol(globalType, arguments, referenceSpan);
+                    }
+
+                    break;
+                }
+
+                if (!localScope.Namespaces.TryGetValue(segment, out var nestedScope))
+                {
+                    break;
+                }
+
+                localScope = nestedScope;
+            }
+        }
+
         if (!TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
         {
             if (TryGetRootEnumSymbol(root, referenceSpan, out var rootEnum))
@@ -4702,7 +4764,8 @@ public sealed class TypeResolver
     {
         namespaceType = null!;
         alreadyReported = false;
-        if (!_values.TryGetValue(rootName, out var valueSymbol))
+        if (!_values.TryGetValue(rootName, out var valueSymbol) &&
+            !(_libraries is not null && _libraries.TryGetValue(rootName, out valueSymbol!)))
         {
             alreadyReported = _types.GetValueOrDefault(rootName) is ErrorTypeSymbol;
             return false;

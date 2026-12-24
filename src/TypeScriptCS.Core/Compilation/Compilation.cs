@@ -1,4 +1,6 @@
 using System.Text;
+using System.Diagnostics;
+using System.Globalization;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Emit.SourceMap;
@@ -35,6 +37,23 @@ public sealed class CompilationResult
                              Files.Any(static file => file.Diagnostics.HasErrors);
 }
 
+public sealed record CompilationPhaseTimings(
+    TimeSpan ValidateOptions,
+    TimeSpan BuildModuleGraph,
+    TimeSpan ResolveLibraries,
+    TimeSpan BindModules,
+    TimeSpan CheckModules,
+    TimeSpan Emit,
+    TimeSpan Total,
+    int ModuleCount,
+    int LibraryCount,
+    int EmittedFileCount)
+{
+    public string Format() => string.Create(
+        CultureInfo.InvariantCulture,
+        $"options={ValidateOptions.TotalMilliseconds:F3}ms graph={BuildModuleGraph.TotalMilliseconds:F3}ms libraries={ResolveLibraries.TotalMilliseconds:F3}ms bind={BindModules.TotalMilliseconds:F3}ms check={CheckModules.TotalMilliseconds:F3}ms emit={Emit.TotalMilliseconds:F3}ms total={Total.TotalMilliseconds:F3}ms modules={ModuleCount} librariesLoaded={LibraryCount} emitted={EmittedFileCount}");
+}
+
 public sealed class Compiler
 {
     public static FileCompilation CompileFile(string filePath)
@@ -54,26 +73,57 @@ public sealed class Compiler
 
     public static CompilationResult CompileProject(CompilerProject project, bool emit = true)
     {
+        return CompileProject(project, emit, out _);
+    }
+
+    public static CompilationResult CompileProject(
+        CompilerProject project,
+        bool emit,
+        out CompilationPhaseTimings timings)
+    {
+        var totalStarted = Stopwatch.GetTimestamp();
+        var phaseStarted = totalStarted;
         var options = project.Options;
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
         var hasOptionErrors = projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
         var allProjectDiagnostics = projectDiagnostics.ToList();
+        var validateOptionsElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         // Checker resolves omitted/explicit values through the Effective* properties, keeping
         // CompilerProject.Options' raw omitted state intact.
+        phaseStarted = Stopwatch.GetTimestamp();
         var graph = ModuleGraph.Build(project, new ModuleResolver(options));
+        var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
+        phaseStarted = Stopwatch.GetTimestamp();
         IReadOnlyList<string> referencedLibraries = options.NoLib
             ? Array.Empty<string>()
             : ModuleGraph.GetReferencedLibraries(graph.Modules);
         var libraries = new BundledLibraryLoader(options, referencedLibraries);
+        var resolveLibrariesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
             .ToHashSet();
+        phaseStarted = Stopwatch.GetTimestamp();
         if (!hasOptionErrors)
         {
             graph.Context.BindModules(libraries);
         }
+        if (!hasOptionErrors && options.SkipLibCheck)
+        {
+            // SkipLibCheck suppresses declaration-file diagnostics, including module resolution
+            // and binder diagnostics, while keeping syntax diagnostics produced by parsing.
+            foreach (var module in graph.Modules)
+            {
+                if (module.IsDeclarationFile && !syntaxErrorModules.Contains(module))
+                {
+                    module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
+                    module.Diagnostics.SuppressFurtherReports = true;
+                }
+            }
+        }
+        var bindModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
+        phaseStarted = Stopwatch.GetTimestamp();
         if (!hasOptionErrors && options.NoLib)
         {
             var declaredGlobalTypes = graph.Modules
@@ -115,6 +165,12 @@ public sealed class Compiler
                 module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
                 semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
             }
+            else if (options.SkipLibCheck && module.IsDeclarationFile)
+            {
+                // Declaration symbols and their lazy resolvers remain available to consumers,
+                // while eager checking of large ambient declarations is skipped.
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+            }
             else
             {
                 semantics = module.Checker.Check();
@@ -122,7 +178,9 @@ public sealed class Compiler
             module.Diagnostics.SortAndDeduplicate();
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
+        var checkModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
+        phaseStarted = Stopwatch.GetTimestamp();
         var files = new List<FileCompilation>(checkedModules.Count);
         foreach (var entry in checkedModules)
         {
@@ -157,8 +215,9 @@ public sealed class Compiler
                 emitSkipped = EmitFiles(project, files, emitted);
             }
         }
+        var emitElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
-        return new CompilationResult
+        var result = new CompilationResult
         {
             Project = project,
             Files = files,
@@ -167,6 +226,18 @@ public sealed class Compiler
             LoadedLibraryFiles = libraries.LoadedFileNames.ToArray(),
             EmitSkipped = emitSkipped,
         };
+        timings = new CompilationPhaseTimings(
+            validateOptionsElapsed,
+            buildModuleGraphElapsed,
+            resolveLibrariesElapsed,
+            bindModulesElapsed,
+            checkModulesElapsed,
+            emitElapsed,
+            Stopwatch.GetElapsedTime(totalStarted),
+            graph.Modules.Count,
+            result.LoadedLibraryFiles.Count,
+            result.EmittedFiles.Count);
+        return result;
     }
 
     private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)

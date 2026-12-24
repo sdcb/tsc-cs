@@ -6,6 +6,8 @@ public sealed class CompilerOptions
     private string? _module;
     private string? _moduleResolution;
     private string _jsx = "preserve";
+    private IReadOnlyList<string>? _types;
+    private IReadOnlyList<string>? _typeRoots;
 
     // Mirrors internal/core/compileroptions.go GetEmitScriptTarget in the pinned
     // typescript-go oracle: an omitted target defaults to ScriptTargetLatestStandard (ES2025).
@@ -155,6 +157,33 @@ public sealed class CompilerOptions
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
     public IReadOnlyList<string> Lib { get; set; } = [];
+
+    // Explicit `types` entries requested by tsconfig. Omitted types keep the existing
+    // behavior (no automatic type-package roots), while an explicit empty list selects none.
+    public IReadOnlyList<string> Types
+    {
+        get => _types ?? [];
+        set
+        {
+            _types = value;
+            HasExplicitTypes = true;
+        }
+    }
+
+    public bool HasExplicitTypes { get; private set; }
+
+    // `typeRoots` entries are resolved to absolute paths when each config layer is applied.
+    public IReadOnlyList<string> TypeRoots
+    {
+        get => _typeRoots ?? [];
+        set
+        {
+            _typeRoots = value;
+            HasExplicitTypeRoots = true;
+        }
+    }
+
+    public bool HasExplicitTypeRoots { get; private set; }
 
     public bool EffectiveStrict => Strict != false;
 

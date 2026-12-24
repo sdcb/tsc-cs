@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -134,6 +135,12 @@ public sealed class TupleType(
 
 public sealed class UnionType : TsType
 {
+    private const int InsertionSortThreshold = 16;
+
+    private static readonly IReadOnlyList<TsType> EmptyTypes = ImmutableArray<TsType>.Empty;
+    private static readonly IReadOnlyList<TsType> AnyTypes = ImmutableArray.Create<TsType>(PrimitiveType.Any);
+    private static readonly IReadOnlyList<TsType> UnknownTypes = ImmutableArray.Create<TsType>(PrimitiveType.Unknown);
+
     public UnionType(IEnumerable<TsType> types)
         : this(types, freshLiteralElements: null)
     {
@@ -153,51 +160,98 @@ public sealed class UnionType : TsType
     {
         FreshLiteralElements = freshLiteralElements;
         var inputTypes = types as IReadOnlyList<TsType> ?? types.ToArray();
-        AliasDisplayName = inputTypes.Count == 1 && inputTypes[0] is UnionType singleUnion
+        var inputCount = inputTypes.Count;
+        AliasDisplayName = inputCount == 1 && inputTypes[0] is UnionType singleUnion
             ? singleUnion.AliasDisplayName
             : null;
-        var flattenAliasedUnions = inputTypes.Count(static type => type is UnionType { AliasDisplayName: not null }) > 1;
-        var flattened = new List<TsType>();
-        var displayFlattened = new List<TsType>();
-        foreach (var type in inputTypes)
+
+        var aliasedUnionCount = 0;
+        for (var i = 0; i < inputCount; i++)
         {
+            if (inputTypes[i] is UnionType { AliasDisplayName: not null })
+            {
+                aliasedUnionCount++;
+            }
+        }
+
+        var flattenAliasedUnions = aliasedUnionCount > 1;
+        var flattenedCount = 0;
+        var displayCount = 0;
+        for (var i = 0; i < inputCount; i++)
+        {
+            var type = inputTypes[i];
             if (type is UnionType union)
             {
                 if (union.AliasDisplayName is null || flattenAliasedUnions)
                 {
-                    flattened.AddRange(union.Types);
+                    flattenedCount += union.Types.Count;
                 }
                 else
                 {
-                    flattened.Add(union);
+                    flattenedCount++;
                 }
 
-                if (union.AliasDisplayName is null)
+                if (flattenAliasedUnions)
                 {
-                    displayFlattened.AddRange(union.Types);
-                }
-                else
-                {
-                    displayFlattened.Add(union);
+                    displayCount += union.AliasDisplayName is null ? union.Types.Count : 1;
                 }
             }
             else if (type is not PrimitiveType { IsNever: true })
             {
-                flattened.Add(type);
-                displayFlattened.Add(type);
+                flattenedCount++;
+                if (flattenAliasedUnions)
+                {
+                    displayCount++;
+                }
             }
         }
 
-        if (flattened.Any(static type => type.IsAny))
+        var flattened = new TsType[flattenedCount];
+        var flattenedIndex = 0;
+        for (var i = 0; i < inputCount; i++)
         {
-            Types = ImmutableArray.Create<TsType>(PrimitiveType.Any);
+            var type = inputTypes[i];
+            if (type is UnionType union)
+            {
+                if (union.AliasDisplayName is null || flattenAliasedUnions)
+                {
+                    var members = union.Types;
+                    for (var j = 0; j < members.Count; j++)
+                    {
+                        flattened[flattenedIndex++] = members[j];
+                    }
+                }
+                else
+                {
+                    flattened[flattenedIndex++] = union;
+                }
+            }
+            else if (type is not PrimitiveType { IsNever: true })
+            {
+                flattened[flattenedIndex++] = type;
+            }
+        }
+
+        for (var i = 0; i < flattened.Length; i++)
+        {
+            if (!flattened[i].IsAny)
+            {
+                continue;
+            }
+
+            Types = AnyTypes;
             _displayTypes = Types;
             return;
         }
 
-        if (flattened.Any(static type => type is PrimitiveType { DisplayName: "unknown" }))
+        for (var i = 0; i < flattened.Length; i++)
         {
-            Types = ImmutableArray.Create<TsType>(PrimitiveType.Unknown);
+            if (flattened[i] is not PrimitiveType { DisplayName: "unknown" })
+            {
+                continue;
+            }
+
+            Types = UnknownTypes;
             _displayTypes = Types;
             return;
         }
@@ -205,16 +259,40 @@ public sealed class UnionType : TsType
         // Mirrors formatUnionTypes / CompareTypes in the pinned checker: intrinsic and object
         // constituents follow TypeFlags order (for example `object | U`), named objects sort by
         // name ahead of anonymous object literals, and null/undefined print last.
-        Types = flattened
-            .DistinctBy(DistinctKey)
-            .OrderBy(static type => GetUnionRank(type))
-            .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
-            .ToImmutableArray();
-        _displayTypes = displayFlattened
-            .DistinctBy(DistinctKey)
-            .OrderBy(static type => GetUnionRank(type))
-            .ThenBy(static type => GetUnionSortName(type), StringComparer.Ordinal)
-            .ToImmutableArray();
+        Types = SortAndDeduplicate(flattened);
+        if (!flattenAliasedUnions)
+        {
+            _displayTypes = Types;
+            return;
+        }
+
+        var displayFlattened = new TsType[displayCount];
+        var displayIndex = 0;
+        for (var i = 0; i < inputCount; i++)
+        {
+            var type = inputTypes[i];
+            if (type is UnionType union)
+            {
+                if (union.AliasDisplayName is null)
+                {
+                    var members = union.Types;
+                    for (var j = 0; j < members.Count; j++)
+                    {
+                        displayFlattened[displayIndex++] = members[j];
+                    }
+                }
+                else
+                {
+                    displayFlattened[displayIndex++] = union;
+                }
+            }
+            else if (type is not PrimitiveType { IsNever: true })
+            {
+                displayFlattened[displayIndex++] = type;
+            }
+        }
+
+        _displayTypes = SortAndDeduplicate(displayFlattened);
     }
 
     public IReadOnlyList<TsType> Types { get; }
@@ -227,21 +305,186 @@ public sealed class UnionType : TsType
 
     public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => type.DisplayName));
 
+    private static IReadOnlyList<TsType> SortAndDeduplicate(TsType[] types)
+    {
+        if (types.Length == 0)
+        {
+            return EmptyTypes;
+        }
+
+        if (types.Length == 1)
+        {
+            return ImmutableCollectionsMarshal.AsImmutableArray(types);
+        }
+
+        var count = DeduplicateInPlace(types);
+        if (count == 1)
+        {
+            var single = new[] { types[0] };
+            return ImmutableCollectionsMarshal.AsImmutableArray(single);
+        }
+
+        SortInPlace(types, count);
+
+        TsType[] result;
+        if (count == types.Length)
+        {
+            result = types;
+        }
+        else
+        {
+            result = new TsType[count];
+            Array.Copy(types, result, count);
+        }
+
+        return ImmutableCollectionsMarshal.AsImmutableArray(result);
+    }
+
+    private static int DeduplicateInPlace(TsType[] types)
+    {
+        var uniqueCount = 0;
+        object? key0 = null;
+        object? key1 = null;
+        object? key2 = null;
+        object? key3 = null;
+        HashSet<object>? seen = null;
+        var comparer = EqualityComparer<object>.Default;
+
+        for (var i = 0; i < types.Length; i++)
+        {
+            var type = types[i];
+            var key = DistinctKey(type);
+            if (seen is not null)
+            {
+                if (!seen.Add(key))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if ((uniqueCount >= 1 && comparer.Equals(key0, key)) ||
+                    (uniqueCount >= 2 && comparer.Equals(key1, key)) ||
+                    (uniqueCount >= 3 && comparer.Equals(key2, key)) ||
+                    (uniqueCount >= 4 && comparer.Equals(key3, key)))
+                {
+                    continue;
+                }
+
+                switch (uniqueCount)
+                {
+                    case 0:
+                        key0 = key;
+                        break;
+                    case 1:
+                        key1 = key;
+                        break;
+                    case 2:
+                        key2 = key;
+                        break;
+                    case 3:
+                        key3 = key;
+                        break;
+                    default:
+                        seen = new HashSet<object>(types.Length) { key0!, key1!, key2!, key3! };
+                        seen.Add(key);
+                        break;
+                }
+            }
+
+            types[uniqueCount++] = type;
+        }
+
+        return uniqueCount;
+    }
+
+    private static void SortInPlace(TsType[] types, int count)
+    {
+        if (count <= InsertionSortThreshold)
+        {
+            Span<double> ranks = stackalloc double[count];
+            for (var i = 0; i < count; i++)
+            {
+                ranks[i] = GetUnionRank(types[i]);
+            }
+
+            for (var i = 1; i < count; i++)
+            {
+                var current = types[i];
+                var currentRank = ranks[i];
+                var currentSortName = GetUnionSortName(current);
+                var j = i - 1;
+                while (j >= 0)
+                {
+                    var comparison = currentRank.CompareTo(ranks[j]);
+                    if (comparison == 0)
+                    {
+                        comparison = string.CompareOrdinal(currentSortName, GetUnionSortName(types[j]));
+                    }
+
+                    if (comparison >= 0)
+                    {
+                        break;
+                    }
+
+                    types[j + 1] = types[j];
+                    ranks[j + 1] = ranks[j];
+                    j--;
+                }
+
+                types[j + 1] = current;
+                ranks[j + 1] = currentRank;
+            }
+
+            return;
+        }
+
+        var entries = new UnionSortEntry[count];
+        for (var i = 0; i < count; i++)
+        {
+            var type = types[i];
+            entries[i] = new UnionSortEntry(type, GetUnionRank(type), GetUnionSortName(type), i);
+        }
+
+        Array.Sort(entries);
+        for (var i = 0; i < count; i++)
+        {
+            types[i] = entries[i].Type;
+        }
+    }
+
+    private readonly struct UnionSortEntry(
+        TsType type,
+        double rank,
+        string sortName,
+        int order) : IComparable<UnionSortEntry>
+    {
+        public TsType Type { get; } = type;
+
+        public double Rank { get; } = rank;
+
+        public string SortName { get; } = sortName;
+
+        public int Order { get; } = order;
+
+        public int CompareTo(UnionSortEntry other)
+        {
+            var comparison = Rank.CompareTo(other.Rank);
+            if (comparison != 0)
+            {
+                return comparison;
+            }
+
+            comparison = string.CompareOrdinal(SortName, other.SortName);
+            return comparison != 0 ? comparison : Order.CompareTo(other.Order);
+        }
+    }
+
     private static double GetUnionRank(TsType type) => type switch
     {
-        PrimitiveType { DisplayName: "any" or "unknown" } => -2,
-        PrimitiveType { DisplayName: "void" } => -1,
-        PrimitiveType { DisplayName: "string" } => 0,
-        LiteralType { BaseType.DisplayName: "string" } => 0.1,
-        PrimitiveType { DisplayName: "number" } => 1,
-        LiteralType { BaseType.DisplayName: "number" } => 1.1,
-        PrimitiveType { DisplayName: "bigint" } => 2,
-        LiteralType { BaseType.DisplayName: "bigint" } => 2.1,
-        PrimitiveType { DisplayName: "boolean" } => 3,
-        LiteralType { BaseType.DisplayName: "boolean" } => 3.1,
-        PrimitiveType { DisplayName: "symbol" } => 4,
+        PrimitiveType primitive => GetPrimitiveUnionRank(primitive),
+        LiteralType literal => GetLiteralUnionRank(literal.BaseType),
         EnumType => 5,
-        PrimitiveType { DisplayName: "object" } => 6,
         TypeParameterType => 7,
         ObjectType obj when (obj.Name ?? obj.AliasDisplayName) is not null => 8,
         ObjectType => 9,
@@ -250,18 +493,55 @@ public sealed class UnionType : TsType
         FunctionType or ConstructorType => 12,
         IntersectionType => 13,
         UnionType { AliasDisplayName: not null } aliasedUnion => GetAliasedUnionRank(aliasedUnion),
-        PrimitiveType { DisplayName: "null" } => 30,
-        PrimitiveType { DisplayName: "undefined" } => 31,
+        _ => 14,
+    };
+
+    private static double GetPrimitiveUnionRank(PrimitiveType type) => type.DisplayName switch
+    {
+        "any" or "unknown" => -2,
+        "void" => -1,
+        "string" => 0,
+        "number" => 1,
+        "bigint" => 2,
+        "boolean" => 3,
+        "symbol" => 4,
+        "object" => 6,
+        "null" => 30,
+        "undefined" => 31,
+        _ => 14,
+    };
+
+    private static double GetLiteralUnionRank(PrimitiveType baseType) => baseType.DisplayName switch
+    {
+        "string" => 0.1,
+        "number" => 1.1,
+        "bigint" => 2.1,
+        "boolean" => 3.1,
         _ => 14,
     };
 
     private static double GetAliasedUnionRank(UnionType union)
     {
-        var ranks = union.Types
-            .Where(static type => type is not PrimitiveType { DisplayName: "null" or "undefined" })
-            .Select(static type => GetUnionRank(type))
-            .ToArray();
-        return ranks.Length == 0 ? 7 : ranks.Min();
+        var types = union.Types;
+        var hasRank = false;
+        var minRank = 0d;
+        for (var i = 0; i < types.Count; i++)
+        {
+            var type = types[i];
+            if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+            {
+                continue;
+            }
+
+            var rank = GetUnionRank(type);
+            if (!hasRank || rank < minRank)
+            {
+                minRank = rank;
+                hasRank = true;
+            }
+        }
+
+        return hasRank ? minRank : 7;
     }
 
     private static string GetUnionSortName(TsType type) => type switch
@@ -1761,7 +2041,10 @@ public static class TypeRelations
 
             if (target is EnumType targetEnum)
             {
-                if (targetEnum.IsNumeric && literal.BaseType == PrimitiveType.Number && TryGetNumber(literal, out var value) && targetEnum.ContainsNumber(value))
+                if (targetEnum.IsNumeric &&
+                    literal.BaseType == PrimitiveType.Number &&
+                    (IsNumericEnumMemberValue(targetEnum, literal) ||
+                     TryGetNumber(literal, out var value) && targetEnum.ContainsNumber(value)))
                 {
                     return true;
                 }
@@ -2439,6 +2722,7 @@ public static class TypeRelations
 
     internal static TsType Materialize(TsType type)
     {
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         var topLevel = t_materializeDepth == 0;
         if (topLevel)
         {
@@ -7125,12 +7409,14 @@ public static class TypeRelations
 
         if (source is EnumType sourceEnum && target is LiteralType targetLiteral && targetLiteral.BaseType == PrimitiveType.Number)
         {
-            return TryGetNumber(targetLiteral, out var value) && sourceEnum.ContainsNumber(value);
+            return IsNumericEnumMemberValue(sourceEnum, targetLiteral) ||
+                TryGetNumber(targetLiteral, out var value) && sourceEnum.ContainsNumber(value);
         }
 
         if (target is EnumType targetEnum && source is LiteralType sourceLiteral && sourceLiteral.BaseType == PrimitiveType.Number)
         {
-            return TryGetNumber(sourceLiteral, out var value) && targetEnum.ContainsNumber(value);
+            return IsNumericEnumMemberValue(targetEnum, sourceLiteral) ||
+                TryGetNumber(sourceLiteral, out var value) && targetEnum.ContainsNumber(value);
         }
 
         if (source is EnumType && target is PrimitiveType { DisplayName: "number" } ||
@@ -7442,6 +7728,10 @@ public static class TypeRelations
 
         return TryParseNumber(literal.Value, out value);
     }
+
+    private static bool IsNumericEnumMemberValue(EnumType enumType, LiteralType literal) =>
+        literal.Value.Length > enumType.Name.Length + 1 &&
+        literal.Value.StartsWith(enumType.Name + ".", StringComparison.Ordinal);
 
     private static bool TryParseNumber(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);

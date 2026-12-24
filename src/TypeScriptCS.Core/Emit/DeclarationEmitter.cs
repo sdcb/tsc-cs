@@ -905,10 +905,15 @@ public sealed partial class DeclarationEmitter
 
     private void EmitVariable(VariableStatementSyntax statement, bool inNamespace = false, bool keepExport = false, TypePrintContext? parentContext = null)
     {
-        var declarations = statement.DeclarationList.Declarations
-            .Where(static declaration => IntroducesBindingName(declaration.Name))
-            .ToArray();
-        if (declarations.Length == 0)
+        var declarations = statement.DeclarationList.Declarations;
+        var firstDeclarationIndex = 0;
+        while (firstDeclarationIndex < declarations.Count &&
+               !IntroducesBindingName(declarations[firstDeclarationIndex].Name))
+        {
+            firstDeclarationIndex++;
+        }
+
+        if (firstDeclarationIndex == declarations.Count)
         {
             return;
         }
@@ -940,14 +945,20 @@ public sealed partial class DeclarationEmitter
         var declarationKind = statement.DeclarationList.IsUsing ? "const" : statement.DeclarationList.DeclarationKind.GetText();
         _writer.Write(declarationKind);
         _writer.Write(' ');
-        for (var i = 0; i < declarations.Length; i++)
+        for (var i = firstDeclarationIndex; i < declarations.Count; i++)
         {
-            if (i > 0)
+            var declaration = declarations[i];
+            var isFirstDeclaration = i == firstDeclarationIndex;
+            if (!isFirstDeclaration && !IntroducesBindingName(declaration.Name))
+            {
+                continue;
+            }
+
+            if (!isFirstDeclaration)
             {
                 _writer.Write(", ");
             }
 
-            var declaration = declarations[i];
             EnterNode(declaration);
             WriteBindingName(declaration.Name);
             if (declaration.Type is null &&
@@ -986,15 +997,38 @@ public sealed partial class DeclarationEmitter
         _writer.WriteLine();
     }
 
-    private static bool IntroducesBindingName(NameSyntax name) => name switch
+    private static bool IntroducesBindingName(NameSyntax name)
     {
-        IdentifierNameSyntax => true,
-        ObjectBindingPatternSyntax objectPattern => objectPattern.Elements.Any(
-            static element => IntroducesBindingName(element.Name)),
-        ArrayBindingPatternSyntax arrayPattern => arrayPattern.Elements.Any(
-            static element => !DeclaredBindingPattern.IsOmittedArrayElement(element) && IntroducesBindingName(element.Name)),
-        _ => true,
-    };
+        switch (name)
+        {
+            case IdentifierNameSyntax:
+                return true;
+            case ObjectBindingPatternSyntax objectPattern:
+                for (var i = 0; i < objectPattern.Elements.Count; i++)
+                {
+                    if (IntroducesBindingName(objectPattern.Elements[i].Name))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case ArrayBindingPatternSyntax arrayPattern:
+                for (var i = 0; i < arrayPattern.Elements.Count; i++)
+                {
+                    var element = arrayPattern.Elements[i];
+                    if (!DeclaredBindingPattern.IsOmittedArrayElement(element) &&
+                        IntroducesBindingName(element.Name))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            default:
+                return true;
+        }
+    }
 
     private bool TryGetConstantLiteralText(ExpressionSyntax expression, InferenceScope? scope, out string text) =>
         TryGetConstantLiteralText(expression, scope, new HashSet<VariableDeclarationSyntax>(ReferenceEqualityComparer.Instance), out text);

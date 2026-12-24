@@ -27,6 +27,8 @@ public sealed class DiagnosticBag
 
     public bool HasWarnings => _diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Warning);
 
+    internal bool SuppressFurtherReports { get; set; }
+
     public int Count => _diagnostics.Count;
 
     public void Truncate(int count)
@@ -44,6 +46,11 @@ public sealed class DiagnosticBag
 
     public void Report(SourceText source, TextSpan span, DiagnosticSeverity severity, int code, string message)
     {
+        if (SuppressFurtherReports)
+        {
+            return;
+        }
+
         _diagnostics.Add(new Diagnostic(source.FilePath, span, severity, code, message));
     }
 

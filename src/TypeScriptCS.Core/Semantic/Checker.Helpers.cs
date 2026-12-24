@@ -2426,18 +2426,16 @@ public sealed partial class Checker
                     {
                         foreach (var spreadProperty in spreadObject.Properties)
                         {
-                            if (propertySpans.TryGetValue(spreadProperty.Name, out var existingSpan))
+                            // TS2783 applies only when a spread overwrites an explicit property written
+                            // earlier in the literal. Spread-over-spread is intentional and must not
+                            // manufacture an error with an empty/default source span.
+                            if (propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
+                                reportMemberErrors)
                             {
-                                if (reportMemberErrors)
-                                {
-                                    Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
-                                }
-
-                                hadError = true;
+                                Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
                             }
 
                             SetProperty(spreadProperty);
-                            propertySpans[spreadProperty.Name] = existingSpan;
                         }
                     }
                     else if (context is null &&
@@ -2842,14 +2840,16 @@ public sealed partial class Checker
         var namespaceName = GetJsxNamespaceName(isOpeningFragment);
         if (!string.IsNullOrEmpty(namespaceName))
         {
-            var nested = _resolver.FindNamespaceScope([namespaceName, "JSX"]);
+            var nested = _resolver.FindGlobalNamespaceScope([namespaceName, "JSX"]) ??
+                _resolver.FindNamespaceScope([namespaceName, "JSX"]);
             if (nested is not null)
             {
                 return nested;
             }
         }
 
-        return _resolver.FindNamespaceScope(["JSX"]);
+        return _resolver.FindGlobalNamespaceScope(["JSX"]) ??
+            _resolver.FindNamespaceScope(["JSX"]);
     }
 
     private static TypeSymbol? GetJsxNamespaceType(NamespaceScope? scope, string name) =>
@@ -3402,10 +3402,7 @@ public sealed partial class Checker
 
         if (target is UnionType union)
         {
-            var nonNullish = union.Types
-                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
-                .ToArray();
-            return nonNullish.Length > 0 && nonNullish.All(member => ShouldPreserveLiteral(TypeRelations.Materialize(member)));
+            return union.Types.Any(member => ShouldPreserveJsxLiteral(TypeRelations.Materialize(member)));
         }
 
         return false;

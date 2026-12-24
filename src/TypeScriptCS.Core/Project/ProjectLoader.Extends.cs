@@ -351,6 +351,11 @@ public static partial class ProjectLoader
         ApplyString(compilerOptions, "mapRoot", value => options.MapRoot = value);
         ApplyStringArray(compilerOptions, "lib", value => options.Lib = value);
         ApplyStringArray(compilerOptions, "customConditions", value => options.CustomConditions = value);
+        ApplyStringArray(
+            compilerOptions,
+            "types",
+            value => options.Types = value.Where(static item => !string.IsNullOrEmpty(item)).ToArray());
+        ApplyPathStringArray(compilerOptions, "typeRoots", directory, projectDirectory, value => options.TypeRoots = value);
         ApplyPathString(compilerOptions, "rootDir", directory, projectDirectory, value => options.RootDir = value);
         ApplyPathString(compilerOptions, "outDir", directory, projectDirectory, value => options.OutDir = value);
         ApplyPathString(compilerOptions, "declarationDir", directory, projectDirectory, value => options.DeclarationDir = value);
@@ -411,16 +416,42 @@ public static partial class ProjectLoader
             return;
         }
 
-        var raw = value.GetString()!;
+        apply(ResolvePathString(value.GetString()!, directory, projectDirectory));
+    }
+
+    private static void ApplyPathStringArray(
+        JsonElement element,
+        string property,
+        string directory,
+        string projectDirectory,
+        Action<IReadOnlyList<string>> apply)
+    {
+        if (!element.TryGetProperty(property, out var value) || value.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        var paths = new List<string>();
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                paths.Add(ResolvePathString(item.GetString()!, directory, projectDirectory));
+            }
+        }
+
+        apply(paths);
+    }
+
+    private static string ResolvePathString(string raw, string directory, string projectDirectory)
+    {
         if (raw.StartsWith("${configDir}", StringComparison.OrdinalIgnoreCase))
         {
             var suffix = raw[12..].TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar);
-            apply(Path.GetFullPath(Path.Combine(projectDirectory, suffix)));
+            return Path.GetFullPath(Path.Combine(projectDirectory, suffix));
         }
-        else
-        {
-            apply(Path.GetFullPath(Path.Combine(directory, raw.Replace('/', Path.DirectorySeparatorChar))));
-        }
+
+        return Path.GetFullPath(Path.Combine(directory, raw.Replace('/', Path.DirectorySeparatorChar)));
     }
 
     private static void ApplyNullableBoolean(JsonElement element, string property, Action<bool> apply)

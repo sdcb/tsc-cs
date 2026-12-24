@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
@@ -17,6 +18,10 @@ internal sealed class ModuleGraph
     private static readonly Regex ReferenceLibPattern = new(
         "^\\s*///\\s*<reference\\s+lib\\s*=\\s*(['\"])(?<lib>[^'\"]+)\\1[^>]*/>",
         RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
+    // Build scans each module's directives once; cache the per-module reference-lib matches so
+    // GetReferencedLibraries can reuse them without decoding and rescanning every source file.
+    private static readonly ConditionalWeakTable<SourceModule, string[]> ReferencedLibraries = new();
 
     private ModuleGraph(ModuleLinkContext context)
     {
@@ -69,43 +74,54 @@ internal sealed class ModuleGraph
 
             if (isJson)
             {
+                ReferencedLibraries.AddOrUpdate(module, Array.Empty<string>());
                 continue;
             }
 
-            foreach (Match match in ReferencePathPattern.Matches(source.ToString(new TextSpan(0, source.Length))))
+            var directiveText = GetReferenceDirectiveText(source, out var hasPath, out var hasLib);
+            if (directiveText is not null && hasPath)
             {
-                var directory = Path.GetDirectoryName(filePath);
-                if (string.IsNullOrEmpty(directory))
+                foreach (Match match in ReferencePathPattern.Matches(directiveText))
                 {
-                    continue;
-                }
+                    var directory = Path.GetDirectoryName(filePath);
+                    if (string.IsNullOrEmpty(directory))
+                    {
+                        continue;
+                    }
 
-                var pathGroup = match.Groups["path"];
-                var pathText = pathGroup.Value;
-                var referencedPath = Path.GetFullPath(Path.Combine(
-                    directory,
-                    pathText.Replace('/', Path.DirectorySeparatorChar)));
-                if (!File.Exists(referencedPath))
-                {
-                    referencePathDiagnostics ??= new DiagnosticBag();
-                    // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
-                    var utf16Start = pathGroup.Index;
-                    var utf16End = utf16Start + pathGroup.Length;
-                    var start = source.Utf16OffsetToUtf8Offset(utf16Start);
-                    var end = source.Utf16OffsetToUtf8Offset(utf16End);
-                    referencePathDiagnostics.ReportError(
-                        source,
-                        new TextSpan(start, end - start),
-                        6053,
-                        DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
-                    continue;
-                }
+                    var pathGroup = match.Groups["path"];
+                    var pathText = pathGroup.Value;
+                    var referencedPath = Path.GetFullPath(Path.Combine(
+                        directory,
+                        pathText.Replace('/', Path.DirectorySeparatorChar)));
+                    if (!File.Exists(referencedPath))
+                    {
+                        referencePathDiagnostics ??= new DiagnosticBag();
+                        // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
+                        var utf16Start = pathGroup.Index;
+                        var utf16End = utf16Start + pathGroup.Length;
+                        var start = source.Utf16OffsetToUtf8Offset(utf16Start);
+                        var end = source.Utf16OffsetToUtf8Offset(utf16End);
+                        referencePathDiagnostics.ReportError(
+                            source,
+                            new TextSpan(start, end - start),
+                            6053,
+                            DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
+                        continue;
+                    }
 
-                if (queued.Add(referencedPath))
-                {
-                    queue.Enqueue(referencedPath);
+                    if (queued.Add(referencedPath))
+                    {
+                        queue.Enqueue(referencedPath);
+                    }
                 }
             }
+
+            ReferencedLibraries.AddOrUpdate(
+                module,
+                directiveText is not null && hasLib
+                    ? ExtractReferencedLibraries(directiveText)
+                    : Array.Empty<string>());
 
             foreach (var statement in syntax.Statements)
             {
@@ -160,6 +176,7 @@ internal sealed class ModuleGraph
             };
             modules[syntheticPath] = syntheticModule;
             orderedModules.Add(syntheticModule);
+            ReferencedLibraries.AddOrUpdate(syntheticModule, Array.Empty<string>());
         }
 
         return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
@@ -202,10 +219,14 @@ internal sealed class ModuleGraph
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var module in modules)
         {
-            var text = module.Source.ToString(new TextSpan(0, module.Source.Length));
-            foreach (Match match in ReferenceLibPattern.Matches(text))
+            if (!ReferencedLibraries.TryGetValue(module, out var moduleLibraries))
             {
-                var name = match.Groups["lib"].Value;
+                moduleLibraries = ScanReferencedLibraries(module.Source);
+                ReferencedLibraries.AddOrUpdate(module, moduleLibraries);
+            }
+
+            foreach (var name in moduleLibraries)
+            {
                 if (!string.IsNullOrWhiteSpace(name) && seen.Add(name))
                 {
                     libraries.Add(name);
@@ -214,5 +235,48 @@ internal sealed class ModuleGraph
         }
 
         return libraries;
+    }
+
+    private static string? GetReferenceDirectiveText(SourceText source, out bool hasPath, out bool hasLib)
+    {
+        // Both directive regexes require these case-sensitive ASCII markers. Checking the raw
+        // UTF-8 bytes first avoids allocating a whole-file string for files without directives;
+        // a missing marker can never hide a match.
+        var bytes = source.Bytes;
+        hasPath = false;
+        hasLib = false;
+        if (bytes.IndexOf("<reference"u8) < 0 || bytes.IndexOf("///"u8) < 0)
+        {
+            return null;
+        }
+
+        hasPath = bytes.IndexOf("path"u8) >= 0;
+        hasLib = bytes.IndexOf("lib"u8) >= 0;
+        if (!hasPath && !hasLib)
+        {
+            return null;
+        }
+
+        return source.ToString(new TextSpan(0, source.Length));
+    }
+
+    private static string[] ScanReferencedLibraries(SourceText source)
+    {
+        var directiveText = GetReferenceDirectiveText(source, out _, out var hasLib);
+        return directiveText is not null && hasLib
+            ? ExtractReferencedLibraries(directiveText)
+            : Array.Empty<string>();
+    }
+
+    private static string[] ExtractReferencedLibraries(string directiveText)
+    {
+        List<string>? libraries = null;
+        foreach (Match match in ReferenceLibPattern.Matches(directiveText))
+        {
+            libraries ??= [];
+            libraries.Add(match.Groups["lib"].Value);
+        }
+
+        return libraries is null ? Array.Empty<string>() : libraries.ToArray();
     }
 }
