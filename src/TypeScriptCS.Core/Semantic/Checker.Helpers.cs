@@ -4970,12 +4970,13 @@ public sealed partial class Checker
                             MergeSpreadProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                         }
                     }
+                    // Provenance: pinned typescript-go internal/checker/checker.go
+                    // getSpreadType distributes a union operand over every object or
+                    // intersection constituent, whether or not it has a discriminant.
                     else if (!hasSpreadAny &&
                         spreadType is UnionType spreadUnion &&
-                        (context is null
-                            ? HasSharedRequiredLiteralDiscriminant(spreadUnion)
-                            : spreadUnion.Types.All(static member =>
-                                TypeRelations.Materialize(member) is ObjectType or IntersectionType)))
+                        spreadUnion.Types.All(static member =>
+                            TypeRelations.Materialize(member) is ObjectType or IntersectionType))
                     {
                         spreadUnionMembers ??= [];
                         spreadUnionMembers.AddRange(spreadUnion.Types);
@@ -5537,53 +5538,6 @@ public sealed partial class Checker
             : remaining.Length == 1
                 ? property with { Type = remaining[0] }
                 : property with { Type = new UnionType(remaining) };
-    }
-
-    private static bool HasSharedRequiredLiteralDiscriminant(UnionType union)
-    {
-        if (union.Types.Count == 0)
-        {
-            return false;
-        }
-
-        var memberProperties = new List<IReadOnlyList<TsProperty>>(union.Types.Count);
-        foreach (var member in union.Types)
-        {
-            var properties = new List<TsProperty>();
-            CollectObjectSpreadProperties(member, properties);
-            if (properties.Count == 0)
-            {
-                return false;
-            }
-
-            memberProperties.Add(properties);
-        }
-
-        foreach (var candidate in memberProperties[0])
-        {
-            if (candidate.IsOptional || TypeRelations.Materialize(candidate.Type) is not LiteralType)
-            {
-                continue;
-            }
-
-            var shared = true;
-            foreach (var properties in memberProperties.Skip(1))
-            {
-                var property = properties.FirstOrDefault(existing => existing.Name == candidate.Name);
-                if (property is null || property.IsOptional || TypeRelations.Materialize(property.Type) is not LiteralType)
-                {
-                    shared = false;
-                    break;
-                }
-            }
-
-            if (shared)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static IReadOnlyList<string> GetSpreadLiteralPropertyNames(ExpressionSyntax expression)
