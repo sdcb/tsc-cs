@@ -68,6 +68,47 @@ public sealed class ModuleResolver
         return result.Status == ResolutionStatus.Found ? result.Module : null;
     }
 
+    /// <summary>
+    /// Resolves a source-file triple-slash <c>types</c> reference directive using the pinned
+    /// oracle's <c>ResolveTypeReferenceDirective</c> search order: effective typeRoots first,
+    /// then node_modules (including @types) from the containing directory upward.
+    /// </summary>
+    internal ResolvedModule? ResolveTypeReferenceDirective(
+        string containingFile,
+        string typeName,
+        ModuleFormat resolutionMode = ModuleFormat.None)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return null;
+        }
+
+        string fullContainingFile;
+        try
+        {
+            fullContainingFile = PathUtilities.GetFullPath(containingFile);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        var containingDirectory = Path.GetDirectoryName(fullContainingFile);
+        if (string.IsNullOrEmpty(containingDirectory))
+        {
+            return null;
+        }
+
+        if (resolutionMode == ModuleFormat.None)
+        {
+            resolutionMode = GetDefaultResolutionModeForFile(fullContainingFile);
+        }
+
+        var state = CreateState(fullContainingFile, explicitResolutionMode: true, resolutionMode);
+        var result = state.ResolveTypeReferenceDirective(typeName, containingDirectory);
+        return result.Status == ResolutionStatus.Found ? result.Module : null;
+    }
+
     public ModuleFormat GetFileModuleFormat(string filePath)
     {
         var resolutionKind = _options.EffectiveModuleResolutionKind;
@@ -85,20 +126,35 @@ public sealed class ModuleResolver
     internal string GetJavaScriptEmitModuleKind(string filePath) =>
         ModuleFormatHelpers.GetJavaScriptEmitModuleKind(_options, filePath, _packages);
 
-    private ResolutionState CreateState(string containingFile, string containingDirectory)
+    private ResolutionState CreateState(string containingFile, string containingDirectory) =>
+        CreateState(containingFile, explicitResolutionMode: false, ModuleFormat.None);
+
+    private ResolutionState CreateState(
+        string containingFile,
+        bool explicitResolutionMode,
+        ModuleFormat requestedResolutionMode)
     {
         var resolutionKind = _options.EffectiveModuleResolutionKind;
         ModuleFormat resolutionMode;
         var esmMode = false;
         if (resolutionKind is "node16" or "nodenext")
         {
-            var packageType = ModuleFormatHelpers.RequiresPackageJsonTypeForFile(containingFile)
-                ? _packages.GetPackageScopeType(containingFile)
-                : null;
-            resolutionMode = ModuleFormatHelpers.GetImpliedNodeFormatForFile(containingFile, packageType);
-            if (resolutionMode == ModuleFormat.None)
+            if (explicitResolutionMode)
             {
-                resolutionMode = ModuleFormat.CommonJs;
+                resolutionMode = requestedResolutionMode == ModuleFormat.None
+                    ? ModuleFormat.CommonJs
+                    : requestedResolutionMode;
+            }
+            else
+            {
+                var packageType = ModuleFormatHelpers.RequiresPackageJsonTypeForFile(containingFile)
+                    ? _packages.GetPackageScopeType(containingFile)
+                    : null;
+                resolutionMode = ModuleFormatHelpers.GetImpliedNodeFormatForFile(containingFile, packageType);
+                if (resolutionMode == ModuleFormat.None)
+                {
+                    resolutionMode = ModuleFormat.CommonJs;
+                }
             }
 
             esmMode = resolutionMode == ModuleFormat.EsModule;
@@ -106,7 +162,11 @@ public sealed class ModuleResolver
         else
         {
             // GetConditions converts ResolutionModeNone to ESNext for bundler resolution.
-            resolutionMode = ModuleFormat.EsModule;
+            resolutionMode = explicitResolutionMode
+                ? requestedResolutionMode == ModuleFormat.None && resolutionKind == "bundler"
+                    ? ModuleFormat.EsModule
+                    : requestedResolutionMode
+                : ModuleFormat.EsModule;
         }
 
         var conditions = new List<string>
@@ -133,6 +193,62 @@ public sealed class ModuleResolver
             exportsPatternTrailers: true,
             importsPatternRoot: resolutionKind != "node16" && resolveImports,
             includeJson: _options.EffectiveResolveJsonModule);
+    }
+
+    private bool ImportSyntaxAffectsModuleResolution() =>
+        _options.EffectiveModuleResolutionKind is "node16" or "nodenext" ||
+        _options.EffectiveResolvePackageJsonExports ||
+        _options.EffectiveResolvePackageJsonImports;
+
+    private string? GetPackageScopeTypeForFormat(string filePath)
+    {
+        var resolutionKind = _options.EffectiveModuleResolutionKind;
+        var inNodeModules = filePath.Contains(
+            ModuleFormatHelpers.NodeModulesPathSegment,
+            StringComparison.OrdinalIgnoreCase);
+        if (resolutionKind is not ("node16" or "nodenext") && !inNodeModules)
+        {
+            return null;
+        }
+
+        if (ModuleFormatHelpers.HasExtension(filePath, ".mts", ".cts", ".mjs", ".cjs"))
+        {
+            return null;
+        }
+
+        return _packages.GetPackageScopeType(filePath);
+    }
+
+    // Mirrors getDefaultResolutionModeForFile in the pinned oracle's compiler/fileloader.go.
+    private ModuleFormat GetDefaultResolutionModeForFile(string filePath)
+    {
+        if (!ImportSyntaxAffectsModuleResolution())
+        {
+            return ModuleFormat.None;
+        }
+
+        if (ModuleFormatHelpers.IsNodeModuleKind(_options.Module))
+        {
+            return GetFileModuleFormat(filePath);
+        }
+
+        var packageType = GetPackageScopeTypeForFormat(filePath);
+        var implied = ModuleFormatHelpers.GetImpliedNodeFormatForFile(filePath, packageType);
+        if (implied == ModuleFormat.CommonJs &&
+            (string.Equals(packageType, "commonjs", StringComparison.Ordinal) ||
+             ModuleFormatHelpers.HasExtension(filePath, ".cjs", ".cts")))
+        {
+            return ModuleFormat.CommonJs;
+        }
+
+        if (implied == ModuleFormat.EsModule &&
+            (string.Equals(packageType, "module", StringComparison.Ordinal) ||
+             ModuleFormatHelpers.HasExtension(filePath, ".mjs", ".mts")))
+        {
+            return ModuleFormat.EsModule;
+        }
+
+        return ModuleFormat.None;
     }
 
     private static bool IsRelativeSpecifier(string specifier) =>
@@ -294,6 +410,93 @@ public sealed class ModuleResolver
 
             var candidate = NormalizePathForCjsResolution(containingDirectory, name);
             return LoadModuleByRelativeName(candidate, considerPackageJson: true, esmMode: _esmMode);
+        }
+
+        public ResolveResult ResolveTypeReferenceDirective(string typeName, string containingDirectory)
+        {
+            foreach (var typeRoot in GetEffectiveTypeRoots(containingDirectory))
+            {
+                if (string.IsNullOrEmpty(typeRoot) || !Directory.Exists(typeRoot))
+                {
+                    continue;
+                }
+
+                var lookupName = typeRoot.Replace('\\', '/').TrimEnd('/')
+                    .EndsWith("/node_modules/@types", StringComparison.OrdinalIgnoreCase)
+                    ? MangleScopedPackageName(typeName)
+                    : typeName;
+                string candidate;
+                try
+                {
+                    candidate = Path.GetFullPath(Path.Combine(typeRoot, NormalizeSeparators(lookupName)));
+                }
+                catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                if (Options.HasExplicitTypeRoots)
+                {
+                    var fromFile = LoadModuleFromFile(candidate, _esmMode);
+                    if (!fromFile.ContinueSearching)
+                    {
+                        return fromFile;
+                    }
+                }
+
+                var fromDirectory = LoadNodeModuleFromDirectory(candidate, Packages.Get(candidate), _esmMode);
+                if (!fromDirectory.ContinueSearching)
+                {
+                    return fromDirectory;
+                }
+            }
+
+            if (IsRelativeSpecifier(typeName) || Path.IsPathRooted(typeName))
+            {
+                var relativeCandidate = NormalizePathForCjsResolution(containingDirectory, typeName);
+                return LoadModuleByRelativeName(relativeCandidate, considerPackageJson: true, esmMode: _esmMode);
+            }
+
+            return LoadModuleFromNearestNodeModulesDirectory(typeName, containingDirectory, 0);
+        }
+
+        private IReadOnlyList<string> GetEffectiveTypeRoots(string containingDirectory)
+        {
+            if (Options.HasExplicitTypeRoots)
+            {
+                return Options.TypeRoots;
+            }
+
+            var baseDirectory = Options.ConfigDirectory;
+            if (string.IsNullOrEmpty(baseDirectory))
+            {
+                baseDirectory = containingDirectory;
+            }
+
+            var result = new List<string>();
+            string current;
+            try
+            {
+                current = Path.GetFullPath(baseDirectory);
+            }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return result;
+            }
+
+            while (!string.IsNullOrEmpty(current))
+            {
+                result.Add(Path.Combine(current, "node_modules", "@types"));
+                var parent = Directory.GetParent(current)?.FullName;
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, PathComparison))
+                {
+                    break;
+                }
+
+                current = parent;
+            }
+
+            return result;
         }
 
         private ResolveResult TryResolveConfiguredPath(string name, string containingDirectory)

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Diagnostics;
@@ -130,6 +131,7 @@ public sealed partial class Compiler
         phaseStarted = Stopwatch.GetTimestamp();
         var moduleResolver = new ModuleResolver(options);
         var graph = ModuleGraph.Build(project, moduleResolver);
+        var typeReferenceDiagnostics = ExpandTripleSlashTypeReferences(graph, moduleResolver);
         var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         IReadOnlyList<string> referencedLibraries = options.NoLib
@@ -146,6 +148,7 @@ public sealed partial class Compiler
                 // checking, so it must not discard read-only index signature write checks.
                 diagnostic.Code is not (1071 or 1319 or 2404 or 2483)))
             .ToHashSet();
+        ReportTypeReferenceDiagnostics(typeReferenceDiagnostics);
         var moduleResolutionCodes = new HashSet<int> { 2306, 2307, 2732, 2834, 2835, 2882 };
         phaseStarted = Stopwatch.GetTimestamp();
         if (!hasOptionErrors)
@@ -362,6 +365,391 @@ public sealed partial class Compiler
             result.LoadedLibraryFiles.Count,
             result.EmittedFiles.Count);
         return result;
+    }
+
+    private readonly record struct TripleSlashTypeReferenceDirective(
+        string TypeName,
+        TextSpan TypeNameSpan,
+        ModuleFormat ResolutionMode,
+        TextSpan? ResolutionModeSpan,
+        bool HasInvalidResolutionMode);
+
+    private readonly record struct PendingReferenceTypeDiagnostic(
+        SourceModule Module,
+        TextSpan Span,
+        int Code,
+        string Message);
+
+    /// <summary>
+    /// Resolves source-file triple-slash <c>types</c> directives after the initial module
+    /// graph is built. The pinned oracle resolves these directives with the containing file's
+    /// default resolution mode (node16/nodenext package.json scope) or the directive's
+    /// explicit <c>resolution-mode</c>, then includes the selected declaration file in the
+    /// program so its globals and module augmentations participate in checking.
+    /// </summary>
+    private static List<PendingReferenceTypeDiagnostic> ExpandTripleSlashTypeReferences(
+        ModuleGraph graph,
+        ModuleResolver resolver)
+    {
+        var pendingDiagnostics = new List<PendingReferenceTypeDiagnostic>();
+        var context = graph.Context;
+
+        for (var moduleIndex = 0; moduleIndex < context.Modules.Count; moduleIndex++)
+        {
+            var module = context.Modules[moduleIndex];
+            if (module.IsJsonFile)
+            {
+                continue;
+            }
+
+            var directives = ParseTripleSlashTypeReferenceDirectives(module.Source);
+            for (var directiveIndex = 0; directiveIndex < directives.Count; directiveIndex++)
+            {
+                var directive = directives[directiveIndex];
+                if (directive.HasInvalidResolutionMode)
+                {
+                    pendingDiagnostics.Add(new PendingReferenceTypeDiagnostic(
+                        module,
+                        directive.ResolutionModeSpan ?? directive.TypeNameSpan,
+                        1453,
+                        DiagnosticMessages.Format(1453)));
+                }
+
+                var resolved = resolver.ResolveTypeReferenceDirective(
+                    module.FilePath,
+                    directive.TypeName,
+                    directive.ResolutionMode);
+                if (resolved is null)
+                {
+                    pendingDiagnostics.Add(new PendingReferenceTypeDiagnostic(
+                        module,
+                        directive.TypeNameSpan,
+                        2688,
+                        DiagnosticMessages.Format(2688, directive.TypeName)));
+                    continue;
+                }
+
+                EnsureGraphModule(context, resolved.FilePath, resolver);
+            }
+        }
+
+        return pendingDiagnostics;
+    }
+
+    private static void ReportTypeReferenceDiagnostics(IReadOnlyList<PendingReferenceTypeDiagnostic> diagnostics)
+    {
+        for (var i = 0; i < diagnostics.Count; i++)
+        {
+            var diagnostic = diagnostics[i];
+            diagnostic.Module.Diagnostics.ReportError(
+                diagnostic.Module.Source,
+                diagnostic.Span,
+                diagnostic.Code,
+                diagnostic.Message);
+        }
+    }
+
+    private static void EnsureGraphModule(ModuleLinkContext context, string filePath, ModuleResolver resolver)
+    {
+        var normalizedPath = PathUtilities.GetFullPath(filePath);
+        if (context.GetModule(normalizedPath) is not null)
+        {
+            return;
+        }
+
+        var isJson = normalizedPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+        var source = isJson
+            ? SourceText.FromString("export {};\n", normalizedPath)
+            : SourceText.FromFile(normalizedPath);
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        var module = new SourceModule(normalizedPath, source, syntax, diagnostics)
+        {
+            ImpliedNodeFormat = resolver.GetFileModuleFormat(normalizedPath),
+            IsJsonFile = isJson,
+        };
+        if (!context.AddModule(module) || isJson)
+        {
+            return;
+        }
+
+        foreach (var statement in syntax.Statements)
+        {
+            var rawSpecifier = statement switch
+            {
+                ImportDeclarationSyntax import => import.ModuleSpecifier,
+                ImportEqualsDeclarationSyntax
+                {
+                    ModuleReference: ExternalModuleReferenceSyntax { Expression: LiteralExpressionSyntax literal },
+                } => literal.Text,
+                ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
+                _ => null,
+            };
+            if (rawSpecifier is null)
+            {
+                continue;
+            }
+
+            var specifier = ModuleGraph.Unquote(rawSpecifier);
+            var resolution = resolver.Resolve(normalizedPath, specifier);
+            module.Edges[statement] = new ModuleEdge(
+                statement,
+                rawSpecifier,
+                specifier,
+                ModuleGraph.FindSpecifierSpan(statement, rawSpecifier),
+                resolution,
+                statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
+            if (resolution is not null)
+            {
+                EnsureGraphModule(context, resolution.FilePath, resolver);
+            }
+        }
+    }
+
+    private static List<TripleSlashTypeReferenceDirective> ParseTripleSlashTypeReferenceDirectives(SourceText source)
+    {
+        var bytes = source.Bytes;
+        List<TripleSlashTypeReferenceDirective>? directives = null;
+        var position = 0;
+        if (bytes.Length >= 2 && bytes[0] == (byte)'#' && bytes[1] == (byte)'!')
+        {
+            position = SkipToLineEnd(bytes, 2);
+        }
+
+        while (position < bytes.Length)
+        {
+            var current = bytes[position];
+            if (current is (byte)' ' or (byte)'\t' or (byte)'\v' or (byte)'\f' or (byte)'\r' or (byte)'\n')
+            {
+                position++;
+                continue;
+            }
+
+            if (current >= 0x80)
+            {
+                var status = Rune.DecodeFromUtf8(bytes[position..], out var rune, out var consumed);
+                if (status == OperationStatus.Done && (rune.Value == 0xFEFF || Rune.IsWhiteSpace(rune)))
+                {
+                    position += consumed;
+                    continue;
+                }
+
+                break;
+            }
+
+            if (current != (byte)'/' || position + 1 >= bytes.Length)
+            {
+                break;
+            }
+
+            var next = bytes[position + 1];
+            if (next == (byte)'/')
+            {
+                var commentStart = position;
+                position += 2;
+                while (position < bytes.Length && bytes[position] != (byte)'\r' && bytes[position] != (byte)'\n')
+                {
+                    position++;
+                }
+
+                var directive = ParseTripleSlashTypeReferenceDirective(
+                    commentStart,
+                    bytes[commentStart..position]);
+                if (directive is not null)
+                {
+                    (directives ??= []).Add(directive.Value);
+                }
+
+                continue;
+            }
+
+            if (next == (byte)'*')
+            {
+                position += 2;
+                var close = bytes[position..].IndexOf("*/"u8);
+                position = close < 0 ? bytes.Length : position + close + 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return directives ?? [];
+    }
+
+    private static TripleSlashTypeReferenceDirective? ParseTripleSlashTypeReferenceDirective(
+        int commentStart,
+        ReadOnlySpan<byte> comment)
+    {
+        var position = 2;
+        var tripleSlash = position < comment.Length && comment[position] == (byte)'/';
+        if (tripleSlash)
+        {
+            position++;
+        }
+
+        position = SkipBlanks(comment, position);
+        if (!tripleSlash || position >= comment.Length || comment[position] != (byte)'<')
+        {
+            return null;
+        }
+
+        var tagName = ExtractPragmaName(comment, position + 1, out _);
+        if (tagName != "reference")
+        {
+            return null;
+        }
+
+        position += 10; // "<reference"
+        var hasTypes = false;
+        var typeName = string.Empty;
+        var typeNameSpan = default(TextSpan);
+        var resolutionMode = ModuleFormat.None;
+        TextSpan? resolutionModeSpan = null;
+        var invalidResolutionMode = false;
+        var noDefaultLib = false;
+
+        while (position < comment.Length)
+        {
+            position = SkipBlanks(comment, position);
+            if (position + 1 < comment.Length && comment[position] == (byte)'/' && comment[position + 1] == (byte)'>')
+            {
+                break;
+            }
+
+            var argName = ExtractPragmaName(comment, position, out var argLength);
+            if (argLength == 0)
+            {
+                break;
+            }
+
+            position = SkipBlanks(comment, position + argLength);
+            if (position >= comment.Length || comment[position] != (byte)'=')
+            {
+                break;
+            }
+
+            position = SkipBlanks(comment, position + 1);
+            if (!TryExtractQuotedValue(comment, position, out var valueStart, out var valueLength))
+            {
+                break;
+            }
+
+            var value = Encoding.UTF8.GetString(comment.Slice(valueStart, valueLength));
+            var absoluteValueStart = commentStart + valueStart;
+            var valueSpan = new TextSpan(absoluteValueStart, valueLength);
+            switch (argName)
+            {
+                case "types":
+                    hasTypes = true;
+                    typeName = value;
+                    typeNameSpan = valueSpan;
+                    break;
+                case "resolution-mode":
+                    resolutionModeSpan = valueSpan;
+                    invalidResolutionMode = value is not ("import" or "require");
+                    resolutionMode = value switch
+                    {
+                        "import" => ModuleFormat.EsModule,
+                        "require" => ModuleFormat.CommonJs,
+                        _ => ModuleFormat.None,
+                    };
+                    break;
+                case "no-default-lib":
+                    noDefaultLib = value == "true";
+                    break;
+            }
+
+            position = valueStart + valueLength + 1;
+        }
+
+        if (!hasTypes || noDefaultLib)
+        {
+            return null;
+        }
+
+        return new TripleSlashTypeReferenceDirective(
+            typeName,
+            typeNameSpan,
+            resolutionMode,
+            resolutionModeSpan,
+            invalidResolutionMode);
+    }
+
+    private static int SkipBlanks(ReadOnlySpan<byte> text, int position)
+    {
+        while (position < text.Length && text[position] is (byte)' ' or (byte)'\t')
+        {
+            position++;
+        }
+
+        return position;
+    }
+
+    private static int SkipToLineEnd(ReadOnlySpan<byte> text, int position)
+    {
+        while (position < text.Length && text[position] != (byte)'\r' && text[position] != (byte)'\n')
+        {
+            position++;
+        }
+
+        return position;
+    }
+
+    private static string ExtractPragmaName(ReadOnlySpan<byte> text, int start, out int length)
+    {
+        var position = start;
+        while (position < text.Length)
+        {
+            var current = text[position];
+            if (current is not ((>= (byte)'A' and <= (byte)'Z') or
+                                (>= (byte)'a' and <= (byte)'z') or
+                                (byte)'-'))
+            {
+                break;
+            }
+
+            position++;
+        }
+
+        length = position - start;
+        return length == 0 ? string.Empty : Encoding.ASCII.GetString(text.Slice(start, length)).ToLowerInvariant();
+    }
+
+    private static bool TryExtractQuotedValue(
+        ReadOnlySpan<byte> text,
+        int quotePosition,
+        out int valueStart,
+        out int valueLength)
+    {
+        valueStart = 0;
+        valueLength = 0;
+        if (quotePosition >= text.Length)
+        {
+            return false;
+        }
+
+        var quote = text[quotePosition];
+        if (quote is not ((byte)'\'' or (byte)'"'))
+        {
+            return false;
+        }
+
+        var start = quotePosition + 1;
+        var end = start;
+        while (end < text.Length && text[end] != quote)
+        {
+            end++;
+        }
+
+        if (end >= text.Length)
+        {
+            return false;
+        }
+
+        valueStart = start;
+        valueLength = end - start;
+        return true;
     }
 
     private static bool HasLegacyDecoratorDescriptorMember(IReadOnlyList<SourceModule> modules)

@@ -5,6 +5,7 @@ using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -359,6 +360,7 @@ internal static class ModuleScopeVarScanner
 internal sealed class ModuleLinkContext
 {
     private readonly Dictionary<string, SourceModule> _modules;
+    private readonly List<SourceModule> _orderedModuleList;
     private readonly ReadOnlyCollection<SourceModule> _orderedModules;
     private readonly Dictionary<string, SourceModule> _ambientModules = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceModule> _ambientPatternModules = new(StringComparer.Ordinal);
@@ -399,12 +401,24 @@ internal sealed class ModuleLinkContext
             }
         }
 
+        _orderedModuleList = ordered;
         _orderedModules = ordered.AsReadOnly();
     }
 
     public IReadOnlyList<SourceModule> Modules => _orderedModules;
 
     internal IReadOnlyList<SourceModule> AmbientModules => _ambientModuleSources;
+
+    internal bool AddModule(SourceModule module)
+    {
+        if (!_modules.TryAdd(module.FilePath, module))
+        {
+            return false;
+        }
+
+        _orderedModuleList.Add(module);
+        return true;
+    }
 
     public CompilerOptions Options { get; }
 
@@ -2106,7 +2120,7 @@ internal sealed partial class ModuleBinder
             }
 
             ValidateImportClause(import);
-            ValidateImportAttributes(import.ImportAttributes);
+            ValidateImportAttributes(import, import.ImportAttributes);
             if (!_module.Edges.TryGetValue(import, out var edge))
             {
                 continue;
@@ -2559,9 +2573,25 @@ internal sealed partial class ModuleBinder
         return Context.GetAmbientModule(edge.Specifier);
     }
 
-    private void ValidateImportAttributes(ImportAttributesSyntax? attributes)
+    // Provenance: pinned typescript-go internal/checker/checker.go checkImportAttributes and
+    // getResolutionModeOverride. Resolution-mode diagnostics apply only to exclusively
+    // type-only imports/exports, and a valid resolution-mode suppresses the remaining
+    // import-attribute grammar checks.
+    private void ValidateImportAttributes(StatementSyntax declaration, ImportAttributesSyntax? attributes)
     {
         if (attributes is null)
+        {
+            return;
+        }
+
+        var isTypeOnly = declaration switch
+        {
+            ImportDeclarationSyntax import => import.IsTypeOnly,
+            ExportDeclarationSyntax export => export.IsTypeOnly,
+            _ => false,
+        };
+        var resolutionMode = GetResolutionModeOverride(attributes, reportErrors: isTypeOnly);
+        if (isTypeOnly && resolutionMode != ModuleFormat.None)
         {
             return;
         }
@@ -2569,7 +2599,95 @@ internal sealed partial class ModuleBinder
         if (!ModuleFormatHelpers.SupportsImportAttributes(Context.Options.Module))
         {
             Report(attributes.Span, 2823, DiagnosticMessages.Format(2823));
+            return;
         }
+
+        // The pinned oracle reports TS2856 for any attribute on a CommonJS-emitting
+        // statement. This bounded fix covers resolution-mode attributes and explicitly
+        // CommonJS files; package-scoped .ts JSON attributes keep their existing behavior.
+        if (IsCjsEmitFormat() &&
+            (HasResolutionModeAttribute(attributes) ||
+             ModuleFormatHelpers.HasExtension(_module.FilePath, ".cts", ".cjs")))
+        {
+            Report(attributes.Span, 2856, DiagnosticMessages.Format(2856));
+            return;
+        }
+
+        if (isTypeOnly)
+        {
+            Report(attributes.Span, 2857, DiagnosticMessages.Format(2857));
+            return;
+        }
+
+        if (resolutionMode != ModuleFormat.None)
+        {
+            Report(attributes.Span, 1454, DiagnosticMessages.Format(1454));
+        }
+    }
+
+    private ModuleFormat GetResolutionModeOverride(ImportAttributesSyntax attributes, bool reportErrors)
+    {
+        if (attributes.Attributes.Count != 1)
+        {
+            if (reportErrors)
+            {
+                Report(attributes.Span, 1464, DiagnosticMessages.Format(1464));
+            }
+
+            return ModuleFormat.None;
+        }
+
+        var attribute = attributes.Attributes[0];
+        if (attribute.Name is not LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } nameLiteral)
+        {
+            return ModuleFormat.None;
+        }
+
+        var name = JsStringLiteralDecoder.DecodeQuoted(nameLiteral.Source.Slice(nameLiteral.Span)).Value;
+        if (name != "resolution-mode")
+        {
+            if (reportErrors)
+            {
+                Report(attribute.Name.Span, 1463, DiagnosticMessages.Format(1463));
+            }
+
+            return ModuleFormat.None;
+        }
+
+        if (attribute.Value is not LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } valueLiteral)
+        {
+            return ModuleFormat.None;
+        }
+
+        var value = valueLiteral.CookedValue;
+        if (value is not ("import" or "require"))
+        {
+            if (reportErrors)
+            {
+                Report(valueLiteral.Span, 1453, DiagnosticMessages.Format(1453));
+            }
+
+            return ModuleFormat.None;
+        }
+
+        return value == "import" ? ModuleFormat.EsModule : ModuleFormat.CommonJs;
+    }
+
+    private static bool HasResolutionModeAttribute(ImportAttributesSyntax attributes)
+    {
+        foreach (var attribute in attributes.Attributes)
+        {
+            if (attribute.Name is LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } nameLiteral &&
+                JsStringLiteralDecoder.DecodeQuoted(nameLiteral.Source.Slice(nameLiteral.Span)).Value == "resolution-mode")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void ValidateImportClause(ImportDeclarationSyntax import)
@@ -3026,7 +3144,7 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
-            ValidateImportAttributes(export.ImportAttributes);
+            ValidateImportAttributes(export, export.ImportAttributes);
             if (export.ModuleSpecifier is null)
             {
                 var namedExports = export.NamedExports;
