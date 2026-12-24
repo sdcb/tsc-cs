@@ -1,3 +1,4 @@
+using System.Buffers;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
@@ -431,7 +432,85 @@ public sealed partial class JavaScriptEmitter
         var index = 0;
         while (index < bytes.Length)
         {
+            var relative = bytes[index..].IndexOfAny(PreAnalyzeTriggerBytes);
+            if (relative < 0)
+            {
+                break;
+            }
+
+            index += relative;
             var value = bytes[index];
+            if (IsAsciiIdentifierPart(value))
+            {
+                // A trigger letter only starts a word when the previous byte is not an
+                // ASCII identifier part. Skip the whole word in both cases, matching a
+                // scalar source scan without touching every byte in between.
+                if (index > 0 && IsAsciiIdentifierPart(bytes[index - 1]))
+                {
+                    index++;
+                    while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
+                    {
+                        index++;
+                    }
+
+                    continue;
+                }
+
+                switch (value)
+                {
+                    case (byte)'c':
+                        if (StartsWithAscii(bytes, index, "class"u8))
+                        {
+                            hasClass = true;
+                        }
+
+                        break;
+                    case (byte)'u':
+                        if (StartsWithAscii(bytes, index, "using"u8))
+                        {
+                            hasUsing = true;
+                        }
+
+                        break;
+                    case (byte)'a':
+                        if (StartsWithAscii(bytes, index, "async"u8))
+                        {
+                            hasAsync = true;
+                        }
+
+                        break;
+                    case (byte)'i':
+                        if (StartsWithAscii(bytes, index, "import"u8))
+                        {
+                            hasImport = true;
+                        }
+
+                        break;
+                    case (byte)'n':
+                        if (StartsWithAscii(bytes, index, "namespace"u8))
+                        {
+                            mayHaveNamespace = true;
+                        }
+
+                        break;
+                    case (byte)'m':
+                        if (StartsWithAscii(bytes, index, "module"u8))
+                        {
+                            mayHaveNamespace = true;
+                        }
+
+                        break;
+                }
+
+                index++;
+                while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
+                {
+                    index++;
+                }
+
+                continue;
+            }
+
             switch (value)
             {
                 case (byte)'@':
@@ -484,61 +563,9 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     break;
-                case (byte)'c':
-                    if (StartsWithAscii(bytes, index, "class"u8))
-                    {
-                        hasClass = true;
-                    }
-
-                    break;
-                case (byte)'u':
-                    if (StartsWithAscii(bytes, index, "using"u8))
-                    {
-                        hasUsing = true;
-                    }
-
-                    break;
-                case (byte)'a':
-                    if (StartsWithAscii(bytes, index, "async"u8))
-                    {
-                        hasAsync = true;
-                    }
-
-                    break;
-                case (byte)'i':
-                    if (StartsWithAscii(bytes, index, "import"u8))
-                    {
-                        hasImport = true;
-                    }
-
-                    break;
-                case (byte)'n':
-                    if (StartsWithAscii(bytes, index, "namespace"u8))
-                    {
-                        mayHaveNamespace = true;
-                    }
-
-                    break;
-                case (byte)'m':
-                    if (StartsWithAscii(bytes, index, "module"u8))
-                    {
-                        mayHaveNamespace = true;
-                    }
-
-                    break;
             }
 
             index++;
-            if (IsAsciiIdentifierPart(value))
-            {
-                // Only the first character of an ASCII identifier word can start a
-                // keyword. Skipping the rest avoids rescanning trigger letters such as
-                // the 'c'/'n'/'a'/'u' inside common identifiers and member names.
-                while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
-                {
-                    index++;
-                }
-            }
         }
 
         var hasNamespace = mayHaveNamespace && HasTopLevelModuleDeclaration(sourceFile);
@@ -566,6 +593,9 @@ public sealed partial class JavaScriptEmitter
             needsReservedIdentifiers,
             hasCommentSyntax);
     }
+
+    private static readonly SearchValues<byte> PreAnalyzeTriggerBytes =
+        SearchValues.Create("@<?&|/cuainm"u8);
 
     private static bool StartsWithAscii(ReadOnlySpan<byte> bytes, int start, ReadOnlySpan<byte> text) =>
         bytes.Length - start >= text.Length &&
