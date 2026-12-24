@@ -270,6 +270,58 @@ Honest position:
   regression until directive validation, unused-report timing, and program syntax
   suppression were aligned.
 
+## Profile and next-wave design
+
+`eng/profile.ps1` was run on final code for `medium` and `declarations` using the
+CoreCLR build because `dotnet-trace` cannot attach to the Native AOT executable.
+Each trace is one invocation and is directional; main-thread inclusive shares below
+are fractions of sampled thread time, not CPU utilization. Wall times in these
+profile runs (CoreCLR 349 ms / 345 ms versus Go 84 ms / 62 ms) are not mixed into
+AOT performance claims.
+
+| Main-thread inclusive frame | `medium` | `declarations` |
+| --- | ---: | ---: |
+| `Compiler.CompileProject` | 71.71% | 87.30% |
+| `Checker.Check` | 42.18% | 53.17% |
+| `Checker.ResolveTopLevelValueTypes` | 36.62% | 38.38% |
+| `TypeRelations.IsAssignableTo` | 23.73% | 30.83% |
+| `TypeRelations.IsAssignableToCore` | 16.75% | 26.29% |
+| `Checker.CheckObjectLiteralWithContext` | 19.73% | 19.00% |
+| `HashSet<ComparisonPair>.Add` | 14.21% | 21.26% |
+| `Buffer.BulkMoveWithWriteBarrier` | 15.63% | 21.90% |
+| `Parallel.For` (inline work on main thread) | 27.45% | 18.55% |
+| `Compiler.EmitFiles` | 17.16% | 8.49% |
+| `ModuleLinkContext.BindModules` | 6.95% | 11.80% |
+
+The traces (ignored, local) are in `artifacts/profiles/20261225-medium/` and
+`artifacts/profiles/20261225-declarations/`. The main actionable signal is that
+relation checking and its active-pair set dominate both check-heavy workloads:
+`HashSet<ComparisonPair>.Add` and `Buffer.BulkMoveWithWriteBarrier` each appear in
+roughly a fifth of `declarations` main-thread inclusive time and in the mid-teens on
+`medium` (the frames overlap in the call tree, so the shares are not additive). This
+matches the Laplace experiment's allocation counts but explains why shrinking the
+key alone did not improve wall time: growth, probing, copying, and churn matter more
+than payload size.
+
+Recommended order for the next wave:
+
+1. **Relation active-set spike**: replace per-call `HashSet<ComparisonPair>` growth
+   with a small-capacity open-addressed or pooled active set that preserves exact
+   cycle/memo semantics, then gate on Native AOT paired A/B. This is the smallest
+   change with the largest profile signal.
+2. **Shared type-store / contextual relation work**: inspect repeated
+   `ResolveTopLevelValueTypes` and `CheckObjectLiteralWithContext` relation calls;
+   cache only immutable instantiated relations with explicit invalidation. Do not
+   broadly memoize mutable flow or deferred types.
+3. **Parallel checker feasibility**: `Checker.Check` remains mostly main-thread work
+   while `Parallel.For` already covers other phases. Prototype file-local resolution
+   with a read-only shared library type store and compare end-to-end AOT wall/CPU
+   before committing to architectural churn.
+4. **Arena / index-handle spike**: reserve a bounded 1.5-2 hour isolated branch only
+   after the active-set work, with rollback criteria and the same output/work gates.
+5. **AOT-side sampling**: establish ETW/platform profiling for the AOT binary so
+   future changes target AOT layout rather than CoreCLR frames.
+
 ## Reproduction
 
 ```powershell

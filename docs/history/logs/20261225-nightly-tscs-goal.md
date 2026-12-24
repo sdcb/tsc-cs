@@ -104,6 +104,10 @@ thread.
   measurable regression from the closing correctness work.
 - Four-tool bundle: **PASS**, 252 measured samples, 12 capability probes, 3 N/A
   modes, 0 output-gate failures.
+- CoreCLR profile artifacts for final `medium` and `declarations` were captured and
+  analyzed: relation active-pair `HashSet<ComparisonPair>` growth/copy (`Add` plus
+  `BulkMoveWithWriteBarrier`) dominates the check-heavy workloads, giving the next
+  wave a concrete active-set and shared-type-store target before any arena spike.
 
 Detailed tables, competitor mode results, failed experiments, and remaining gaps
 are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verification-and-performance.md).
