@@ -409,3 +409,19 @@ Artifacts from the measured run are ignored and local to the workstation:
   target; CoreCLR is not claimed to be competitive.
 - tscs does not yet implement `--fast` or `--singleThreaded`; those modes remain
   explicitly N/A in the comparison bundle.
+- An exploratory object-literal differential probe outside the frozen gates found
+  three visible residual gaps that were not changed during final freeze:
+  - Duplicate property names (`TS1117`) are not implemented: `{ a: 1, a: 2 }`
+    assigned to `{ a?: number }` exits 0 while the oracle reports `TS1117`; when the
+    duplicate is also excess, candidate reports `TS2353` at the later span and omits
+    `TS1117`.
+  - Spread-overwrite `TS2783` is missed on the top-level `const` contextual object
+    path when the target has two or more properties and the whole object is
+    assignable: `const v: { a?: number; b?: number } = { a: 1, ...input }` exits 0
+    while the oracle reports `TS2783`. The `reportMemberErrors: false` path must be
+    refined so whole-object reporting does not suppress overwrite diagnostics.
+  - Declaration emit for ambient computed string/number/symbol keys differs from the
+    oracle: candidate elides the non-exported ambient key declarations and collapses
+    the numeric computed key that the oracle prints twice; JavaScript emit matches.
+    Local repros remain under ignored
+    `artifacts/object-literal-probes-e19b8cf-2/` and `artifacts/object-literal-mini2/`.

@@ -125,6 +125,10 @@ thread.
   final retained optimization removed, plus relation active-set/key churn, which
   remains the next structural target after the active-set and duplicate-relation
   probes were measured and rejected.
+- A final exploratory object-literal probe found three pre-existing residual gaps
+  outside the frozen gates (`TS1117`, a top-level const `TS2783` suppression edge,
+  and computed-key declaration-emit differences). They are documented with minimal
+  repros in Experiment 0017 rather than patched during final freeze.
 
 Detailed tables, competitor mode results, failed experiments, and remaining gaps
 are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verification-and-performance.md).
