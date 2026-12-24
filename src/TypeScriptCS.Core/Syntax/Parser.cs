@@ -438,10 +438,6 @@ public sealed class Parser
 
         if (statement is ExportAssignmentSyntax assignment)
         {
-            // Mirrors checkExportAssignment: a misplaced assignment reports the module-element
-            // context error first (handled by ReportModuleElementContextErrorIfNeeded), and an
-            // export-default assignment directly contained by a namespace reports TS1319 at the node start
-            // instead of running modifier grammar checks.
             if (_inNamespaceBlock && !assignment.IsExportEquals)
             {
                 _diagnostics.ReportError(_source, firstTokenSpan, 1319, DiagnosticMessages.Format(1319));

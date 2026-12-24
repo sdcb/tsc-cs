@@ -33,6 +33,24 @@ public sealed class GrammarDiagnosticsAfterParseRecoveryWaveTests
         Assert.Contains(diagnostics, diagnostic => diagnostic.Code == 2307 && diagnostic.Message.Contains("'./missing'", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void ReportsNamespaceDefaultExportAndSpellingSuggestion()
+    {
+        var diagnostics = Compile(
+            ("index.ts", """
+                namespace Foo {
+                  export default foo;
+                }
+                namespace Bar {
+                  export default bar;
+                }
+                """));
+
+        Assert.Equal([1319, 2552, 1319, 2552], diagnostics.Select(static diagnostic => diagnostic.Code));
+        Assert.Equal("Cannot find name 'foo'. Did you mean 'Foo'?", diagnostics[1].Message);
+        Assert.Equal("Cannot find name 'bar'. Did you mean 'Bar'?", diagnostics[3].Message);
+    }
+
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> Compile(params (string Path, string Source)[] files)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

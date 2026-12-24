@@ -1300,6 +1300,9 @@ public sealed partial class Checker
                     case ExpressionStatementSyntax:
                         _ = CheckStatement(statement);
                         break;
+                    case ExportAssignmentSyntax exportAssignment:
+                        _ = CheckExpression(exportAssignment.Expression);
+                        break;
                     case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
                         when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                         CheckNamespaceBlock(nestedBlock, [.. namespacePath, nestedName.Value]);
@@ -3783,8 +3786,52 @@ public sealed partial class Checker
         }
 
         var missingNameCode = identifier.Value is "console" or "document" ? 2584 : 2304;
-        Report(identifier.Span, missingNameCode, DiagnosticMessages.Format(missingNameCode, identifier.Value));
+        var suggestion = missingNameCode == 2304 ? FindIdentifierSpellingSuggestion(identifier.Value) : null;
+        if (suggestion is not null)
+        {
+            Report(identifier.Span, 2552, DiagnosticMessages.Format(2552, identifier.Value, suggestion));
+        }
+        else
+        {
+            Report(identifier.Span, missingNameCode, DiagnosticMessages.Format(missingNameCode, identifier.Value));
+        }
+
         return ErrorType.Instance;
+    }
+
+    private string? FindIdentifierSpellingSuggestion(string name)
+    {
+        foreach (var scope in _localScopes)
+        {
+            foreach (var candidate in scope.Keys)
+            {
+                if (!string.Equals(candidate, name, StringComparison.Ordinal) &&
+                    string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        foreach (var symbol in _types.Values)
+        {
+            if (!string.Equals(symbol.Name, name, StringComparison.Ordinal) &&
+                string.Equals(symbol.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return symbol.Name;
+            }
+        }
+
+        foreach (var symbol in _values.Values)
+        {
+            if (!string.Equals(symbol.Name, name, StringComparison.Ordinal) &&
+                string.Equals(symbol.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return symbol.Name;
+            }
+        }
+
+        return null;
     }
 
     private TsType CheckNonNullAssertion(NonNullExpressionSyntax nonNull)

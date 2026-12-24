@@ -103,7 +103,7 @@ public sealed class Compiler
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic =>
                 diagnostic.Severity == DiagnosticSeverity.Error &&
-                diagnostic.Code is not (2404 or 2483)))
+                diagnostic.Code is not (1319 or 2404 or 2483)))
             .ToHashSet();
         var moduleResolutionCodes = new HashSet<int> { 2306, 2307, 2732, 2834, 2835, 2882 };
         phaseStarted = Stopwatch.GetTimestamp();
