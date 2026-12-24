@@ -1,14 +1,8 @@
-<div align="center">
-  <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="144" alt="tsc# icon">
-  <h1>tsc# <code>tscs</code></h1>
-  <p>An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.</p>
-  <p>
-    <a href="https://github.com/sdcb/tscs/actions/workflows/ci.yml"><img src="https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
-    <a href="global.json"><img src="https://img.shields.io/badge/.NET-11-512BD4.svg" alt=".NET 11"></a>
-    <img src="https://img.shields.io/badge/status-v0.2.0%20preview-orange.svg" alt="Status: v0.2.0 preview">
-  </p>
-</div>
+<img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="64" align="right" alt="tsc# icon">
+
+# tsc# [![CI](https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg)](https://github.com/sdcb/tscs/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4.svg)](global.json) [![Status: v0.2.0 preview](https://img.shields.io/badge/status-v0.2.0%20preview-orange.svg)](https://github.com/sdcb/tscs/releases)
+
+An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.
 
 ## Overview
 
