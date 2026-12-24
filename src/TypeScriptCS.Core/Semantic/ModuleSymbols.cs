@@ -59,6 +59,12 @@ internal sealed class SourceModule(
     DiagnosticBag diagnostics,
     bool isGeneratedLibrary = false)
 {
+    private static readonly string[] ModuleIdExtensions =
+        [".d.ts", ".d.mts", ".d.cts", ".tsx", ".mts", ".cts", ".ts"];
+
+    private Dictionary<StatementSyntax, ModuleEdge>? _edges;
+    private List<ModuleImport>? _imports;
+
     public string FilePath { get; } = filePath;
 
     public SourceText Source { get; } = source;
@@ -103,9 +109,9 @@ internal sealed class SourceModule(
 
     public bool IsEsmFormat => ImpliedNodeFormat == ModuleFormat.EsModule;
 
-    public Dictionary<string, TypeSymbol> Types { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, TypeSymbol> Types { get; } = new(GetInitialSymbolCapacity(syntax.Statements.Count), StringComparer.Ordinal);
 
-    public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, ValueSymbol> Values { get; } = new(GetInitialSymbolCapacity(syntax.Statements.Count), StringComparer.Ordinal);
 
     /// <summary>
     /// UMD globals declared with <c>export as namespace X</c>. External modules may use
@@ -114,9 +120,13 @@ internal sealed class SourceModule(
     /// </summary>
     public Dictionary<string, ModuleBinder> UmdNamespaceTargets { get; } = new(StringComparer.Ordinal);
 
-    public Dictionary<StatementSyntax, ModuleEdge> Edges { get; } = new();
+    public Dictionary<StatementSyntax, ModuleEdge> Edges => _edges ??= new();
 
-    public List<ModuleImport> Imports { get; } = [];
+    public IReadOnlyList<ModuleImport> Imports =>
+        _imports ?? (IReadOnlyList<ModuleImport>)Array.Empty<ModuleImport>();
+
+    internal void AddImport(ModuleImport import) =>
+        (_imports ??= new List<ModuleImport>(4)).Add(import);
 
     public ModuleBinder Binder { get; set; } = null!;
 
@@ -131,9 +141,9 @@ internal sealed class SourceModule(
 
     internal static bool HasTopLevelExportDeclarations(IReadOnlyList<StatementSyntax> statements)
     {
-        foreach (var statement in statements)
+        for (var i = 0; i < statements.Count; i++)
         {
-            if (statement is ExportDeclarationSyntax or ExportAssignmentSyntax)
+            if (statements[i] is ExportDeclarationSyntax or ExportAssignmentSyntax)
             {
                 return true;
             }
@@ -142,9 +152,12 @@ internal sealed class SourceModule(
         return false;
     }
 
+    private static int GetInitialSymbolCapacity(int statementCount) =>
+        statementCount > 0 ? Math.Min(statementCount, 64) : 0;
+
     private static string GetModuleId(string path)
     {
-        foreach (var extension in new[] { ".d.ts", ".d.mts", ".d.cts", ".tsx", ".mts", ".cts", ".ts" })
+        foreach (var extension in ModuleIdExtensions)
         {
             if (path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
             {

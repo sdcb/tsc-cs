@@ -68,8 +68,9 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         }
 
         var builder = new System.Text.StringBuilder();
-        foreach (var argument in arguments)
+        for (var i = 0; i < arguments.Count; i++)
         {
+            var argument = arguments[i];
             var part = InstantiationKeyPart(argument);
             builder.Append(part.Length);
             builder.Append(':');
@@ -222,8 +223,8 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     private readonly TypeResolver _resolver;
     private readonly InterfaceDeclarationSyntax _declaration;
-    private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedDeclarations = [];
-    private readonly Dictionary<string, ObjectType> _instances = new(StringComparer.Ordinal);
+    private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedDeclarations;
+    private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
 
     public InterfaceSymbol(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
@@ -242,6 +243,11 @@ public sealed class InterfaceSymbol : TypeSymbol
         get
         {
             yield return (_declaration, _resolver);
+            if (_mergedDeclarations is null)
+            {
+                yield break;
+            }
+
             foreach (var merged in _mergedDeclarations)
             {
                 yield return merged;
@@ -251,15 +257,25 @@ public sealed class InterfaceSymbol : TypeSymbol
 
     internal void AddMergedDeclaration(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
-        if (ReferenceEquals(declaration, _declaration) ||
-            _mergedDeclarations.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
+        if (ReferenceEquals(declaration, _declaration))
         {
             return;
         }
 
-        _mergedDeclarations.Add((declaration, resolver));
+        if (_mergedDeclarations is not null)
+        {
+            for (var i = 0; i < _mergedDeclarations.Count; i++)
+            {
+                if (ReferenceEquals(_mergedDeclarations[i].Declaration, declaration))
+                {
+                    return;
+                }
+            }
+        }
+
+        (_mergedDeclarations ??= []).Add((declaration, resolver));
         _type = null;
-        _instances.Clear();
+        _instances?.Clear();
     }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
@@ -272,7 +288,7 @@ public sealed class InterfaceSymbol : TypeSymbol
                 _declaration.TypeParameters.All(static parameter =>
                     IsSafeDefaultType(parameter.Default)))
             {
-                if (_instances.TryGetValue(string.Empty, out var cachedDefault))
+                if (_instances is not null && _instances.TryGetValue(string.Empty, out var cachedDefault))
                 {
                     return cachedDefault;
                 }
@@ -292,8 +308,9 @@ public sealed class InterfaceSymbol : TypeSymbol
                     var defaultCanonicalArguments = CanonicalArguments(defaultEnvironment);
                     defaultInstance.GenericSymbol = this;
                     defaultInstance.GenericArguments = defaultCanonicalArguments;
-                    _instances[string.Empty] = defaultInstance;
-                    _instances.TryAdd(BuildInstantiationKey(defaultCanonicalArguments), defaultInstance);
+                    var instances = _instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal);
+                    instances[string.Empty] = defaultInstance;
+                    instances.TryAdd(BuildInstantiationKey(defaultCanonicalArguments), defaultInstance);
                     return defaultInstance;
                 }
                 finally
@@ -318,7 +335,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         }
 
         var key = BuildInstantiationKey(canonicalArguments);
-        if (_instances.TryGetValue(key, out var cached))
+        if (_instances is not null && _instances.TryGetValue(key, out var cached))
         {
             return cached;
         }
@@ -328,7 +345,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         var instance = CreateObjectType(displayName, environment);
         instance.GenericSymbol = this;
         instance.GenericArguments = canonicalArguments;
-        _instances[key] = instance;
+        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = instance;
         return instance;
     }
 
@@ -430,15 +447,18 @@ public sealed class InterfaceSymbol : TypeSymbol
                 return members;
             }
 
-            foreach (var merged in _mergedDeclarations)
+            if (_mergedDeclarations is not null)
             {
-                var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
-                if (additional.IsProvisional)
+                foreach (var merged in _mergedDeclarations)
                 {
-                    return additional;
-                }
+                    var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
+                    if (additional.IsProvisional)
+                    {
+                        return additional;
+                    }
 
-                members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                    members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                }
             }
 
             return resolved = members;
@@ -897,8 +917,8 @@ public sealed class ClassSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly ClassDeclarationSyntax _declaration;
-    private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedInterfaces = [];
-    private readonly Dictionary<string, ObjectType> _instances = new(StringComparer.Ordinal);
+    private List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>? _mergedInterfaces;
+    private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
 
     public ClassSymbol(string name, ClassDeclarationSyntax declaration, TypeResolver resolver)
@@ -911,21 +931,27 @@ public sealed class ClassSymbol : TypeSymbol
     public ClassDeclarationSyntax Declaration => _declaration;
 
     internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
-        _mergedInterfaces.Select(static merged => merged.Declaration);
+        _mergedInterfaces is null ? [] : _mergedInterfaces.Select(static merged => merged.Declaration);
 
     internal IReadOnlyList<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfaces =>
-        _mergedInterfaces;
+        _mergedInterfaces ?? [];
 
     internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
-        if (_mergedInterfaces.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
+        if (_mergedInterfaces is not null)
         {
-            return;
+            for (var i = 0; i < _mergedInterfaces.Count; i++)
+            {
+                if (ReferenceEquals(_mergedInterfaces[i].Declaration, declaration))
+                {
+                    return;
+                }
+            }
         }
 
-        _mergedInterfaces.Add((declaration, resolver));
+        (_mergedInterfaces ??= []).Add((declaration, resolver));
         _type = null;
-        _instances.Clear();
+        _instances?.Clear();
     }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
@@ -939,7 +965,7 @@ public sealed class ClassSymbol : TypeSymbol
         }
 
         var key = BuildInstantiationKey(arguments);
-        if (_instances.TryGetValue(key, out var cached))
+        if (_instances is not null && _instances.TryGetValue(key, out var cached))
         {
             return cached;
         }
@@ -947,7 +973,7 @@ public sealed class ClassSymbol : TypeSymbol
         var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
         var displayName = InterfaceSymbol.FormatArguments(Name, arguments);
         var instance = CreateObjectType(displayName, environment);
-        _instances[key] = instance;
+        (_instances ??= new Dictionary<string, ObjectType>(StringComparer.Ordinal))[key] = instance;
         return instance;
     }
 
@@ -967,15 +993,18 @@ public sealed class ClassSymbol : TypeSymbol
                 return members;
             }
 
-            foreach (var merged in _mergedInterfaces)
+            if (_mergedInterfaces is not null)
             {
-                var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
-                if (additional.IsProvisional)
+                foreach (var merged in _mergedInterfaces)
                 {
-                    return additional;
-                }
+                    var additional = merged.Resolver.ResolveInterfaceMembers(merged.Declaration, environment);
+                    if (additional.IsProvisional)
+                    {
+                        return additional;
+                    }
 
-                members = InterfaceSymbol.MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                    members = InterfaceSymbol.MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
+                }
             }
 
             return resolved = members;
@@ -996,7 +1025,7 @@ public sealed class ClassSymbol : TypeSymbol
 public sealed class EnumSymbol : TypeSymbol
 {
     private readonly EnumDeclarationSyntax _declaration;
-    private readonly List<EnumDeclarationSyntax> _mergedDeclarations = [];
+    private List<EnumDeclarationSyntax>? _mergedDeclarations;
     private EnumType? _type;
 
     public EnumSymbol(EnumDeclarationSyntax declaration)
@@ -1008,19 +1037,29 @@ public sealed class EnumSymbol : TypeSymbol
     public EnumDeclarationSyntax Declaration => _declaration;
 
     internal IReadOnlyList<EnumDeclarationSyntax> AllDeclarations =>
-        _mergedDeclarations.Count == 0
+        _mergedDeclarations is null
             ? [_declaration]
             : [_declaration, .. _mergedDeclarations];
 
     internal void AddMergedDeclaration(EnumDeclarationSyntax declaration)
     {
-        if (ReferenceEquals(declaration, _declaration) ||
-            _mergedDeclarations.Any(existing => ReferenceEquals(existing, declaration)))
+        if (ReferenceEquals(declaration, _declaration))
         {
             return;
         }
 
-        _mergedDeclarations.Add(declaration);
+        if (_mergedDeclarations is not null)
+        {
+            for (var i = 0; i < _mergedDeclarations.Count; i++)
+            {
+                if (ReferenceEquals(_mergedDeclarations[i], declaration))
+                {
+                    return;
+                }
+            }
+        }
+
+        (_mergedDeclarations ??= []).Add(declaration);
         _type = null;
     }
 
@@ -1032,11 +1071,14 @@ public sealed class EnumSymbol : TypeSymbol
         var knownValues = new List<double>();
         var hasUnknownValues = false;
         var hasStringValues = false;
-        foreach (var declaration in declarations)
+        for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
         {
+            var declaration = declarations[declarationIndex];
             double? nextValue = 0;
-            foreach (var member in declaration.Members)
+            var declarationMembers = declaration.Members;
+            for (var memberIndex = 0; memberIndex < declarationMembers.Count; memberIndex++)
             {
+                var member = declarationMembers[memberIndex];
                 var name = member.Name.Value;
                 if (member.Initializer is null)
                 {
@@ -1064,7 +1106,17 @@ public sealed class EnumSymbol : TypeSymbol
                 if (TryEvaluateNumeric(member.Initializer, members, out var value))
                 {
                     members[name] = value;
-                    if (!knownValues.Any(known => Math.Abs(known - value) < double.Epsilon))
+                    var alreadyKnown = false;
+                    for (var knownIndex = 0; knownIndex < knownValues.Count; knownIndex++)
+                    {
+                        if (Math.Abs(knownValues[knownIndex] - value) < double.Epsilon)
+                        {
+                            alreadyKnown = true;
+                            break;
+                        }
+                    }
+
+                    if (!alreadyKnown)
                     {
                         knownValues.Add(value);
                     }
