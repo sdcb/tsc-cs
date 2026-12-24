@@ -252,7 +252,8 @@ public sealed class Compiler
         var moduleResolver = new ModuleResolver(project.Options);
         var emitSkipped = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
-        if (files.Count <= 1 || maxDegree <= 1)
+        if (files.Count <= 1 || maxDegree <= 1 ||
+            !HasUniqueOutputPaths(project, files, relativePaths, resolveJsonModule))
         {
             for (var index = 0; index < files.Count; index++)
             {
@@ -270,25 +271,29 @@ public sealed class Compiler
             return emitSkipped;
         }
 
-        // Generate independent files in bounded batches, then commit them in source order.
-        // This parallelizes parser-independent emit work while keeping emitted path ordering,
-        // overwrite semantics, and bounded peak memory identical to the serial loop.
+        // Generate and write independent files in bounded batches. Output path uniqueness was
+        // checked above, so writes cannot race or change last-writer-wins behavior. Collected
+        // paths are committed to the result in source order.
         var batchSize = maxDegree;
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
         for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
         {
             var batchCount = Math.Min(batchSize, files.Count - batchStart);
-            var batchResults = new FileEmitResult[batchCount];
+            var batchPaths = new List<string>[batchCount];
+            var batchSkipped = new bool[batchCount];
             if (batchCount == 1)
             {
                 var fileIndex = batchStart;
-                batchResults[0] = GenerateFileEmit(
+                var result = GenerateFileEmit(
                     project,
                     files[fileIndex],
                     relativePaths[fileIndex],
                     projectFileIndex,
                     resolveJsonModule,
                     moduleResolver);
+                batchPaths[0] = new List<string>(result.Artifacts.Count);
+                WriteFileEmit(result, batchPaths[0], utf8);
+                batchSkipped[0] = result.Skipped;
             }
             else
             {
@@ -299,20 +304,24 @@ public sealed class Compiler
                     offset =>
                     {
                         var fileIndex = batchStart + offset;
-                        batchResults[offset] = GenerateFileEmit(
+                        var result = GenerateFileEmit(
                             project,
                             files[fileIndex],
                             relativePaths[fileIndex],
                             projectFileIndex,
                             resolveJsonModule,
                             moduleResolver);
+                        var paths = new List<string>(result.Artifacts.Count);
+                        WriteFileEmit(result, paths, utf8);
+                        batchPaths[offset] = paths;
+                        batchSkipped[offset] = result.Skipped;
                     });
             }
 
-            foreach (var result in batchResults)
+            for (var offset = 0; offset < batchCount; offset++)
             {
-                WriteFileEmit(result, emitted, utf8);
-                emitSkipped |= result.Skipped;
+                emitted.AddRange(batchPaths[offset]);
+                emitSkipped |= batchSkipped[offset];
             }
         }
 
@@ -322,6 +331,78 @@ public sealed class Compiler
     private sealed record EmitArtifact(string Path, string? Text, byte[]? Bytes);
 
     private sealed record FileEmitResult(List<EmitArtifact> Artifacts, bool Skipped);
+
+    private static bool HasUniqueOutputPaths(
+        CompilerProject project,
+        IReadOnlyList<FileCompilation> files,
+        string[] relativePaths,
+        bool resolveJsonModule)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var paths = new HashSet<string>(comparison);
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            if (file.IsDeclarationFile)
+            {
+                continue;
+            }
+
+            var relative = relativePaths[index];
+            if (file.IsJsonFile)
+            {
+                if (resolveJsonModule && project.Options.OutDir is not null &&
+                    !paths.Add(Path.GetFullPath(Path.Combine(project.Options.OutDir, relative))))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            var relativeOutputDirectory = Path.GetDirectoryName(relative);
+            var outputDirectory = project.Options.OutDir is null
+                ? Path.GetDirectoryName(file.Source.FilePath)!
+                : project.Options.OutDir;
+            if (project.Options.OutDir is not null && !string.IsNullOrEmpty(relativeOutputDirectory))
+            {
+                outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
+            }
+
+            var baseName = Path.GetFileNameWithoutExtension(relative);
+            if (!project.Options.EmitDeclarationOnly)
+            {
+                var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
+                if (!paths.Add(Path.GetFullPath(Path.Combine(outputDirectory, generatedFileName))) ||
+                    project.Options.SourceMap && !paths.Add(Path.GetFullPath(Path.Combine(outputDirectory, generatedFileName + ".map"))))
+                {
+                    return false;
+                }
+            }
+
+            if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
+            {
+                var declarationOutputDirectory = outputDirectory;
+                if (project.Options.DeclarationDir is not null)
+                {
+                    declarationOutputDirectory = project.Options.DeclarationDir;
+                    if (!string.IsNullOrEmpty(relativeOutputDirectory))
+                    {
+                        declarationOutputDirectory = Path.Combine(declarationOutputDirectory, relativeOutputDirectory);
+                    }
+                }
+
+                var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
+                if (!paths.Add(Path.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName))) ||
+                    project.Options.DeclarationMap && !paths.Add(Path.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName + ".map"))))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
 
     private static FileEmitResult GenerateFileEmit(
         CompilerProject project,
