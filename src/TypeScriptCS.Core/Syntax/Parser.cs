@@ -21,6 +21,7 @@ public sealed class Parser
     private bool _inNamespaceBlock;
     private bool _nextBlockOpensAnonymousModuleBody;
     private bool _currentClassIsAbstract;
+    private int _classMemberListDepth;
     private int _diagnosticCountAtStart;
     private List<TextSpan>? _pendingReservedWordDiagnostics;
     private List<TextSpan>? _pendingReturnOutsideFunctionDiagnostics;
@@ -1357,6 +1358,13 @@ public sealed class Parser
                     // Mirrors parsingContextErrors(PCParameters): a token that cannot start a
                     // parameter reports TS1138 and is skipped during list recovery.
                     _diagnostics.ReportError(_source, _current.Span, 1138, DiagnosticMessages.Format(1138));
+                    // Mirrors abortParsingListOrMoveToNextToken(PCParameters): stop without
+                    // consuming when an enclosing list can resume at the current token.
+                    if (CurrentTokenResumesEnclosingList())
+                    {
+                        break;
+                    }
+
                     NextToken();
                     continue;
                 }
@@ -1393,10 +1401,32 @@ public sealed class Parser
         var start = _current.Start;
         var parsedModifiers = ParseParameterModifiers();
         var modifiers = parsedModifiers.Modifiers;
+
+        // Mirrors parseParameterEx in pinned typescript-go
+        // 89d5d5b2849a0db0957065889ca58536fa6d2e4a: `this` is only a this-parameter
+        // before the rest token. It accepts only a type annotation, and decorators or
+        // modifiers on it report TS1433 after the type has been parsed.
+        if (At(SyntaxKind.ThisKeyword))
+        {
+            var thisName = new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true);
+            TypeSyntax? thisType = null;
+            if (Take(SyntaxKind.ColonToken))
+            {
+                thisType = ParseType();
+            }
+
+            if (parsedModifiers.FirstModifierOrDecoratorSpan is { } firstSpan)
+            {
+                _diagnostics.ReportError(_source, firstSpan, 1433, DiagnosticMessages.Format(1433));
+            }
+
+            return WithDecorators(
+                new ParameterSyntax(_source, SpanFrom(start), modifiers, false, thisName, false, thisType, null),
+                parsedModifiers.Decorators);
+        }
+
         var isRest = Take(SyntaxKind.DotDotDotToken);
-        var name = At(SyntaxKind.ThisKeyword)
-            ? new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true)
-            : ParseParameterName();
+        var name = ParseParameterName();
         var isOptional = Take(SyntaxKind.QuestionToken);
         TypeSyntax? type = null;
         ExpressionSyntax? initializer = null;
@@ -1623,36 +1653,44 @@ public sealed class Parser
         }
 
         NextToken();
-        while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
+        _classMemberListDepth++;
+        try
         {
-            if (!LooksLikeClassElementStart())
+            while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
-                _diagnostics.ReportError(_source, _current.Span, 1068, DiagnosticMessages.Format(1068));
-                if (CanStartEnclosingStatement())
+                if (!LooksLikeClassElementStart())
                 {
-                    break;
+                    _diagnostics.ReportError(_source, _current.Span, 1068, DiagnosticMessages.Format(1068));
+                    if (CanStartEnclosingStatement())
+                    {
+                        break;
+                    }
+
+                    var skipped = _current.Start;
+                    NextToken();
+                    if (_current.Start == skipped && !At(SyntaxKind.EndOfFileToken))
+                    {
+                        NextToken();
+                    }
+
+                    continue;
                 }
 
-                var skipped = _current.Start;
-                NextToken();
-                if (_current.Start == skipped && !At(SyntaxKind.EndOfFileToken))
+                var before = _current.Start;
+                members.Add(ParseClassElement());
+                if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
                 {
                     NextToken();
                 }
-
-                continue;
             }
 
-            var before = _current.Start;
-            members.Add(ParseClassElement());
-            if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
-            {
-                NextToken();
-            }
+            Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
+            return members.ToList();
         }
-
-        Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
-        return members.ToList();
+        finally
+        {
+            _classMemberListDepth--;
+        }
     }
 
     private bool LooksLikeClassElementStart()
@@ -2073,55 +2111,145 @@ public sealed class Parser
 
     private ModifierParseResult ParseParameterModifiers()
     {
+        // Provenance: mirrors parseModifiersEx(allowDecorators: true,
+        // permitConstAsModifier: false, stopOnStartOfClassStaticBlock: false) in pinned
+        // typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a.
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
+        TextSpan? firstElementSpan = null;
+        var hasLeadingModifier = false;
+        var hasTrailingDecorator = false;
+        var hasTrailingModifier = false;
+        var hasSeenStaticModifier = false;
         while (true)
         {
-            if (At(SyntaxKind.AtToken))
+            if (At(SyntaxKind.AtToken) && !hasTrailingModifier)
             {
-                (decorators ??= []).Add(ParseDecorator());
+                var decorator = ParseDecorator();
+                (decorators ??= []).Add(decorator);
+                firstElementSpan ??= decorator.Span;
+                if (hasLeadingModifier)
+                {
+                    hasTrailingDecorator = true;
+                }
+
                 continue;
             }
 
-            var modifier = _current.Kind switch
-            {
-                SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
-                SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
-                SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
-                SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
-                SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
-                _ => SyntaxModifiers.None,
-            };
-
-            if (modifier == SyntaxModifiers.None || !CanFollowModifier(PeekToken(1)))
+            var modifierKind = _current.Kind;
+            var modifier = ParameterModifierFlag(modifierKind);
+            if (modifier == SyntaxModifiers.None ||
+                modifierKind == SyntaxKind.StaticKeyword && hasSeenStaticModifier ||
+                !CanFollowParameterModifier(modifierKind))
             {
                 break;
             }
 
+            var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
+            firstElementSpan ??= modifierSpan;
+            if (modifierKind == SyntaxKind.StaticKeyword)
+            {
+                hasSeenStaticModifier = true;
+            }
+
+            if (hasTrailingDecorator)
+            {
+                hasTrailingModifier = true;
+            }
+            else
+            {
+                hasLeadingModifier = true;
+            }
         }
 
-        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
+        return new ModifierParseResult(
+            modifiers,
+            decorators is null ? [] : decorators,
+            FirstModifierOrDecoratorSpan: firstElementSpan);
     }
 
-    private static bool CanFollowModifier(Token next)
+    private static SyntaxModifiers ParameterModifierFlag(SyntaxKind kind) => kind switch
     {
-        if (next.PrecedingLineBreak)
+        SyntaxKind.AbstractKeyword => SyntaxModifiers.Abstract,
+        SyntaxKind.AccessorKeyword => SyntaxModifiers.Accessor,
+        SyntaxKind.AsyncKeyword => SyntaxModifiers.Async,
+        SyntaxKind.ConstKeyword => SyntaxModifiers.Const,
+        SyntaxKind.DeclareKeyword => SyntaxModifiers.Declare,
+        SyntaxKind.DefaultKeyword => SyntaxModifiers.Default,
+        SyntaxKind.ExportKeyword => SyntaxModifiers.Export,
+        SyntaxKind.InKeyword => SyntaxModifiers.In,
+        SyntaxKind.OutKeyword => SyntaxModifiers.Out,
+        SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
+        SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
+        SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
+        SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
+        SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
+        SyntaxKind.StaticKeyword => SyntaxModifiers.Static,
+        _ => SyntaxModifiers.None,
+    };
+
+    private bool CanFollowParameterModifier(SyntaxKind modifierKind)
+    {
+        var next = PeekToken(1);
+        switch (modifierKind)
         {
-            return false;
+            case SyntaxKind.ConstKeyword:
+                return next.Kind == SyntaxKind.EnumKeyword;
+            case SyntaxKind.ExportKeyword:
+                if (next.Kind == SyntaxKind.DefaultKeyword)
+                {
+                    return NextTokenCanFollowDefaultKeyword(2);
+                }
+
+                if (next.Kind == SyntaxKind.TypeKeyword)
+                {
+                    return CanFollowExportModifier(PeekToken(2));
+                }
+
+                return CanFollowExportModifier(next);
+            case SyntaxKind.DefaultKeyword:
+                return NextTokenCanFollowDefaultKeyword(1);
+            case SyntaxKind.StaticKeyword:
+                return CanFollowModifierToken(next.Kind);
+            default:
+                return !next.PrecedingLineBreak && CanFollowModifierToken(next.Kind);
+        }
+    }
+
+    private bool NextTokenCanFollowDefaultKeyword(int offset)
+    {
+        var kind = PeekKind(offset);
+        if (kind is SyntaxKind.ClassKeyword or SyntaxKind.FunctionKeyword or SyntaxKind.InterfaceKeyword or SyntaxKind.AtToken)
+        {
+            return true;
         }
 
+        if (kind == SyntaxKind.AbstractKeyword)
+        {
+            return PeekKind(offset + 1) == SyntaxKind.ClassKeyword && !PeekToken(offset + 1).PrecedingLineBreak;
+        }
+
+        if (kind == SyntaxKind.AsyncKeyword)
+        {
+            return PeekKind(offset + 1) == SyntaxKind.FunctionKeyword && !PeekToken(offset + 1).PrecedingLineBreak;
+        }
+
+        return false;
+    }
+
+    private static bool CanFollowExportModifier(Token next) =>
+        next.Kind == SyntaxKind.AtToken ||
+        next.Kind is not (SyntaxKind.AsteriskToken or SyntaxKind.AsKeyword or SyntaxKind.OpenBraceToken) &&
+        CanFollowModifierToken(next.Kind);
+
+    private static bool CanFollowModifierToken(SyntaxKind kind)
+    {
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/parser/parser.go canFollowModifier includes OpenBraceToken so a
         // modifier before an object binding pattern is parsed on the parameter.
-        return next.Kind switch
-        {
-            SyntaxKind.OpenParenToken or SyntaxKind.EqualsToken or SyntaxKind.SemicolonToken or SyntaxKind.ColonToken or
-            SyntaxKind.QuestionToken or SyntaxKind.ExclamationToken or SyntaxKind.CommaToken or SyntaxKind.CloseBraceToken or
-            SyntaxKind.CloseParenToken or SyntaxKind.CloseBracketToken or SyntaxKind.LessThanToken or SyntaxKind.EndOfFileToken => false,
-            _ => next.Kind is SyntaxKind.OpenBraceToken or SyntaxKind.AsteriskToken or SyntaxKind.DotDotDotToken ||
-                IsPropertyNameStart(next.Kind),
-        };
+        return kind is SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or SyntaxKind.AsteriskToken or
+            SyntaxKind.DotDotDotToken || IsLiteralPropertyName(kind);
     }
 
     private bool NextTokenCanFollowClassMemberModifier(SyntaxKind modifierKind)
@@ -2395,6 +2523,14 @@ public sealed class Parser
                 if (!IsStartOfStatement())
                 {
                     _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                    // Mirrors abortParsingListOrMoveToNextToken(PCBlockStatements) in the
+                    // pinned parser: an enclosing PCClassMembers list accepts the current
+                    // token, so leave it unconsumed for the class member parser to resume.
+                    if (ShouldAbortStatementListForEnclosingClassMember())
+                    {
+                        break;
+                    }
+
                     NextToken();
                     continue;
                 }
@@ -2577,6 +2713,14 @@ public sealed class Parser
                 if (!IsStartOfStatement())
                 {
                     _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                    // Mirrors abortParsingListOrMoveToNextToken(PCBlockStatements) in the
+                    // pinned parser: an enclosing PCClassMembers list accepts the current
+                    // token, so leave it unconsumed for the class member parser to resume.
+                    if (ShouldAbortStatementListForEnclosingClassMember())
+                    {
+                        break;
+                    }
+
                     NextToken();
                     continue;
                 }
@@ -2604,6 +2748,29 @@ public sealed class Parser
         }
 
         return block;
+    }
+
+    private bool ShouldAbortStatementListForEnclosingClassMember() =>
+        _classMemberListDepth > 0 && LooksLikeClassElementStart();
+
+    private bool CurrentTokenResumesEnclosingList()
+    {
+        // Mirrors isInSomeParsingContext(inErrorRecovery: true) in pinned
+        // typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a. Source and
+        // statement lists accept non-semicolon statement starts, while an enclosing
+        // PCClassMembers list also accepts its terminator and member starts.
+        if (!At(SyntaxKind.SemicolonToken) && IsStartOfStatement())
+        {
+            return true;
+        }
+
+        if (_classMemberListDepth == 0)
+        {
+            return false;
+        }
+
+        return At(SyntaxKind.CloseBraceToken) ||
+            !At(SyntaxKind.SemicolonToken) && LooksLikeClassElementStart();
     }
 
     private ReturnStatementSyntax ParseReturnStatement()
@@ -6933,7 +7100,8 @@ public sealed class Parser
         IReadOnlyList<DecoratorSyntax> Decorators,
         TextSpan? FirstModifierSpan = null,
         TextSpan? FirstNonAsyncModifierSpan = null,
-        TextSpan? FirstNonAbstractModifierSpan = null);
+        TextSpan? FirstNonAbstractModifierSpan = null,
+        TextSpan? FirstModifierOrDecoratorSpan = null);
 
     // Mirrors the pinned parser's diagnostic deduplication in parseErrorAtRange:
     // another diagnostic at the exact previous position is suppressed. Speculative
