@@ -1,0 +1,314 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Resolve and validate version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props | head -n1)"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::Could not read <Version> from Directory.Build.props"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved project version: $VERSION"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" != "v$VERSION" ]]; then
+              echo "::error::Tag $TAG does not match project version $VERSION (expected v$VERSION)"
+              exit 1
+            fi
+            git fetch --no-tags origin main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag $TAG must point to a commit on main"
+              exit 1
+            fi
+            echo "Tag $TAG points to a commit on main"
+          fi
+
+  build-aot:
+    needs: prepare
+    name: aot (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+          - rid: win-x86
+            os: windows-latest
+          - rid: win-arm64
+            os: windows-11-arm
+          - rid: linux-x64
+            os: ubuntu-latest
+          - rid: linux-arm64
+            os: ubuntu-24.04-arm
+          - rid: osx-x64
+            os: macos-15-intel
+          - rid: osx-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Install Native AOT prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+      - name: Publish Native AOT
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj \
+            -c Release -r "${{ matrix.rid }}" \
+            -p:PublishAot=true --self-contained true \
+            -o "publish/${{ matrix.rid }}"
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.prepare.outputs.version }}'
+          $exe = "publish/${{ matrix.rid }}/tsc-cs.exe"
+          $reported = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $reported -ne "Version $version") {
+            throw "Unexpected --version output: $reported (exit $LASTEXITCODE)"
+          }
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke-${{ matrix.rid }}"
+          Copy-Item benchmarks/fixtures/smoke $smoke -Recurse -Force
+          & $exe -p (Join-Path $smoke 'tsconfig.json')
+          if ($LASTEXITCODE -ne 0) { throw "Compiling smoke fixture failed (exit $LASTEXITCODE)" }
+          if (-not (Test-Path (Join-Path $smoke 'out/index.js'))) { throw 'Smoke fixture produced no out/index.js' }
+      - name: Smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          exe="$PWD/publish/${{ matrix.rid }}/tsc-cs"
+          chmod +x "$exe"
+          reported="$("$exe" --version)"
+          if [[ "$reported" != "Version $version" ]]; then
+            echo "::error::Unexpected --version output: $reported"
+            exit 1
+          fi
+          smoke="$RUNNER_TEMP/smoke-${{ matrix.rid }}"
+          rm -rf "$smoke"
+          cp -R benchmarks/fixtures/smoke "$smoke"
+          "$exe" -p "$smoke/tsconfig.json"
+          test -f "$smoke/out/index.js"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.prepare.outputs.version }}'
+          $rid = '${{ matrix.rid }}'
+          $name = "tsc-cs-$version-$rid"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "publish/$rid/tsc-cs.exe" "$dir/tsc-cs.exe"
+          Copy-Item LICENSE "$dir/LICENSE"
+          Copy-Item THIRD_PARTY_NOTICES.md "$dir/THIRD_PARTY_NOTICES.md"
+          @"
+          TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
+          Upstream: https://github.com/sdcb/tsc-cs
+          Usage: tsc-cs.exe --version
+          See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
+          "@ | Set-Content -Encoding UTF8 "$dir/README.txt"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -CompressionLevel Optimal
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          rid="${{ matrix.rid }}"
+          name="tsc-cs-$version-$rid"
+          dir="dist/$name"
+          mkdir -p "$dir"
+          cp "publish/$rid/tsc-cs" "$dir/tsc-cs"
+          chmod 755 "$dir/tsc-cs"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
+          cat > "$dir/README.txt" <<EOF
+          TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
+          Upstream: https://github.com/sdcb/tsc-cs
+          Usage: ./tsc-cs --version
+          See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
+          EOF
+          (cd dist && zip -q -r -9 "$name.zip" "$name")
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: asset-${{ matrix.rid }}
+          path: dist/tsc-cs-${{ needs.prepare.outputs.version }}-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  packages:
+    needs: prepare
+    name: packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet pack src/TypeScriptCS.Core/TypeScriptCS.Core.csproj -c Release -o artifacts/packages
+          dotnet pack src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj -c Release -o artifacts/packages
+          ls -la artifacts/packages
+      - name: Install and consume packages from a clean local feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          feed="$PWD/artifacts/packages"
+          export NUGET_PACKAGES="$RUNNER_TEMP/nuget-packages"
+          rm -rf "$NUGET_PACKAGES"
+
+          # 1. Install the CLI as a .NET tool and compile a fixture
+          tool_dir="$RUNNER_TEMP/tsc-cs-tool"
+          rm -rf "$tool_dir"
+          dotnet tool install --tool-path "$tool_dir" --add-source "$feed" --no-cache \
+            Sdcb.TypeScriptCS.Cli --version "$version"
+          "$tool_dir/tsc-cs" --version | tee "$RUNNER_TEMP/tool-version.txt"
+          grep -qx "Version $version" "$RUNNER_TEMP/tool-version.txt"
+          smoke="$RUNNER_TEMP/smoke-tool"
+          rm -rf "$smoke"
+          cp -R benchmarks/fixtures/smoke "$smoke"
+          "$tool_dir/tsc-cs" -p "$smoke/tsconfig.json"
+          test -f "$smoke/out/index.js"
+
+          # 2. Reference Core from a clean console project and use the parser/AST API
+          consumer="$RUNNER_TEMP/core-consumer"
+          rm -rf "$consumer"
+          mkdir -p "$consumer"
+          cat > "$consumer/NuGet.config" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="$feed" />
+            </packageSources>
+          </configuration>
+          EOF
+          dotnet new console --framework net11.0 --no-restore --output "$consumer"
+          dotnet add "$consumer/consumer.csproj" package Sdcb.TypeScriptCS.Core --version "$version" --source "$feed"
+          cat > "$consumer/Program.cs" <<'EOF'
+          using TypeScriptCS.Diagnostics;
+          using TypeScriptCS.Syntax;
+          using TypeScriptCS.Text;
+
+          var diagnostics = new DiagnosticBag();
+          var source = SourceText.FromString("export const answer: number = 42;\n", "index.ts");
+          var file = Parser.ParseSourceFile(source, diagnostics);
+          if (diagnostics.HasErrors || file.Kind != SyntaxKind.SourceFile || file.Statements.Count != 1)
+          {
+              Console.Error.WriteLine($"Unexpected parse result: errors={diagnostics.Count}, statements={file.Statements.Count}");
+              return 1;
+          }
+          Console.WriteLine($"Parsed {file.Statements.Count} statement(s): {file.Kind}");
+          return 0;
+          EOF
+          dotnet run --project "$consumer/consumer.csproj" -c Release
+
+          # 3. Upload ready-to-ship packages
+          mkdir -p dist/packages
+          cp artifacts/packages/*.nupkg artifacts/packages/*.snupkg dist/packages/
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages
+          path: dist/packages/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build-aot, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -maxdepth 1 -type f -printf '%f\n' | sort | while read -r file; do
+            sha256sum "$file"
+          done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## TypeScriptCS (tsc-cs) $VERSION
+
+          Independent C#/.NET implementation of the TypeScript compiler, shipping Native AOT executables for Windows, Linux and macOS plus preview .NET packages.
+
+          ### Assets
+          - \`tsc-cs-$VERSION-win-x64.zip\`, \`tsc-cs-$VERSION-win-x86.zip\`, \`tsc-cs-$VERSION-win-arm64.zip\`
+          - \`tsc-cs-$VERSION-linux-x64.zip\`, \`tsc-cs-$VERSION-linux-arm64.zip\`
+          - \`tsc-cs-$VERSION-osx-x64.zip\`, \`tsc-cs-$VERSION-osx-arm64.zip\`
+          - \`Sdcb.TypeScriptCS.Core.$VERSION.nupkg\`, \`Sdcb.TypeScriptCS.Cli.$VERSION.nupkg\` (+ symbol packages)
+          - \`SHA256SUMS.txt\`
+
+          ### Notes
+          - Executables are self-contained Native AOT binaries and do not require the .NET runtime. They are unsigned; Windows SmartScreen or macOS Gatekeeper may warn on first launch.
+          - The .NET packages are preview releases attached to this release, not published to nuget.org. Install them from the downloaded package folder as shown in the README.
+          - See the repository README for the verification snapshot, benchmark snapshot and known limitations.
+
+          **License:** Apache-2.0. Third-party notices are included in each archive and in the repository.
+          EOF
+          extra=()
+          if [[ "$TAG" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$TAG" release-assets/* \
+            --repo "$GH_REPO" \
+            --title "TypeScriptCS $TAG" \
+            --notes-file release-notes.md \
+            --verify-tag \
+            "${extra[@]}"

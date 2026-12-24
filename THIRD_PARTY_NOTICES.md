@@ -1,5 +1,7 @@
 # Third-party notices
 
+## TypeScript / typescript-go standard library declarations
+
 TypeScriptCS embeds standard-library declaration files copied without modification from
 the pinned `microsoft/typescript-go` checkout recorded in `upstream.lock.json`:
 
@@ -11,3 +13,14 @@ Those files and the upstream compiler are distributed by Microsoft and contribut
 the Apache License, Version 2.0. The repository-level `LICENSE` is the upstream Apache
 License text. TypeScript and Microsoft are trademarks of Microsoft Corporation. TypeScriptCS
 is an independent project and is not sponsored or endorsed by Microsoft.
+
+## Cascadia Code (icon lettering)
+
+`assets/icon.svg` converts glyph outlines for the `t`, `s`, `c` and `#` characters from
+Cascadia Code Bold. The glyph outlines are derived from Cascadia Code:
+
+- Copyright (c) 2019 - Present, Microsoft Corporation,
+  with Reserved Font Name Cascadia Code.
+- Licensed under the SIL Open Font License, Version 1.1. The full license text is
+  included in `assets/CASCADIA_CODE_LICENSE.txt`.
+- Upstream: https://github.com/microsoft/cascadia-code

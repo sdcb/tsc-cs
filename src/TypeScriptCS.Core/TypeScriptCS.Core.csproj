@@ -4,8 +4,21 @@
     <AssemblyName>TypeScriptCS.Core</AssemblyName>
     <RootNamespace>TypeScriptCS</RootNamespace>
     <IsAotCompatible>true</IsAotCompatible>
+    <DebugType>portable</DebugType>
+    <IsPackable>true</IsPackable>
+    <PackageId>Sdcb.TypeScriptCS.Core</PackageId>
+    <Title>TypeScriptCS Core</Title>
+    <Description>Compiler core for TypeScriptCS (tsc-cs), an independent C#/.NET implementation of the TypeScript compiler: scanner, parser and AST, binder, structural type checker, JavaScript/declaration/source-map emitters, project loading, and embedded standard-library declarations.</Description>
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Bundled/Libs/*.d.ts" LogicalName="TypeScriptCS.BundledLibs.%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../assets/icon.png" Pack="true" PackagePath="/" Link="icon.png" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" Link="README.md" />
   </ItemGroup>
 </Project>
