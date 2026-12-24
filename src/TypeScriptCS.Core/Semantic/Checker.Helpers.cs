@@ -447,40 +447,60 @@ public sealed partial class Checker
         return hasPreservable;
     }
 
-    internal static TsType WidenType(TsType type)
+    internal static TsType WidenType(TsType type) => WidenType(type, active: null);
+
+    private static TsType WidenType(TsType type, HashSet<TsType>? active)
     {
         type = TypeRelations.Materialize(type);
-        switch (type)
+        if (active is not null && !active.Add(type))
         {
-            case LiteralType literal:
-                return literal.IsFresh ? literal.BaseType : literal;
-            case ArrayType array:
-                return new ArrayType(WidenType(array.ElementType), array.IsReadonly);
-            case TupleType tuple:
-                return new TupleType(
-                    tuple.ElementTypes.Select(WidenType).ToArray(),
-                    tuple.IsReadonly,
-                    tuple.OptionalElements,
-                    tuple.DeclaredElementTypes?.Select(WidenType).ToArray(),
-                    tuple.RestElements);
-            case UnionType union:
-                if (!union.Types.Any(RequiresWidening))
-                {
-                    return union;
-                }
+            return type;
+        }
 
-                return CreateCollapsedUnion(union.Types.Select(WidenType));
-            case ObjectType { Name: null, AliasDisplayName: null } obj:
-                return new ObjectType(
-                    null,
-                    () => obj.Properties.Select(property => property with { Type = WidenObjectPropertyType(property.Type) }).ToArray(),
-                    indexValueType: obj.IndexValueType is null ? null : WidenType(obj.IndexValueType),
-                    constructSignatures: obj.ConstructSignatures,
-                    callSignatures: obj.CallSignatures,
-                    indexSignatures: obj.IndexSignatures.Select(signature =>
-                        new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray());
-            default:
-                return type;
+        try
+        {
+            switch (type)
+            {
+                case LiteralType literal:
+                    return literal.IsFresh ? literal.BaseType : literal;
+                case ArrayType array:
+                    active ??= new HashSet<TsType> { type };
+                    return new ArrayType(WidenType(array.ElementType, active), array.IsReadonly);
+                case TupleType tuple:
+                    active ??= new HashSet<TsType> { type };
+                    return new TupleType(
+                        tuple.ElementTypes.Select(element => WidenType(element, active)).ToArray(),
+                        tuple.IsReadonly,
+                        tuple.OptionalElements,
+                        tuple.DeclaredElementTypes?.Select(element => WidenType(element, active)).ToArray(),
+                        tuple.RestElements);
+                case UnionType union:
+                    if (!union.Types.Any(RequiresWidening))
+                    {
+                        return union;
+                    }
+
+                    active ??= new HashSet<TsType> { type };
+                    return CreateCollapsedUnion(union.Types.Select(member => WidenType(member, active)));
+                case ObjectType { Name: null, AliasDisplayName: null } obj:
+                    return new ObjectType(
+                        null,
+                        () => obj.Properties.Select(property => property with { Type = WidenObjectPropertyType(property.Type) }).ToArray(),
+                        indexValueType: obj.IndexValueType is null ? null : WidenType(obj.IndexValueType),
+                        constructSignatures: obj.ConstructSignatures,
+                        callSignatures: obj.CallSignatures,
+                        indexSignatures: obj.IndexSignatures.Select(signature =>
+                            new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray());
+                default:
+                    return type;
+            }
+        }
+        finally
+        {
+            if (active is not null)
+            {
+                active.Remove(type);
+            }
         }
     }
 
@@ -594,64 +614,88 @@ public sealed partial class Checker
         };
     }
 
-    private static TsType WidenForAssignment(TsType source, TsType target, bool reduceToDeclared = false)
+    private static TsType WidenForAssignment(TsType source, TsType target, bool reduceToDeclared = false) =>
+        WidenForAssignment(source, target, reduceToDeclared, active: null);
+
+    private static TsType WidenForAssignment(
+        TsType source,
+        TsType target,
+        bool reduceToDeclared,
+        HashSet<(TsType Source, TsType Target)>? active)
     {
         source = TypeRelations.Materialize(source);
         target = TypeRelations.Materialize(target);
-        if (target.IsAny)
+        if (active is not null && !active.Add((source, target)))
         {
-            // Preserve the widened assigned type for evolving-any targets; SetFlowType
-            // discards it for explicit any bindings and property paths stay any.
-            return source.IsAny || source is ErrorType
-                ? target
-                : new AnyTargetAssignmentValue(WidenType(source));
+            return source;
         }
 
-        // Provenance: pinned typescript-go internal/checker/flow.go getAssignmentReducedType.
-        // Assignment only narrows a declared union type to the assigned constituent; for every
-        // other declared type the flow type after a successful assignment remains the declared
-        // type. Returning the declared type also keeps object/mapped/type-parameter bindings
-        // from being retargeted to the right-hand side of an earlier assignment.
-        if ((target is ObjectType || reduceToDeclared && target is not UnionType) &&
-            TypeRelations.IsAssignableTo(source, target))
+        try
         {
-            return target;
-        }
-
-        if (source is ArrayType sourceArray && target is ArrayType targetArray)
-        {
-            return new ArrayType(
-                WidenForAssignment(sourceArray.ElementType, targetArray.ElementType, reduceToDeclared),
-                sourceArray.IsReadonly);
-        }
-
-        if (source is LiteralType literal)
-        {
-            return !literal.IsFresh || ShouldPreserveLiteral(target) || IsEnumLiteralContext(target, literal)
-                ? source
-                : literal.BaseType;
-        }
-
-        if (source is UnionType union)
-        {
-            // A union mixing boolean literals with non-literal members (for example
-            // number | false or false | D1) is not a literal-only source type in the pinned
-            // checker: the outer diagnostic keeps false and only the nested relation error
-            // generalizes the failing boolean literal to boolean.
-            if (!ShouldPreserveLiteral(target) &&
-                union.Types.Any(static member => TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }) &&
-                !union.Types.All(static member => TypeRelations.Materialize(member) is LiteralType or PrimitiveType { DisplayName: "null" or "undefined" }))
+            if (target.IsAny)
             {
-                return CreateCollapsedUnion(union.Types.Select(member =>
-                    TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }
-                        ? member
-                        : WidenForAssignment(member, target, reduceToDeclared)));
+                // Preserve the widened assigned type for evolving-any targets; SetFlowType
+                // discards it for explicit any bindings and property paths stay any.
+                return source.IsAny || source is ErrorType
+                    ? target
+                    : new AnyTargetAssignmentValue(WidenType(source));
             }
 
-            return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target, reduceToDeclared)));
-        }
+            // Provenance: pinned typescript-go internal/checker/flow.go getAssignmentReducedType.
+            // Assignment only narrows a declared union type to the assigned constituent; for every
+            // other declared type the flow type after a successful assignment remains the declared
+            // type. Returning the declared type also keeps object/mapped/type-parameter bindings
+            // from being retargeted to the right-hand side of an earlier assignment.
+            if ((target is ObjectType || reduceToDeclared && target is not UnionType) &&
+                TypeRelations.IsAssignableTo(source, target))
+            {
+                return target;
+            }
 
-        return source;
+            if (source is ArrayType sourceArray && target is ArrayType targetArray)
+            {
+                active ??= new HashSet<(TsType Source, TsType Target)> { (source, target) };
+                return new ArrayType(
+                    WidenForAssignment(sourceArray.ElementType, targetArray.ElementType, reduceToDeclared, active),
+                    sourceArray.IsReadonly);
+            }
+
+            if (source is LiteralType literal)
+            {
+                return !literal.IsFresh || ShouldPreserveLiteral(target) || IsEnumLiteralContext(target, literal)
+                    ? source
+                    : literal.BaseType;
+            }
+
+            if (source is UnionType union)
+            {
+                active ??= new HashSet<(TsType Source, TsType Target)> { (source, target) };
+                // A union mixing boolean literals with non-literal members (for example
+                // number | false or false | D1) is not a literal-only source type in the pinned
+                // checker: the outer diagnostic keeps false and only the nested relation error
+                // generalizes the failing boolean literal to boolean.
+                if (!ShouldPreserveLiteral(target) &&
+                    union.Types.Any(static member => TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }) &&
+                    !union.Types.All(static member => TypeRelations.Materialize(member) is LiteralType or PrimitiveType { DisplayName: "null" or "undefined" }))
+                {
+                    return CreateCollapsedUnion(union.Types.Select(member =>
+                        TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }
+                            ? member
+                            : WidenForAssignment(member, target, reduceToDeclared, active)));
+                }
+
+                return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target, reduceToDeclared, active)));
+            }
+
+            return source;
+        }
+        finally
+        {
+            if (active is not null)
+            {
+                active.Remove((source, target));
+            }
+        }
     }
 
     private static TsType CreateCollapsedUnion(IEnumerable<TsType> members)

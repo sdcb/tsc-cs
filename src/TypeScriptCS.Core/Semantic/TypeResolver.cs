@@ -6869,11 +6869,7 @@ public sealed class TypeResolver
                 MarkCircularTypeAliases(alias);
             }
 
-            return TypeRelations.WithInstantiationIdentity(
-                alias.Instantiate(arguments),
-                alias,
-                alias.Declaration.TypeParameters,
-                arguments);
+            return InstantiateTypeAlias(alias, arguments);
         }
 
         if (symbol is InterfaceSymbol interfaceSymbol)
@@ -6904,6 +6900,74 @@ public sealed class TypeResolver
         }
 
         return symbol.Type;
+    }
+
+    private TsType InstantiateTypeAlias(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments)
+    {
+        if (arguments.Count == 0 ||
+            alias.Declaration.TypeParameters.Count == 0 ||
+            !IsArrayWrapperAliasDeclaration(alias.Declaration.Type))
+        {
+            return TypeRelations.WithInstantiationIdentity(
+                alias.Instantiate(arguments),
+                alias,
+                alias.Declaration.TypeParameters,
+                arguments);
+        }
+
+        var argumentsKey = TypeSymbol.BuildInstantiationKey(arguments);
+        if (alias.Links.IsResolving ||
+            alias.Links.ActiveRecursiveInstantiations?.ContainsKey(argumentsKey) == true ||
+            alias.Links.Instantiations?.ContainsKey(argumentsKey) == true)
+        {
+            return TypeRelations.WithInstantiationIdentity(
+                alias.Instantiate(arguments),
+                alias,
+                alias.Declaration.TypeParameters,
+                arguments);
+        }
+
+        // Array<T>/ReadonlyArray<T> recursive aliases are structural even though the parser
+        // represents the wrapper as a type reference rather than T[]. Give the in-progress
+        // instantiation a coinductive slot before resolving the body so the recursive inner
+        // reference becomes that slot instead of an excessive-instantiation diagnostic.
+        var displayName = $"{alias.Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
+        var slot = new RecursiveAliasInstantiation(displayName);
+        var activeSlots = alias.Links.ActiveRecursiveInstantiations ??=
+            new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal);
+        activeSlots[argumentsKey] = slot;
+        try
+        {
+            var instantiated = alias.Instantiate(arguments);
+            slot.Resolve(instantiated);
+            return TypeRelations.WithInstantiationIdentity(
+                instantiated,
+                alias,
+                alias.Declaration.TypeParameters,
+                arguments);
+        }
+        finally
+        {
+            if (activeSlots.TryGetValue(argumentsKey, out var current) &&
+                ReferenceEquals(current, slot))
+            {
+                activeSlots.Remove(argumentsKey);
+            }
+        }
+    }
+
+    private static bool IsArrayWrapperAliasDeclaration(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type is TypeReferenceSyntax
+        {
+            TypeName: IdentifierNameSyntax { Value: "Array" or "ReadonlyArray" },
+            TypeArguments.Count: 1,
+        };
     }
 
     private void CheckTypeArgumentConstraints(
@@ -8641,15 +8705,6 @@ public sealed class TypeResolver
             // whose operand is a declared type parameter is homomorphic even after alias
             // instantiation has replaced T with a concrete type argument in the environment.
             homomorphicSource = keyTargetType;
-            homomorphicSourceParameter = keyTargetType switch
-            {
-                TypeParameterType existingSourceParameter => existingSourceParameter,
-                // Only distributable sources need a rebindable placeholder in the template;
-                // single object/array/tuple/mapped sources keep their direct template shape
-                // so existing mapped-to-mapped relations and inference see the real source.
-                UnionType or IntersectionType => new TypeParameterType(keyTarget.TypeName.Value, identity: new object()),
-                _ => null,
-            };
             if (environment is TypeParameterEnvironment constrainedEnvironment &&
                 constrainedEnvironment.DeclaredConstraints.TryGetValue(keyTarget.TypeName.Value, out var declaredConstraint))
             {
@@ -8659,6 +8714,22 @@ public sealed class TypeResolver
             {
                 homomorphicConstraint = keyTargetParameter.Constraint;
             }
+
+            homomorphicSourceParameter = keyTargetType switch
+            {
+                TypeParameterType existingSourceParameter => existingSourceParameter,
+                // Only distributable sources need a rebindable placeholder in the template;
+                // single object/array/tuple/mapped sources keep their direct template shape
+                // so existing mapped-to-mapped relations and inference see the real source.
+                // Keep the declared/base constraint on that placeholder: resolving the mapped
+                // template must still validate nested type-argument constraints (e.g. F<T>
+                // where F requires a stricter constraint than T's unconstrained synthetic name).
+                UnionType or IntersectionType => new TypeParameterType(
+                    keyTarget.TypeName.Value,
+                    homomorphicConstraint ?? homomorphicSource,
+                    identity: new object()),
+                _ => null,
+            };
         }
         else if (constraint is KeyOfType { Target: TypeParameterType resolvedTargetParameter })
         {
@@ -8722,6 +8793,7 @@ public sealed class TypeResolver
         {
             rebindableSourceParameter = new TypeParameterType(
                 templateOperandName,
+                homomorphicConstraint ?? homomorphicSource,
                 identity: new object());
             var rebindableBuilder = builder.ToImmutable().ToBuilder();
             rebindableBuilder[templateOperandName] = rebindableSourceParameter;

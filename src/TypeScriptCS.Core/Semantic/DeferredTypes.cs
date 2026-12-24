@@ -72,7 +72,10 @@ internal sealed class RecursiveAliasInstantiation(string displayName) : Deferred
 {
     private TsType? _target;
 
-    public override string DisplayName => _target?.DisplayName ?? displayName;
+    // Array wrappers have no alias display name of their own; expanding the target here
+    // would recurse from ArrayType.DisplayName back through the slot. Keep the alias name
+    // for that structural cycle while other targets can still expose their resolved shape.
+    public override string DisplayName => _target is ArrayType ? displayName : _target?.DisplayName ?? displayName;
 
     public void Resolve(TsType target)
     {
@@ -1018,9 +1021,23 @@ internal static class TypeOperations
     {
         var checkType = TypeRelations.Materialize(conditional.CheckType);
         var extendsType = TypeRelations.Materialize(conditional.ExtendsType);
+        // EvaluateConditionalBranch defers naked type parameters and symbolic unions, but
+        // reading conditional.TrueType/FalseType forces their lazy resolvers with the
+        // un-narrowed environment. Reject those operands first so the diagnostic-only
+        // narrowing pass is not undone by a speculative branch instantiation. An intersection
+        // narrowed from a type parameter against an unresolved extends type (which currently
+        // surfaces as any for intrinsic string operations) must stay deferred as well.
         if ((checkType is DeferredType && checkType is not TemplateLiteralType) ||
             (extendsType is DeferredType && extendsType is not TemplateLiteralType) ||
-            ContainsUnresolved(extendsType))
+            ContainsUnresolved(extendsType) ||
+            checkType is TypeParameterType or InferTypePlaceholder ||
+            checkType is UnionType checkUnion &&
+            checkUnion.Types.Any(static member =>
+                member is TypeParameterType or InferTypePlaceholder or DeferredType) ||
+            checkType is IntersectionType checkIntersection &&
+            extendsType is PrimitiveType { IsAny: true } &&
+            checkIntersection.Types.Any(static member =>
+                member is TypeParameterType or InferTypePlaceholder))
         {
             return null;
         }
