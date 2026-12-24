@@ -9,6 +9,9 @@ public sealed partial class Checker
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassStaticThisProperties =
         new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceFieldInitializerDiagnostics =
+        new(ReferenceEqualityComparer.Instance);
+    private int _activeClassBodyDepth;
 
     private void CheckClassDeclarations()
     {
@@ -19,6 +22,8 @@ public sealed partial class Checker
         {
             return;
         }
+
+        CheckPrivateIdentifierAssignmentsOutsideClassBodies();
 
         foreach (var statement in _sourceFile.Statements)
         {
@@ -70,6 +75,7 @@ public sealed partial class Checker
 
     private void CheckClassStaticBlocks(ClassDeclarationSyntax classDeclaration)
     {
+        CheckInstanceFieldInitializerPropertyAccesses(classDeclaration);
         var staticBlocks = classDeclaration.Members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
         if (staticBlocks.Length == 0)
         {
@@ -80,32 +86,41 @@ public sealed partial class Checker
             classDeclaration,
             _resolver.CreateTypeArgumentMap(classDeclaration.TypeParameters));
 
-        foreach (var staticBlock in staticBlocks)
+        var previousActiveClassBodyDepth = _activeClassBodyDepth;
+        _activeClassBodyDepth++;
+        try
         {
-            // Each block uses the class static `this` type but has its own control-flow state.
-            _flow = _flow.Clone();
-            var previousThis = _currentThisType;
-            var previousStaticBlockClass = _currentStaticBlockClass;
-            var previousStaticBlockControlContext = _inStaticBlockControlContext;
-            var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
-            _currentThisType = staticType;
-            _currentStaticBlockClass = classDeclaration;
-            _inStaticBlockControlContext = true;
-            _inEnumMemberInitializerContext = false;
-            _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
-            try
+            foreach (var staticBlock in staticBlocks)
             {
-                var staticBlockResult = CheckStatement(staticBlock.Body);
-                _flow = MergeStates(staticBlockResult.Normals) ?? _flow;
+                // Each block uses the class static `this` type but has its own control-flow state.
+                _flow = _flow.Clone();
+                var previousThis = _currentThisType;
+                var previousStaticBlockClass = _currentStaticBlockClass;
+                var previousStaticBlockControlContext = _inStaticBlockControlContext;
+                var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
+                _currentThisType = staticType;
+                _currentStaticBlockClass = classDeclaration;
+                _inStaticBlockControlContext = true;
+                _inEnumMemberInitializerContext = false;
+                _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
+                try
+                {
+                    var staticBlockResult = CheckStatement(staticBlock.Body);
+                    _flow = MergeStates(staticBlockResult.Normals) ?? _flow;
+                }
+                finally
+                {
+                    _jumpContexts.Pop();
+                    _currentThisType = previousThis;
+                    _currentStaticBlockClass = previousStaticBlockClass;
+                    _inStaticBlockControlContext = previousStaticBlockControlContext;
+                    _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
+                }
             }
-            finally
-            {
-                _jumpContexts.Pop();
-                _currentThisType = previousThis;
-                _currentStaticBlockClass = previousStaticBlockClass;
-                _inStaticBlockControlContext = previousStaticBlockControlContext;
-                _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
-            }
+        }
+        finally
+        {
+            _activeClassBodyDepth = previousActiveClassBodyDepth;
         }
     }
 
@@ -161,13 +176,29 @@ public sealed partial class Checker
 
     private void CheckPrivateIdentifierAccess(PropertyAccessExpressionSyntax access, TsType expressionType)
     {
-        if (_currentStaticBlockClass is not { Name: { } className } ||
-            !access.Name.Value.StartsWith('#'))
+        if (!access.Name.Value.StartsWith('#'))
         {
             return;
         }
 
+        // Mirrors the private-identifier branch of checkPropertyAccessExpressionOrQualifiedName
+        // in the pinned typescript-go checker: any-like receivers outside class bodies report
+        // TS18016 before ordinary property lookup, while declared class types continue to TS2339.
         var type = TypeRelations.Materialize(expressionType);
+        if (_activeClassBodyDepth == 0 && IsAnyLikePrivateIdentifierReceiver(type))
+        {
+            Report(
+                access.Name.Span,
+                18016,
+                DiagnosticMessages.Format(18016));
+            return;
+        }
+
+        if (_currentStaticBlockClass is not { Name: { } className })
+        {
+            return;
+        }
+
         var staticClassName = $"typeof {className.Value}";
         if (type is not ObjectType objectType ||
             objectType.Name is null ||
@@ -182,6 +213,728 @@ public sealed partial class Checker
             access.Name.Span,
             18013,
             DiagnosticMessages.Format(18013, access.Name.Value, objectType.Name));
+    }
+
+    private bool IsAnyLikePrivateIdentifierReceiver(TsType type) =>
+        type.IsAny || type is ErrorType || ContainsAnyType(type);
+
+    private void CheckPrivateIdentifierAssignmentsOutsideClassBodies()
+    {
+        // Assignment targets bypass CheckPropertyAccessWithBase, so mirror the same pinned
+        // checker branch during a prepass for private identifiers outside class bodies.
+        if (!_sourceFile.Source.Bytes.Contains((byte)'#'))
+        {
+            return;
+        }
+
+        foreach (var statement in _sourceFile.Statements)
+        {
+            ScanPrivateIdentifierAssignmentsInStatement(statement, [], localNames: null);
+        }
+    }
+
+    private void ScanPrivateIdentifierAssignmentsInStatement(
+        StatementSyntax statement,
+        IReadOnlyList<string> namespacePath,
+        IReadOnlySet<string>? localNames)
+    {
+        switch (statement)
+        {
+            case ClassDeclarationSyntax:
+                // Private identifiers in a class body are lexically scoped to that class.
+                return;
+            case FunctionDeclarationSyntax function:
+                if (function.Body is null)
+                {
+                    return;
+                }
+
+                var functionLocals = CreatePrivateAccessLocalNames(localNames, function.Parameters, function.Body);
+                foreach (var child in function.Body.Statements)
+                {
+                    ScanPrivateIdentifierAssignmentsInStatement(child, namespacePath, functionLocals);
+                }
+
+                return;
+            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
+                var nestedPath = module.Name is IdentifierNameSyntax moduleName
+                    ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
+                    : namespacePath;
+                var pushedScopes = nestedPath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(nestedPath);
+                try
+                {
+                    foreach (var nested in moduleBlock.Statements)
+                    {
+                        ScanPrivateIdentifierAssignmentsInStatement(nested, nestedPath, localNames);
+                    }
+                }
+                finally
+                {
+                    if (pushedScopes > 0)
+                    {
+                        _resolver.PopNamespaceScopes(pushedScopes);
+                    }
+                }
+
+                return;
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    ScanPrivateIdentifierAssignmentsInStatement(child, namespacePath, localNames);
+                }
+
+                return;
+            case VariableStatementSyntax variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    ScanPrivateIdentifierAssignmentsInExpression(declaration.Initializer, localNames);
+                }
+
+                return;
+            case ExpressionStatementSyntax expressionStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(expressionStatement.Expression, localNames);
+                return;
+            case ReturnStatementSyntax returnStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(returnStatement.Expression, localNames);
+                return;
+            case IfStatementSyntax ifStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(ifStatement.Condition, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(ifStatement.ThenStatement, namespacePath, localNames);
+                if (ifStatement.ElseStatement is not null)
+                {
+                    ScanPrivateIdentifierAssignmentsInStatement(ifStatement.ElseStatement, namespacePath, localNames);
+                }
+
+                return;
+            case WhileStatementSyntax whileStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(whileStatement.Condition, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(whileStatement.Statement, namespacePath, localNames);
+                return;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is { } initializerDeclaration)
+                {
+                    foreach (var declaration in initializerDeclaration.Declarations)
+                    {
+                        ScanPrivateIdentifierAssignmentsInExpression(declaration.Initializer, localNames);
+                    }
+                }
+
+                ScanPrivateIdentifierAssignmentsInExpression(forStatement.InitializerExpression, localNames);
+                ScanPrivateIdentifierAssignmentsInExpression(forStatement.Condition, localNames);
+                ScanPrivateIdentifierAssignmentsInExpression(forStatement.Incrementor, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(forStatement.Statement, namespacePath, localNames);
+                return;
+            case ForInStatementSyntax forInStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(forInStatement.InitializerExpression, localNames);
+                ScanPrivateIdentifierAssignmentsInExpression(forInStatement.Expression, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(forInStatement.Statement, namespacePath, localNames);
+                return;
+            case ForOfStatementSyntax forOfStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(forOfStatement.InitializerExpression, localNames);
+                ScanPrivateIdentifierAssignmentsInExpression(forOfStatement.Expression, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(forOfStatement.Statement, namespacePath, localNames);
+                return;
+            case DoStatementSyntax doStatement:
+                ScanPrivateIdentifierAssignmentsInStatement(doStatement.Statement, namespacePath, localNames);
+                ScanPrivateIdentifierAssignmentsInExpression(doStatement.Condition, localNames);
+                return;
+            case ThrowStatementSyntax throwStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(throwStatement.Expression, localNames);
+                return;
+            case LabeledStatementSyntax labeledStatement:
+                ScanPrivateIdentifierAssignmentsInStatement(labeledStatement.Statement, namespacePath, localNames);
+                return;
+            case WithStatementSyntax withStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(withStatement.Expression, localNames);
+                ScanPrivateIdentifierAssignmentsInStatement(withStatement.Statement, namespacePath, localNames);
+                return;
+            case SwitchStatementSyntax switchStatement:
+                ScanPrivateIdentifierAssignmentsInExpression(switchStatement.Expression, localNames);
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    if (clause is CaseClauseSyntax caseClause)
+                    {
+                        ScanPrivateIdentifierAssignmentsInExpression(caseClause.Expression, localNames);
+                    }
+
+                    foreach (var child in clause.Statements)
+                    {
+                        ScanPrivateIdentifierAssignmentsInStatement(child, namespacePath, localNames);
+                    }
+                }
+
+                return;
+            case TryStatementSyntax tryStatement:
+                ScanPrivateIdentifierAssignmentsInStatement(tryStatement.TryBlock, namespacePath, localNames);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    var catchLocals = localNames is null
+                        ? new HashSet<string>(StringComparer.Ordinal)
+                        : new HashSet<string>(localNames, StringComparer.Ordinal);
+                    if (catchClause.VariableDeclaration is { } catchDeclaration)
+                    {
+                        CollectBindingNames(catchDeclaration.Name, catchLocals);
+                    }
+
+                    ScanPrivateIdentifierAssignmentsInStatement(catchClause.Block, namespacePath, catchLocals);
+                }
+
+                if (tryStatement.FinallyBlock is not null)
+                {
+                    ScanPrivateIdentifierAssignmentsInStatement(tryStatement.FinallyBlock, namespacePath, localNames);
+                }
+
+                return;
+            case EnumDeclarationSyntax enumDeclaration:
+                foreach (var member in enumDeclaration.Members)
+                {
+                    ScanPrivateIdentifierAssignmentsInExpression(member.Initializer, localNames);
+                }
+
+                return;
+            case ExportAssignmentSyntax exportAssignment:
+                ScanPrivateIdentifierAssignmentsInExpression(exportAssignment.Expression, localNames);
+                return;
+        }
+    }
+
+    private void ScanPrivateIdentifierAssignmentsInExpression(
+        ExpressionSyntax? expression,
+        IReadOnlySet<string>? localNames)
+    {
+        var stack = new Stack<(ExpressionSyntax? Expression, IReadOnlySet<string>? LocalNames)>();
+        stack.Push((expression, localNames));
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            var currentExpression = current.Expression;
+            while (currentExpression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                currentExpression = parenthesized.Expression;
+            }
+
+            var currentLocalNames = current.LocalNames;
+            switch (currentExpression)
+            {
+                case null:
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    ScanPrivateIdentifierAssignmentTarget(assignment.Left, currentLocalNames);
+                    stack.Push((assignment.Right, currentLocalNames));
+                    stack.Push((assignment.Left, currentLocalNames));
+                    break;
+                case BinaryExpressionSyntax binary:
+                    stack.Push((binary.Right, currentLocalNames));
+                    stack.Push((binary.Left, currentLocalNames));
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    stack.Push((conditional.WhenFalse, currentLocalNames));
+                    stack.Push((conditional.WhenTrue, currentLocalNames));
+                    stack.Push((conditional.Condition, currentLocalNames));
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    stack.Push((prefix.Operand, currentLocalNames));
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    stack.Push((postfix.Operand, currentLocalNames));
+                    break;
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    stack.Push((propertyAccess.Expression, currentLocalNames));
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push((elementAccess.ArgumentExpression, currentLocalNames));
+                    stack.Push((elementAccess.Expression, currentLocalNames));
+                    break;
+                case CallExpressionSyntax call:
+                    for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((call.Arguments[i], currentLocalNames));
+                    }
+
+                    stack.Push((call.Expression, currentLocalNames));
+                    break;
+                case NewExpressionSyntax newExpression:
+                    for (var i = newExpression.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((newExpression.Arguments[i], currentLocalNames));
+                    }
+
+                    stack.Push((newExpression.Expression, currentLocalNames));
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    for (var i = arrayLiteral.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((arrayLiteral.Elements[i], currentLocalNames));
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    stack.Push((spread.Expression, currentLocalNames));
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    for (var i = objectLiteral.Properties.Count - 1; i >= 0; i--)
+                    {
+                        var element = objectLiteral.Properties[i];
+                        if (element is PropertyAssignmentSyntax { Name: ComputedPropertyNameSyntax computed })
+                        {
+                            stack.Push((computed.Expression, currentLocalNames));
+                        }
+
+                        switch (element)
+                        {
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                stack.Push((propertyAssignment.Initializer, currentLocalNames));
+                                break;
+                            case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                                stack.Push((shorthandInitializer, currentLocalNames));
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                stack.Push((spreadAssignment.Expression, currentLocalNames));
+                                break;
+                        }
+                    }
+
+                    break;
+                case AsExpressionSyntax assertion:
+                    stack.Push((assertion.Expression, currentLocalNames));
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    stack.Push((typeAssertion.Expression, currentLocalNames));
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    stack.Push((nonNull.Expression, currentLocalNames));
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    stack.Push((instantiation.Expression, currentLocalNames));
+                    break;
+                case TemplateExpressionSyntax template:
+                    for (var i = template.Spans.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((template.Spans[i].Expression, currentLocalNames));
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax tagged:
+                    stack.Push((tagged.Template, currentLocalNames));
+                    stack.Push((tagged.Tag, currentLocalNames));
+                    break;
+                case YieldExpressionSyntax yieldExpression:
+                    stack.Push((yieldExpression.Expression, currentLocalNames));
+                    break;
+                case ArrowFunctionSyntax arrow:
+                    var arrowLocals = CreatePrivateAccessLocalNames(currentLocalNames, arrow.Parameters, arrow.Body);
+                    if (arrow.Body is BlockSyntax arrowBlock)
+                    {
+                        foreach (var child in arrowBlock.Statements)
+                        {
+                            ScanPrivateIdentifierAssignmentsInStatement(child, [], arrowLocals);
+                        }
+                    }
+                    else if (arrow.Body is ExpressionSyntax arrowExpression)
+                    {
+                        stack.Push((arrowExpression, arrowLocals));
+                    }
+
+                    break;
+                case FunctionExpressionSyntax functionExpression:
+                    var function = functionExpression.Declaration;
+                    if (function.Body is { } functionBody)
+                    {
+                        var functionLocals = CreatePrivateAccessLocalNames(currentLocalNames, function.Parameters, functionBody);
+                        foreach (var child in functionBody.Statements)
+                        {
+                            ScanPrivateIdentifierAssignmentsInStatement(child, [], functionLocals);
+                        }
+                    }
+
+                    break;
+                case JsxExpressionSyntax jsxExpression:
+                    stack.Push((jsxExpression.Expression, currentLocalNames));
+                    break;
+                case JsxElementSyntax jsxElement:
+                    for (var i = jsxElement.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((jsxElement.Children[i], currentLocalNames));
+                    }
+
+                    stack.Push((jsxElement.OpeningElement.Attributes, currentLocalNames));
+                    break;
+                case JsxSelfClosingElementSyntax jsxSelfClosing:
+                    stack.Push((jsxSelfClosing.Attributes, currentLocalNames));
+                    break;
+                case JsxFragmentSyntax jsxFragment:
+                    for (var i = jsxFragment.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((jsxFragment.Children[i], currentLocalNames));
+                    }
+
+                    break;
+                case JsxAttributesSyntax jsxAttributes:
+                    for (var i = jsxAttributes.Attributes.Count - 1; i >= 0; i--)
+                    {
+                        switch (jsxAttributes.Attributes[i])
+                        {
+                            case JsxAttributeSyntax { Initializer: { } initializer }:
+                                stack.Push((initializer, currentLocalNames));
+                                break;
+                            case JsxSpreadAttributeSyntax jsxSpread:
+                                stack.Push((jsxSpread.Expression, currentLocalNames));
+                                break;
+                        }
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private void ScanPrivateIdentifierAssignmentTarget(
+        ExpressionSyntax expression,
+        IReadOnlySet<string>? localNames)
+    {
+        var stack = new Stack<ExpressionSyntax>();
+        stack.Push(expression);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+            {
+                current = parenthesized.Expression;
+            }
+
+            switch (current)
+            {
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    if (propertyAccess.Name.Value.StartsWith('#') &&
+                        IsAnyLikePrivateIdentifierAssignmentReceiver(propertyAccess.Expression, localNames))
+                    {
+                        Report(
+                            propertyAccess.Name.Span,
+                            18016,
+                            DiagnosticMessages.Format(18016));
+                    }
+
+                    stack.Push(propertyAccess.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push(elementAccess.Expression);
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    for (var i = objectLiteral.Properties.Count - 1; i >= 0; i--)
+                    {
+                        switch (objectLiteral.Properties[i])
+                        {
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                stack.Push(propertyAssignment.Initializer);
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                stack.Push(spreadAssignment.Expression);
+                                break;
+                        }
+                    }
+
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    for (var i = arrayLiteral.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arrayLiteral.Elements[i]);
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    stack.Push(spread.Expression);
+                    break;
+            }
+        }
+    }
+
+    private bool IsAnyLikePrivateIdentifierAssignmentReceiver(
+        ExpressionSyntax expression,
+        IReadOnlySet<string>? localNames)
+    {
+        if (localNames is not null &&
+            localNames.Count > 0 &&
+            PrivateIdentifierReceiverUsesBlockedLocal(expression, localNames))
+        {
+            return false;
+        }
+
+        var previousFlow = _flow;
+        var previousThis = _currentThisType;
+        _flow = previousFlow.Clone();
+        _currentThisType = null;
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var receiverType = TypeRelations.Materialize(CheckExpression(expression));
+            return IsAnyLikePrivateIdentifierReceiver(receiverType);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _currentThisType = previousThis;
+            _flow = previousFlow;
+        }
+    }
+
+    private static bool PrivateIdentifierReceiverUsesBlockedLocal(
+        ExpressionSyntax expression,
+        IReadOnlySet<string> localNames)
+    {
+        var stack = new Stack<ExpressionSyntax>();
+        stack.Push(expression);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+            {
+                current = parenthesized.Expression;
+            }
+
+            switch (current)
+            {
+                case IdentifierExpressionSyntax identifier:
+                    if (localNames.Contains(identifier.Value))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    stack.Push(propertyAccess.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push(elementAccess.ArgumentExpression);
+                    stack.Push(elementAccess.Expression);
+                    break;
+                case CallExpressionSyntax call:
+                    for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(call.Arguments[i]);
+                    }
+
+                    stack.Push(call.Expression);
+                    break;
+                case NewExpressionSyntax newExpression:
+                    for (var i = newExpression.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(newExpression.Arguments[i]);
+                    }
+
+                    stack.Push(newExpression.Expression);
+                    break;
+                case BinaryExpressionSyntax binary:
+                    stack.Push(binary.Right);
+                    stack.Push(binary.Left);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    stack.Push(assignment.Right);
+                    stack.Push(assignment.Left);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    stack.Push(conditional.WhenFalse);
+                    stack.Push(conditional.WhenTrue);
+                    stack.Push(conditional.Condition);
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    stack.Push(prefix.Operand);
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    stack.Push(postfix.Operand);
+                    break;
+                case AsExpressionSyntax assertion:
+                    stack.Push(assertion.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    stack.Push(typeAssertion.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    stack.Push(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    stack.Push(instantiation.Expression);
+                    break;
+                case ArrayLiteralExpressionSyntax array:
+                    for (var i = array.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(array.Elements[i]);
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    stack.Push(spread.Expression);
+                    break;
+                case ObjectLiteralExpressionSyntax literal:
+                    for (var i = literal.Properties.Count - 1; i >= 0; i--)
+                    {
+                        switch (literal.Properties[i])
+                        {
+                            case PropertyAssignmentSyntax { Name: ComputedPropertyNameSyntax computed } propertyAssignment:
+                                stack.Push(propertyAssignment.Initializer);
+                                stack.Push(computed.Expression);
+                                break;
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                stack.Push(propertyAssignment.Initializer);
+                                break;
+                            case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                                stack.Push(shorthandInitializer);
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                stack.Push(spreadAssignment.Expression);
+                                break;
+                        }
+                    }
+
+                    break;
+                case TemplateExpressionSyntax template:
+                    for (var i = template.Spans.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(template.Spans[i].Expression);
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax tagged:
+                    stack.Push(tagged.Template);
+                    stack.Push(tagged.Tag);
+                    break;
+                case YieldExpressionSyntax { Expression: { } yieldExpression }:
+                    stack.Push(yieldExpression);
+                    break;
+                case ArrowFunctionSyntax or FunctionExpressionSyntax or ClassExpressionSyntax:
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<string> CreatePrivateAccessLocalNames(
+        IReadOnlySet<string>? parent,
+        IReadOnlyList<ParameterSyntax> parameters,
+        SyntaxNode? body)
+    {
+        var names = parent is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(parent, StringComparer.Ordinal);
+        foreach (var parameter in parameters)
+        {
+            CollectBindingNames(parameter.Name, names);
+        }
+
+        if (body is BlockSyntax block)
+        {
+            CollectPrivateAccessStatementLocalNames(block, names);
+        }
+
+        return names;
+    }
+
+    private static void CollectPrivateAccessStatementLocalNames(StatementSyntax statement, HashSet<string> names)
+    {
+        switch (statement)
+        {
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    CollectPrivateAccessStatementLocalNames(child, names);
+                }
+
+                break;
+            case VariableStatementSyntax variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    CollectBindingNames(declaration.Name, names);
+                }
+
+                break;
+            case FunctionDeclarationSyntax function:
+                names.Add(function.Name.Value);
+                break;
+            case ClassDeclarationSyntax { Name: { } className }:
+                names.Add(className.Value);
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectPrivateAccessStatementLocalNames(ifStatement.ThenStatement, names);
+                if (ifStatement.ElseStatement is not null)
+                {
+                    CollectPrivateAccessStatementLocalNames(ifStatement.ElseStatement, names);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectPrivateAccessStatementLocalNames(whileStatement.Statement, names);
+                break;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is { } initializerDeclaration)
+                {
+                    foreach (var declaration in initializerDeclaration.Declarations)
+                    {
+                        CollectBindingNames(declaration.Name, names);
+                    }
+                }
+
+                CollectPrivateAccessStatementLocalNames(forStatement.Statement, names);
+                break;
+            case ForInStatementSyntax forInStatement:
+                if (forInStatement.InitializerDeclaration is { } forInDeclaration)
+                {
+                    foreach (var declaration in forInDeclaration.Declarations)
+                    {
+                        CollectBindingNames(declaration.Name, names);
+                    }
+                }
+
+                CollectPrivateAccessStatementLocalNames(forInStatement.Statement, names);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                if (forOfStatement.InitializerDeclaration is { } forOfDeclaration)
+                {
+                    foreach (var declaration in forOfDeclaration.Declarations)
+                    {
+                        CollectBindingNames(declaration.Name, names);
+                    }
+                }
+
+                CollectPrivateAccessStatementLocalNames(forOfStatement.Statement, names);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectPrivateAccessStatementLocalNames(doStatement.Statement, names);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CollectPrivateAccessStatementLocalNames(labeledStatement.Statement, names);
+                break;
+            case WithStatementSyntax withStatement:
+                CollectPrivateAccessStatementLocalNames(withStatement.Statement, names);
+                break;
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        CollectPrivateAccessStatementLocalNames(child, names);
+                    }
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectPrivateAccessStatementLocalNames(tryStatement.TryBlock, names);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    if (catchClause.VariableDeclaration is { } catchDeclaration)
+                    {
+                        CollectBindingNames(catchDeclaration.Name, names);
+                    }
+
+                    CollectPrivateAccessStatementLocalNames(catchClause.Block, names);
+                }
+
+                if (tryStatement.FinallyBlock is not null)
+                {
+                    CollectPrivateAccessStatementLocalNames(tryStatement.FinallyBlock, names);
+                }
+
+                break;
+        }
     }
 
     private void CheckClassDeclarationStatement(
@@ -909,6 +1662,7 @@ public sealed partial class Checker
         }
 
         CheckInstanceFieldInitializerScoping(declaration);
+        CheckInstanceFieldInitializerPropertyAccesses(declaration);
 
         var instanceType = classSymbol?.Type ??
             (declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
@@ -962,84 +1716,93 @@ public sealed partial class Checker
 
         CheckAbstractMemberImplementations(declaration);
 
-        foreach (var method in declaration.Members.OfType<MethodDeclarationSyntax>())
+        var previousActiveClassBodyDepth = _activeClassBodyDepth;
+        _activeClassBodyDepth++;
+        try
         {
-            if (method.Body is null ||
-                (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+            foreach (var method in declaration.Members.OfType<MethodDeclarationSyntax>())
             {
-                continue;
+                if (method.Body is null ||
+                    (method.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                {
+                    continue;
+                }
+
+                var methodName = method.Name is IdentifierNameSyntax identifierName
+                    ? identifierName
+                    : new IdentifierNameSyntax(method.Source, method.Name.Span);
+                var function = new FunctionDeclarationSyntax(
+                    method.Source,
+                    method.Span,
+                    method.Modifiers,
+                    method.IsGenerator,
+                    methodName,
+                    method.TypeParameters,
+                    TypeResolver.GetRuntimeParameters(method.Parameters),
+                    method.ReturnType,
+                    method.Body);
+                var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
+                CheckFunctionDeclaration(
+                    function,
+                    typeEnvironment,
+                    thisType: isStatic
+                        ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
+                        : instanceType);
             }
 
-            var methodName = method.Name is IdentifierNameSyntax identifierName
-                ? identifierName
-                : new IdentifierNameSyntax(method.Source, method.Name.Span);
-            var function = new FunctionDeclarationSyntax(
-                method.Source,
-                method.Span,
-                method.Modifiers,
-                method.IsGenerator,
-                methodName,
-                method.TypeParameters,
-                TypeResolver.GetRuntimeParameters(method.Parameters),
-                method.ReturnType,
-                method.Body);
-            var isStatic = (method.Modifiers & SyntaxModifiers.Static) != 0;
-            CheckFunctionDeclaration(
-                function,
-                typeEnvironment,
-                thisType: isStatic
-                    ? staticThisType ??= ResolveClassStaticThisType(declaration, typeEnvironment)
-                    : instanceType);
+            foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+            {
+                if (constructor.Body is null ||
+                    (constructor.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                {
+                    continue;
+                }
+
+                var constructorName = declaration.Name ?? new IdentifierNameSyntax(constructor.Source, constructor.Span);
+                var function = new FunctionDeclarationSyntax(
+                    constructor.Source,
+                    constructor.Span,
+                    constructor.Modifiers,
+                    isGenerator: false,
+                    constructorName,
+                    constructor.TypeParameters,
+                    constructor.Parameters,
+                    constructor.ReturnType,
+                    constructor.Body);
+                CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType, isConstructor: true);
+            }
+
+            foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+            {
+                if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                    property.Initializer is null ||
+                    FindFirstJsxTagSpan(property.Initializer) is null)
+                {
+                    continue;
+                }
+
+                var previousFlow = _flow;
+                var previousThis = _currentThisType;
+                _typeEnvironments.Push(typeEnvironment);
+                _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+                _flow = new FlowState();
+                _currentThisType = instanceType;
+                try
+                {
+                    _ = CheckExpression(property.Initializer);
+                }
+                finally
+                {
+                    _currentThisType = previousThis;
+                    _flow = previousFlow;
+                    _localScopes.Pop();
+                    _typeEnvironments.Pop();
+                }
+            }
         }
-
-        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+        finally
         {
-            if (constructor.Body is null ||
-                (constructor.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
-            {
-                continue;
-            }
-
-            var constructorName = declaration.Name ?? new IdentifierNameSyntax(constructor.Source, constructor.Span);
-            var function = new FunctionDeclarationSyntax(
-                constructor.Source,
-                constructor.Span,
-                constructor.Modifiers,
-                isGenerator: false,
-                constructorName,
-                constructor.TypeParameters,
-                constructor.Parameters,
-                constructor.ReturnType,
-                constructor.Body);
-            CheckFunctionDeclaration(function, typeEnvironment, thisType: instanceType, isConstructor: true);
-        }
-
-        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
-        {
-            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
-                property.Initializer is null ||
-                FindFirstJsxTagSpan(property.Initializer) is null)
-            {
-                continue;
-            }
-
-            var previousFlow = _flow;
-            var previousThis = _currentThisType;
-            _typeEnvironments.Push(typeEnvironment);
-            _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
-            _flow = new FlowState();
-            _currentThisType = instanceType;
-            try
-            {
-                _ = CheckExpression(property.Initializer);
-            }
-            finally
-            {
-                _currentThisType = previousThis;
-                _flow = previousFlow;
-                _localScopes.Pop();
-                _typeEnvironments.Pop();
-            }
+            _activeClassBodyDepth = previousActiveClassBodyDepth;
         }
     }
 
@@ -1093,6 +1856,99 @@ public sealed partial class Checker
                 }
             }
         }
+    }
+
+    private void CheckInstanceFieldInitializerPropertyAccesses(ClassDeclarationSyntax declaration)
+    {
+        if (!_checkedInstanceFieldInitializerDiagnostics.Add(declaration) ||
+            _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        // Mirrors checkPropertyNotUsedBeforeDeclaration in the pinned typescript-go checker.
+        // In standard class-field emit, instance field initializers run before constructor
+        // parameter properties and before later instance field declarations.
+        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                property.Initializer is null)
+            {
+                continue;
+            }
+
+            foreach (var access in EnumerateImmediatePropertyAccesses(property.Initializer))
+            {
+                // Upstream skips an access whose receiver is itself an access expression;
+                // the inner access (for example `this.bar` in `this.bar.prop`) is checked.
+                if (access.Expression is PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax ||
+                    access.Expression is not ThisExpressionSyntax)
+                {
+                    continue;
+                }
+
+                var propertyName = Unquote(access.Name.Value);
+                if (propertyName.Length == 0)
+                {
+                    continue;
+                }
+
+                if (IsConstructorParameterProperty(declaration, propertyName))
+                {
+                    if (EmitStandardClassFields)
+                    {
+                        Report(access.Name.Span, 2729, DiagnosticMessages.Format(2729, propertyName));
+                    }
+
+                    continue;
+                }
+
+                var target = declaration.Members
+                    .OfType<PropertyDeclarationSyntax>()
+                    .FirstOrDefault(candidate =>
+                        (candidate.Modifiers & SyntaxModifiers.Static) == 0 &&
+                        Unquote(candidate.Name.Value) == propertyName);
+                if (target is null || target.IsOptional)
+                {
+                    continue;
+                }
+
+                var referenceIsWithinDeclaration =
+                    access.Span.Start >= target.Span.Start && access.Span.End <= target.Span.End;
+                var declaredBeforeReference = target.Span.Start < access.Span.Start;
+                if (target.HasExclamation && declaredBeforeReference && !referenceIsWithinDeclaration)
+                {
+                    continue;
+                }
+
+                if (referenceIsWithinDeclaration ||
+                    !declaredBeforeReference ||
+                    target.Initializer is null)
+                {
+                    Report(access.Name.Span, 2729, DiagnosticMessages.Format(2729, propertyName));
+                }
+            }
+        }
+    }
+
+    private static bool IsConstructorParameterProperty(ClassDeclarationSyntax declaration, string name)
+    {
+        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            foreach (var parameter in constructor.Parameters)
+            {
+                if (parameter.Name is IdentifierNameSyntax identifier &&
+                    identifier.Value == name &&
+                    (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static void CollectBindingNames(NameSyntax name, HashSet<string> names)
@@ -1275,6 +2131,165 @@ public sealed partial class Checker
 
                 break;
         }
+    }
+
+    private static IReadOnlyList<PropertyAccessExpressionSyntax> EnumerateImmediatePropertyAccesses(ExpressionSyntax expression)
+    {
+        // Nested arrows, functions, and class expressions defer evaluation and therefore do
+        // not participate in the immediate class-field initialization order check.
+        var accesses = new List<PropertyAccessExpressionSyntax>();
+        var stack = new Stack<ExpressionSyntax>();
+        stack.Push(expression);
+        while (stack.Count > 0)
+        {
+            switch (stack.Pop())
+            {
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    accesses.Add(propertyAccess);
+                    stack.Push(propertyAccess.Expression);
+                    break;
+                case ParenthesizedExpressionSyntax parenthesized:
+                    stack.Push(parenthesized.Expression);
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    stack.Push(prefix.Operand);
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    stack.Push(postfix.Operand);
+                    break;
+                case BinaryExpressionSyntax binary:
+                    stack.Push(binary.Right);
+                    stack.Push(binary.Left);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    stack.Push(assignment.Right);
+                    stack.Push(assignment.Left);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    stack.Push(conditional.WhenFalse);
+                    stack.Push(conditional.WhenTrue);
+                    stack.Push(conditional.Condition);
+                    break;
+                case CallExpressionSyntax call:
+                    for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(call.Arguments[i]);
+                    }
+
+                    stack.Push(call.Expression);
+                    break;
+                case NewExpressionSyntax newExpression:
+                    for (var i = newExpression.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(newExpression.Arguments[i]);
+                    }
+
+                    stack.Push(newExpression.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push(elementAccess.ArgumentExpression);
+                    stack.Push(elementAccess.Expression);
+                    break;
+                case AsExpressionSyntax assertion:
+                    stack.Push(assertion.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    stack.Push(typeAssertion.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    stack.Push(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    stack.Push(instantiation.Expression);
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    for (var i = arrayLiteral.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arrayLiteral.Elements[i]);
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    stack.Push(spread.Expression);
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    for (var i = objectLiteral.Properties.Count - 1; i >= 0; i--)
+                    {
+                        switch (objectLiteral.Properties[i])
+                        {
+                            case PropertyAssignmentSyntax { Name: ComputedPropertyNameSyntax computed } propertyAssignment:
+                                stack.Push(propertyAssignment.Initializer);
+                                stack.Push(computed.Expression);
+                                break;
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                stack.Push(propertyAssignment.Initializer);
+                                break;
+                            case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                                stack.Push(shorthandInitializer);
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                stack.Push(spreadAssignment.Expression);
+                                break;
+                        }
+                    }
+
+                    break;
+                case TemplateExpressionSyntax template:
+                    for (var i = template.Spans.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(template.Spans[i].Expression);
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax tagged:
+                    stack.Push(tagged.Template);
+                    stack.Push(tagged.Tag);
+                    break;
+                case YieldExpressionSyntax { Expression: { } yieldExpression }:
+                    stack.Push(yieldExpression);
+                    break;
+                case JsxElementSyntax jsxElement:
+                    for (var i = jsxElement.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(jsxElement.Children[i]);
+                    }
+
+                    stack.Push(jsxElement.OpeningElement.TagName);
+                    stack.Push(jsxElement.OpeningElement.Attributes);
+                    break;
+                case JsxSelfClosingElementSyntax jsxSelfClosing:
+                    stack.Push(jsxSelfClosing.Attributes);
+                    stack.Push(jsxSelfClosing.TagName);
+                    break;
+                case JsxAttributesSyntax jsxAttributes:
+                    for (var i = jsxAttributes.Attributes.Count - 1; i >= 0; i--)
+                    {
+                        switch (jsxAttributes.Attributes[i])
+                        {
+                            case JsxAttributeSyntax { Initializer: { } initializer }:
+                                stack.Push(initializer);
+                                break;
+                            case JsxSpreadAttributeSyntax spreadAttribute:
+                                stack.Push(spreadAttribute.Expression);
+                                break;
+                        }
+                    }
+
+                    break;
+                case JsxFragmentSyntax jsxFragment:
+                    for (var i = jsxFragment.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(jsxFragment.Children[i]);
+                    }
+
+                    break;
+                case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                    stack.Push(jsxExpression);
+                    break;
+            }
+        }
+
+        return accesses;
     }
 
     private void CheckAbstractMemberImplementations(ClassDeclarationSyntax declaration)
