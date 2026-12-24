@@ -873,7 +873,7 @@ public sealed partial class Checker
         }
 
         var checkedInitializerType = declaredType is not null && initializerType is not null
-            ? WidenForAssignment(initializerType, declaredType)
+            ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
             : initializerType;
         if (declaredType is not null && checkedInitializerType is not null && !hadContextualError &&
             !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
@@ -1081,7 +1081,7 @@ public sealed partial class Checker
             }
 
             var checkedInitializerType = declaredType is not null && initializerType is not null
-                ? WidenForAssignment(initializerType, declaredType)
+                ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
                 : initializerType;
             var initializerAssignable = true;
             if (declaredType is not null && initializerType is not null)
@@ -3747,14 +3747,14 @@ public sealed partial class Checker
                     };
                     DeclareLocal(symbol);
                     _flow.Assigned[symbol] = true;
-                    SetFlowType(_flow, symbol, WidenForAssignment(elementType, declaredType, reduceToDeclared: true));
+                    SetFlowType(_flow, symbol, WidenForAssignmentPreservingUniqueSymbols(elementType, declaredType, reduceToDeclared: true));
                 }
             }
             else if (forOfStatement.InitializerExpression is IdentifierExpressionSyntax identifier &&
                 TryLookupValueIncludingGlobals(identifier.Value, out var targetSymbol))
             {
                 _flow.Assigned[targetSymbol] = true;
-                SetFlowType(_flow, targetSymbol, WidenForAssignment(elementType, targetSymbol.Type, reduceToDeclared: true));
+                SetFlowType(_flow, targetSymbol, WidenForAssignmentPreservingUniqueSymbols(elementType, targetSymbol.Type, reduceToDeclared: true));
             }
 
             var bodyResult = CheckStatement(forOfStatement.Statement);
@@ -3954,7 +3954,7 @@ public sealed partial class Checker
             }
 
             var checkedInitializerType = declaredType is not null && initializerType is not null
-                ? WidenForAssignment(initializerType, declaredType)
+                ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
                 : initializerType;
             if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
             {
@@ -4634,7 +4634,135 @@ public sealed partial class Checker
             return declaredType;
         }
 
-        return WidenForAssignment(initializerType, declaredType, reduceToDeclared: true);
+        return WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType, reduceToDeclared: true);
+    }
+
+    private static TsType WidenForAssignmentPreservingUniqueSymbols(
+        TsType source,
+        TsType target,
+        bool reduceToDeclared = false,
+        HashSet<TsType>? active = null)
+    {
+        source = TypeRelations.Materialize(source);
+        target = TypeRelations.Materialize(target);
+        if (target.IsAny ||
+            (target is ObjectType || reduceToDeclared && target is not UnionType) &&
+            TypeRelations.IsAssignableTo(source, target) ||
+            !ContainsUniqueSymbolLiteral(source))
+        {
+            return WidenForAssignment(source, target, reduceToDeclared);
+        }
+
+        active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(source))
+        {
+            return source;
+        }
+
+        try
+        {
+            if (source is ArrayType sourceArray && target is ArrayType targetArray)
+            {
+                return new ArrayType(
+                    WidenForAssignmentPreservingUniqueSymbols(
+                        sourceArray.ElementType,
+                        targetArray.ElementType,
+                        reduceToDeclared,
+                        active),
+                    sourceArray.IsReadonly);
+            }
+
+            if (source is LiteralType { BaseType.DisplayName: "symbol" })
+            {
+                // Unique symbol literals are nominal, not fresh literal expressions: assignment
+                // widening must preserve their identity even when the target union also contains
+                // non-literal primitives such as string, number, or undefined.
+                return source;
+            }
+
+            if (source is UnionType union)
+            {
+                var ordinaryMembers = union.Types
+                    .Where(static member =>
+                        TypeRelations.Materialize(member) is not LiteralType { BaseType.DisplayName: "symbol" })
+                    .ToArray();
+                if (ordinaryMembers.Length == 0)
+                {
+                    return source;
+                }
+
+                var widenedOrdinary = WidenForAssignment(
+                    CreateCollapsedUnion(ordinaryMembers),
+                    target,
+                    reduceToDeclared);
+                var members = new List<TsType>(union.Types.Count);
+                if (widenedOrdinary is UnionType widenedUnion)
+                {
+                    members.AddRange(widenedUnion.Types);
+                }
+                else
+                {
+                    members.Add(widenedOrdinary);
+                }
+
+                members.AddRange(union.Types.Where(static member =>
+                    TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "symbol" }));
+                return CreateCollapsedUnion(members);
+            }
+
+            return source;
+        }
+        finally
+        {
+            active.Remove(source);
+        }
+    }
+
+    private static bool ContainsUniqueSymbolLiteral(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is LiteralType { BaseType.DisplayName: "symbol" })
+        {
+            return true;
+        }
+
+        if (type is not (ArrayType or UnionType))
+        {
+            return false;
+        }
+
+        var pending = new Stack<TsType>();
+        var visited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        pending.Push(type);
+        while (pending.Count > 0)
+        {
+            var current = TypeRelations.Materialize(pending.Pop());
+            if (current is LiteralType { BaseType.DisplayName: "symbol" })
+            {
+                return true;
+            }
+
+            if (current is not (ArrayType or UnionType) || !visited.Add(current))
+            {
+                continue;
+            }
+
+            switch (current)
+            {
+                case ArrayType array:
+                    pending.Push(array.ElementType);
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        pending.Push(member);
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
     }
 
     private TsType ResolveValueUse(ValueSymbol symbol, string name, TextSpan span, bool applyFlow = false)
@@ -16674,12 +16802,12 @@ public sealed partial class Checker
                 if (logicalTarget.Symbol is { } logicalSymbol)
                 {
                     _flow.Assigned[logicalSymbol] = true;
-                    SetFlowType(_flow, logicalSymbol, WidenForAssignment(logicalRightType, logicalSymbol.Type, reduceToDeclared: true));
+                    SetFlowType(_flow, logicalSymbol, WidenForAssignmentPreservingUniqueSymbols(logicalRightType, logicalSymbol.Type, reduceToDeclared: true));
                     ClearFlowPathsForSymbol(_flow, logicalSymbol);
                 }
                 else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
                 {
-                    _flow.Paths[logicalPath] = WidenForAssignment(logicalRightType, logicalTarget.Type, reduceToDeclared: true);
+                    _flow.Paths[logicalPath] = WidenForAssignmentPreservingUniqueSymbols(logicalRightType, logicalTarget.Type, reduceToDeclared: true);
                 }
 
                 return logicalRightType;
@@ -16788,7 +16916,7 @@ public sealed partial class Checker
             return rightType;
         }
 
-        var checkedRightType = target.Type is not null ? WidenForAssignment(rightType, target.Type) : rightType;
+        var checkedRightType = target.Type is not null ? WidenForAssignmentPreservingUniqueSymbols(rightType, target.Type) : rightType;
         var relationFailed = target.Type is not null && !TypeRelations.IsAssignableTo(checkedRightType, target.Type);
         if (!relationFailed && !hadContextualError && target.Type is not null)
         {
@@ -16809,7 +16937,7 @@ public sealed partial class Checker
             _flow.Assigned[symbol] = true;
             // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
             // assignment keeps the declared type instead of narrowing to the right-hand side.
-            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignment(rightType, symbol.Type, reduceToDeclared: true));
+            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignmentPreservingUniqueSymbols(rightType, symbol.Type, reduceToDeclared: true));
             ClearFlowPathsForSymbol(_flow, symbol);
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
@@ -16820,7 +16948,7 @@ public sealed partial class Checker
             }
             else
             {
-                _flow.Paths[path] = WidenForAssignment(rightType, target.Type, reduceToDeclared: true);
+                _flow.Paths[path] = WidenForAssignmentPreservingUniqueSymbols(rightType, target.Type, reduceToDeclared: true);
             }
         }
 
@@ -16955,7 +17083,7 @@ public sealed partial class Checker
             _functionExpandoProperties[symbol] = properties;
         }
 
-        properties[propertyName] = WidenForAssignment(type, PrimitiveType.Any);
+        properties[propertyName] = WidenForAssignmentPreservingUniqueSymbols(type, PrimitiveType.Any);
     }
 
     // Provenance: internal/checker/checker.go isAssignmentToReadonlyEntity. Property writes
