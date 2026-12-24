@@ -36,10 +36,11 @@ internal sealed class ModuleGraph
     public static ModuleGraph Build(CompilerProject project, ModuleResolver resolver)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var modules = new Dictionary<string, SourceModule>(comparer);
-        var orderedModules = new List<SourceModule>();
-        var queued = new HashSet<string>(comparer);
-        var queue = new Queue<string>();
+        var expectedModuleCount = Math.Max(16, project.SourceFiles.Count * 2);
+        var modules = new Dictionary<string, SourceModule>(expectedModuleCount, comparer);
+        var orderedModules = new List<SourceModule>(expectedModuleCount);
+        var queued = new HashSet<string>(expectedModuleCount, comparer);
+        var queue = new Queue<string>(project.SourceFiles.Count);
         DiagnosticBag? referencePathDiagnostics = null;
 
         var initialPaths = new List<string>(project.SourceFiles.Count);

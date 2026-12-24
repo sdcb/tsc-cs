@@ -1894,7 +1894,10 @@ internal sealed class ModuleBinder
 
     private void ReportVerbatimCjsSyntax(TextSpan span)
     {
-        var code = ModuleFormatHelpers.HasExtension(_module.FilePath, ".cts", ".cjs") ? 1286 : 1295;
+        var code = ModuleFormatHelpers.HasExtension(_module.FilePath, ".cts") ||
+            ModuleFormatHelpers.HasExtension(_module.FilePath, ".cjs")
+            ? 1286
+            : 1295;
         Report(span, code, DiagnosticMessages.Format(code));
     }
 

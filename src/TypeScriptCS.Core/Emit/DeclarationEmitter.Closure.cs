@@ -4,6 +4,26 @@ namespace TypeScriptCS.Emit;
 
 public sealed partial class DeclarationEmitter
 {
+    // Shared read-only empty set for reference-closure traversal. Passing [] to a
+    // HashSet<string> parameter allocates a fresh set at every recursive type node.
+    private static readonly HashSet<string> EmptyNameSet = new(StringComparer.Ordinal);
+
+    private static HashSet<string> CreateTypeParameterBound(IReadOnlyList<TypeParameterSyntax> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return EmptyNameSet;
+        }
+
+        var bound = new HashSet<string>(typeParameters.Count, StringComparer.Ordinal);
+        foreach (var parameter in typeParameters)
+        {
+            bound.Add(parameter.Name.Value);
+        }
+
+        return bound;
+    }
+
     private HashSet<string> CollectStatementReferences(StatementSyntax statement)
     {
         var references = new HashSet<string>(StringComparer.Ordinal);
@@ -23,7 +43,7 @@ public sealed partial class DeclarationEmitter
                 {
                     if (member.Initializer is not null)
                     {
-                        CollectExpressionReferences(member.Initializer, references, [], []);
+                        CollectExpressionReferences(member.Initializer, references, EmptyNameSet, EmptyNameSet);
                     }
                 }
 
@@ -35,7 +55,7 @@ public sealed partial class DeclarationEmitter
                 foreach (var declaration in variable.DeclarationList.Declarations)
                 {
                     var type = InferVariableDeclarationType(declaration, scope: null);
-                    CollectDeclaredTypeReferences(type, references, [], []);
+                    CollectDeclaredTypeReferences(type, references, EmptyNameSet, EmptyNameSet);
                 }
 
                 break;
@@ -71,16 +91,16 @@ public sealed partial class DeclarationEmitter
 
     private void CollectInterfaceReferences(InterfaceDeclarationSyntax declaration, HashSet<string> references)
     {
-        var bound = new HashSet<string>(declaration.TypeParameters.Select(static parameter => parameter.Name.Value), StringComparer.Ordinal);
+        var bound = CreateTypeParameterBound(declaration.TypeParameters);
         foreach (var parameter in declaration.TypeParameters)
         {
-            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, []);
-            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, []);
+            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, EmptyNameSet);
+            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, EmptyNameSet);
         }
 
         foreach (var extension in declaration.Extends)
         {
-            CollectTypeReferences(extension, references, bound, []);
+            CollectTypeReferences(extension, references, bound, EmptyNameSet);
         }
 
         foreach (var member in declaration.Members)
@@ -91,33 +111,33 @@ public sealed partial class DeclarationEmitter
 
     private void CollectTypeAliasReferences(TypeAliasDeclarationSyntax declaration, HashSet<string> references)
     {
-        var bound = new HashSet<string>(declaration.TypeParameters.Select(static parameter => parameter.Name.Value), StringComparer.Ordinal);
+        var bound = CreateTypeParameterBound(declaration.TypeParameters);
         foreach (var parameter in declaration.TypeParameters)
         {
-            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, []);
-            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, []);
+            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, EmptyNameSet);
+            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, EmptyNameSet);
         }
 
-        CollectTypeReferences(declaration.Type, references, bound, []);
+        CollectTypeReferences(declaration.Type, references, bound, EmptyNameSet);
     }
 
     private void CollectClassReferences(ClassDeclarationSyntax declaration, HashSet<string> references)
     {
-        var bound = new HashSet<string>(declaration.TypeParameters.Select(static parameter => parameter.Name.Value), StringComparer.Ordinal);
+        var bound = CreateTypeParameterBound(declaration.TypeParameters);
         foreach (var parameter in declaration.TypeParameters)
         {
-            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, []);
-            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, []);
+            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, EmptyNameSet);
+            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, EmptyNameSet);
         }
 
         foreach (var clause in declaration.HeritageClauses)
         {
             foreach (var type in clause.Types)
             {
-                CollectExpressionReferences(type.Expression, references, [], []);
+                CollectExpressionReferences(type.Expression, references, EmptyNameSet, EmptyNameSet);
                 foreach (var typeArgument in type.TypeArguments)
                 {
-                    CollectTypeReferences(typeArgument, references, bound, []);
+                    CollectTypeReferences(typeArgument, references, bound, EmptyNameSet);
                 }
             }
         }
@@ -139,16 +159,16 @@ public sealed partial class DeclarationEmitter
                 case PropertyDeclarationSyntax property:
                     if (property.Name is ComputedPropertyNameSyntax computed)
                     {
-                        CollectExpressionReferences(computed.Expression, references, [], []);
+                        CollectExpressionReferences(computed.Expression, references, EmptyNameSet, EmptyNameSet);
                     }
 
                     if (property.Type is not null)
                     {
-                        CollectTypeReferences(property.Type, references, bound, []);
+                        CollectTypeReferences(property.Type, references, bound, EmptyNameSet);
                     }
                     else if (property.Initializer is not null)
                     {
-                        CollectDeclaredTypeReferences(InferExpressionType(property.Initializer, classScope), references, bound, []);
+                        CollectDeclaredTypeReferences(InferExpressionType(property.Initializer, classScope), references, bound, EmptyNameSet);
                     }
 
                     break;
@@ -157,11 +177,11 @@ public sealed partial class DeclarationEmitter
                     {
                         if (parameter.Type is not null)
                         {
-                            CollectTypeReferences(parameter.Type, references, bound, []);
+                            CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
                         }
                         else if (parameter.Initializer is not null)
                         {
-                            CollectExpressionReferences(parameter.Initializer, references, [], []);
+                            CollectExpressionReferences(parameter.Initializer, references, EmptyNameSet, EmptyNameSet);
                         }
                     }
 
@@ -170,14 +190,14 @@ public sealed partial class DeclarationEmitter
                     var methodBound = new HashSet<string>(bound, StringComparer.Ordinal);
                     if (method.Name is ComputedPropertyNameSyntax methodComputed)
                     {
-                        CollectExpressionReferences(methodComputed.Expression, references, [], []);
+                        CollectExpressionReferences(methodComputed.Expression, references, EmptyNameSet, EmptyNameSet);
                     }
 
                     foreach (var parameter in method.TypeParameters)
                     {
                         methodBound.Add(parameter.Name.Value);
-                        if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, methodBound, []);
-                        if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, methodBound, []);
+                        if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, methodBound, EmptyNameSet);
+                        if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, methodBound, EmptyNameSet);
                     }
 
                     var localValues = method.Parameters
@@ -186,7 +206,7 @@ public sealed partial class DeclarationEmitter
                         .ToHashSet(StringComparer.Ordinal);
                     foreach (var parameter in method.Parameters)
                     {
-                        if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, methodBound, []);
+                        if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, methodBound, EmptyNameSet);
                     }
 
                     var methodReturn = method.ReturnType is not null
@@ -199,34 +219,34 @@ public sealed partial class DeclarationEmitter
                 case GetAccessorDeclarationSyntax getter:
                     if (getter.Name is ComputedPropertyNameSyntax getterComputed)
                     {
-                        CollectExpressionReferences(getterComputed.Expression, references, [], []);
+                        CollectExpressionReferences(getterComputed.Expression, references, EmptyNameSet, EmptyNameSet);
                     }
 
                     if (getter.ReturnType is not null)
                     {
-                        CollectTypeReferences(getter.ReturnType, references, bound, []);
+                        CollectTypeReferences(getter.ReturnType, references, bound, EmptyNameSet);
                     }
                     else if (getter.Body is not null)
                     {
-                        CollectDeclaredTypeReferences(InferAccessorReturnType(getter.Body, classScope), references, bound, []);
+                        CollectDeclaredTypeReferences(InferAccessorReturnType(getter.Body, classScope), references, bound, EmptyNameSet);
                     }
 
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     if (setter.Name is ComputedPropertyNameSyntax setterComputed)
                     {
-                        CollectExpressionReferences(setterComputed.Expression, references, [], []);
+                        CollectExpressionReferences(setterComputed.Expression, references, EmptyNameSet, EmptyNameSet);
                     }
 
                     foreach (var parameter in setter.Parameters)
                     {
-                        if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, []);
+                        if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
                     }
 
                     break;
                 case ClassIndexSignatureSyntax index:
-                    CollectTypeReferences(index.KeyType, references, bound, []);
-                    CollectTypeReferences(index.ValueType, references, bound, []);
+                    CollectTypeReferences(index.KeyType, references, bound, EmptyNameSet);
+                    CollectTypeReferences(index.ValueType, references, bound, EmptyNameSet);
                     break;
             }
         }
@@ -237,8 +257,8 @@ public sealed partial class DeclarationEmitter
         var bound = new HashSet<string>(declaration.TypeParameters.Select(static parameter => parameter.Name.Value), StringComparer.Ordinal);
         foreach (var parameter in declaration.TypeParameters)
         {
-            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, []);
-            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, []);
+            if (parameter.Constraint is not null) CollectTypeReferences(parameter.Constraint, references, bound, EmptyNameSet);
+            if (parameter.Default is not null) CollectTypeReferences(parameter.Default, references, bound, EmptyNameSet);
         }
 
         var localValues = new HashSet<string>(StringComparer.Ordinal)
@@ -254,7 +274,7 @@ public sealed partial class DeclarationEmitter
 
             if (parameter.Type is not null)
             {
-                CollectTypeReferences(parameter.Type, references, bound, []);
+                CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
             }
         }
 
@@ -269,7 +289,7 @@ public sealed partial class DeclarationEmitter
                     localValues.Add(identifier.Value);
                     if (local.Type is not null)
                     {
-                        CollectTypeReferences(local.Type, references, bound, []);
+                        CollectTypeReferences(local.Type, references, bound, EmptyNameSet);
                     }
                 }
             }
@@ -286,11 +306,11 @@ public sealed partial class DeclarationEmitter
         switch (member)
         {
             case PropertySignatureSyntax property:
-                if (property.Type is not null) CollectTypeReferences(property.Type, references, bound, []);
+                if (property.Type is not null) CollectTypeReferences(property.Type, references, bound, EmptyNameSet);
                 break;
             case IndexSignatureSyntax index:
-                CollectTypeReferences(index.KeyType, references, bound, []);
-                CollectTypeReferences(index.ValueType, references, bound, []);
+                CollectTypeReferences(index.KeyType, references, bound, EmptyNameSet);
+                CollectTypeReferences(index.ValueType, references, bound, EmptyNameSet);
                 break;
             case MethodSignatureSyntax method:
                 CollectSignatureReferences(method.TypeParameters, method.Parameters, method.ReturnType, references, bound);
@@ -311,22 +331,24 @@ public sealed partial class DeclarationEmitter
         HashSet<string> references,
         HashSet<string> outerBound)
     {
-        var bound = new HashSet<string>(outerBound, StringComparer.Ordinal);
+        var bound = typeParameters.Count == 0
+            ? outerBound
+            : new HashSet<string>(outerBound, StringComparer.Ordinal);
         foreach (var typeParameter in typeParameters)
         {
             bound.Add(typeParameter.Name.Value);
-            if (typeParameter.Constraint is not null) CollectTypeReferences(typeParameter.Constraint, references, bound, []);
-            if (typeParameter.Default is not null) CollectTypeReferences(typeParameter.Default, references, bound, []);
+            if (typeParameter.Constraint is not null) CollectTypeReferences(typeParameter.Constraint, references, bound, EmptyNameSet);
+            if (typeParameter.Default is not null) CollectTypeReferences(typeParameter.Default, references, bound, EmptyNameSet);
         }
 
         foreach (var parameter in parameters)
         {
-            if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, []);
+            if (parameter.Type is not null) CollectTypeReferences(parameter.Type, references, bound, EmptyNameSet);
         }
 
         if (returnType is not null)
         {
-            CollectTypeReferences(returnType, references, bound, []);
+            CollectTypeReferences(returnType, references, bound, EmptyNameSet);
         }
     }
 
@@ -452,11 +474,17 @@ public sealed partial class DeclarationEmitter
             case ConditionalTypeSyntax conditional:
             {
                 CollectTypeReferences(conditional.CheckType, references, bound, localValues);
-                var inferNames = new HashSet<string>(StringComparer.Ordinal);
-                CollectInferNames(conditional.ExtendsType, inferNames);
+                HashSet<string>? inferNames = null;
+                CollectInferNames(conditional.ExtendsType, ref inferNames);
                 CollectTypeReferences(conditional.ExtendsType, references, bound, localValues);
-                var trueBound = new HashSet<string>(bound, StringComparer.Ordinal);
-                trueBound.UnionWith(inferNames);
+                var trueBound = inferNames is null
+                    ? bound
+                    : new HashSet<string>(bound, StringComparer.Ordinal);
+                if (inferNames is not null)
+                {
+                    trueBound.UnionWith(inferNames);
+                }
+
                 CollectTypeReferences(conditional.TrueType, references, trueBound, localValues);
                 CollectTypeReferences(conditional.FalseType, references, bound, localValues);
                 break;
@@ -498,7 +526,9 @@ public sealed partial class DeclarationEmitter
                 break;
             case FunctionTypeSyntax function:
             {
-                var functionBound = new HashSet<string>(bound, StringComparer.Ordinal);
+                var functionBound = function.TypeParameters.Count == 0
+                    ? bound
+                    : new HashSet<string>(bound, StringComparer.Ordinal);
                 foreach (var typeParameter in function.TypeParameters)
                 {
                     functionBound.Add(typeParameter.Name.Value);
@@ -517,49 +547,49 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private static void CollectInferNames(TypeSyntax type, HashSet<string> names)
+    private static void CollectInferNames(TypeSyntax type, ref HashSet<string>? names)
     {
         switch (type)
         {
             case InferTypeSyntax infer:
-                names.Add(infer.Name.Value);
+                (names ??= new HashSet<string>(StringComparer.Ordinal)).Add(infer.Name.Value);
                 break;
             case ArrayTypeSyntax array:
-                CollectInferNames(array.ElementType, names);
+                CollectInferNames(array.ElementType, ref names);
                 break;
             case TupleTypeSyntax tuple:
-                foreach (var element in tuple.Elements) CollectInferNames(element, names);
+                foreach (var element in tuple.Elements) CollectInferNames(element, ref names);
                 break;
             case UnionTypeSyntax union:
-                foreach (var constituent in union.Types) CollectInferNames(constituent, names);
+                foreach (var constituent in union.Types) CollectInferNames(constituent, ref names);
                 break;
             case IntersectionTypeSyntax intersection:
-                foreach (var constituent in intersection.Types) CollectInferNames(constituent, names);
+                foreach (var constituent in intersection.Types) CollectInferNames(constituent, ref names);
                 break;
             case ParenthesizedTypeSyntax parenthesized:
-                CollectInferNames(parenthesized.Type, names);
+                CollectInferNames(parenthesized.Type, ref names);
                 break;
             case OptionalTypeSyntax optional:
-                CollectInferNames(optional.Type, names);
+                CollectInferNames(optional.Type, ref names);
                 break;
             case RestTypeSyntax rest:
-                CollectInferNames(rest.Type, names);
+                CollectInferNames(rest.Type, ref names);
                 break;
             case NamedTupleMemberSyntax named:
-                CollectInferNames(named.Type, names);
+                CollectInferNames(named.Type, ref names);
                 break;
             case TypeOperatorSyntax typeOperator:
-                CollectInferNames(typeOperator.Type, names);
+                CollectInferNames(typeOperator.Type, ref names);
                 break;
             case KeyOfTypeSyntax keyOf:
-                CollectInferNames(keyOf.Type, names);
+                CollectInferNames(keyOf.Type, ref names);
                 break;
             case IndexedAccessTypeSyntax indexed:
-                CollectInferNames(indexed.ObjectType, names);
-                CollectInferNames(indexed.IndexType, names);
+                CollectInferNames(indexed.ObjectType, ref names);
+                CollectInferNames(indexed.IndexType, ref names);
                 break;
             case TypeReferenceSyntax reference:
-                foreach (var typeArgument in reference.TypeArguments) CollectInferNames(typeArgument, names);
+                foreach (var typeArgument in reference.TypeArguments) CollectInferNames(typeArgument, ref names);
                 break;
         }
     }
@@ -580,7 +610,7 @@ public sealed partial class DeclarationEmitter
     private HashSet<string> CollectExpressionReferences(ExpressionSyntax expression)
     {
         var references = new HashSet<string>(StringComparer.Ordinal);
-        CollectExpressionReferences(expression, references, [], []);
+        CollectExpressionReferences(expression, references, EmptyNameSet, EmptyNameSet);
         return references;
     }
 
@@ -605,12 +635,12 @@ public sealed partial class DeclarationEmitter
             case CallExpressionSyntax call:
                 CollectExpressionReferences(call.Expression, references, boundValues, boundTypes);
                 foreach (var argument in call.Arguments) CollectExpressionReferences(argument, references, boundValues, boundTypes);
-                foreach (var typeArgument in call.TypeArguments) CollectTypeReferences(typeArgument, references, boundTypes, []);
+                foreach (var typeArgument in call.TypeArguments) CollectTypeReferences(typeArgument, references, boundTypes, EmptyNameSet);
                 break;
             case NewExpressionSyntax newExpression:
                 CollectExpressionReferences(newExpression.Expression, references, boundValues, boundTypes);
                 foreach (var argument in newExpression.Arguments) CollectExpressionReferences(argument, references, boundValues, boundTypes);
-                foreach (var typeArgument in newExpression.TypeArguments) CollectTypeReferences(typeArgument, references, boundTypes, []);
+                foreach (var typeArgument in newExpression.TypeArguments) CollectTypeReferences(typeArgument, references, boundTypes, EmptyNameSet);
                 break;
             case BinaryExpressionSyntax binary:
                 CollectExpressionReferences(binary.Left, references, boundValues, boundTypes);
@@ -639,11 +669,11 @@ public sealed partial class DeclarationEmitter
                 break;
             case AsExpressionSyntax asExpression:
                 CollectExpressionReferences(asExpression.Expression, references, boundValues, boundTypes);
-                if (asExpression.Kind != SyntaxKind.SatisfiesExpression) CollectTypeReferences(asExpression.Type, references, boundTypes, []);
+                if (asExpression.Kind != SyntaxKind.SatisfiesExpression) CollectTypeReferences(asExpression.Type, references, boundTypes, EmptyNameSet);
                 break;
             case TypeAssertionExpressionSyntax assertion:
                 CollectExpressionReferences(assertion.Expression, references, boundValues, boundTypes);
-                CollectTypeReferences(assertion.Type, references, boundTypes, []);
+                CollectTypeReferences(assertion.Type, references, boundTypes, EmptyNameSet);
                 break;
             case SpreadElementSyntax spread:
                 CollectExpressionReferences(spread.Expression, references, boundValues, boundTypes);

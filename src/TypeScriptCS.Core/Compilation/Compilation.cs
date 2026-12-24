@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Diagnostics;
 using System.Globalization;
@@ -272,6 +273,8 @@ public sealed class Compiler
         var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var moduleResolver = new ModuleResolver(project.Options);
+        var outputDirectories = new ConcurrentDictionary<string, Lazy<byte>>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var emitSkipped = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
         if (files.Count <= 1 || maxDegree <= 1 ||
@@ -285,7 +288,8 @@ public sealed class Compiler
                     relativePaths[index],
                     projectFileIndex,
                     resolveJsonModule,
-                    moduleResolver);
+                    moduleResolver,
+                    outputDirectories);
                 WriteFileEmit(result, emitted, utf8);
                 emitSkipped |= result.Skipped;
             }
@@ -312,7 +316,8 @@ public sealed class Compiler
                     relativePaths[fileIndex],
                     projectFileIndex,
                     resolveJsonModule,
-                    moduleResolver);
+                    moduleResolver,
+                    outputDirectories);
                 batchPaths[0] = new List<string>(result.Artifacts.Count);
                 WriteFileEmit(result, batchPaths[0], utf8);
                 batchSkipped[0] = result.Skipped;
@@ -332,7 +337,8 @@ public sealed class Compiler
                             relativePaths[fileIndex],
                             projectFileIndex,
                             resolveJsonModule,
-                            moduleResolver);
+                            moduleResolver,
+                            outputDirectories);
                         var paths = new List<string>(result.Artifacts.Count);
                         WriteFileEmit(result, paths, utf8);
                         batchPaths[offset] = paths;
@@ -361,7 +367,7 @@ public sealed class Compiler
         bool resolveJsonModule)
     {
         var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var paths = new HashSet<string>(comparison);
+        var paths = new HashSet<string>(Math.Max(16, files.Count * 2), comparison);
         for (var index = 0; index < files.Count; index++)
         {
             var file = files[index];
@@ -374,7 +380,7 @@ public sealed class Compiler
             if (file.IsJsonFile)
             {
                 if (resolveJsonModule && project.Options.OutDir is not null &&
-                    !paths.Add(Path.GetFullPath(Path.Combine(project.Options.OutDir, relative))))
+                    !paths.Add(PathUtilities.GetFullPath(Path.Combine(project.Options.OutDir, relative))))
                 {
                     return false;
                 }
@@ -395,8 +401,8 @@ public sealed class Compiler
             if (!project.Options.EmitDeclarationOnly)
             {
                 var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
-                if (!paths.Add(Path.GetFullPath(Path.Combine(outputDirectory, generatedFileName))) ||
-                    project.Options.SourceMap && !paths.Add(Path.GetFullPath(Path.Combine(outputDirectory, generatedFileName + ".map"))))
+                if (!paths.Add(PathUtilities.GetFullPath(Path.Combine(outputDirectory, generatedFileName))) ||
+                    project.Options.SourceMap && !paths.Add(PathUtilities.GetFullPath(Path.Combine(outputDirectory, generatedFileName + ".map"))))
                 {
                     return false;
                 }
@@ -415,8 +421,8 @@ public sealed class Compiler
                 }
 
                 var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
-                if (!paths.Add(Path.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName))) ||
-                    project.Options.DeclarationMap && !paths.Add(Path.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName + ".map"))))
+                if (!paths.Add(PathUtilities.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName))) ||
+                    project.Options.DeclarationMap && !paths.Add(PathUtilities.GetFullPath(Path.Combine(declarationOutputDirectory, declarationFileName + ".map"))))
                 {
                     return false;
                 }
@@ -432,7 +438,8 @@ public sealed class Compiler
         string relative,
         Dictionary<string, SourceFileSyntax> projectFileIndex,
         bool resolveJsonModule,
-        ModuleResolver moduleResolver)
+        ModuleResolver moduleResolver,
+        ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
     {
         var artifacts = new List<EmitArtifact>(2);
         if (file.IsDeclarationFile)
@@ -445,8 +452,8 @@ public sealed class Compiler
             if (resolveJsonModule && project.Options.OutDir is not null)
             {
                 var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(jsonOutputPath)!);
-                if (!string.Equals(Path.GetFullPath(jsonOutputPath), Path.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                EnsureOutputDirectory(Path.GetDirectoryName(jsonOutputPath)!, outputDirectories);
+                if (!string.Equals(PathUtilities.GetFullPath(jsonOutputPath), PathUtilities.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
                 {
                     var jsonBytes = File.ReadAllBytes(file.Source.FilePath);
                     if (jsonBytes.Length > 0 && jsonBytes[^1] != (byte)'\n')
@@ -477,7 +484,7 @@ public sealed class Compiler
             outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
         }
 
-        Directory.CreateDirectory(outputDirectory);
+        EnsureOutputDirectory(outputDirectory, outputDirectories);
         var baseName = Path.GetFileNameWithoutExtension(relative);
         var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
         if (!project.Options.EmitDeclarationOnly)
@@ -523,7 +530,7 @@ public sealed class Compiler
                 }
             }
 
-            Directory.CreateDirectory(declarationOutputDirectory);
+            EnsureOutputDirectory(declarationOutputDirectory, outputDirectories);
             var declarationDiagnosticCount = file.Diagnostics.Count;
             var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
             var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
@@ -582,6 +589,17 @@ public sealed class Compiler
         }
 
         return new FileEmitResult(artifacts, Skipped: false);
+    }
+
+    private static void EnsureOutputDirectory(string directory, ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
+    {
+        _ = outputDirectories.GetOrAdd(
+            directory,
+            static path => new Lazy<byte>(() =>
+            {
+                Directory.CreateDirectory(path);
+                return 0;
+            })).Value;
     }
 
     private static void WriteFileEmit(FileEmitResult result, List<string> emitted, UTF8Encoding utf8)

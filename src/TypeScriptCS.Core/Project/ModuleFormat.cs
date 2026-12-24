@@ -23,17 +23,20 @@ public static class ModuleFormatHelpers
 
     public static ModuleFormat GetImpliedNodeFormatForFile(string filePath, string? packageJsonType)
     {
-        if (HasExtension(filePath, ".d.mts", ".mts", ".mjs"))
+        if (EndsWithIgnoreCase(filePath, ".mts") || EndsWithIgnoreCase(filePath, ".mjs"))
         {
             return ModuleFormat.EsModule;
         }
 
-        if (HasExtension(filePath, ".d.cts", ".cts", ".cjs"))
+        if (EndsWithIgnoreCase(filePath, ".cts") || EndsWithIgnoreCase(filePath, ".cjs"))
         {
             return ModuleFormat.CommonJs;
         }
 
-        if (HasExtension(filePath, ".d.ts", ".ts", ".tsx", ".js", ".jsx"))
+        if (EndsWithIgnoreCase(filePath, ".ts") ||
+            EndsWithIgnoreCase(filePath, ".tsx") ||
+            EndsWithIgnoreCase(filePath, ".js") ||
+            EndsWithIgnoreCase(filePath, ".jsx"))
         {
             return string.Equals(packageJsonType, "module", StringComparison.Ordinal)
                 ? ModuleFormat.EsModule
@@ -90,13 +93,17 @@ public static class ModuleFormatHelpers
         }
 
         if (implied == ModuleFormat.CommonJs &&
-            (string.Equals(packageJsonType, "commonjs", StringComparison.Ordinal) || HasExtension(filePath, ".cjs", ".cts")))
+            (string.Equals(packageJsonType, "commonjs", StringComparison.Ordinal) ||
+             EndsWithIgnoreCase(filePath, ".cjs") ||
+             EndsWithIgnoreCase(filePath, ".cts")))
         {
             return ModuleFormat.CommonJs;
         }
 
         if (implied == ModuleFormat.EsModule &&
-            (string.Equals(packageJsonType, "module", StringComparison.Ordinal) || HasExtension(filePath, ".mjs", ".mts")))
+            (string.Equals(packageJsonType, "module", StringComparison.Ordinal) ||
+             EndsWithIgnoreCase(filePath, ".mjs") ||
+             EndsWithIgnoreCase(filePath, ".mts")))
         {
             return ModuleFormat.EsModule;
         }
@@ -159,7 +166,10 @@ public static class ModuleFormatHelpers
             return null;
         }
 
-        if (HasExtension(filePath, ".mts", ".cts", ".mjs", ".cjs"))
+        if (EndsWithIgnoreCase(filePath, ".mts") ||
+            EndsWithIgnoreCase(filePath, ".cts") ||
+            EndsWithIgnoreCase(filePath, ".mjs") ||
+            EndsWithIgnoreCase(filePath, ".cjs"))
         {
             return null;
         }
@@ -173,6 +183,9 @@ public static class ModuleFormatHelpers
     public static bool SupportsImportAttributes(string moduleKind) =>
         moduleKind is "esnext" or "node18" or "node20" or "nodenext" or "preserve";
 
+    public static bool HasExtension(string path, string extension) =>
+        path.EndsWith(extension, StringComparison.OrdinalIgnoreCase);
+
     public static bool HasExtension(string path, params string[] extensions)
     {
         foreach (var extension in extensions)
@@ -185,6 +198,9 @@ public static class ModuleFormatHelpers
 
         return false;
     }
+
+    private static bool EndsWithIgnoreCase(string path, string extension) =>
+        path.EndsWith(extension, StringComparison.OrdinalIgnoreCase);
 
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;

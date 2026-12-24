@@ -284,6 +284,19 @@ internal sealed class TypeParameterEnvironment(
 
 internal static class TypeSubstitutionHelpers
 {
+    private sealed class TypeIdentityComparer : IEqualityComparer<TsType>
+    {
+        public static readonly TypeIdentityComparer Instance = new();
+
+        public bool Equals(TsType? left, TsType? right) => ReferenceEquals(left, right);
+
+        public int GetHashCode(TsType type) => type.EnsureIdentityHashCode();
+    }
+
+    private static bool MatchesNamedType(string objectName, string name) =>
+        objectName.StartsWith(name, StringComparison.Ordinal) &&
+        (objectName.Length == name.Length || objectName[name.Length] == '<');
+
     [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_referenceActivePool;
 
@@ -297,7 +310,7 @@ internal static class TypeSubstitutionHelpers
             return pool.Pop();
         }
 
-        return new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return new HashSet<TsType>(TypeIdentityComparer.Instance);
     }
 
     private static void ReleaseTypeSet(ref Stack<HashSet<TsType>>? pool, HashSet<TsType> set)
@@ -328,7 +341,6 @@ internal static class TypeSubstitutionHelpers
 
     public static bool ReferencesNamedType(TsType rawType, string name)
     {
-        var prefix = name + "<";
         var type = UnwrapReferenceType(rawType);
         if (type is DeferredType)
         {
@@ -338,8 +350,7 @@ internal static class TypeSubstitutionHelpers
         if (type is ObjectType namedObject && namedObject.Name is not null)
         {
             var objectName = namedObject.Name;
-            if (string.Equals(objectName, name, StringComparison.Ordinal) ||
-                objectName.StartsWith(prefix, StringComparison.Ordinal))
+            if (MatchesNamedType(objectName, name))
             {
                 return true;
             }
@@ -354,6 +365,7 @@ internal static class TypeSubstitutionHelpers
             return false;
         }
 
+        var prefix = name + "<";
         var active = AcquireTypeSet(t_referenceActivePool);
         try
         {
@@ -388,7 +400,7 @@ internal static class TypeSubstitutionHelpers
         {
             if (obj.Name is not null)
             {
-                if (string.Equals(obj.Name, name, StringComparison.Ordinal) || obj.Name.StartsWith(prefix, StringComparison.Ordinal))
+                if (MatchesNamedType(obj.Name, name))
                 {
                     return true;
                 }
@@ -2737,13 +2749,16 @@ public sealed class TypeResolver
             var constructSignatures = new List<ConstructorType>();
             var inheritedOrigins = new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
             var inheritedPairs = new List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>();
-            foreach (var extended in declaration.Extends)
+            for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
+                var extended = declaration.Extends[extendIndex];
                 var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
                 if (resolvedBase is ObjectType baseType)
                 {
-                    foreach (var baseProperty in baseType.Properties)
+                    var baseProperties = baseType.Properties;
+                    for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
                     {
+                        var baseProperty = baseProperties[propertyIndex];
                         if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
                         {
                             inheritedPairs.Add((previous.Owner, previous.Property, baseType, baseProperty));
@@ -2789,8 +2804,9 @@ public sealed class TypeResolver
                     declaredNames.Add(own.Properties[i].Name);
                 }
 
-                foreach (var pair in inheritedPairs)
+                for (var pairIndex = 0; pairIndex < inheritedPairs.Count; pairIndex++)
                 {
+                    var pair = inheritedPairs[pairIndex];
                     // The pinned checker seeds its inheritance table with members declared on the
                     // current interface and skips base-vs-base identity checks for those names.
                     // Keep this TS2320 check scoped to pairs with distinct inherited origins.
@@ -2854,8 +2870,9 @@ public sealed class TypeResolver
                 }
             }
 
-            foreach (var property in own.Properties)
+            for (var propertyIndex = 0; propertyIndex < own.Properties.Count; propertyIndex++)
             {
+                var property = own.Properties[propertyIndex];
                 AddOrReplaceProperty(
                     properties,
                     property.Name,
@@ -2875,8 +2892,9 @@ public sealed class TypeResolver
             // already exists. Preserve that precedence so for example NodeListOf<TNode>'s own
             // numeric index signature overrides NodeList's Node-valued signature.
             indexSignatures.AddRange(own.IndexSignatures);
-            foreach (var inherited in inheritedIndexSignatures)
+            for (var inheritedIndex = 0; inheritedIndex < inheritedIndexSignatures.Count; inheritedIndex++)
             {
+                var inherited = inheritedIndexSignatures[inheritedIndex];
                 if (!indexSignatures.Any(existing => TypeRelations.AreIdentical(existing.KeyType, inherited.KeyType)))
                 {
                     indexSignatures.Add(inherited);

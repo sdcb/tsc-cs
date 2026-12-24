@@ -104,7 +104,10 @@ public sealed partial class DeclarationEmitter
 
     internal static Dictionary<string, SourceFileSyntax> BuildProjectFileIndex(IEnumerable<SourceFileSyntax>? projectSyntax)
     {
-        var index = new Dictionary<string, SourceFileSyntax>(StringComparer.OrdinalIgnoreCase);
+        var initialCapacity = projectSyntax is IReadOnlyCollection<SourceFileSyntax> collection
+            ? collection.Count
+            : 0;
+        var index = new Dictionary<string, SourceFileSyntax>(initialCapacity, StringComparer.OrdinalIgnoreCase);
         if (projectSyntax is not null)
         {
             foreach (var file in projectSyntax)
@@ -130,6 +133,7 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
+        _selectedStatements.EnsureCapacity(Math.Max(16, sourceFile.Statements.Count));
         var normalizedSourcePath = NormalizeProjectPathCached(sourceFile.Source.FilePath);
         if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
         {
