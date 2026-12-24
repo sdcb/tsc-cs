@@ -2136,7 +2136,7 @@ public sealed partial class Checker
                         CheckFunctionDeclaration(function);
                         break;
                     case ClassDeclarationSyntax classDeclaration:
-                        CheckLegacyClassMemberDecorators(classDeclaration.Members);
+                        CheckLegacyClassMemberDecorators(classDeclaration.Members, classDeclaration.TypeParameters);
                         CheckClassStaticBlocks(classDeclaration);
                         break;
                     case EnumDeclarationSyntax enumDeclaration:
@@ -2364,7 +2364,7 @@ public sealed partial class Checker
                         CheckEnumDeclaration(enumDeclaration, enumSymbol);
                         break;
                     case ClassDeclarationSyntax classDeclaration:
-                        CheckLegacyClassMemberDecorators(classDeclaration.Members);
+                        CheckLegacyClassMemberDecorators(classDeclaration.Members, classDeclaration.TypeParameters);
                         CheckClassStaticBlocks(classDeclaration);
                         break;
                     case ExpressionStatementSyntax:
@@ -3182,7 +3182,7 @@ public sealed partial class Checker
                     }
                 }
 
-                CheckLegacyClassMemberDecorators(nestedClass.Members);
+                CheckLegacyClassMemberDecorators(nestedClass.Members, nestedClass.TypeParameters);
                 CheckClassStaticBlocks(nestedClass);
                 return FlowResult.FallThrough(_flow.Clone());
             case LabeledStatementSyntax labeledStatement:
@@ -20024,7 +20024,7 @@ public sealed partial class Checker
         }
 
         CheckClassDecorators(expression.Decorators, isClassExpression: true);
-        CheckLegacyClassMemberDecorators(expression.Members);
+        CheckLegacyClassMemberDecorators(expression.Members, expression.TypeParameters);
         if (_diagnosticSuppressionDepth == 0 && _checkedClassExpressionSuperCalls.Add(expression))
         {
             CheckDerivedClassConstructorSuperCalls(expression.HeritageClauses, expression.Members);
@@ -20040,39 +20040,58 @@ public sealed partial class Checker
         return constructor;
     }
 
-    private void CheckLegacyClassMemberDecorators(IReadOnlyList<ClassElementSyntax> members)
+    private void CheckLegacyClassMemberDecorators(
+        IReadOnlyList<ClassElementSyntax> members,
+        IReadOnlyList<TypeParameterSyntax> typeParameters)
     {
-        if (Options?.EffectiveExperimentalDecorators != true)
+        var pushedTypeEnvironment = typeParameters.Count > 0;
+        if (pushedTypeEnvironment)
         {
-            CheckStandardClassMemberDecorators(members);
-            CheckStandardParameterDecorators(members);
-            return;
+            _typeEnvironments.Push(
+                _resolver.CreateTypeArgumentMap(typeParameters, CurrentTypeEnvironment));
         }
 
-        foreach (var member in members)
+        try
         {
-            if (member.HasDecorators && HasPrivateIdentifierName(member))
+            if (Options?.EffectiveExperimentalDecorators != true)
             {
-                // Mirrors NodeCanBeDecorated for legacy decorators: private identifiers
-                // cannot be decorated. Grammar checking returns before signature checking.
-                Report(member.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
-                continue;
+                CheckStandardClassMemberDecorators(members);
+                CheckStandardParameterDecorators(members);
+                return;
             }
 
-            if (member is PropertyDeclarationSyntax property)
+            foreach (var member in members)
             {
-                var runtimeArguments = (property.Modifiers & SyntaxModifiers.Accessor) != 0 ? 3 : 2;
-                foreach (var decorator in property.Decorators)
+                if (member.HasDecorators && HasPrivateIdentifierName(member))
                 {
-                    CheckLegacyPropertyDecorator(decorator, runtimeArguments);
+                    // Mirrors NodeCanBeDecorated for legacy decorators: private identifiers
+                    // cannot be decorated. Grammar checking returns before signature checking.
+                    Report(member.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
+                    continue;
+                }
+
+                if (member is PropertyDeclarationSyntax property)
+                {
+                    var runtimeArguments = (property.Modifiers & SyntaxModifiers.Accessor) != 0 ? 3 : 2;
+                    foreach (var decorator in property.Decorators)
+                    {
+                        CheckLegacyPropertyDecorator(decorator, runtimeArguments);
+                    }
+                }
+                else if (member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+                {
+                    foreach (var decorator in member.Decorators)
+                    {
+                        CheckLegacyMethodDecorator(decorator);
+                    }
                 }
             }
-            else if (member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+        }
+        finally
+        {
+            if (pushedTypeEnvironment)
             {
-                foreach (var decorator in member.Decorators)
-                {
-                    CheckLegacyMethodDecorator(decorator);
-                }
+                _typeEnvironments.Pop();
             }
         }
     }
