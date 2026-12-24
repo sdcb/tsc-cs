@@ -7076,7 +7076,34 @@ public static class TypeRelations
             }
         }
 
+        // Provenance: pinned typescript-go internal/checker/relater.go getMinArgumentCountEx.
+        // Trailing parameters whose type includes void are optional for arity compatibility
+        // (for example Promise<void> executor resolve is assignable to () => void).
+        for (var i = minimum - 1; i >= 0; i--)
+        {
+            var parameterType = TryGetSignatureParameterTypeAtPosition(signature, i);
+            if (parameterType is null || !ContainsVoidType(parameterType))
+            {
+                break;
+            }
+
+            minimum = i;
+        }
+
         return minimum;
+    }
+
+    private static bool ContainsVoidType(TsType rawType)
+    {
+        var type = Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "void" } => true,
+            UnionType union => union.Types.Any(ContainsVoidType),
+            IntersectionType intersection => intersection.Types.Any(ContainsVoidType),
+            TypeParameterType { ActualConstraint: { } constraint } => ContainsVoidType(constraint),
+            _ => false,
+        };
     }
 
     private static TsType? TryGetSignatureParameterTypeAtPosition(FunctionType signature, int position)
