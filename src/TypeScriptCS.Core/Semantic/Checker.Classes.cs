@@ -1231,6 +1231,12 @@ public sealed partial class Checker
                     continue;
                 }
 
+                if (TypeResolver.IsProvisionalOrIncompleteType(derivedType) ||
+                    TypeResolver.IsProvisionalOrIncompleteType(baseType))
+                {
+                    continue;
+                }
+
                 if (TypeRelations.TryCheckAssignable(derivedType, baseType, out var failure))
                 {
                     continue;
