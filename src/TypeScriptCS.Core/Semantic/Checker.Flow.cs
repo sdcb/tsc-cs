@@ -73,6 +73,8 @@ public sealed partial class Checker
     {
         public Dictionary<ValueSymbol, bool> Assigned { get; } = new(ReferenceEqualityComparer.Instance);
 
+        public HashSet<ValueSymbol>? OuterVariables { get; set; }
+
         public Dictionary<ValueSymbol, TsType> Narrowed { get; } = new(ReferenceEqualityComparer.Instance);
 
         public Dictionary<FlowPath, TsType> Paths { get; } = new();
@@ -106,6 +108,7 @@ public sealed partial class Checker
                 IsUnreachable = IsUnreachable,
                 JumpKind = JumpKind,
                 Owner = Owner,
+                OuterVariables = OuterVariables,
             };
             foreach (var pair in Assigned)
             {
@@ -173,6 +176,29 @@ public sealed partial class Checker
     private void CopyCapturedArrowFlow(FlowState target)
     {
         ActivateFlowChecker();
+        var outerVariables = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        var skipArrowScope = true;
+        foreach (var scope in _localScopes)
+        {
+            if (skipArrowScope)
+            {
+                skipArrowScope = false;
+                continue;
+            }
+
+            foreach (var symbol in scope.Values)
+            {
+                outerVariables.Add(symbol);
+            }
+        }
+
+        foreach (var symbol in _values.Values)
+        {
+            outerVariables.Add(symbol);
+        }
+
+        target.OuterVariables = outerVariables;
+
         foreach (var pair in _flow.Narrowed)
         {
             if (pair.Key.IsConst)
@@ -361,113 +387,7 @@ public sealed partial class Checker
         for (var i = 1; i < inputs.Length; i++)
         {
             var other = inputs[i];
-            merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
-            var assignedSymbols = new List<ValueSymbol>(merged.Assigned.Keys);
-            foreach (var symbol in other.Assigned.Keys)
-            {
-                if (!assignedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
-                {
-                    assignedSymbols.Add(symbol);
-                }
-            }
-
-            foreach (var symbol in assignedSymbols)
-            {
-                var leftAssigned = merged.Assigned.TryGetValue(symbol, out var leftValue) && leftValue;
-                var rightAssigned = other.Assigned.TryGetValue(symbol, out var rightValue) && rightValue;
-                merged.Assigned[symbol] = leftAssigned && rightAssigned;
-            }
-
-            var narrowedSymbols = new List<ValueSymbol>(merged.Narrowed.Keys);
-            foreach (var symbol in other.Narrowed.Keys)
-            {
-                if (!narrowedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
-                {
-                    narrowedSymbols.Add(symbol);
-                }
-            }
-
-            foreach (var symbol in narrowedSymbols)
-            {
-                var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
-                var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
-                if (hasLeft && hasRight && FlowTypesMatch(leftType!, rightType!))
-                {
-                    merged.Narrowed[symbol] = leftType!;
-                    continue;
-                }
-
-                if (hasLeft && hasRight &&
-                    TypeRelations.Materialize(leftType!) is TypeParameterType leftParameter &&
-                    TypeRelations.Materialize(rightType!) is TypeParameterType rightParameter &&
-                    ReferenceEquals(leftParameter.Identity, rightParameter.Identity))
-                {
-                    if (leftParameter.Constraint is not null && rightParameter.Constraint is not null)
-                    {
-                        var combined = new UnionType([leftParameter.Constraint, rightParameter.Constraint]);
-                        if (FlowTypesMatch(combined, symbol.Type))
-                        {
-                            merged.Narrowed.Remove(symbol);
-                        }
-                        else
-                        {
-                            merged.Narrowed[symbol] = leftParameter.Narrow(combined);
-                        }
-                    }
-                    else
-                    {
-                        merged.Narrowed.Remove(symbol);
-                    }
-
-                    continue;
-                }
-
-                if (hasLeft && hasRight && symbol.Type is not PrimitiveType { IsAny: true })
-                {
-                    var union = new UnionType([leftType!, rightType!]);
-                    if (!FlowTypesMatch(union, symbol.Type))
-                    {
-                        merged.Narrowed[symbol] = union;
-                    }
-                    else
-                    {
-                        merged.Narrowed.Remove(symbol);
-                    }
-
-                    continue;
-                }
-
-                merged.Narrowed.Remove(symbol);
-            }
-
-            foreach (var path in merged.Paths.Keys.ToArray())
-            {
-                if (!other.Paths.TryGetValue(path, out var rightPathType))
-                {
-                    merged.Paths.Remove(path);
-                    continue;
-                }
-
-                var leftPathType = merged.Paths[path];
-                if (FlowTypesMatch(leftPathType, rightPathType))
-                {
-                    continue;
-                }
-
-                var combinedPathType = new UnionType([leftPathType, rightPathType]);
-                var rootType = GetFlowType(merged, path.Root);
-                var originalPathType = path.Property is null
-                    ? rootType
-                    : GetPropertyPathTypeForNarrowing(rootType, path.Property, out _);
-                if (FlowTypesMatch(combinedPathType, originalPathType))
-                {
-                    merged.Paths.Remove(path);
-                }
-                else
-                {
-                    merged.Paths[path] = combinedPathType;
-                }
-            }
+            MergeFlowStateMaps(merged, other);
         }
 
         merged.JumpKind = inputs.All(state => state.JumpKind == inputs[0].JumpKind)
@@ -475,6 +395,144 @@ public sealed partial class Checker
             : FlowJumpKind.None;
         merged.Owner = this;
         return merged;
+    }
+
+    private void MergeFlowStateMaps(FlowState merged, FlowState other)
+    {
+        merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
+        MergeAssignedState(merged, other);
+        MergeNarrowedState(merged, other);
+        MergeNarrowedPaths(merged, other);
+    }
+
+    private static void MergeAssignedState(FlowState merged, FlowState other)
+    {
+        var assignedSymbols = new List<ValueSymbol>(merged.Assigned.Keys);
+        foreach (var symbol in other.Assigned.Keys)
+        {
+            if (!assignedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
+            {
+                assignedSymbols.Add(symbol);
+            }
+        }
+
+        foreach (var symbol in assignedSymbols)
+        {
+            var hasLeft = merged.Assigned.TryGetValue(symbol, out var leftValue);
+            var hasRight = other.Assigned.TryGetValue(symbol, out var rightValue);
+            if (hasLeft && hasRight)
+            {
+                merged.Assigned[symbol] = leftValue && rightValue;
+            }
+            else if (merged.OuterVariables?.Contains(symbol) == true)
+            {
+                // Captured outer variables are not part of the closure's own
+                // definite-assignment graph. An assignment in one branch must not
+                // turn the variable into a locally-unassigned variable after merge.
+                merged.Assigned.Remove(symbol);
+            }
+            else
+            {
+                merged.Assigned[symbol] = false;
+            }
+        }
+    }
+
+    private void MergeNarrowedState(FlowState merged, FlowState other)
+    {
+        var narrowedSymbols = new List<ValueSymbol>(merged.Narrowed.Keys);
+        foreach (var symbol in other.Narrowed.Keys)
+        {
+            if (!narrowedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
+            {
+                narrowedSymbols.Add(symbol);
+            }
+        }
+
+        foreach (var symbol in narrowedSymbols)
+        {
+            var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
+            var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
+            if (hasLeft && hasRight && FlowTypesMatch(leftType!, rightType!))
+            {
+                merged.Narrowed[symbol] = leftType!;
+                continue;
+            }
+
+            if (hasLeft && hasRight &&
+                TypeRelations.Materialize(leftType!) is TypeParameterType leftParameter &&
+                TypeRelations.Materialize(rightType!) is TypeParameterType rightParameter &&
+                ReferenceEquals(leftParameter.Identity, rightParameter.Identity))
+            {
+                if (leftParameter.Constraint is not null && rightParameter.Constraint is not null)
+                {
+                    var combined = new UnionType([leftParameter.Constraint, rightParameter.Constraint]);
+                    if (FlowTypesMatch(combined, symbol.Type))
+                    {
+                        merged.Narrowed.Remove(symbol);
+                    }
+                    else
+                    {
+                        merged.Narrowed[symbol] = leftParameter.Narrow(combined);
+                    }
+                }
+                else
+                {
+                    merged.Narrowed.Remove(symbol);
+                }
+
+                continue;
+            }
+
+            if (hasLeft && hasRight && symbol.Type is not PrimitiveType { IsAny: true })
+            {
+                var union = new UnionType([leftType!, rightType!]);
+                if (!FlowTypesMatch(union, symbol.Type))
+                {
+                    merged.Narrowed[symbol] = union;
+                }
+                else
+                {
+                    merged.Narrowed.Remove(symbol);
+                }
+
+                continue;
+            }
+
+            merged.Narrowed.Remove(symbol);
+        }
+    }
+
+    private void MergeNarrowedPaths(FlowState merged, FlowState other)
+    {
+        foreach (var path in merged.Paths.Keys.ToArray())
+        {
+            if (!other.Paths.TryGetValue(path, out var rightPathType))
+            {
+                merged.Paths.Remove(path);
+                continue;
+            }
+
+            var leftPathType = merged.Paths[path];
+            if (FlowTypesMatch(leftPathType, rightPathType))
+            {
+                continue;
+            }
+
+            var combinedPathType = new UnionType([leftPathType, rightPathType]);
+            var rootType = GetFlowType(merged, path.Root);
+            var originalPathType = path.Property is null
+                ? rootType
+                : GetPropertyPathTypeForNarrowing(rootType, path.Property, out _);
+            if (FlowTypesMatch(combinedPathType, originalPathType))
+            {
+                merged.Paths.Remove(path);
+            }
+            else
+            {
+                merged.Paths[path] = combinedPathType;
+            }
+        }
     }
 
     private FlowResult CheckTryStatement(TryStatementSyntax tryStatement)
@@ -821,6 +879,15 @@ public sealed partial class Checker
                         ApplyNarrowing(state, binary.Left, true);
                         ApplyNarrowing(state, binary.Right, true);
                     }
+                    else
+                    {
+                        var leftFalse = state.Clone();
+                        ApplyNarrowing(leftFalse, binary.Left, false);
+                        var rightFalse = state.Clone();
+                        ApplyNarrowing(rightFalse, binary.Left, true);
+                        ApplyNarrowing(rightFalse, binary.Right, false);
+                        MergeLogicalAlternativeStates(state, leftFalse, rightFalse);
+                    }
 
                     return;
                 case SyntaxKind.BarBarToken:
@@ -828,6 +895,23 @@ public sealed partial class Checker
                     {
                         ApplyNarrowing(state, binary.Left, false);
                         ApplyNarrowing(state, binary.Right, false);
+                    }
+                    else if (IsFalseLiteral(binary.Left))
+                    {
+                        ApplyNarrowing(state, binary.Right, true);
+                    }
+                    else if (IsFalseLiteral(binary.Right))
+                    {
+                        ApplyNarrowing(state, binary.Left, true);
+                    }
+                    else
+                    {
+                        var leftTrue = state.Clone();
+                        ApplyNarrowing(leftTrue, binary.Left, true);
+                        var rightTrue = state.Clone();
+                        ApplyNarrowing(rightTrue, binary.Left, false);
+                        ApplyNarrowing(rightTrue, binary.Right, true);
+                        MergeLogicalAlternativeStates(state, leftTrue, rightTrue);
                     }
 
                     return;
@@ -854,6 +938,39 @@ public sealed partial class Checker
 
         ApplyNarrowingToPath(state, condition, NarrowTypeForTruthy, truthy: whenTrue);
     }
+
+    private void MergeLogicalAlternativeStates(FlowState target, FlowState first, FlowState second)
+    {
+        target.IsUnreachable = first.IsUnreachable;
+        target.JumpKind = first.JumpKind;
+        target.Owner = this;
+        target.Assigned.Clear();
+        foreach (var pair in first.Assigned)
+        {
+            target.Assigned[pair.Key] = pair.Value;
+        }
+
+        target.Narrowed.Clear();
+        foreach (var pair in first.Narrowed)
+        {
+            target.Narrowed[pair.Key] = pair.Value;
+        }
+
+        target.Paths.Clear();
+        foreach (var pair in first.Paths)
+        {
+            target.Paths[pair.Key] = pair.Value;
+        }
+
+        target.Conditions.Clear();
+        target.Conditions.AddRange(first.Conditions);
+        MergeFlowStateMaps(target, second);
+        ActivateFlowChecker();
+        _flowMutationEpoch++;
+    }
+
+    private static bool IsFalseLiteral(ExpressionSyntax expression) =>
+        expression is LiteralExpressionSyntax { Kind: SyntaxKind.FalseLiteralExpression };
 
     private void MarkExecutedAssignments(FlowState state, ExpressionSyntax expression)
     {
@@ -2305,9 +2422,29 @@ public sealed partial class Checker
     private TsType NarrowTypeForTypeof(TsType type, string kind, bool keep)
     {
         type = TypeRelations.Materialize(type);
-        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
+        if (type is PrimitiveType { IsAny: true } || type is DeferredType)
         {
             return type;
+        }
+
+        if (type is PrimitiveType { DisplayName: "unknown" })
+        {
+            if (!keep)
+            {
+                return type;
+            }
+
+            return kind switch
+            {
+                "string" => PrimitiveType.String,
+                "number" => PrimitiveType.Number,
+                "boolean" => PrimitiveType.Boolean,
+                "bigint" => PrimitiveType.BigInt,
+                "symbol" => PrimitiveType.Symbol,
+                "undefined" => PrimitiveType.Undefined,
+                "object" => PrimitiveType.Object,
+                _ => type,
+            };
         }
 
         if (type is UnionType union)
