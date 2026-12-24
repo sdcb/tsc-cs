@@ -1972,6 +1972,39 @@ public sealed partial class Checker
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var functionScope = _localScopes.Peek();
         var functionFlow = new FlowState();
+        if (_sourceFile.IsExternalModule)
+        {
+            var capturedVariables = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+            var skipFunctionScope = true;
+            foreach (var scope in _localScopes)
+            {
+                if (skipFunctionScope)
+                {
+                    skipFunctionScope = false;
+                    continue;
+                }
+
+                foreach (var captured in scope.Values)
+                {
+                    capturedVariables.Add(captured);
+                }
+            }
+
+            foreach (var topLevel in _values.Values)
+            {
+                capturedVariables.Add(topLevel);
+            }
+
+            functionFlow.OuterVariables = capturedVariables;
+            foreach (var assignment in _flow.Assigned)
+            {
+                if (capturedVariables.Contains(assignment.Key))
+                {
+                    functionFlow.Assigned[assignment.Key] = assignment.Value;
+                }
+            }
+        }
+
         var runtimeParameterOffset = 0;
         if (declaration.Parameters.Count > 0 &&
             declaration.Parameters[0].Name is IdentifierNameSyntax { Value: "this" })
@@ -4085,7 +4118,7 @@ public sealed partial class Checker
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(arrow),
             AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
-            NonNullExpressionSyntax nonNull => RemoveNullish(CheckNonNullAssertion(nonNull)),
+            NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } functionContext
                 ? CheckFunctionExpression(functionExpression, functionContext)
@@ -4435,6 +4468,16 @@ public sealed partial class Checker
         {
             _nonNullOperandDepth--;
         }
+    }
+
+    private TsType CheckNonNullExpressionType(NonNullExpressionSyntax nonNull)
+    {
+        // Provenance: pinned typescript-go checkNonNullType returns errorType when removing
+        // nullish constituents leaves nullish/never, preventing property-access cascades.
+        var nonNullType = RemoveNullish(CheckNonNullAssertion(nonNull));
+        return nonNullType is PrimitiveType { IsNever: true }
+            ? ErrorType.Instance
+            : nonNullType;
     }
 
     private bool IsBenignUnassigned(ValueSymbol symbol)
