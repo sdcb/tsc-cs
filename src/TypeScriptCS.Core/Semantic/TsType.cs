@@ -1685,7 +1685,29 @@ public sealed record RelationFailure(string Message, IReadOnlyList<string> Chain
 
 public static class TypeRelations
 {
-    private readonly record struct ComparisonPair(object SourceKey, object TargetKey);
+    private readonly record struct ComparisonPair(object SourceKey, object TargetKey)
+    {
+        public override int GetHashCode()
+        {
+            // TsType keys in relation pairs are reference-identified. Reuse TsType's cached
+            // identity hash instead of repeatedly entering the runtime identity-hash helper.
+            var sourceHash = GetKeyHashCode(SourceKey);
+            var targetHash = GetKeyHashCode(TargetKey);
+            return unchecked((sourceHash * 397) ^ targetHash);
+        }
+
+        private static int GetKeyHashCode(object key) =>
+            key is TsType type ? type.EnsureIdentityHashCode() : key.GetHashCode();
+    }
+
+    private sealed class TypeIdentityComparer : IEqualityComparer<TsType>
+    {
+        public static readonly TypeIdentityComparer Instance = new();
+
+        public bool Equals(TsType? left, TsType? right) => ReferenceEquals(left, right);
+
+        public int GetHashCode(TsType type) => type.EnsureIdentityHashCode();
+    }
 
     [ThreadStatic]
     private static bool t_exactOptionalPropertyTypes;
@@ -1753,6 +1775,9 @@ public static class TypeRelations
     public static bool TryCheckAssignable(TsType source, TsType target, out RelationFailure failure) =>
         CheckAssignable(source, target, out failure!);
 
+    private static TsType MaterializeIfDeferred(TsType type) =>
+        type is DeferredType ? Materialize(type) : type;
+
     private static bool CheckAssignable(TsType source, TsType target, out RelationFailure? failure)
     {
         var active = t_activePool is { Count: > 0 } activePool
@@ -1813,8 +1838,8 @@ public static class TypeRelations
             return true;
         }
 
-        var source = Materialize(rawSource);
-        var target = Materialize(rawTarget);
+        var source = MaterializeIfDeferred(rawSource);
+        var target = MaterializeIfDeferred(rawTarget);
 
         if (ReferenceEquals(source, target))
         {
@@ -2658,8 +2683,10 @@ public static class TypeRelations
                 {
                     foreach (var targetSignature in targetObj.IndexSignatures)
                     {
-                        var sourceSignature = sourceObj.IndexSignatures.FirstOrDefault(signature =>
-                            signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName);
+                        var sourceSignature = FindIndexSignature(
+                            sourceObj.IndexSignatures,
+                            targetSignature.KeyType.DisplayName,
+                            allowNumericSourceForString: false);
                         if (sourceSignature is not null &&
                             !IsAssignableTo(
                                 BindMemberThis(sourceSignature.ValueType, sourceObj, CanBindReceiverThis(sourceObj)),
@@ -3727,7 +3754,7 @@ public static class TypeRelations
 
     private static bool IsDefinitelyNonNullable(TsType rawType)
     {
-        var type = Materialize(rawType);
+        var type = MaterializeIfDeferred(rawType);
         return type switch
         {
             PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
@@ -4134,12 +4161,43 @@ public static class TypeRelations
 
         var bindSourceThis = CanBindReceiverThis(source);
         var bindTargetThis = CanBindReceiverThis(target);
-        var missing = target.Properties
-            .Where(targetProperty => !targetProperty.IsOptional && source.Properties.All(sourceProperty => sourceProperty.Name != targetProperty.Name))
-            .ToArray();
-        if (missing.Length > 0)
+        var targetProperties = target.Properties;
+        IReadOnlyList<TsProperty>? sourceProperties = null;
+        var missingCount = 0;
+        for (var i = 0; i < targetProperties.Count; i++)
         {
-            if (missing.Length == 1)
+            var targetProperty = targetProperties[i];
+            if (targetProperty.IsOptional)
+            {
+                continue;
+            }
+
+            sourceProperties ??= source.Properties;
+            if (!HasPropertyNamed(sourceProperties, targetProperty.Name))
+            {
+                missingCount++;
+            }
+        }
+
+        if (missingCount > 0)
+        {
+            var missing = new TsProperty[Math.Min(missingCount, 4)];
+            var captured = 0;
+            for (var i = 0; i < targetProperties.Count; i++)
+            {
+                var targetProperty = targetProperties[i];
+                if (targetProperty.IsOptional || HasPropertyNamed(sourceProperties!, targetProperty.Name))
+                {
+                    continue;
+                }
+
+                if (captured < missing.Length)
+                {
+                    missing[captured++] = targetProperty;
+                }
+            }
+
+            if (missingCount == 1)
             {
                 failure = RelationFailure.Simple(
                     $"Property '{missing[0].Name}' is missing in type '{source.DisplayName}' but required in type '{target.DisplayName}'.",
@@ -4147,10 +4205,14 @@ public static class TypeRelations
                 return false;
             }
 
-            var names = string.Join(", ", missing.Take(4).Select(static property => property.Name));
-            failure = missing.Length > 5
+            var names = missing.Length == 2
+                ? missing[0].Name + ", " + missing[1].Name
+                : missing.Length == 3
+                    ? missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name
+                    : missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name + ", " + missing[3].Name;
+            failure = missingCount > 5
                 ? RelationFailure.Simple(
-                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}, and {missing.Length - 4} more.",
+                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}, and {missingCount - 4} more.",
                     2740)
                 : RelationFailure.Simple(
                     $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}",
@@ -4158,17 +4220,30 @@ public static class TypeRelations
             return false;
         }
 
-        var checkedIndexKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var targetSignature in target.IndexSignatures)
+        var targetIndexSignatures = target.IndexSignatures;
+        for (var targetSignatureIndex = 0; targetSignatureIndex < targetIndexSignatures.Count; targetSignatureIndex++)
         {
-            if (!checkedIndexKeys.Add(targetSignature.KeyType.DisplayName))
+            var targetSignature = targetIndexSignatures[targetSignatureIndex];
+            var duplicateTargetSignature = false;
+            for (var previousIndex = 0; previousIndex < targetSignatureIndex; previousIndex++)
+            {
+                if (targetIndexSignatures[previousIndex].KeyType.DisplayName == targetSignature.KeyType.DisplayName)
+                {
+                    duplicateTargetSignature = true;
+                    break;
+                }
+            }
+
+            if (duplicateTargetSignature)
             {
                 continue;
             }
 
             var targetIndexType = BindMemberThis(targetSignature.ValueType, target, bindTargetThis);
-            foreach (var property in source.Properties)
+            var currentSourceProperties = sourceProperties ??= source.Properties;
+            for (var propertyIndex = 0; propertyIndex < currentSourceProperties.Count; propertyIndex++)
             {
+                var property = currentSourceProperties[propertyIndex];
                 if (targetSignature.KeyType.DisplayName == "number" && !IsNumericPropertyName(property.Name))
                 {
                     continue;
@@ -4187,9 +4262,10 @@ public static class TypeRelations
                 }
             }
 
-            var sourceSignature = source.IndexSignatures.FirstOrDefault(signature =>
-                signature.KeyType.DisplayName == targetSignature.KeyType.DisplayName ||
-                targetSignature.KeyType.DisplayName == "string" && signature.KeyType.DisplayName == "number");
+            var sourceSignature = FindIndexSignature(
+                source.IndexSignatures,
+                targetSignature.KeyType.DisplayName,
+                allowNumericSourceForString: true);
             if (sourceSignature is not null &&
                 !IsAssignableTo(BindMemberThis(sourceSignature.ValueType, source, bindSourceThis), targetIndexType, active, out var sourceIndexFailure))
             {
@@ -4204,9 +4280,15 @@ public static class TypeRelations
             }
         }
 
-        foreach (var targetProperty in target.Properties)
+        if (targetProperties.Count > 0)
         {
-            var sourceProperty = source.Properties.FirstOrDefault(property => property.Name == targetProperty.Name);
+            sourceProperties ??= source.Properties;
+        }
+
+        for (var targetPropertyIndex = 0; targetPropertyIndex < targetProperties.Count; targetPropertyIndex++)
+        {
+            var targetProperty = targetProperties[targetPropertyIndex];
+            var sourceProperty = FindPropertyByName(sourceProperties!, targetProperty.Name);
             if (sourceProperty is null)
             {
                 continue;
@@ -4370,7 +4452,26 @@ public static class TypeRelations
         return bound ?? signatures;
     }
 
-    private static FunctionType EraseCallSignatureGenerics(FunctionType signature)
+    private static IReadOnlyList<FunctionType> EraseCallSignatureGenerics(IReadOnlyList<FunctionType> signatures)
+    {
+        FunctionType[]? erased = null;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            var replacement = EraseCallSignatureGenericsCore(signature);
+            if (ReferenceEquals(replacement, signature))
+            {
+                continue;
+            }
+
+            erased ??= signatures.ToArray();
+            erased[i] = replacement;
+        }
+
+        return erased ?? signatures;
+    }
+
+    private static FunctionType EraseCallSignatureGenericsCore(FunctionType signature)
     {
         if (signature.TypeParameters.Count == 0)
         {
@@ -4383,9 +4484,13 @@ public static class TypeRelations
             mapping[typeParameter.Identity] = PrimitiveType.Any;
         }
 
-        var parameters = signature.Parameters
-            .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
-            .ToArray();
+        var parameters = new ParameterType[signature.Parameters.Count];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = signature.Parameters[i];
+            parameters[i] = parameter with { Type = Substitute(parameter.Type, mapping) };
+        }
+
         var returnType = Substitute(signature.ReturnType, mapping);
         var typePredicate = signature.TypePredicate is { } predicate
             ? new TypePredicateInfo(predicate.ParameterName, Substitute(predicate.AssertedType, mapping))
@@ -4399,7 +4504,26 @@ public static class TypeRelations
             aliasDisplayName: signature.AliasDisplayName);
     }
 
-    private static ConstructorType EraseConstructSignatureGenerics(ConstructorType signature)
+    private static IReadOnlyList<ConstructorType> EraseConstructSignatureGenerics(IReadOnlyList<ConstructorType> signatures)
+    {
+        ConstructorType[]? erased = null;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            var replacement = EraseConstructSignatureGenericsCore(signature);
+            if (ReferenceEquals(replacement, signature))
+            {
+                continue;
+            }
+
+            erased ??= signatures.ToArray();
+            erased[i] = replacement;
+        }
+
+        return erased ?? signatures;
+    }
+
+    private static ConstructorType EraseConstructSignatureGenericsCore(ConstructorType signature)
     {
         if (signature.TypeParameters.Count == 0)
         {
@@ -4412,9 +4536,13 @@ public static class TypeRelations
             mapping[typeParameter.Identity] = PrimitiveType.Any;
         }
 
-        var parameters = signature.Parameters
-            .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
-            .ToArray();
+        var parameters = new ParameterType[signature.Parameters.Count];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = signature.Parameters[i];
+            parameters[i] = parameter with { Type = Substitute(parameter.Type, mapping) };
+        }
+
         var instanceType = Substitute(signature.InstanceType, mapping);
         return new ConstructorType(parameters, instanceType, signature.Name, []);
     }
@@ -4438,8 +4566,8 @@ public static class TypeRelations
 
         if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
         {
-            sourceSignatures = sourceSignatures.Select(EraseCallSignatureGenerics).ToArray();
-            targetSignatures = targetSignatures.Select(EraseCallSignatureGenerics).ToArray();
+            sourceSignatures = EraseCallSignatureGenerics(sourceSignatures);
+            targetSignatures = EraseCallSignatureGenerics(targetSignatures);
         }
 
         foreach (var targetSignature in targetSignatures)
@@ -4485,8 +4613,8 @@ public static class TypeRelations
 
         if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
         {
-            sourceSignatures = sourceSignatures.Select(EraseConstructSignatureGenerics).ToArray();
-            targetSignatures = targetSignatures.Select(EraseConstructSignatureGenerics).ToArray();
+            sourceSignatures = EraseConstructSignatureGenerics(sourceSignatures);
+            targetSignatures = EraseConstructSignatureGenerics(targetSignatures);
         }
 
         foreach (var targetSignature in targetSignatures)
@@ -4589,6 +4717,52 @@ public static class TypeRelations
 
     private static bool IsMethodLikeProperty(TsProperty property) =>
         property.DeclarationName is null && property.NameSpan is null;
+
+    private static bool HasPropertyNamed(IReadOnlyList<TsProperty> properties, string name)
+    {
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (properties[i].Name == name)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static TsProperty? FindPropertyByName(IReadOnlyList<TsProperty> properties, string name)
+    {
+        for (var i = 0; i < properties.Count; i++)
+        {
+            var property = properties[i];
+            if (property.Name == name)
+            {
+                return property;
+            }
+        }
+
+        return null;
+    }
+
+    private static IndexSignatureType? FindIndexSignature(
+        IReadOnlyList<IndexSignatureType> signatures,
+        string targetKeyName,
+        bool allowNumericSourceForString)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            var sourceKeyName = signature.KeyType.DisplayName;
+            if (sourceKeyName == targetKeyName ||
+                allowNumericSourceForString && targetKeyName == "string" && sourceKeyName == "number")
+            {
+                return signature;
+            }
+        }
+
+        return null;
+    }
 
     private static bool IsNumericPropertyName(string name)
     {
@@ -7149,8 +7323,8 @@ public static class TypeRelations
     /// </summary>
     internal static bool AreIdentical(TsType left, TsType right)
     {
-        var materializedLeft = Materialize(left);
-        var materializedRight = Materialize(right);
+        var materializedLeft = MaterializeIfDeferred(left);
+        var materializedRight = MaterializeIfDeferred(right);
         if (materializedLeft is ObjectType { GenericSymbol: not null } leftObject &&
             materializedRight is ObjectType { GenericSymbol: not null } rightObject &&
             !ReferenceEquals(leftObject.GenericSymbol, rightObject.GenericSymbol) &&
@@ -7208,17 +7382,17 @@ public static class TypeRelations
 
     private static bool ContainsConditionalType(TsType rawType)
     {
-        var type = Materialize(rawType);
+        var type = MaterializeIfDeferred(rawType);
         var cached = type.ContainsConditionalTypeCache;
         if (cached != 0)
         {
             return cached == 2;
         }
 
-        var pooled = t_containsConditionalActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var pooled = t_containsConditionalActive ??= new HashSet<TsType>(TypeIdentityComparer.Instance);
         var active = pooled.Count == 0
             ? pooled
-            : new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+            : new HashSet<TsType>(TypeIdentityComparer.Instance);
         bool result;
         try
         {
@@ -7250,7 +7424,7 @@ public static class TypeRelations
             return false;
         }
 
-        var type = Materialize(rawType);
+        var type = MaterializeIfDeferred(rawType);
         var cached = type.ContainsConditionalTypeCache;
         if (cached != 0)
         {
@@ -7263,6 +7437,11 @@ public static class TypeRelations
             return true;
         }
 
+        if (type is not (ObjectType or FunctionType or ConstructorType or ArrayType or TupleType or UnionType or IntersectionType))
+        {
+            return false;
+        }
+
         if (!active.Add(type))
         {
             return false;
@@ -7272,18 +7451,15 @@ public static class TypeRelations
         {
             var result = type switch
             {
-                ObjectType obj => obj.Properties.Any(property => ContainsConditionalTypeCore(property.Type, active, depth + 1)) ||
-                    obj.IndexSignatures.Any(signature => ContainsConditionalTypeCore(signature.ValueType, active, depth + 1)) ||
-                    obj.CallSignatures.Any(signature => ContainsConditionalTypeCore(signature, active, depth + 1)) ||
-                    obj.ConstructSignatures.Any(signature => ContainsConditionalTypeCore(signature, active, depth + 1)),
+                ObjectType obj => ContainsConditionalTypeInObject(obj, active, depth),
                 FunctionType function => ContainsConditionalTypeCore(function.ReturnType, active, depth + 1) ||
-                    function.Parameters.Any(parameter => ContainsConditionalTypeCore(parameter.Type, active, depth + 1)),
+                    ContainsConditionalTypeInParameters(function.Parameters, active, depth),
                 ConstructorType constructor => ContainsConditionalTypeCore(constructor.InstanceType, active, depth + 1) ||
-                    constructor.Parameters.Any(parameter => ContainsConditionalTypeCore(parameter.Type, active, depth + 1)),
+                    ContainsConditionalTypeInParameters(constructor.Parameters, active, depth),
                 ArrayType array => ContainsConditionalTypeCore(array.ElementType, active, depth + 1),
-                TupleType tuple => tuple.ElementTypes.Any(element => ContainsConditionalTypeCore(element, active, depth + 1)),
-                UnionType union => union.Types.Any(member => ContainsConditionalTypeCore(member, active, depth + 1)),
-                IntersectionType intersection => intersection.Types.Any(member => ContainsConditionalTypeCore(member, active, depth + 1)),
+                TupleType tuple => ContainsConditionalTypeInTypes(tuple.ElementTypes, active, depth),
+                UnionType union => ContainsConditionalTypeInTypes(union.Types, active, depth),
+                IntersectionType intersection => ContainsConditionalTypeInTypes(intersection.Types, active, depth),
                 _ => false,
             };
             if (result && type is not DeferredType)
@@ -7297,6 +7473,79 @@ public static class TypeRelations
         {
             active.Remove(type);
         }
+    }
+
+    private static bool ContainsConditionalTypeInObject(ObjectType obj, HashSet<TsType> active, int depth)
+    {
+        var properties = obj.Properties;
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(properties[i].Type, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var indexSignatures = obj.IndexSignatures;
+        for (var i = 0; i < indexSignatures.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(indexSignatures[i].ValueType, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var callSignatures = obj.CallSignatures;
+        for (var i = 0; i < callSignatures.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(callSignatures[i], active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var constructSignatures = obj.ConstructSignatures;
+        for (var i = 0; i < constructSignatures.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(constructSignatures[i], active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsConditionalTypeInParameters(
+        IReadOnlyList<ParameterType> parameters,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(parameters[i].Type, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsConditionalTypeInTypes(
+        IReadOnlyList<TsType> types,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < types.Count; i++)
+        {
+            if (ContainsConditionalTypeCore(types[i], active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private sealed class IdentityComparisonContext
@@ -7317,8 +7566,8 @@ public static class TypeRelations
         IdentityComparisonContext context,
         int depth)
     {
-        var left = Materialize(rawLeft);
-        var right = Materialize(rawRight);
+        var left = MaterializeIfDeferred(rawLeft);
+        var right = MaterializeIfDeferred(rawRight);
         if (ReferenceEquals(left, right))
         {
             return true;
@@ -8035,8 +8284,8 @@ public static class TypeRelations
             return true;
         }
 
-        var source = Materialize(rawSource);
-        var target = Materialize(rawTarget);
+        var source = MaterializeIfDeferred(rawSource);
+        var target = MaterializeIfDeferred(rawTarget);
         if (ReferenceEquals(source, target) ||
             source.IsAny || target.IsAny ||
             source is PrimitiveType { DisplayName: "unknown" or "never" } ||
