@@ -851,7 +851,8 @@ public sealed partial class Checker
             () => ResolveClassStaticProperties(declaration, environment),
             environment,
             constructSignatures: [constructorSignature],
-            callSignatures: callSignatures);
+            callSignatures: callSignatures,
+            indexSignatureResolver: () => ResolveClassStaticIndexSignatures(declaration, environment));
     }
 
     private IReadOnlyList<ParameterType> ResolveClassConstructorParameters(
@@ -13191,6 +13192,11 @@ public sealed partial class Checker
                 return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
             }
 
+            if (TryGetExactIndexSignatureValueType(objectType, indexType, out var exactLiteralIndexType))
+            {
+                return exactLiteralIndexType;
+            }
+
             if (indexType is LiteralType literal && objectType.GetIndexValueType(literal.BaseType) is { } literalIndexType)
             {
                 return literalIndexType;
@@ -13198,12 +13204,52 @@ public sealed partial class Checker
         }
 
         if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitiveIndex &&
-            objectType.GetIndexValueType(primitiveIndex) is { } primitiveIndexType)
+            TryGetExactIndexSignatureValueType(objectType, primitiveIndex, out var exactPrimitiveIndexType))
+        {
+            return exactPrimitiveIndexType;
+        }
+
+        if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitiveFallback &&
+            objectType.GetIndexValueType(primitiveFallback) is { } primitiveIndexType)
         {
             return primitiveIndexType;
         }
 
         return objectType.IndexValueType ?? PrimitiveType.Any;
+    }
+
+    private static bool TryGetExactIndexSignatureValueType(
+        ObjectType objectType,
+        TsType indexType,
+        out TsType valueType)
+    {
+        var keyKind = GetIndexKeyKind(indexType);
+        if (keyKind is not null)
+        {
+            foreach (var signature in objectType.IndexSignatures)
+            {
+                if (TypeRelations.Materialize(signature.KeyType).DisplayName == keyKind)
+                {
+                    valueType = signature.ValueType;
+                    return true;
+                }
+            }
+
+            if (keyKind == "number")
+            {
+                foreach (var signature in objectType.IndexSignatures)
+                {
+                    if (TypeRelations.Materialize(signature.KeyType).DisplayName == "string")
+                    {
+                        valueType = signature.ValueType;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        valueType = PrimitiveType.Any;
+        return false;
     }
 
     private static TsType ResolveTupleIndexAccess(TupleType tuple, TsType indexType)
@@ -13727,7 +13773,14 @@ public sealed partial class Checker
                 access.Name.Span,
                 access.Expression.Span,
                 GetExpressionDisplayName(access.Expression));
-            var isReadonlyProperty = IsReadonlyPropertyWriteTarget(access, baseType, access.Name.Value);
+            var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
+            var isReadonlyProperty = hasExplicitProperty && IsReadonlyPropertyWriteTarget(access, baseType, access.Name.Value);
+            if (!hasExplicitProperty &&
+                TryGetReadonlyIndexSignatureForPropertyWrite(baseType, access.Name.Value, out var readonlyIndexOwner))
+            {
+                Report(access.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
+            }
+
             FlowPath? path = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null ? flowPath : null;
             return (targetType, null, path, isReadonlyProperty, isReadonlyProperty ? access.Name.Span : default, isReadonlyProperty ? access.Name.Value : null);
         }
@@ -13737,6 +13790,11 @@ public sealed partial class Checker
             var baseType = CheckExpression(element.Expression);
             var indexType = CheckExpression(element.ArgumentExpression);
             var targetType = ResolveElementAccessType(baseType, indexType);
+            if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
+            {
+                Report(element.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
+            }
+
             FlowPath? path = TryGetFlowPath(element, out var flowPath) && flowPath.Root is not null ? flowPath : null;
             return (targetType, null, path, false, default, null);
         }

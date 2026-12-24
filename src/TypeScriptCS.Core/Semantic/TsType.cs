@@ -997,7 +997,8 @@ public sealed record TsProperty(
     string? DeclarationName = null,
     TextSpan? NameSpan = null,
     TextSpan? TypeSpan = null,
-    CheckFlags CheckFlags = CheckFlags.None);
+    CheckFlags CheckFlags = CheckFlags.None,
+    SyntaxNode? Declaration = null);
 
 public sealed record IndexSignatureType(TsType KeyType, TsType ValueType, bool IsReadonly = false);
 

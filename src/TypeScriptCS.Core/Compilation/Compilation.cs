@@ -103,7 +103,10 @@ public sealed class Compiler
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic =>
                 diagnostic.Severity == DiagnosticSeverity.Error &&
-                diagnostic.Code is not (1319 or 2404 or 2483)))
+                // TS1071 is a grammar modifier diagnostic emitted by the parser here;
+                // the pinned typescript-go reports it from the checker and continues semantic
+                // checking, so it must not discard read-only index signature write checks.
+                diagnostic.Code is not (1071 or 1319 or 2404 or 2483)))
             .ToHashSet();
         var moduleResolutionCodes = new HashSet<int> { 2306, 2307, 2732, 2834, 2835, 2882 };
         phaseStarted = Stopwatch.GetTimestamp();

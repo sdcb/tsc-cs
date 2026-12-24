@@ -1056,7 +1056,7 @@ public sealed partial class Checker
                 var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
                 try
                 {
-                    CheckClassDeclaration(classDeclaration, classSymbol);
+                    CheckClassDeclaration(classDeclaration, classSymbol, inAmbientContext);
                 }
                 finally
                 {
@@ -1068,6 +1068,7 @@ public sealed partial class Checker
 
                 break;
             case InterfaceDeclarationSyntax interfaceDeclaration:
+                CheckInterfaceMemberDuplicates(interfaceDeclaration);
                 CheckInterfaceDeclarationHeritage(interfaceDeclaration, namespacePath);
                 break;
             case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
@@ -1488,7 +1489,7 @@ public sealed partial class Checker
             effectiveEnvironment,
             constructSignatures: constructSignatures,
             callSignatures: valueType?.CallSignatures,
-            indexSignatures: valueType?.IndexSignatures);
+            indexSignatures: valueType?.IndexSignatures ?? ResolveClassStaticIndexSignatures(declaration, effectiveEnvironment));
     }
 
     private static bool IsClassValueForDeclaration(ValueSymbol value, ClassDeclarationSyntax declaration) =>
@@ -1757,10 +1758,24 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
+    private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
         CheckClassDecorators(declaration.Decorators);
         CheckLegacyConstructorParameterDecorators(declaration);
+        CheckClassMemberDuplicates(declaration);
+        CheckClassMemberImplementations(declaration, inAmbientContext);
+        if (declaration.HeritageClauses.Any(static clause => clause.Token == SyntaxKind.ImplementsKeyword))
+        {
+            var implementingInstanceType = classSymbol?.Type ??
+                (declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var implementingTypeSymbol)
+                    ? implementingTypeSymbol.Type
+                    : null);
+            var implementingEnvironment = implementingInstanceType is ObjectType { TypeArguments: { } implementationEnvironment }
+                ? implementationEnvironment
+                : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+            CheckClassImplementsInterfaces(declaration, classSymbol, implementingInstanceType, implementingEnvironment);
+        }
+
         if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
         {
             return;

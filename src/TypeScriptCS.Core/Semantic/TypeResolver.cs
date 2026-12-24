@@ -1728,6 +1728,8 @@ public sealed class TypeResolver
     private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularConstraints = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<SyntaxNode> _checkedDuplicateMemberContainers = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(ReferenceEqualityComparer.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private TextSpan? _currentTypeReferenceSpan;
@@ -2721,7 +2723,8 @@ public sealed class TypeResolver
                             baseProperty.CheckFlags,
                             baseProperty.DeclarationName,
                             baseProperty.NameSpan,
-                            baseProperty.TypeSpan);
+                            baseProperty.TypeSpan,
+                            declaration: baseProperty.Declaration);
                     }
 
                     inheritedIndexSignatures.AddRange(baseType.IndexSignatures);
@@ -2823,7 +2826,8 @@ public sealed class TypeResolver
                     property.CheckFlags,
                     property.DeclarationName,
                     property.NameSpan,
-                    property.TypeSpan);
+                    property.TypeSpan,
+                    declaration: property.Declaration);
             }
 
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
@@ -2962,7 +2966,8 @@ public sealed class TypeResolver
                                 baseProperty.CheckFlags,
                                 baseProperty.DeclarationName,
                                 baseProperty.NameSpan,
-                                baseProperty.TypeSpan);
+                                baseProperty.TypeSpan,
+                                declaration: baseProperty.Declaration);
                         }
 
                         indexSignatures.AddRange(baseType.IndexSignatures);
@@ -2994,7 +2999,10 @@ public sealed class TypeResolver
                             propertyType,
                             property.IsOptional,
                             (property.Modifiers & SyntaxModifiers.Readonly) != 0,
-                            GetAccessibilityCheckFlags(property.Modifiers));
+                            GetAccessibilityCheckFlags(property.Modifiers),
+                            nameSpan: property.Name.Span,
+                            typeSpan: property.Type?.Span,
+                            declaration: property);
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
@@ -3027,7 +3035,10 @@ public sealed class TypeResolver
                                 typePredicate: methodPredicate),
                             method.IsOptional,
                             isReadonly: false,
-                            GetAccessibilityCheckFlags(method.Modifiers));
+                            GetAccessibilityCheckFlags(method.Modifiers),
+                            nameSpan: method.Name.Span,
+                            typeSpan: method.ReturnType?.Span,
+                            declaration: method);
                         break;
                     case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
                         var getterType = getter.ReturnType is null
@@ -3039,7 +3050,10 @@ public sealed class TypeResolver
                             getterType,
                             isOptional: false,
                             isReadonly: false,
-                            GetAccessibilityCheckFlags(getter.Modifiers));
+                            GetAccessibilityCheckFlags(getter.Modifiers),
+                            nameSpan: getter.Name.Span,
+                            typeSpan: getter.ReturnType?.Span,
+                            declaration: getter);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
                         var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } setterParameterType
@@ -3053,17 +3067,25 @@ public sealed class TypeResolver
                                 setterType,
                                 false,
                                 false,
-                                CheckFlags: GetAccessibilityCheckFlags(setter.Modifiers)));
+                                NameSpan: setter.Name.Span,
+                                TypeSpan: setter.Parameters.Count > 0 ? setter.Parameters[0].Type?.Span : null,
+                                CheckFlags: GetAccessibilityCheckFlags(setter.Modifiers),
+                                Declaration: setter));
                         }
 
                         break;
                     case ClassIndexSignatureSyntax indexSignature:
                         var classIndexKeyType = ResolveType(indexSignature.KeyType, environment);
+                        var classIndexValueType = ResolveType(indexSignature.ValueType, environment);
                         ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, classIndexKeyType);
-                        indexSignatures.Add(new IndexSignatureType(
-                            classIndexKeyType,
-                            ResolveType(indexSignature.ValueType, environment),
-                            (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        if ((indexSignature.Modifiers & SyntaxModifiers.Static) == 0)
+                        {
+                            indexSignatures.Add(new IndexSignatureType(
+                                classIndexKeyType,
+                                classIndexValueType,
+                                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        }
+
                         break;
                     case ConstructorDeclarationSyntax constructor:
                         foreach (var parameter in constructor.Parameters)
@@ -3083,7 +3105,10 @@ public sealed class TypeResolver
                                 parameterType,
                                 parameter.IsOptional,
                                 (parameter.Modifiers & SyntaxModifiers.Readonly) != 0,
-                                GetAccessibilityCheckFlags(parameter.Modifiers));
+                                GetAccessibilityCheckFlags(parameter.Modifiers),
+                                nameSpan: parameterName.Span,
+                                typeSpan: parameter.Type?.Span,
+                                declaration: parameter);
                         }
 
                         break;
@@ -3104,6 +3129,41 @@ public sealed class TypeResolver
             }
 
             return new ResolvedObjectMembers(properties, indexSignatures, callSignatures, constructSignatures);
+    }
+
+    internal IReadOnlyList<IndexSignatureType> ResolveClassStaticIndexSignatures(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var signatures = new List<IndexSignatureType>();
+        foreach (var member in declaration.Members)
+        {
+            if (member is not ClassIndexSignatureSyntax indexSignature ||
+                (indexSignature.Modifiers & SyntaxModifiers.Static) == 0)
+            {
+                continue;
+            }
+
+            var keyType = ResolveType(indexSignature.KeyType, environment);
+            var valueType = ResolveType(indexSignature.ValueType, environment);
+            ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, keyType);
+            signatures.Add(new IndexSignatureType(
+                keyType,
+                valueType,
+                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+        }
+
+        // ObjectType.GetIndexValueType uses first-match lookup; put an explicit numeric
+        // signature before the string fallback so numeric static writes resolve precisely.
+        if (signatures.Any(static signature => signature.KeyType.DisplayName == "string") &&
+            signatures.Any(static signature => signature.KeyType.DisplayName == "number"))
+        {
+            return signatures
+                .OrderBy(static signature => signature.KeyType.DisplayName == "number" ? 0 : 1)
+                .ToArray();
+        }
+
+        return signatures;
     }
 
     internal TsType ResolveClassExpressionType(
@@ -4898,6 +4958,11 @@ public sealed class TypeResolver
         }
     }
 
+    internal TsType ResolveClassHeritageType(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyDictionary<string, TsType> environment) =>
+        MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
+
     private TsType ResolveHeritageType(ExpressionWithTypeArgumentsSyntax heritage, IReadOnlyDictionary<string, TsType> environment)
     {
         if (heritage.Expression is ClassExpressionSyntax classExpression)
@@ -5063,7 +5128,8 @@ public sealed class TypeResolver
         CheckFlags checkFlags = CheckFlags.None,
         string? declarationName = null,
         TextSpan? nameSpan = null,
-        TextSpan? typeSpan = null)
+        TextSpan? typeSpan = null,
+        SyntaxNode? declaration = null)
     {
         var index = -1;
         for (var i = 0; i < properties.Count; i++)
@@ -5083,7 +5149,8 @@ public sealed class TypeResolver
             declarationName,
             nameSpan,
             typeSpan,
-            checkFlags);
+            checkFlags,
+            declaration);
         if (index >= 0)
         {
             properties[index] = property;
@@ -5537,6 +5604,7 @@ public sealed class TypeResolver
     private TsType ResolveObjectType(ObjectTypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
     {
         var members = ResolveMembers(type.Members, environment);
+        CheckDuplicateObjectTypeMembers(type);
         var stringIndex = members.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
         return new ObjectType(
             null,
@@ -6056,14 +6124,20 @@ public sealed class TypeResolver
                         (property.Modifiers & SyntaxModifiers.Readonly) != 0,
                         declaredName,
                         property.Name.Span,
-                        property.Type?.Span));
+                        property.Type?.Span,
+                        Declaration: property));
                     break;
                 case MethodSignatureSyntax method:
                     ValidateComputedPropertyName(method.Name, environment);
                     if (method.AccessorKind == AccessorKind.Get)
                     {
                         var getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
-                        properties.Add(new TsProperty(ResolvePropertyName(method.Name), getterType, method.IsOptional, IsReadonly: true));
+                        properties.Add(new TsProperty(
+                            ResolvePropertyName(method.Name),
+                            getterType,
+                            method.IsOptional,
+                            IsReadonly: true,
+                            Declaration: method));
                         break;
                     }
 
@@ -6085,7 +6159,12 @@ public sealed class TypeResolver
 
                         if (!hasSetter)
                         {
-                            properties.Add(new TsProperty(setterName, setterType, method.IsOptional, IsReadonly: false));
+                            properties.Add(new TsProperty(
+                                setterName,
+                                setterType,
+                                method.IsOptional,
+                                IsReadonly: false,
+                                Declaration: method));
                         }
 
                         break;
@@ -6115,7 +6194,8 @@ public sealed class TypeResolver
                             typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters),
                             typePredicate: methodPredicate),
                         method.IsOptional,
-                        (method.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        Declaration: method));
                     break;
                 case IndexSignatureSyntax indexSignature:
                     var indexKeyType = ResolveType(indexSignature.KeyType, environment);
@@ -7210,6 +7290,11 @@ public sealed class TypeResolver
         TypeSyntax valueTypeSyntax,
         TsType keyType)
     {
+        if (!_validatedIndexSignatures.Add(syntax))
+        {
+            return;
+        }
+
         var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
         if (ContainsIndexLiteralKeyType(keyType, active, 0))
         {
@@ -7228,6 +7313,69 @@ public sealed class TypeResolver
             var bracket = FindIndexSignatureBracketStart(syntax.Span.Start, parameterName.Span.Start);
             _diagnostics.ReportError(_source, new TextSpan(bracket, bracket < parameterName.Span.Start ? 1 : 0), 1021, DiagnosticMessages.Format(1021));
         }
+    }
+
+    private void CheckDuplicateObjectTypeMembers(ObjectTypeSyntax type)
+    {
+        if (!_checkedDuplicateMemberContainers.Add(type))
+        {
+            return;
+        }
+
+        var members = new List<Checker.DuplicateMemberDeclaration>();
+        foreach (var member in type.Members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax property when TryGetDuplicateMemberName(property.Name, out var propertyName):
+                    members.Add(new Checker.DuplicateMemberDeclaration(
+                        propertyName,
+                        property.Name.Span,
+                        Checker.DuplicateMemberKind.Property,
+                        IsStatic: false));
+                    break;
+                case MethodSignatureSyntax method when TryGetDuplicateMemberName(method.Name, out var methodName):
+                    var kind = method.AccessorKind is AccessorKind.Get or AccessorKind.Set
+                        ? Checker.DuplicateMemberKind.Accessor
+                        : Checker.DuplicateMemberKind.Method;
+                    members.Add(new Checker.DuplicateMemberDeclaration(
+                        methodName,
+                        method.Name.Span,
+                        kind,
+                        IsStatic: false,
+                        method.AccessorKind));
+                    break;
+            }
+        }
+
+        Checker.ReportDuplicateMembers(_source, _diagnostics, members);
+    }
+
+    private bool TryGetDuplicateMemberName(NameSyntax name, out string propertyName)
+    {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            if (computed.Expression is LiteralExpressionSyntax)
+            {
+                propertyName = ResolvePropertyName(name);
+                return true;
+            }
+
+            if (computed.Expression is IdentifierExpressionSyntax identifier &&
+                (_values.TryGetValue(identifier.Value, out var value) ||
+                 _libraries is not null && _libraries.TryGetValue(identifier.Value, out value)) &&
+                value.VariableDeclaration?.Initializer is LiteralExpressionSyntax)
+            {
+                propertyName = ResolvePropertyName(name);
+                return true;
+            }
+
+            propertyName = string.Empty;
+            return false;
+        }
+
+        propertyName = ResolvePropertyName(name);
+        return true;
     }
 
     private static bool ContainsIndexLiteralKeyType(TsType rawType, HashSet<TsType> active, int depth)
