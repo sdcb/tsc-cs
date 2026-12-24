@@ -4837,6 +4837,21 @@ public sealed class TypeResolver
     private TsType InferSimpleObjectLiteralType(ObjectLiteralExpressionSyntax literal, IReadOnlyDictionary<string, TsType> environment)
     {
         var properties = new List<TsProperty>();
+        List<TsType>? genericSpreadTypes = null;
+
+        void SetProperty(TsProperty property)
+        {
+            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            if (existingIndex >= 0)
+            {
+                properties[existingIndex] = property;
+            }
+            else
+            {
+                properties.Add(property);
+            }
+        }
+
         foreach (var element in literal.Properties)
         {
             switch (element)
@@ -4848,27 +4863,130 @@ public sealed class TypeResolver
                         name = name[1..^1];
                     }
 
-                    properties.Add(new TsProperty(
+                    SetProperty(new TsProperty(
                         name,
                         InferSimpleReturnExpressionType(property.Initializer, environment),
                         false,
-                        false));
+                        false,
+                        IsObjectLiteralDirectProperty: true));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = TryResolveSimpleValueType(shorthand.Name.Value, environment, out var simpleShorthandType)
                         ? simpleShorthandType
                         : PrimitiveType.Any;
 
-                    properties.Add(new TsProperty(
+                    SetProperty(new TsProperty(
                         shorthand.Name.Value,
                         shorthandType,
                         false,
-                        false));
+                        false,
+                        IsObjectLiteralDirectProperty: true));
+                    break;
+                case SpreadAssignmentSyntax spread:
+                    var spreadType = TypeRelations.Materialize(
+                        InferSimpleReturnExpressionType(spread.Expression, environment));
+                    if (spreadType is TypeParameterType)
+                    {
+                        (genericSpreadTypes ??= []).Add(spreadType);
+                    }
+                    else
+                    {
+                        var spreadProperties = new List<TsProperty>();
+                        if (TryCollectSimpleObjectSpreadProperties(
+                                spreadType,
+                                spreadProperties,
+                                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                                depth: 0))
+                        {
+                            foreach (var spreadProperty in spreadProperties)
+                            {
+                                SetProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
+                            }
+                        }
+                    }
+
                     break;
             }
         }
 
-        return new ObjectType(null, () => properties);
+        TsType result = new ObjectType(null, () => properties);
+        if (genericSpreadTypes is not null)
+        {
+            // Match full object-literal inference: generic spreads cannot be enumerated, so
+            // retain the parameter through an intersection with the explicit/spread object.
+            result = new IntersectionType([result, .. genericSpreadTypes]);
+        }
+
+        return result;
+    }
+
+    // Provisional counterpart to full object-literal spread collection: concrete object and
+    // intersection spreads contribute their own members, while generic spreads are retained
+    // as intersections with the inferred literal shape.
+    private static bool TryCollectSimpleObjectSpreadProperties(
+        TsType rawType,
+        List<TsProperty> properties,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case ObjectType obj:
+                    properties.AddRange(obj.Properties.Where(IsSimpleSpreadableProperty));
+                    return true;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        if (!TryCollectSimpleObjectSpreadProperties(member, properties, active, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    // Mirrors Checker.Helpers IsSpreadableProperty (pinned typescript-go isSpreadableProperty).
+    // Private and protected members, private identifiers, and class prototype
+    // methods/accessors are not copied by an object spread.
+    private static bool IsSimpleSpreadableProperty(TsProperty property)
+    {
+        if (property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected) ||
+            property.Declaration is PropertyDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } or
+                MethodDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } or
+                GetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } } or
+                SetAccessorDeclarationSyntax { Name: LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } })
+        {
+            return false;
+        }
+
+        return property.Declaration is not (MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax) ||
+            !property.CheckFlags.HasAny(
+                CheckFlags.ContainsPublic |
+                CheckFlags.ContainsProtected |
+                CheckFlags.ContainsPrivate |
+                CheckFlags.ContainsStatic);
     }
 
     private bool TryResolveSimpleValueType(
@@ -9539,17 +9657,44 @@ public sealed class TypeResolver
             return true;
         }
 
-        // Keep uniform generic overload families (for example Array.from's one- and
-        // two-parameter forms) as well as the existing same-arity non-generic families.
-        // Mixed generic/non-generic families still use the established last-signature
-        // fallback because their contextual callback typing is resolved elsewhere.
+        // Uniform generic families (for example Array.from) remain overload sets. For mixed
+        // families, preserve declaration order when every generic signature is meaningfully
+        // constrained and returns a non-void result: the broad string/object fallback then
+        // stays last while the generic signatures compute results from inferred arguments.
+        // Unconstrained mixed families and void event-listener families retain their existing
+        // fallback because contextual typing and interface heritage relations depend on it.
         if (all.All(static signature => signature.TypeParameters.Count > 0))
         {
             return true;
         }
 
+        if (all.Any(static signature => signature.TypeParameters.Count > 0))
+        {
+            var genericSignatures = all
+                .Where(static signature => signature.TypeParameters.Count > 0)
+                .ToArray();
+            if (genericSignatures.Any(static signature =>
+                    signature.TypeParameters.Any(static parameter =>
+                        parameter.Constraint is null ||
+                        TypeRelations.Materialize(parameter.Constraint) is PrimitiveType { DisplayName: "any" or "unknown" })))
+            {
+                return false;
+            }
+
+            if (all.Any(static signature => signature.Parameters.Any(static parameter => parameter.IsRest)))
+            {
+                return false;
+            }
+
+            // Void generic/string method families (notably DOM event listener overloads)
+            // are overridden throughout interface hierarchies whose non-generic fallback
+            // carries the stable public signature. Keep their established last-signature
+            // behavior; their generic parameters only refine callback typing.
+            return !all.All(static signature =>
+                TypeRelations.Materialize(signature.ReturnType) is PrimitiveType { DisplayName: "void" });
+        }
+
         if (all.Any(static signature =>
-                signature.TypeParameters.Count > 0 ||
                 signature.Parameters.Any(static parameter => parameter.IsRest)))
         {
             return false;
@@ -9560,6 +9705,33 @@ public sealed class TypeResolver
 
     internal static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
     {
+        var hasGeneric = signatures.Any(static signature => signature.TypeParameters.Count > 0);
+        var hasNonGeneric = signatures.Any(static signature => signature.TypeParameters.Count == 0);
+        if (hasGeneric && hasNonGeneric)
+        {
+            // When a generic overload's arguments already determine its type parameters, an
+            // outer assignment context must not replace that argument inference. Keep those
+            // return positions transparent but non-inferable so overload fallback cannot turn
+            // a return-type mismatch into a false match against the non-generic signature.
+            signatures = signatures.Select(static signature =>
+            {
+                if (signature.TypeParameters.Count == 0 ||
+                    !ShouldSuppressContextualReturnInference(signature))
+                {
+                    return signature;
+                }
+
+                return new FunctionType(
+                    signature.Parameters,
+                    NoInferType.Create(signature.ReturnType),
+                    signature.Name,
+                    typeParameterNames: signature.TypeParameterNames,
+                    typeParameters: signature.TypeParameters,
+                    typePredicate: signature.TypePredicate,
+                    aliasDisplayName: signature.AliasDisplayName);
+            }).ToArray();
+        }
+
         // The checker's contextual callback inference recognizes Iterable<T> directly, while
         // ArrayLike<T> is matched through its index signature. When declaration merging supplies
         // both forms (Array.from), place the union form first so an array/tuple argument still
@@ -9580,6 +9752,54 @@ public sealed class TypeResolver
         return signatures
             .OrderByDescending(HasIterableUnionParameter)
             .ToArray();
+    }
+
+    private static bool ShouldSuppressContextualReturnInference(FunctionType signature)
+    {
+        var allTypeParameters = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            allTypeParameters[typeParameter.Identity] = typeParameter;
+        }
+
+        if (!TypeSubstitutionHelpers.ContainsIdentity(
+                signature.ReturnType,
+                allTypeParameters,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0))
+        {
+            return false;
+        }
+
+        foreach (var typeParameter in signature.TypeParameters)
+        {
+            var singleTypeParameter = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [typeParameter.Identity] = typeParameter,
+            };
+            var inferable = false;
+            foreach (var parameter in signature.Parameters)
+            {
+                if (!parameter.IsOptional &&
+                    !parameter.IsRest &&
+                    TypeSubstitutionHelpers.ContainsIdentity(
+                        parameter.Type,
+                        singleTypeParameter,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                        0))
+                {
+                    inferable = true;
+                    break;
+                }
+            }
+
+            if (!inferable)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch
