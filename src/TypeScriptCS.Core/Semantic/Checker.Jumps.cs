@@ -51,7 +51,7 @@ public sealed partial class Checker
 
     private FlowResult CheckSwitchStatement(SwitchStatementSyntax statement)
     {
-        CheckExpression(statement.Expression);
+        var switchType = CheckExpression(statement.Expression);
         var entryState = _flow.Clone();
         var result = new FlowResult();
         FlowState? fallthrough = null;
@@ -73,6 +73,14 @@ public sealed partial class Checker
                 {
                     _flow = entryState.Clone();
                     var checkedCaseType = CheckExpression(caseClause.Expression);
+                    if (!TypeRelations.AreComparable(switchType, checkedCaseType))
+                    {
+                        Report(
+                            caseClause.Expression.Span,
+                            2678,
+                            DiagnosticMessages.Format(2678, checkedCaseType.DisplayName, switchType.DisplayName));
+                    }
+
                     var caseValue = TryEvalComparisonValue(caseClause.Expression, out var literalCaseValue)
                         ? literalCaseValue
                         : checkedCaseType;
