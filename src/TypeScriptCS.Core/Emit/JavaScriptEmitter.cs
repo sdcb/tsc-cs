@@ -992,6 +992,13 @@ public sealed partial class JavaScriptEmitter
 
     public void EmitStatement(StatementSyntax statement)
     {
+        if (statement is FunctionDeclarationSyntax { Body: null })
+        {
+            // Overload signatures have no runtime representation, including when they
+            // appear inside a function or block body.
+            return;
+        }
+
         EnterNode(statement);
         switch (statement)
         {
@@ -2890,26 +2897,73 @@ public sealed partial class JavaScriptEmitter
                 }
                 else if (HasLineBreakBetween(binary.Left, binary.Right))
                 {
-                    _writer.Write(' ');
-                    _writer.Write(binary.OperatorToken.GetText());
-                    _writer.WriteLine();
-                    _writer.Indent();
                     var operatorText = binary.OperatorToken.GetText();
                     var operatorPosition = SourceMapRanges.FindToken(
                         binary.Source,
                         binary.Left.Span.End,
                         binary.Right.Span.Start,
                         operatorText);
-                    if (operatorPosition >= 0)
+                    var lineBreakBeforeOperator = operatorPosition >= 0 &&
+                        HasLineBreakBetween(binary.Source, binary.Left.Span.End, operatorPosition);
+                    var lineBreakAfterOperator = operatorPosition >= 0 &&
+                        HasLineBreakBetween(binary.Source, operatorPosition + operatorText.Length, binary.Right.Span.Start);
+                    if (lineBreakBeforeOperator)
                     {
-                        EmitCommentsInRange(
-                            binary.Source,
-                            operatorPosition + operatorText.Length,
-                            binary.Right.Span.Start);
-                    }
+                        _writer.Indent();
+                        EmitCommentsInRange(binary.Source, binary.Left.Span.End, operatorPosition);
+                        if (!_writer.IsAtStartOfLine)
+                        {
+                            _writer.WriteLine();
+                        }
 
-                    WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
-                    _writer.Unindent();
+                        _writer.Write(operatorText);
+                        if (lineBreakAfterOperator)
+                        {
+                            _writer.WriteLine();
+                            _writer.Indent();
+                            EmitCommentsInRange(
+                                binary.Source,
+                                operatorPosition + operatorText.Length,
+                                binary.Right.Span.Start);
+                            if (!_writer.IsAtStartOfLine)
+                            {
+                                _writer.WriteLine();
+                            }
+                        }
+                        else
+                        {
+                            _writer.Write(' ');
+                            EmitCommentsInRange(
+                                binary.Source,
+                                operatorPosition + operatorText.Length,
+                                binary.Right.Span.Start);
+                        }
+
+                        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+                        if (lineBreakAfterOperator)
+                        {
+                            _writer.Unindent();
+                        }
+
+                        _writer.Unindent();
+                    }
+                    else
+                    {
+                        _writer.Write(' ');
+                        _writer.Write(operatorText);
+                        _writer.WriteLine();
+                        _writer.Indent();
+                        if (operatorPosition >= 0)
+                        {
+                            EmitCommentsInRange(
+                                binary.Source,
+                                operatorPosition + operatorText.Length,
+                                binary.Right.Span.Start);
+                        }
+
+                        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+                        _writer.Unindent();
+                    }
                     break;
                 }
                 else

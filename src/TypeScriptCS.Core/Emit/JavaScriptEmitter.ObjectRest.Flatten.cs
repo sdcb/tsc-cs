@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
@@ -950,7 +951,55 @@ public sealed partial class JavaScriptEmitter
             EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
             {
-                _writer.Write(" = ");
+                var equalsPosition = SourceMapRanges.FindToken(
+                    declaration.Source,
+                    declaration.Name.Span.End,
+                    declaration.Initializer.Span.Start,
+                    "=");
+                var wrotePreEqualsComment = false;
+                if (equalsPosition >= 0)
+                {
+                    var comments = ScanCommentsInRange(
+                        declaration.Source,
+                        declaration.Name.Span.End,
+                        equalsPosition);
+                    foreach (var comment in comments)
+                    {
+                        if (_emittedLeadingComments.Contains(comment.Start))
+                        {
+                            continue;
+                        }
+
+                        wrotePreEqualsComment = true;
+                        break;
+                    }
+
+                    if (wrotePreEqualsComment)
+                    {
+                        if (!_writer.IsAtStartOfLine)
+                        {
+                            _writer.Write(' ');
+                        }
+
+                        EmitCommentsInRange(
+                            declaration.Source,
+                            declaration.Name.Span.End,
+                            equalsPosition,
+                            pendingBlockSpace: false,
+                            spaceBeforeInlineComment: false);
+                        if (!_writer.IsAtStartOfLine)
+                        {
+                            _writer.Write(' ');
+                        }
+                    }
+                }
+
+                if (!wrotePreEqualsComment)
+                {
+                    _writer.Write(' ');
+                }
+
+                _writer.Write("= ");
                 WriteAssignmentExpression(declaration.Initializer);
             }
 
