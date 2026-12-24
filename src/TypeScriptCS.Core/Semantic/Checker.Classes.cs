@@ -22,6 +22,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclarations()
     {
+        SyncTypeRelationStrictness();
         CheckInterfaceImplicitAnyDeclarations(_sourceFile.Statements);
         CheckForInOfTypeAnnotationGrammar(_sourceFile.Statements);
         CheckDeclarationGrammar(_sourceFile.Statements);

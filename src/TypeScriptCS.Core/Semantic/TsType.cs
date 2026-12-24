@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
@@ -1924,6 +1925,14 @@ public static class TypeRelations
     [ThreadStatic]
     private static bool t_strictNullChecks;
 
+    private static readonly ConditionalWeakTable<SemanticDiagnosticContext, StrongBox<bool>> StrictFunctionTypesByContext = new();
+
+    [ThreadStatic]
+    private static SemanticDiagnosticContext? t_lastStrictFunctionTypesContext;
+
+    [ThreadStatic]
+    private static bool t_lastStrictFunctionTypes;
+
     /// <summary>
     /// The checker sets this for the duration of a semantic check. Standalone relation tests use
     /// the TypeScript default (non-exact optional properties).
@@ -1942,6 +1951,58 @@ public static class TypeRelations
     {
         get => t_strictNullChecks;
         set => t_strictNullChecks = value;
+    }
+
+    /// <summary>
+    /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/checker.go newChecker sets strictFunctionTypes from
+    /// GetStrictOptionValue(StrictFunctionTypes), and internal/checker/relater.go
+    /// compareSignaturesRelated derives strictVariance from that option. The active semantic
+    /// diagnostic context isolates concurrent compilations; outside a Check() the TypeScript
+    /// strict default is preserved for direct relation tests.
+    /// </summary>
+    internal static void SetStrictFunctionTypes(bool value)
+    {
+        if (SemanticDiagnosticContext.Current is not { } context)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(context, t_lastStrictFunctionTypesContext) &&
+            t_lastStrictFunctionTypes == value)
+        {
+            return;
+        }
+
+        StrictFunctionTypesByContext.GetValue(context, static _ => new StrongBox<bool>()).Value = value;
+        t_lastStrictFunctionTypesContext = context;
+        t_lastStrictFunctionTypes = value;
+    }
+
+    internal static bool StrictFunctionTypes
+    {
+        get
+        {
+            var context = SemanticDiagnosticContext.Current;
+            if (context is null)
+            {
+                return true;
+            }
+
+            if (ReferenceEquals(context, t_lastStrictFunctionTypesContext))
+            {
+                return t_lastStrictFunctionTypes;
+            }
+
+            if (!StrictFunctionTypesByContext.TryGetValue(context, out var value))
+            {
+                return true;
+            }
+
+            t_lastStrictFunctionTypesContext = context;
+            t_lastStrictFunctionTypes = value.Value;
+            return value.Value;
+        }
     }
 
     [ThreadStatic]
@@ -6672,6 +6733,12 @@ public static class TypeRelations
         failure = null;
         string? top = null;
         string Top() => top ??= $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
+        // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
+        // strictVariance is disabled for method/constructor targets, callback-mode comparisons,
+        // and configurations with strictFunctionTypes disabled; in those cases parameters are
+        // related bivariantly (contravariant failure falls back to the covariant direction) and
+        // nested callbacks use SignatureCheckModeBivariantCallback.
+        var strictVariance = !callbackParameterMode && !bivariantParameters && StrictFunctionTypes;
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var hasSourceParameters = source.TypeParameters.Count > 0;
         var sameMethodDeclaration = hasSourceParameters &&
@@ -6764,26 +6831,41 @@ public static class TypeRelations
         }
 
         var substitutedSource = hasSourceParameters ? SubstituteFunction(source, mapping, eraseTypeParameters: true) : source;
-        var targetHasRest = target.Parameters.LastOrDefault()?.IsRest == true;
-        var sourceRequired = substitutedSource.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
-        if (!targetHasRest && sourceRequired > target.Parameters.Count)
+        // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
+        // Parameter counts and positional lookups expand tuple rest parameters, and a fixed
+        // tuple rest (without a variable rest element) does not make the target variadic.
+        var targetCount = GetSignatureParameterCount(target);
+        var sourceRequired = GetSignatureMinArgumentCount(substitutedSource);
+        if (!HasEffectiveRestParameter(target) && sourceRequired > targetCount)
         {
             failure = new RelationFailure(
                 Top(),
-                [$"  Target signature provides too few arguments. Expected {target.Parameters.Count} or more, but got {sourceRequired}."]);
+                [$"  Target signature provides too few arguments. Expected {sourceRequired} or more, but got {targetCount}."]);
             return false;
         }
 
-        var count = Math.Min(substitutedSource.Parameters.Count, target.Parameters.Count);
+        var sourceCount = GetSignatureParameterCount(substitutedSource);
+        var count = HasNonArrayRestType(substitutedSource) || HasNonArrayRestType(target)
+            ? Math.Min(sourceCount, targetCount)
+            : Math.Max(sourceCount, targetCount);
+        var sourceHasRest = HasSignatureRestParameter(substitutedSource);
+        var targetHasRest = HasSignatureRestParameter(target);
+        var sourceNonRestCount = substitutedSource.Parameters.Count - (sourceHasRest ? 1 : 0);
+        var targetNonRestCount = target.Parameters.Count - (targetHasRest ? 1 : 0);
         for (var i = 0; i < count; i++)
         {
-            var sourceParameter = substitutedSource.Parameters[i];
-            var targetParameter = target.Parameters[i];
-            var sourceParameterType = GetParameterRelationType(sourceParameter);
-            var targetParameterType = GetParameterRelationType(targetParameter);
+            var sourceParameterType = TryGetSignatureParameterTypeAtPosition(substitutedSource, i);
+            var targetParameterType = TryGetSignatureParameterTypeAtPosition(target, i);
+            if (sourceParameterType is null || targetParameterType is null)
+            {
+                continue;
+            }
+
+            var sourceParameterIsRest = sourceHasRest && i >= sourceNonRestCount;
+            var targetParameterIsRest = targetHasRest && i >= targetNonRestCount;
             if (!callbackParameterMode &&
-                !sourceParameter.IsRest &&
-                !targetParameter.IsRest &&
+                !sourceParameterIsRest &&
+                !targetParameterIsRest &&
                 sourceParameterType is FunctionType sourceCallback &&
                 targetParameterType is FunctionType targetCallback &&
                 sourceCallback.TypePredicate is null &&
@@ -6792,13 +6874,13 @@ public static class TypeRelations
                 if (!IsCallbackAssignableTo(
                         sourceCallback,
                         targetCallback,
-                        bivariantReturn: bivariantParameters,
+                        bivariantReturn: !strictVariance,
                         active,
                         out var callbackFailure))
                 {
                     var detail = callbackFailure ?? Mismatch(sourceCallback, targetCallback);
                     failure = detail
-                        .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.")
+                        .Nest($"Types of parameters '{GetSignatureParameterNameAtPosition(substitutedSource, i)}' and '{GetSignatureParameterNameAtPosition(target, i)}' are incompatible.")
                         .Nest(Top());
                     return false;
                 }
@@ -6807,13 +6889,13 @@ public static class TypeRelations
             }
 
             if (!IsAssignableTo(targetParameterType, sourceParameterType, active, out var parameterFailure) &&
-                !(bivariantParameters && IsAssignableTo(sourceParameterType, targetParameterType, active, out _)))
+                !(!strictVariance && IsAssignableTo(sourceParameterType, targetParameterType, active, out _)))
             {
                 var detail = parameterFailure ?? new RelationFailure(
                     $"Type '{targetParameterType.DisplayName}' is not assignable to type '{sourceParameterType.DisplayName}'.",
                     []);
                 failure = detail
-                    .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.")
+                    .Nest($"Types of parameters '{GetSignatureParameterNameAtPosition(substitutedSource, i)}' and '{GetSignatureParameterNameAtPosition(target, i)}' are incompatible.")
                     .Nest(Top());
                 return false;
             }
@@ -6879,6 +6961,200 @@ public static class TypeRelations
         return Materialize(parameter.Type) is ArrayType array
             ? array.ElementType
             : parameter.Type;
+    }
+
+    private static bool HasSignatureRestParameter(FunctionType signature) =>
+        signature.Parameters.Count > 0 && signature.Parameters[^1].IsRest;
+
+    private static int FindTupleVariableRestIndex(TupleType tuple)
+    {
+        if (tuple.RestElements is { } restElements)
+        {
+            var count = Math.Min(restElements.Count, tuple.ElementTypes.Count);
+            for (var i = 0; i < count; i++)
+            {
+                if (restElements[i])
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.ElementTypes[i] is ArrayType)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool HasEffectiveRestParameter(FunctionType signature)
+    {
+        if (!HasSignatureRestParameter(signature))
+        {
+            return false;
+        }
+
+        return Materialize(signature.Parameters[^1].Type) is not TupleType tuple ||
+            FindTupleVariableRestIndex(tuple) >= 0;
+    }
+
+    private static bool HasNonArrayRestType(FunctionType signature)
+    {
+        if (!HasSignatureRestParameter(signature))
+        {
+            return false;
+        }
+
+        var restType = Materialize(signature.Parameters[^1].Type);
+        if (restType is TupleType tuple)
+        {
+            return FindTupleVariableRestIndex(tuple) >= 0;
+        }
+
+        return !restType.IsAny && restType is not ArrayType;
+    }
+
+    private static int GetSignatureParameterCount(FunctionType signature)
+    {
+        var count = signature.Parameters.Count;
+        if (count > 0 &&
+            signature.Parameters[^1] is { IsRest: true } rest &&
+            Materialize(rest.Type) is TupleType tuple)
+        {
+            var restIndex = FindTupleVariableRestIndex(tuple);
+            return restIndex >= 0
+                ? count + restIndex
+                : count + tuple.ElementTypes.Count - 1;
+        }
+
+        return count;
+    }
+
+    private static int GetSignatureMinArgumentCount(FunctionType signature)
+    {
+        var parameters = signature.Parameters;
+        if (parameters.Count == 0)
+        {
+            return 0;
+        }
+
+        var hasRest = parameters[^1].IsRest;
+        var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
+        var minimum = 0;
+        for (var i = 0; i < nonRestCount; i++)
+        {
+            if (!parameters[i].IsOptional)
+            {
+                minimum++;
+            }
+        }
+
+        if (hasRest && Materialize(parameters[^1].Type) is TupleType tuple)
+        {
+            var firstOptionalIndex = -1;
+            for (var i = 0; i < tuple.ElementTypes.Count; i++)
+            {
+                if (tuple.IsOptionalElement(i))
+                {
+                    firstOptionalIndex = i;
+                    break;
+                }
+            }
+
+            var restIndex = FindTupleVariableRestIndex(tuple);
+            var fixedLength = restIndex >= 0 ? restIndex : tuple.ElementTypes.Count;
+            var requiredCount = firstOptionalIndex >= 0 ? firstOptionalIndex : fixedLength;
+            if (requiredCount > 0)
+            {
+                minimum = nonRestCount + requiredCount;
+            }
+        }
+
+        return minimum;
+    }
+
+    private static TsType? TryGetSignatureParameterTypeAtPosition(FunctionType signature, int position)
+    {
+        var parameters = signature.Parameters;
+        if (position < 0 || parameters.Count == 0)
+        {
+            return null;
+        }
+
+        var hasRest = parameters[^1].IsRest;
+        var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
+        if (position < nonRestCount)
+        {
+            return parameters[position].Type;
+        }
+
+        if (!hasRest)
+        {
+            return null;
+        }
+
+        var restType = Materialize(parameters[^1].Type);
+        var restPosition = position - nonRestCount;
+        if (restType is TupleType tuple)
+        {
+            var restIndex = FindTupleVariableRestIndex(tuple);
+            if (restPosition < tuple.ElementTypes.Count)
+            {
+                var element = tuple.ElementTypes[restPosition];
+                return restPosition == restIndex && element is ArrayType restElement
+                    ? restElement.ElementType
+                    : element;
+            }
+
+            return restIndex >= 0 && tuple.ElementTypes[restIndex] is ArrayType variableRest
+                ? variableRest.ElementType
+                : null;
+        }
+
+        return restType is ArrayType array ? array.ElementType : restType;
+    }
+
+    private static string GetSignatureParameterNameAtPosition(FunctionType signature, int position)
+    {
+        var parameters = signature.Parameters;
+        if (position < 0 || parameters.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var hasRest = parameters[^1].IsRest;
+        var nonRestCount = parameters.Count - (hasRest ? 1 : 0);
+        if (position < nonRestCount)
+        {
+            return parameters[position].Name;
+        }
+
+        if (!hasRest)
+        {
+            return string.Empty;
+        }
+
+        var restParameter = parameters[^1];
+        var restType = Materialize(restParameter.Type);
+        var restPosition = position - nonRestCount;
+        if (restType is TupleType tuple)
+        {
+            if (restPosition < tuple.ElementTypes.Count ||
+                FindTupleVariableRestIndex(tuple) >= 0)
+            {
+                return $"{restParameter.Name}_{restPosition}";
+            }
+
+            return string.Empty;
+        }
+
+        return restParameter.Name;
     }
 
     private static bool IsCallbackAssignableTo(

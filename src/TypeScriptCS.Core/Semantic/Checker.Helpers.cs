@@ -501,6 +501,7 @@ public sealed partial class Checker
         TsType initializerType,
         bool isConst)
     {
+        SyncTypeRelationStrictness();
         if (!isConst)
         {
             return WidenType(initializerType);
@@ -567,7 +568,9 @@ public sealed partial class Checker
 
         if (source is LiteralType literal)
         {
-            return ShouldPreserveLiteral(target) ? source : literal.BaseType;
+            return ShouldPreserveLiteral(target) || IsEnumLiteralContext(target, literal)
+                ? source
+                : literal.BaseType;
         }
 
         if (source is UnionType union)
@@ -596,6 +599,31 @@ public sealed partial class Checker
     {
         var union = new UnionType(members);
         return union.Types.Count == 1 ? union.Types[0] : union;
+    }
+
+    private static bool IsEnumLiteralContext(TsType? context, LiteralType source)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go isLiteralOfContextualType
+        // and getWidenedLiteralLikeTypeForContextualType. A numeric enum with known member
+        // values is a union of enum literal types, so numeric literals stay literal and only
+        // declared member values (or a non-literal number) satisfy the enum relation.
+        context = context is null ? null : TypeRelations.Materialize(context);
+        return context switch
+        {
+            UnionType union => union.Types.Any(member => IsEnumLiteralContext(member, source)),
+            EnumType { IsNumeric: true, HasUnknownValues: false } =>
+                source.BaseType == PrimitiveType.Number,
+            _ => false,
+        };
+    }
+
+    private void SyncTypeRelationStrictness()
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go newChecker: strictFunctionTypes
+        // is GetStrictOptionValue(StrictFunctionTypes) and defaults to the strict setting.
+        // CompilerOptions does not expose a separate strictFunctionTypes switch yet, so the effective
+        // strict setting is the closest configured value.
+        TypeRelations.SetStrictFunctionTypes(Options?.EffectiveStrict ?? false);
     }
 
     private void ReportRelationFailure(TsType source, TsType target, TextSpan span, int fallbackCode, bool usePreferredCode = true)
@@ -634,6 +662,7 @@ public sealed partial class Checker
         TsType? context,
         bool reportContextualMismatches = true)
     {
+        SyncTypeRelationStrictness();
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
             expression = parenthesized.Expression;
@@ -1470,6 +1499,8 @@ public sealed partial class Checker
         IReadOnlyList<ParameterSyntax> parameters,
         int declaredTypeParameterCount)
     {
+        FunctionType? Expand(FunctionType? signature) =>
+            signature is null ? null : ExpandContextualRestParameters(signature, parameters);
         var materializedContext = TypeRelations.Materialize(rawContext);
         if (materializedContext is TypeParameterType { Constraint: { } constraint })
         {
@@ -1479,7 +1510,7 @@ public sealed partial class Checker
         if (materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }) ||
             declaredTypeParameterCount == 0 && parameters.All(static parameter => parameter.Type is not null))
         {
-            return FindContextualFunctionType(materializedContext);
+            return Expand(FindContextualFunctionType(materializedContext));
         }
 
         var candidates = new List<(FunctionType Signature, ObjectType? Owner)>();
@@ -1490,7 +1521,7 @@ public sealed partial class Checker
             depth: 0);
         if (candidates.Count == 0)
         {
-            return FindContextualFunctionType(materializedContext);
+            return Expand(FindContextualFunctionType(materializedContext));
         }
 
         var applicable = candidates
@@ -1508,7 +1539,7 @@ public sealed partial class Checker
                 .ToArray();
             if (matchingTypeParameters.Length == 1)
             {
-                return WithContextualObjectParameters(matchingTypeParameters[0]);
+                return Expand(WithContextualObjectParameters(matchingTypeParameters[0]));
             }
 
             if (matchingTypeParameters.Length > 1)
@@ -1519,7 +1550,7 @@ public sealed partial class Checker
 
         if (applicable.Length == 1)
         {
-            return WithContextualObjectParameters(applicable[0]);
+            return Expand(WithContextualObjectParameters(applicable[0]));
         }
 
         if (!Strict)
@@ -1544,7 +1575,139 @@ public sealed partial class Checker
             combined = CombineUnionOrIntersectionMemberSignatures(combined, candidate.Signature, isUnion: false);
         }
 
-        return combined;
+        return Expand(combined);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getContextuallyTypedParameterType and
+    // internal/checker/relater.go tryGetTypeAtPosition / getRestTypeAtPosition.
+    // Arrow and function expression parameter checking resolves each unannotated parameter by
+    // positional lookup into the contextual signature. Expand a trailing rest parameter to the
+    // positions consumed by the target so a parameter after the explicit prefix receives the
+    // rest element type (for example any from ...args: any[]) instead of the rest array type.
+    private static FunctionType ExpandContextualRestParameters(
+        FunctionType signature,
+        IReadOnlyList<ParameterSyntax> parameters)
+    {
+        if (signature.Parameters.Count == 0 || !signature.Parameters[^1].IsRest)
+        {
+            return signature;
+        }
+
+        var runtimeParameters = TypeResolver.GetRuntimeParameters(parameters);
+        var nonRestCount = signature.Parameters.Count - 1;
+        if (runtimeParameters.Count <= nonRestCount)
+        {
+            return signature;
+        }
+
+        var restParameter = signature.Parameters[^1];
+        var restType = TypeRelations.Materialize(restParameter.Type);
+        var targetCount = runtimeParameters.Count;
+        if (restType is TupleType tupleWithoutTrailingRest &&
+            FindTupleRestIndex(tupleWithoutTrailingRest) < 0 &&
+            targetCount > GetSignatureParameterCount(signature))
+        {
+            // The contextual tuple does not cover this many positions; preserve the original
+            // signature so the existing arity and implicit-any diagnostics are unchanged.
+            return signature;
+        }
+
+        if (targetCount == signature.Parameters.Count && runtimeParameters[^1].IsRest)
+        {
+            // Same arity with a rest parameter in the target position is already resolved by
+            // CheckArrow / ResolveFunctionSignature from the contextual rest parameter itself.
+            return signature;
+        }
+
+        var expanded = new List<ParameterType>(targetCount + 1);
+        for (var i = 0; i < nonRestCount; i++)
+        {
+            expanded.Add(signature.Parameters[i]);
+        }
+
+        for (var i = nonRestCount; i < targetCount; i++)
+        {
+            if (runtimeParameters[i].IsRest)
+            {
+                expanded.Add(new ParameterType(
+                    restParameter.Name,
+                    GetContextualRestTypeAtPosition(signature, i, restParameter),
+                    isOptional: false,
+                    isRest: true));
+            }
+            else
+            {
+                expanded.Add(new ParameterType(
+                    restParameter.Name,
+                    TryGetSignatureParameterTypeAtPosition(signature, i) ?? PrimitiveType.Any,
+                    isOptional: false,
+                    isRest: false));
+            }
+        }
+
+        if (!runtimeParameters[^1].IsRest)
+        {
+            // Keep a trailing rest parameter so HasEffectiveRestParameter still treats this
+            // contextual signature as variadic for arity checks.
+            expanded.Add(restParameter);
+        }
+
+        return new FunctionType(
+            expanded,
+            signature.ReturnType,
+            signature.Name,
+            typeParameterNames: signature.TypeParameterNames,
+            typeParameters: signature.TypeParameters,
+            typePredicate: signature.TypePredicate,
+            aliasDisplayName: signature.AliasDisplayName);
+    }
+
+    private static TsType GetContextualRestTypeAtPosition(
+        FunctionType signature,
+        int position,
+        ParameterType restParameter)
+    {
+        var nonRestCount = signature.Parameters.Count - 1;
+        var restOffset = position - nonRestCount;
+        if (restOffset <= 0)
+        {
+            return restParameter.Type;
+        }
+
+        var restType = TypeRelations.Materialize(restParameter.Type);
+        if (restType is not TupleType tuple)
+        {
+            return restParameter.Type;
+        }
+
+        var restIndex = FindTupleRestIndex(tuple);
+        if (restIndex >= 0 && restOffset >= restIndex)
+        {
+            return tuple.ElementTypes[restIndex] is ArrayType variableRest
+                ? new ArrayType(variableRest.ElementType, variableRest.IsReadonly)
+                : new ArrayType(PrimitiveType.Any);
+        }
+
+        if (restOffset >= tuple.ElementTypes.Count)
+        {
+            return new TupleType([]);
+        }
+
+        var remaining = tuple.ElementTypes.Skip(restOffset).ToArray();
+        if (remaining.Length == 1 &&
+            tuple.IsRestElement(restOffset) &&
+            remaining[0] is ArrayType restElement)
+        {
+            return restElement;
+        }
+
+        return new TupleType(
+            remaining,
+            tuple.IsReadonly,
+            tuple.OptionalElements is null ? null : tuple.OptionalElements.Skip(restOffset).ToArray(),
+            tuple.DeclaredElementTypes is null ? null : tuple.DeclaredElementTypes.Skip(restOffset).ToArray(),
+            tuple.RestElements is null ? null : tuple.RestElements.Skip(restOffset).ToArray());
     }
 
     // Provenance: ported from internal/checker/checker.go at the pinned typescript-go
@@ -3871,6 +4034,7 @@ public sealed partial class Checker
         bool reportMemberErrors = true,
         bool inConstContext = false)
     {
+        SyncTypeRelationStrictness();
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
         var directExcessSpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);

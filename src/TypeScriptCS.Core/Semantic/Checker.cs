@@ -264,6 +264,7 @@ public sealed partial class Checker
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
+            SyncTypeRelationStrictness();
         try
         {
             if (_linkContext is not null)
