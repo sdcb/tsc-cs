@@ -78,6 +78,10 @@ diagnostics. Breakdown by TS code:
   parser collections and `ParseTypeMembersAfterOpenBrace`, and emit string/span
   writing. The low-risk micro-probes tested in wave 0016 did not survive paired
   A/B noise and were intentionally not merged.
+- Stock `dotnet-trace collect --profile dotnet-sampled-thread-time -- <AOT exe>`
+  timed out waiting for the Native AOT process to connect to the diagnostics
+  port; direct AOT sampling therefore needs a platform profiler or explicit
+  Native AOT diagnostics support rather than the existing CoreCLR workflow.
 - High-leverage next experiments require isolated measurement: reduce
   `ComparisonPair` relation-set key size/copy cost, reuse parser list buffers
   without over-allocation, and profile Native AOT symbols directly so changes
