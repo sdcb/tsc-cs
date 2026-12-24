@@ -2924,7 +2924,7 @@ internal sealed partial class ModuleBinder
         });
     }
 
-    private bool IsOnlyImportableAsDefault(SourceModule target) =>
+    internal bool IsOnlyImportableAsDefault(SourceModule target) =>
         ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module) &&
         _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
         IsJsonModuleTarget(target);

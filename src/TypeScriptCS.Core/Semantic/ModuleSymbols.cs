@@ -45,7 +45,7 @@ internal enum ImportedValueIssue
 }
 
 internal sealed record ModuleEdge(
-    StatementSyntax Statement,
+    SyntaxNode Node,
     string RawSpecifier,
     string Specifier,
     TextSpan SpecifierSpan,
@@ -62,7 +62,7 @@ internal sealed class SourceModule(
     private static readonly string[] ModuleIdExtensions =
         [".d.ts", ".d.mts", ".d.cts", ".tsx", ".mts", ".cts", ".ts"];
 
-    private Dictionary<StatementSyntax, ModuleEdge>? _edges;
+    private Dictionary<SyntaxNode, ModuleEdge>? _edges;
     private List<ModuleImport>? _imports;
 
     public string FilePath { get; } = filePath;
@@ -120,7 +120,7 @@ internal sealed class SourceModule(
     /// </summary>
     public Dictionary<string, ModuleBinder> UmdNamespaceTargets { get; } = new(StringComparer.Ordinal);
 
-    public Dictionary<StatementSyntax, ModuleEdge> Edges => _edges ??= new();
+    public Dictionary<SyntaxNode, ModuleEdge> Edges => _edges ??= new();
 
     public IReadOnlyList<ModuleImport> Imports =>
         _imports ?? (IReadOnlyList<ModuleImport>)Array.Empty<ModuleImport>();

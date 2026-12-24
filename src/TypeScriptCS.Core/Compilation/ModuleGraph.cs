@@ -215,6 +215,7 @@ internal sealed class ModuleGraph
                 ? ExtractReferencedLibraries(directiveText)
                 : Array.Empty<string>());
 
+        var mayContainDynamicImports = source.Bytes.IndexOf("import"u8) >= 0;
         foreach (var statement in syntax.Statements)
         {
             var rawSpecifier = statement switch
@@ -224,26 +225,445 @@ internal sealed class ModuleGraph
                 ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
                 _ => null,
             };
-            if (rawSpecifier is null)
+            if (rawSpecifier is not null)
+            {
+                var specifier = Unquote(rawSpecifier);
+                AddEdge(
+                    module,
+                    statement,
+                    rawSpecifier,
+                    specifier,
+                    FindSpecifierSpan(statement, rawSpecifier),
+                    statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax,
+                    resolver,
+                    queue,
+                    queued);
+            }
+
+            if (!mayContainDynamicImports)
             {
                 continue;
             }
 
-            var specifier = Unquote(rawSpecifier);
-            var resolution = resolver.Resolve(filePath, specifier);
-            var edge = new ModuleEdge(
-                statement,
-                rawSpecifier,
-                specifier,
-                FindSpecifierSpan(statement, rawSpecifier),
-                resolution,
-                statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
-            module.Edges[statement] = edge;
-
-            if (resolution is not null && queued.Add(resolution.FilePath))
+            // Dynamic imports may appear in any expression position, including nested
+            // functions, classes, JSX, and initializers.
+            foreach (var call in EnumerateDynamicImportCalls(statement))
             {
-                queue.Enqueue(resolution.FilePath);
+                if (!TryGetDynamicImportSpecifier(call, out var literal))
+                {
+                    continue;
+                }
+
+                AddEdge(
+                    module,
+                    call,
+                    literal.Text,
+                    literal.CookedValue,
+                    literal.Span,
+                    isImport: true,
+                    resolver,
+                    queue,
+                    queued);
             }
+        }
+    }
+
+    private static void AddEdge(
+        SourceModule module,
+        SyntaxNode node,
+        string rawSpecifier,
+        string specifier,
+        TextSpan specifierSpan,
+        bool isImport,
+        ModuleResolver resolver,
+        Queue<string> queue,
+        HashSet<string> queued)
+    {
+        var resolution = resolver.Resolve(module.FilePath, specifier);
+        module.Edges[node] = new ModuleEdge(
+            node,
+            rawSpecifier,
+            specifier,
+            specifierSpan,
+            resolution,
+            isImport);
+
+        if (resolution is not null && queued.Add(resolution.FilePath))
+        {
+            queue.Enqueue(resolution.FilePath);
+        }
+    }
+
+    private static bool TryGetDynamicImportSpecifier(
+        CallExpressionSyntax call,
+        out LiteralExpressionSyntax literal)
+    {
+        var callee = call.Expression;
+        while (callee is ParenthesizedExpressionSyntax parenthesized)
+        {
+            callee = parenthesized.Expression;
+        }
+
+        var isDynamicImport = callee switch
+        {
+            IdentifierExpressionSyntax { Value: "import" } => true,
+            MetaPropertySyntax { IsDeferredImport: true } => true,
+            _ => false,
+        };
+        if (isDynamicImport &&
+            call.Arguments.Count > 0 &&
+            call.Arguments[0] is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } candidate)
+        {
+            literal = candidate;
+            return true;
+        }
+
+        literal = null!;
+        return false;
+    }
+
+    private static IEnumerable<CallExpressionSyntax> EnumerateDynamicImportCalls(SyntaxNode root)
+    {
+        var stack = new Stack<SyntaxNode>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node is CallExpressionSyntax dynamicCall && TryGetDynamicImportSpecifier(dynamicCall, out _))
+            {
+                yield return dynamicCall;
+            }
+
+            switch (node)
+            {
+                case SourceFileSyntax sourceFile:
+                    PushStatements(stack, sourceFile.Statements);
+                    break;
+                case BlockSyntax block:
+                    PushStatements(stack, block.Statements);
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration:
+                    PushIfNotNull(stack, moduleDeclaration.Body);
+                    break;
+                case ModuleBlockSyntax moduleBlock:
+                    PushStatements(stack, moduleBlock.Statements);
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    stack.Push(variableStatement.DeclarationList);
+                    break;
+                case VariableDeclarationListSyntax declarationList:
+                    PushReverse(stack, declarationList.Declarations);
+                    break;
+                case VariableDeclarationSyntax declaration:
+                    PushIfNotNull(stack, declaration.Initializer);
+                    stack.Push(declaration.Name);
+                    break;
+                case ParameterSyntax parameter:
+                    PushIfNotNull(stack, parameter.Initializer);
+                    stack.Push(parameter.Name);
+                    break;
+                case FunctionDeclarationSyntax functionDeclaration:
+                    PushIfNotNull(stack, functionDeclaration.Body);
+                    PushReverse(stack, functionDeclaration.Parameters);
+                    break;
+                case ExpressionStatementSyntax expressionStatement:
+                    stack.Push(expressionStatement.Expression);
+                    break;
+                case ReturnStatementSyntax returnStatement:
+                    PushIfNotNull(stack, returnStatement.Expression);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    PushIfNotNull(stack, ifStatement.ElseStatement);
+                    stack.Push(ifStatement.ThenStatement);
+                    stack.Push(ifStatement.Condition);
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    stack.Push(whileStatement.Statement);
+                    stack.Push(whileStatement.Condition);
+                    break;
+                case ForStatementSyntax forStatement:
+                    stack.Push(forStatement.Statement);
+                    PushIfNotNull(stack, forStatement.Incrementor);
+                    PushIfNotNull(stack, forStatement.Condition);
+                    PushIfNotNull(stack, forStatement.InitializerExpression);
+                    PushIfNotNull(stack, forStatement.InitializerDeclaration);
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    stack.Push(forInStatement.Statement);
+                    stack.Push(forInStatement.Expression);
+                    PushIfNotNull(stack, forInStatement.InitializerExpression);
+                    PushIfNotNull(stack, forInStatement.InitializerDeclaration);
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    stack.Push(forOfStatement.Statement);
+                    stack.Push(forOfStatement.Expression);
+                    PushIfNotNull(stack, forOfStatement.InitializerExpression);
+                    PushIfNotNull(stack, forOfStatement.InitializerDeclaration);
+                    break;
+                case DoStatementSyntax doStatement:
+                    stack.Push(doStatement.Condition);
+                    stack.Push(doStatement.Statement);
+                    break;
+                case ThrowStatementSyntax throwStatement:
+                    stack.Push(throwStatement.Expression);
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    stack.Push(labeledStatement.Statement);
+                    break;
+                case WithStatementSyntax withStatement:
+                    stack.Push(withStatement.Statement);
+                    stack.Push(withStatement.Expression);
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    stack.Push(switchStatement.CaseBlock);
+                    stack.Push(switchStatement.Expression);
+                    break;
+                case CaseBlockSyntax caseBlock:
+                    PushReverse(stack, caseBlock.Clauses);
+                    break;
+                case CaseClauseSyntax caseClause:
+                    PushStatements(stack, caseClause.Statements);
+                    stack.Push(caseClause.Expression);
+                    break;
+                case DefaultClauseSyntax defaultClause:
+                    PushStatements(stack, defaultClause.Statements);
+                    break;
+                case TryStatementSyntax tryStatement:
+                    PushIfNotNull(stack, tryStatement.FinallyBlock);
+                    PushIfNotNull(stack, tryStatement.CatchClause);
+                    stack.Push(tryStatement.TryBlock);
+                    break;
+                case CatchClauseSyntax catchClause:
+                    stack.Push(catchClause.Block);
+                    PushIfNotNull(stack, catchClause.VariableDeclaration);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    PushReverse(stack, enumDeclaration.Members);
+                    break;
+                case EnumMemberSyntax enumMember:
+                    PushIfNotNull(stack, enumMember.Initializer);
+                    break;
+                case ExportAssignmentSyntax exportAssignment:
+                    stack.Push(exportAssignment.Expression);
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals:
+                    stack.Push(importEquals.ModuleReference);
+                    break;
+                case ExternalModuleReferenceSyntax externalModuleReference:
+                    stack.Push(externalModuleReference.Expression);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    PushReverse(stack, classDeclaration.Members);
+                    PushReverse(stack, classDeclaration.HeritageClauses);
+                    break;
+                case ClassExpressionSyntax classExpression:
+                    PushReverse(stack, classExpression.Members);
+                    PushReverse(stack, classExpression.HeritageClauses);
+                    break;
+                case HeritageClauseSyntax heritageClause:
+                    PushReverse(stack, heritageClause.Types);
+                    break;
+                case ExpressionWithTypeArgumentsSyntax expressionWithTypeArguments:
+                    stack.Push(expressionWithTypeArguments.Expression);
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    stack.Push(staticBlock.Body);
+                    break;
+                case ConstructorDeclarationSyntax constructorDeclaration:
+                    PushIfNotNull(stack, constructorDeclaration.Body);
+                    PushReverse(stack, constructorDeclaration.Parameters);
+                    break;
+                case PropertyDeclarationSyntax propertyDeclaration:
+                    PushIfNotNull(stack, propertyDeclaration.Initializer);
+                    stack.Push(propertyDeclaration.Name);
+                    break;
+                case MethodDeclarationSyntax methodDeclaration:
+                    PushIfNotNull(stack, methodDeclaration.Body);
+                    PushReverse(stack, methodDeclaration.Parameters);
+                    stack.Push(methodDeclaration.Name);
+                    break;
+                case GetAccessorDeclarationSyntax getAccessor:
+                    PushIfNotNull(stack, getAccessor.Body);
+                    PushReverse(stack, getAccessor.Parameters);
+                    stack.Push(getAccessor.Name);
+                    break;
+                case SetAccessorDeclarationSyntax setAccessor:
+                    PushIfNotNull(stack, setAccessor.Body);
+                    PushReverse(stack, setAccessor.Parameters);
+                    stack.Push(setAccessor.Name);
+                    break;
+                case ComputedPropertyNameSyntax computedPropertyName:
+                    stack.Push(computedPropertyName.Expression);
+                    break;
+                case ObjectBindingPatternSyntax objectBindingPattern:
+                    PushReverse(stack, objectBindingPattern.Elements);
+                    break;
+                case ArrayBindingPatternSyntax arrayBindingPattern:
+                    PushReverse(stack, arrayBindingPattern.Elements);
+                    break;
+                case BindingElementSyntax bindingElement:
+                    PushIfNotNull(stack, bindingElement.Initializer);
+                    stack.Push(bindingElement.Name);
+                    PushIfNotNull(stack, bindingElement.PropertyName);
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    PushReverse(stack, objectLiteral.Properties);
+                    break;
+                case PropertyAssignmentSyntax propertyAssignment:
+                    stack.Push(propertyAssignment.Initializer);
+                    stack.Push(propertyAssignment.Name);
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthandProperty:
+                    PushIfNotNull(stack, shorthandProperty.Initializer);
+                    stack.Push(shorthandProperty.Name);
+                    break;
+                case SpreadAssignmentSyntax spreadAssignment:
+                    stack.Push(spreadAssignment.Expression);
+                    break;
+                case SpreadElementSyntax spreadElement:
+                    stack.Push(spreadElement.Expression);
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    PushReverse(stack, arrayLiteral.Elements);
+                    break;
+                case ParenthesizedExpressionSyntax parenthesized:
+                    stack.Push(parenthesized.Expression);
+                    break;
+                case PrefixUnaryExpressionSyntax prefixUnary:
+                    stack.Push(prefixUnary.Operand);
+                    break;
+                case PostfixUnaryExpressionSyntax postfixUnary:
+                    stack.Push(postfixUnary.Operand);
+                    break;
+                case BinaryExpressionSyntax binary:
+                    stack.Push(binary.Right);
+                    stack.Push(binary.Left);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    stack.Push(conditional.WhenFalse);
+                    stack.Push(conditional.WhenTrue);
+                    stack.Push(conditional.Condition);
+                    break;
+                case CallExpressionSyntax call:
+                    PushReverse(stack, call.Arguments);
+                    stack.Push(call.Expression);
+                    break;
+                case NewExpressionSyntax newExpression:
+                    PushReverse(stack, newExpression.Arguments);
+                    stack.Push(newExpression.Expression);
+                    break;
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    stack.Push(propertyAccess.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push(elementAccess.ArgumentExpression);
+                    stack.Push(elementAccess.Expression);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    stack.Push(assignment.Right);
+                    stack.Push(assignment.Left);
+                    break;
+                case TemplateExpressionSyntax template:
+                    PushReverse(stack, template.Spans);
+                    break;
+                case TemplateSpanSyntax templateSpan:
+                    stack.Push(templateSpan.Expression);
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    stack.Push(taggedTemplate.Template);
+                    stack.Push(taggedTemplate.Tag);
+                    break;
+                case ArrowFunctionSyntax arrow:
+                    stack.Push(arrow.Body);
+                    PushReverse(stack, arrow.Parameters);
+                    break;
+                case AsExpressionSyntax asExpression:
+                    stack.Push(asExpression.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    stack.Push(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    stack.Push(instantiation.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    stack.Push(typeAssertion.Expression);
+                    break;
+                case YieldExpressionSyntax yieldExpression:
+                    PushIfNotNull(stack, yieldExpression.Expression);
+                    break;
+                case FunctionExpressionSyntax functionExpression:
+                    stack.Push(functionExpression.Declaration);
+                    break;
+                case JsxElementSyntax jsxElement:
+                    stack.Push(jsxElement.ClosingElement);
+                    PushReverse(stack, jsxElement.Children);
+                    stack.Push(jsxElement.OpeningElement);
+                    break;
+                case JsxSelfClosingElementSyntax jsxSelfClosing:
+                    stack.Push(jsxSelfClosing.Attributes);
+                    stack.Push(jsxSelfClosing.TagName);
+                    break;
+                case JsxFragmentSyntax jsxFragment:
+                    PushReverse(stack, jsxFragment.Children);
+                    break;
+                case JsxOpeningElementSyntax jsxOpening:
+                    stack.Push(jsxOpening.Attributes);
+                    stack.Push(jsxOpening.TagName);
+                    break;
+                case JsxClosingElementSyntax jsxClosing:
+                    stack.Push(jsxClosing.TagName);
+                    break;
+                case JsxAttributesSyntax jsxAttributes:
+                    PushReverse(stack, jsxAttributes.Properties);
+                    break;
+                case JsxAttributeSyntax jsxAttribute:
+                    PushIfNotNull(stack, jsxAttribute.Initializer);
+                    stack.Push(jsxAttribute.Name);
+                    break;
+                case JsxSpreadAttributeSyntax jsxSpreadAttribute:
+                    stack.Push(jsxSpreadAttribute.Expression);
+                    break;
+                case JsxExpressionSyntax jsxExpression:
+                    PushIfNotNull(stack, jsxExpression.Expression);
+                    break;
+            }
+
+            if (node.HasDecorators)
+            {
+                for (var i = node.Decorators.Count - 1; i >= 0; i--)
+                {
+                    stack.Push(node.Decorators[i].Expression);
+                }
+            }
+        }
+    }
+
+    private static void PushStatements(Stack<SyntaxNode> stack, IReadOnlyList<StatementSyntax> statements)
+    {
+        for (var i = statements.Count - 1; i >= 0; i--)
+        {
+            stack.Push(statements[i]);
+        }
+    }
+
+    private static void PushReverse<T>(Stack<SyntaxNode> stack, IReadOnlyList<T> nodes)
+        where T : SyntaxNode
+    {
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            stack.Push(nodes[i]);
+        }
+    }
+
+    private static void PushIfNotNull(Stack<SyntaxNode> stack, SyntaxNode? node)
+    {
+        if (node is not null)
+        {
+            stack.Push(node);
         }
     }
 

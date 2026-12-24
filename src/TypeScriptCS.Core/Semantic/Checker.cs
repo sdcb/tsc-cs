@@ -6778,7 +6778,7 @@ public sealed partial class Checker
 
     // Provenance: pinned typescript-go internal/checker/grammarchecks.go
     // checkGrammarImportCallExpression and internal/checker/checker.go checkImportCallExpression.
-    private void CheckDynamicImportCall(CallExpressionSyntax call, bool isDeferred)
+    private TsType CheckDynamicImportCall(CallExpressionSyntax call, bool isDeferred)
     {
         var options = Options;
         var moduleKind = options?.Module;
@@ -6857,6 +6857,175 @@ public sealed partial class Checker
         {
             CheckExpression(argument);
         }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go checkImportCallExpression.
+        // Literal targets expose the resolved module namespace (including synthetic-default
+        // wrappers where applicable); missing and non-literal specifiers retain Promise<any>.
+        if (_module is null ||
+            _linkContext is null ||
+            call.Arguments.Count == 0 ||
+            call.Arguments[0] is not LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } ||
+            !_module.Edges.TryGetValue(call, out var edge))
+        {
+            return PrimitiveType.Any;
+        }
+
+        var target = _linkContext.GetAmbientModule(edge.Specifier);
+        if (target is null &&
+            edge.Resolution is { } resolution)
+        {
+            target = _linkContext.GetModule(resolution.FilePath);
+        }
+
+        return target is not null && target.Syntax.IsExternalModule
+            ? CreateDynamicImportNamespaceType(target)
+            : PrimitiveType.Any;
+    }
+
+    private TsType CreateDynamicImportNamespaceType(SourceModule target)
+    {
+        var namespaceType = new ModuleNamespaceType(target.Binder, isTypeOnlyImport: false);
+        if (target.IsJsonFile && target.Binder.JsonRootType is { } jsonRootType)
+        {
+            return CreateDynamicJsonImportNamespaceType(target, jsonRootType);
+        }
+
+        if (HasExportEquals(target))
+        {
+            return CreateDynamicExportEqualsNamespaceType(namespaceType);
+        }
+
+        if (target.Binder.CanHaveSyntheticDefault() &&
+            _linkContext is not null &&
+            _linkContext.LookupExport(target.Binder, "default").Status != ExportLookupStatus.Found)
+        {
+            return CreateDynamicNamespaceObjectType(namespaceType, defaultType: namespaceType);
+        }
+
+        return namespaceType;
+    }
+
+    private TsType CreateDynamicExportEqualsNamespaceType(ModuleNamespaceType namespaceType)
+    {
+        return new ObjectType(null, () =>
+        {
+            var properties = new List<TsProperty>();
+            var propertyNames = new HashSet<string>(StringComparer.Ordinal);
+            var exportNames = namespaceType.Target.GetNamedExportNames();
+            for (var i = 0; i < exportNames.Count; i++)
+            {
+                var exportName = exportNames[i];
+                if (exportName == "default" ||
+                    !TryGetNamespaceMemberType(namespaceType, exportName, out var memberType) ||
+                    !propertyNames.Add(exportName))
+                {
+                    continue;
+                }
+
+                properties.Add(new TsProperty(exportName, memberType, false, false));
+            }
+
+            TsType? defaultType = null;
+            if (TryGetNamespaceMemberType(namespaceType, "default", out var memberDefaultType))
+            {
+                defaultType = memberDefaultType;
+                if (memberDefaultType is ObjectType defaultObjectType)
+                {
+                    var defaultProperties = defaultObjectType.Properties;
+                    for (var i = 0; i < defaultProperties.Count; i++)
+                    {
+                        var property = defaultProperties[i];
+                        if (property.Name != "default" && propertyNames.Add(property.Name))
+                        {
+                            properties.Add(property);
+                        }
+                    }
+                }
+            }
+
+            if (defaultType is not null && propertyNames.Add("default"))
+            {
+                properties.Add(new TsProperty("default", defaultType, false, false));
+            }
+
+            return properties;
+        });
+    }
+
+    private TsType CreateDynamicJsonImportNamespaceType(SourceModule target, TsType jsonRootType)
+    {
+        if (_module?.Binder.IsOnlyImportableAsDefault(target) == true || jsonRootType is not ObjectType rootObject)
+        {
+            return new ObjectType(
+                name: null,
+                propertyResolver: () => [new TsProperty("default", jsonRootType, false, false)]);
+        }
+
+        return new ObjectType(null, () =>
+        {
+            var rootProperties = rootObject.Properties;
+            var properties = new List<TsProperty>(rootProperties.Count + 1);
+            for (var i = 0; i < rootProperties.Count; i++)
+            {
+                if (rootProperties[i].Name != "default")
+                {
+                    properties.Add(rootProperties[i]);
+                }
+            }
+
+            properties.Add(new TsProperty("default", jsonRootType, false, false));
+            return properties;
+        });
+    }
+
+    private TsType CreateDynamicNamespaceObjectType(ModuleNamespaceType namespaceType, TsType? defaultType)
+    {
+        return new ObjectType(null, () =>
+        {
+            var exportNames = namespaceType.Target.GetNamedExportNames();
+            var properties = new List<TsProperty>(exportNames.Count + 1);
+            for (var i = 0; i < exportNames.Count; i++)
+            {
+                var exportName = exportNames[i];
+                if (exportName == "default")
+                {
+                    continue;
+                }
+
+                if (TryGetNamespaceMemberType(namespaceType, exportName, out var memberType))
+                {
+                    properties.Add(new TsProperty(exportName, memberType, false, false));
+                }
+            }
+
+            if (defaultType is not null)
+            {
+                properties.Add(new TsProperty("default", defaultType, false, false));
+            }
+            else if (TryGetNamespaceMemberType(namespaceType, "default", out var memberDefaultType))
+            {
+                properties.Add(new TsProperty("default", memberDefaultType, false, false));
+            }
+
+            return properties;
+        });
+    }
+
+    private static bool HasExportEquals(SourceModule module)
+    {
+        var statements = module.Syntax.Statements;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (statements[i] is ExportAssignmentSyntax { IsExportEquals: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool IsTopLevelContext =>
@@ -6935,8 +7104,10 @@ public sealed partial class Checker
         var dynamicImportKind = GetDynamicImportCallKind(call.Expression);
         if (dynamicImportKind != DynamicImportCallKind.None)
         {
-            CheckDynamicImportCall(call, dynamicImportKind == DynamicImportCallKind.Deferred);
-            return WrapPromiseType(PrimitiveType.Any);
+            var namespaceType = CheckDynamicImportCall(
+                call,
+                dynamicImportKind == DynamicImportCallKind.Deferred);
+            return WrapPromiseType(namespaceType);
         }
 
         if (call.Expression is CallExpressionSyntax)
