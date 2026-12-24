@@ -720,6 +720,408 @@ public sealed partial class Checker
         };
     }
 
+    private static bool TryNormalizeGenericVariadicTupleRestTypes(
+        TsType rawSource,
+        TsType rawTarget,
+        out TsType normalizedSource,
+        out TsType normalizedTarget)
+    {
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var sourceChanged = TryNormalizeGenericVariadicTupleRestType(
+            rawSource,
+            active,
+            out normalizedSource,
+            depth: 0);
+        var targetChanged = TryNormalizeGenericVariadicTupleRestType(
+            rawTarget,
+            active,
+            out normalizedTarget,
+            depth: 0);
+        return sourceChanged || targetChanged;
+    }
+
+    private static bool TryNormalizeGenericVariadicTupleRestType(
+        TsType rawType,
+        HashSet<TsType> active,
+        out TsType normalized,
+        int depth)
+    {
+        normalized = rawType;
+        if (depth > 24)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not (UnionType or IntersectionType or ArrayType or TupleType or ObjectType))
+        {
+            return false;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case UnionType union:
+                {
+                    var changed = false;
+                    var members = new TsType[union.Types.Count];
+                    for (var i = 0; i < members.Length; i++)
+                    {
+                        members[i] = union.Types[i];
+                        changed |= TryNormalizeGenericVariadicTupleRestType(
+                            union.Types[i],
+                            active,
+                            out members[i],
+                            depth + 1);
+                    }
+
+                    if (!changed)
+                    {
+                        return false;
+                    }
+
+                    var normalizedUnion = UnionType.CreateFromResolvedTypes(members);
+                    normalizedUnion.AliasDisplayName = union.AliasDisplayName;
+                    normalized = normalizedUnion;
+                    return true;
+                }
+                case IntersectionType intersection:
+                {
+                    var changed = false;
+                    var members = new TsType[intersection.Types.Count];
+                    for (var i = 0; i < members.Length; i++)
+                    {
+                        members[i] = intersection.Types[i];
+                        changed |= TryNormalizeGenericVariadicTupleRestType(
+                            intersection.Types[i],
+                            active,
+                            out members[i],
+                            depth + 1);
+                    }
+
+                    if (!changed)
+                    {
+                        return false;
+                    }
+
+                    var normalizedIntersection = IntersectionType.CreateNormalized(members);
+                    if (normalizedIntersection is IntersectionType rebuiltIntersection)
+                    {
+                        rebuiltIntersection.AliasDisplayName = intersection.AliasDisplayName;
+                    }
+
+                    normalized = normalizedIntersection;
+                    return true;
+                }
+                case ArrayType array:
+                {
+                    if (!TryNormalizeGenericVariadicTupleRestType(
+                            array.ElementType,
+                            active,
+                            out var elementType,
+                            depth + 1))
+                    {
+                        return false;
+                    }
+
+                    normalized = new ArrayType(elementType, array.IsReadonly);
+                    return true;
+                }
+                case TupleType tuple:
+                    return TryNormalizeGenericVariadicTupleRestType(
+                        tuple,
+                        active,
+                        out normalized,
+                        depth);
+                case ObjectType obj:
+                    return TryNormalizeGenericVariadicObjectType(
+                        obj,
+                        active,
+                        out normalized,
+                        depth);
+                default:
+                    return false;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static bool TryNormalizeGenericVariadicTupleRestType(
+        TupleType tuple,
+        HashSet<TsType> active,
+        out TsType normalized,
+        int depth)
+    {
+        normalized = tuple;
+        var elements = new List<TsType>(tuple.ElementTypes.Count);
+        var optionalElements = new List<bool>(tuple.ElementTypes.Count);
+        var declaredElements = new List<TsType>(tuple.ElementTypes.Count);
+        var restElements = new List<bool>(tuple.ElementTypes.Count);
+        var hasOptional = false;
+        var hasRest = false;
+        var changed = false;
+
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var rawElement = tuple.ElementTypes[i];
+            var materializedElement = TypeRelations.Materialize(rawElement);
+            var isOptional = tuple.IsOptionalElement(i);
+            var isRest = tuple.IsRestElement(i);
+
+            if (isRest &&
+                materializedElement is TypeParameterType parameter &&
+                GetGenericVariadicTupleRestConstraint(parameter) is { } constraint)
+            {
+                if (constraint is ArrayType arrayConstraint)
+                {
+                    var arrayType = arrayConstraint;
+                    TryNormalizeGenericVariadicTupleRestType(
+                        arrayConstraint,
+                        active,
+                        out var normalizedConstraint,
+                        depth + 1);
+                    if (normalizedConstraint is ArrayType normalizedArray)
+                    {
+                        arrayType = normalizedArray;
+                    }
+
+                    if (tuple.IsReadonly && tuple.ElementTypes.Count == 1)
+                    {
+                        // A readonly single-variadic tuple `readonly [...T]` relates to
+                        // arrays exactly like its readonly array constraint, including the
+                        // readonly-to-mutable rejection enforced by ArrayType relations.
+                        normalized = new ArrayType(arrayType.ElementType, isReadonly: true);
+                        return true;
+                    }
+
+                    elements.Add(arrayType);
+                    optionalElements.Add(false);
+                    declaredElements.Add(arrayType);
+                    restElements.Add(true);
+                    hasRest = true;
+                    changed = true;
+                    continue;
+                }
+
+                if (constraint is TupleType tupleConstraint)
+                {
+                    TryNormalizeGenericVariadicTupleRestType(
+                        tupleConstraint,
+                        active,
+                        out var normalizedConstraint,
+                        depth + 1);
+                    if (normalizedConstraint is TupleType expanded)
+                    {
+                        for (var j = 0; j < expanded.ElementTypes.Count; j++)
+                        {
+                            var expandedOptional = expanded.IsOptionalElement(j);
+                            var expandedRest = expanded.IsRestElement(j);
+                            elements.Add(expanded.ElementTypes[j]);
+                            optionalElements.Add(expandedOptional);
+                            declaredElements.Add(
+                                expanded.DeclaredElementTypes?[j] ?? expanded.ElementTypes[j]);
+                            restElements.Add(expandedRest);
+                            hasOptional |= expandedOptional;
+                            hasRest |= expandedRest;
+                        }
+
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            var element = rawElement;
+            changed |= TryNormalizeGenericVariadicTupleRestType(
+                rawElement,
+                active,
+                out element,
+                depth + 1);
+            elements.Add(element);
+            optionalElements.Add(isOptional);
+            hasOptional |= isOptional;
+            restElements.Add(isRest);
+            hasRest |= isRest;
+
+            if (tuple.DeclaredElementTypes is { } rawDeclaredElements)
+            {
+                var declared = rawDeclaredElements[i];
+                changed |= TryNormalizeGenericVariadicTupleRestType(
+                    rawDeclaredElements[i],
+                    active,
+                    out declared,
+                    depth + 1);
+                declaredElements.Add(declared);
+            }
+            else
+            {
+                declaredElements.Add(element);
+            }
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        var normalizedTuple = new TupleType(
+            elements.ToArray(),
+            tuple.IsReadonly,
+            hasOptional ? optionalElements.ToArray() : null,
+            hasOptional ? declaredElements.ToArray() : null,
+            hasRest ? restElements.ToArray() : null)
+        {
+            AliasDisplayName = tuple.AliasDisplayName,
+        };
+        normalized = normalizedTuple;
+        return true;
+    }
+
+    private static TsType? GetGenericVariadicTupleRestConstraint(TypeParameterType parameter)
+    {
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        TsType? constraint = parameter;
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (constraint is not TypeParameterType current)
+            {
+                return constraint is ArrayType or TupleType ? constraint : null;
+            }
+
+            if (!seen.Add(current.Identity))
+            {
+                return null;
+            }
+
+            constraint = current.ActualConstraint ?? current.Constraint;
+            if (constraint is null)
+            {
+                return null;
+            }
+
+            constraint = TypeRelations.Materialize(constraint);
+        }
+
+        return null;
+    }
+
+    private static bool TryNormalizeGenericVariadicObjectType(
+        ObjectType obj,
+        HashSet<TsType> active,
+        out TsType normalized,
+        int depth)
+    {
+        normalized = obj;
+        if (obj.Name is not null ||
+            obj.AliasDisplayName is not null ||
+            obj.MappedIntersectionSource is not null ||
+            obj.SourceMappedType is not null ||
+            obj.IsUnresolvedMappedProxy ||
+            obj.IsContextualMappedObject ||
+            obj.IndexValueResolver is not null ||
+            obj.IsArrayDerived ||
+            obj.CallSignatures.Count != 0 ||
+            obj.ConstructSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        var changed = false;
+        var properties = obj.Properties;
+        var normalizedProperties = new TsProperty[properties.Count];
+        for (var i = 0; i < normalizedProperties.Length; i++)
+        {
+            var property = properties[i];
+            TsType propertyType;
+            if (TryNormalizeGenericVariadicTupleRestType(
+                    property.Type,
+                    active,
+                    out propertyType,
+                    depth + 1))
+            {
+                changed = true;
+                normalizedProperties[i] = property with { Type = propertyType };
+            }
+            else
+            {
+                normalizedProperties[i] = property;
+            }
+        }
+
+        var indexSignatures = obj.IndexSignatures;
+        var normalizedIndexSignatures = new IndexSignatureType[indexSignatures.Count];
+        for (var i = 0; i < normalizedIndexSignatures.Length; i++)
+        {
+            var signature = indexSignatures[i];
+            TsType keyType;
+            TsType valueType;
+            var keyChanged = TryNormalizeGenericVariadicTupleRestType(
+                signature.KeyType,
+                active,
+                out keyType,
+                depth + 1);
+            var valueChanged = TryNormalizeGenericVariadicTupleRestType(
+                signature.ValueType,
+                active,
+                out valueType,
+                depth + 1);
+            if (keyChanged || valueChanged)
+            {
+                changed = true;
+                normalizedIndexSignatures[i] = new IndexSignatureType(
+                    keyType,
+                    valueType,
+                    signature.IsReadonly);
+            }
+            else
+            {
+                normalizedIndexSignatures[i] = signature;
+            }
+        }
+
+        var indexValueType = obj.IndexValueType;
+        if (indexValueType is not null &&
+            TryNormalizeGenericVariadicTupleRestType(
+                indexValueType,
+                active,
+                out var normalizedIndexValue,
+                depth + 1))
+        {
+            changed = true;
+            indexValueType = normalizedIndexValue;
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        var rebuilt = new ObjectType(
+            obj.Name,
+            () => normalizedProperties,
+            obj.TypeArguments,
+            indexValueType,
+            aliasDisplayName: obj.AliasDisplayName,
+            indexSignatures: normalizedIndexSignatures)
+        {
+            GenericSymbol = obj.GenericSymbol,
+            GenericArguments = obj.GenericArguments,
+            IsFreshLiteral = obj.IsFreshLiteral,
+            IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
+        };
+        normalized = rebuilt;
+        return true;
+    }
+
     private void SyncTypeRelationStrictness()
     {
         // Provenance: pinned typescript-go internal/checker/checker.go newChecker: strictFunctionTypes

@@ -10368,8 +10368,22 @@ public sealed partial class Checker
     // Independently materialized instances of the same generic alias can share an instantiation
     // identity while still exposing different deferred/structural shells to the relation walker.
     // Treat that identity as a sound assignability fast path before the structural relation.
-    private static bool IsSameInstantiationOrAssignable(TsType source, TsType target) =>
-        HaveSameGenericInstantiation(source, target) || TypeRelations.IsAssignableTo(source, target);
+    private static bool IsSameInstantiationOrAssignable(TsType source, TsType target)
+    {
+        if (HaveSameGenericInstantiation(source, target) ||
+            TypeRelations.IsAssignableTo(source, target))
+        {
+            return true;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getNextBaseConstraint substitutes array/tuple constraints for variadic tuple
+        // type-parameter elements before relating the tuple to an array or tuple target.
+        // Keep the original type parameter in the resolved type (it is still needed for
+        // inference), and apply the constraint only to this relation attempt.
+        return TryNormalizeGenericVariadicTupleRestTypes(source, target, out var normalizedSource, out var normalizedTarget) &&
+            TypeRelations.IsAssignableTo(normalizedSource, normalizedTarget);
+    }
 
     private static bool IsGenericFunctionAssignableToTarget(TsType rawArgument, TsType rawTarget)
     {
