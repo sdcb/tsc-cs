@@ -60,7 +60,20 @@ public sealed class Parser
             while (!At(SyntaxKind.EndOfFileToken))
             {
                 var startPosition = _current.Start;
-                var statement = ParseStatement();
+                StatementSyntax statement;
+                try
+                {
+                    statement = ParseStatement();
+                }
+                catch (InsufficientExecutionStackException)
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        _current.Span,
+                        1109,
+                        DiagnosticMessages.Format(1109));
+                    break;
+                }
                 statements.Add(statement);
                 var (containsModuleSyntax, containsExport) = GetTopLevelModuleFlags(statement);
                 isExternalModule |= containsModuleSyntax;
@@ -102,6 +115,7 @@ public sealed class Parser
 
     private StatementSyntax ParseStatement()
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         if (LooksLikeDeclarationStart())
         {
             return ParseDeclaration();
@@ -3110,6 +3124,7 @@ public sealed class Parser
 
     private ExpressionSyntax ParseAssignmentExpression()
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var arrow = TryParseArrowFunction();
         if (arrow is not null)
         {
@@ -3369,6 +3384,60 @@ public sealed class Parser
         }
     }
 
+    private bool IsParenthesizedGroupFollowedByCloseParen()
+    {
+        if (!At(SyntaxKind.OpenParenToken))
+        {
+            return false;
+        }
+
+        var state = CaptureState();
+        var depth = 0;
+        try
+        {
+            while (!At(SyntaxKind.EndOfFileToken))
+            {
+                if (At(SyntaxKind.TemplateHead))
+                {
+                    SkipTemplateLiteralTokens();
+                    continue;
+                }
+
+                if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenBraceToken))
+                {
+                    depth++;
+                    NextToken();
+                    continue;
+                }
+
+                if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.CloseBraceToken))
+                {
+                    depth--;
+                    NextToken();
+                    if (depth == 0)
+                    {
+                        return At(SyntaxKind.CloseParenToken);
+                    }
+
+                    if (depth < 0)
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                NextToken();
+            }
+
+            return false;
+        }
+        finally
+        {
+            RestoreState(state);
+        }
+    }
+
     private void SkipTemplateLiteralTokens()
     {
         // While only balancing tokens, the scanner still emits the `}` closing a
@@ -3535,6 +3604,7 @@ public sealed class Parser
 
     private ExpressionSyntax ParseUnaryExpression()
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         if (At(SyntaxKind.LessThanToken) && !(_isJsx && LooksLikeJsxElementStart()))
         {
@@ -3769,10 +3839,27 @@ public sealed class Parser
 
         if (kind == SyntaxKind.OpenParenToken)
         {
+            var openStarts = new List<int>(4) { start };
             NextToken();
+            while (At(SyntaxKind.OpenParenToken) &&
+                   !LooksLikeArrowFunction() &&
+                   IsParenthesizedGroupFollowedByCloseParen())
+            {
+                openStarts.Add(_current.Start);
+                NextToken();
+            }
+
             var inner = ParseExpression();
-            Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-            return new ParenthesizedExpressionSyntax(_source, SpanFrom(start), inner);
+            for (var index = openStarts.Count - 1; index >= 0; index--)
+            {
+                Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
+                inner = new ParenthesizedExpressionSyntax(
+                    _source,
+                    new TextSpan(openStarts[index], Math.Max(0, _lastEnd - openStarts[index])),
+                    inner);
+            }
+
+            return inner;
         }
 
         if (kind is SyntaxKind.StringLiteral or SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.NoSubstitutionTemplateLiteral or
