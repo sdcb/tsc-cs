@@ -2309,6 +2309,16 @@ public sealed class TypeResolver
     private int _conditionalBranchDiagnosticDepth;
     private int _conditionalExtendsDepth;
 
+    // Object member annotations are resolved eagerly by this resolver even though the pinned
+    // checker leaves them lazy. Track resolver-level alias instantiations so a same-argument
+    // re-entry from an object property can remain a TypeAliasReference until the outer
+    // instantiation has populated its cache.
+    [ThreadStatic]
+    private static List<ActiveAliasInstantiation>? t_activeAliasInstantiations;
+
+    [ThreadStatic]
+    private static int t_objectPropertyTypeBoundaryDepth;
+
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
@@ -6964,8 +6974,7 @@ public sealed class TypeResolver
     private TsType InstantiateTypeAlias(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments)
     {
         if (arguments.Count == 0 ||
-            alias.Declaration.TypeParameters.Count == 0 ||
-            !IsArrayWrapperAliasDeclaration(alias.Declaration.Type))
+            alias.Declaration.TypeParameters.Count == 0)
         {
             return TypeRelations.WithInstantiationIdentity(
                 alias.Instantiate(arguments),
@@ -6975,6 +6984,11 @@ public sealed class TypeResolver
         }
 
         var argumentsKey = TypeSymbol.BuildInstantiationKey(arguments);
+        if (!IsArrayWrapperAliasDeclaration(alias.Declaration.Type))
+        {
+            return InstantiateTypeAliasWithDeferredPropertyReferences(alias, arguments, argumentsKey);
+        }
+
         if (alias.Links.IsResolving ||
             alias.Links.ActiveRecursiveInstantiations?.ContainsKey(argumentsKey) == true ||
             alias.Links.Instantiations?.ContainsKey(argumentsKey) == true)
@@ -7014,6 +7028,60 @@ public sealed class TypeResolver
             }
         }
     }
+
+    private static TsType InstantiateTypeAliasWithDeferredPropertyReferences(
+        TypeAliasSymbol alias,
+        IReadOnlyList<TsType> arguments,
+        string argumentsKey)
+    {
+        var active = t_activeAliasInstantiations ??= [];
+        for (var i = active.Count - 1; i >= 0; i--)
+        {
+            var frame = active[i];
+            if (!ReferenceEquals(frame.Alias, alias) || frame.ArgumentsKey != argumentsKey)
+            {
+                continue;
+            }
+
+            // Provenance: pinned typescript-go getTypeFromTypeNode/resolveObjectTypeMembers
+            // keeps object property annotations lazy. This resolver walks them while the alias
+            // is still active, so a legal structural cycle such as
+            // UseFormProps -> Partial<Omit<UseFormReturn>> -> Control -> UseFormProps would
+            // otherwise hit TypeAliasSymbol.Instantiate's active-argument guard before the
+            // outer cache entry exists. Keep mapped-materialization cycles on the existing
+            // circular-property/TS2589 path instead of converting them to lazy references.
+            if (t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth &&
+                TypeOperations.ActiveMapped is null)
+            {
+                return TypeRelations.WithInstantiationIdentity(
+                    new TypeAliasReference(alias, arguments),
+                    alias,
+                    alias.Declaration.TypeParameters,
+                    arguments);
+            }
+
+            break;
+        }
+
+        active.Add(new ActiveAliasInstantiation(alias, argumentsKey, t_objectPropertyTypeBoundaryDepth));
+        try
+        {
+            return TypeRelations.WithInstantiationIdentity(
+                alias.Instantiate(arguments),
+                alias,
+                alias.Declaration.TypeParameters,
+                arguments);
+        }
+        finally
+        {
+            active.RemoveAt(active.Count - 1);
+        }
+    }
+
+    private readonly record struct ActiveAliasInstantiation(
+        TypeAliasSymbol Alias,
+        string ArgumentsKey,
+        int ObjectPropertyTypeBoundaryDepth);
 
     private static bool IsArrayWrapperAliasDeclaration(TypeSyntax type)
     {
@@ -8726,6 +8794,13 @@ public sealed class TypeResolver
         public void Dispose() => TypeAliasSymbol.ExitDeferredBoundary();
     }
 
+    private readonly struct DeferredObjectPropertyTypeBoundary : IDisposable
+    {
+        public DeferredObjectPropertyTypeBoundary() => t_objectPropertyTypeBoundaryDepth++;
+
+        public void Dispose() => t_objectPropertyTypeBoundaryDepth--;
+    }
+
     private TsType ResolveMappedType(MappedTypeSyntax mapped, IReadOnlyDictionary<string, TsType> environment)
     {
         TypeAliasSymbol? referencedAlias = null;
@@ -10107,6 +10182,7 @@ public sealed class TypeResolver
                         try
                         {
                             using (new DeferredAliasBoundary())
+                            using (new DeferredObjectPropertyTypeBoundary())
                             {
                                 propertyType = ResolveType(property.Type, environment);
                             }
