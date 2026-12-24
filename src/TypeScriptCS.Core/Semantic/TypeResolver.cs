@@ -1186,6 +1186,7 @@ public sealed class TypeResolver
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, NamespaceScope?> _globalNamespaceScopes = new(StringComparer.Ordinal);
     private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(ReferenceEqualityComparer.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private TextSpan? _currentTypeReferenceSpan;
@@ -4389,6 +4390,7 @@ public sealed class TypeResolver
             switch (member)
             {
                 case PropertySignatureSyntax property:
+                    ValidateComputedPropertyName(property.Name, environment);
                     TsType propertyType;
                     if (property.Type is null)
                     {
@@ -4419,6 +4421,7 @@ public sealed class TypeResolver
                         property.Type?.Span));
                     break;
                 case MethodSignatureSyntax method:
+                    ValidateComputedPropertyName(method.Name, environment);
                     if (method.AccessorKind == AccessorKind.Get)
                     {
                         var getterType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, environment);
@@ -5636,6 +5639,219 @@ public sealed class TypeResolver
         }
 
         return UnquotePropertyName(name.Value);
+    }
+
+    private void ValidateComputedPropertyName(NameSyntax name, IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (name is not ComputedPropertyNameSyntax computed || !_checkedComputedPropertyNames.Add(computed))
+        {
+            return;
+        }
+
+        var expressionType = EvaluateComputedPropertyExpression(computed.Expression, environment);
+        if (IsValidComputedPropertyNameType(expressionType, depth: 0))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(_source, computed.Span, 2464, DiagnosticMessages.Format(2464));
+    }
+
+    private TsType EvaluateComputedPropertyExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (HeritageExpressionEvaluator is { } evaluator)
+        {
+            return evaluator(expression, environment) ?? ErrorType.Instance;
+        }
+
+        return EvaluateStandaloneComputedPropertyExpression(expression, environment);
+    }
+
+    private TsType EvaluateStandaloneComputedPropertyExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                return literal.Kind switch
+                {
+                    SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead => PrimitiveType.String,
+                    SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
+                    SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
+                    SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => PrimitiveType.Boolean,
+                    SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
+                    _ => PrimitiveType.Any,
+                };
+            case IdentifierExpressionSyntax identifier:
+                return ResolveStandaloneComputedPropertyIdentifier(identifier, environment);
+            case PrefixUnaryExpressionSyntax prefix:
+                _ = EvaluateStandaloneComputedPropertyExpression(prefix.Operand, environment);
+                return prefix.OperatorToken switch
+                {
+                    SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
+                    SyntaxKind.TypeOfKeyword => PrimitiveType.String,
+                    SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
+                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken => PrimitiveType.Number,
+                    _ => PrimitiveType.Any,
+                };
+            case PostfixUnaryExpressionSyntax postfix:
+                return EvaluateStandaloneComputedPropertyExpression(postfix.Operand, environment);
+            case BinaryExpressionSyntax binary:
+                var left = EvaluateStandaloneComputedPropertyExpression(binary.Left, environment);
+                var right = EvaluateStandaloneComputedPropertyExpression(binary.Right, environment);
+                return binary.OperatorToken switch
+                {
+                    SyntaxKind.InKeyword or SyntaxKind.InstanceOfKeyword or SyntaxKind.EqualsEqualsToken or
+                        SyntaxKind.ExclamationEqualsToken or SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
+                        SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken => PrimitiveType.Boolean,
+                    SyntaxKind.PlusToken when IsStandaloneStringLikeKeyPart(left) || IsStandaloneStringLikeKeyPart(right) => PrimitiveType.String,
+                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
+                        SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or
+                        SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
+                        SyntaxKind.GreaterThanGreaterThanGreaterThanToken when left.IsAny || right.IsAny => PrimitiveType.Any,
+                    SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
+                        SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or
+                        SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
+                        SyntaxKind.GreaterThanGreaterThanGreaterThanToken => PrimitiveType.Number,
+                    SyntaxKind.CommaToken => right,
+                    _ => PrimitiveType.Any,
+                };
+            case ConditionalExpressionSyntax conditional:
+                _ = EvaluateStandaloneComputedPropertyExpression(conditional.Condition, environment);
+                var whenTrue = EvaluateStandaloneComputedPropertyExpression(conditional.WhenTrue, environment);
+                var whenFalse = EvaluateStandaloneComputedPropertyExpression(conditional.WhenFalse, environment);
+                return new UnionType([whenTrue, whenFalse]);
+            case PropertyAccessExpressionSyntax access:
+                var baseType = TypeRelations.Materialize(EvaluateStandaloneComputedPropertyExpression(access.Expression, environment));
+                if (baseType.IsAny || baseType is ErrorType)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                if (baseType is ObjectType objectType &&
+                    objectType.Properties.FirstOrDefault(property => property.Name == access.Name.Value) is { } property)
+                {
+                    return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
+                }
+
+                return PrimitiveType.Any;
+            case NonNullExpressionSyntax nonNull:
+                var nonNullType = TypeRelations.Materialize(EvaluateStandaloneComputedPropertyExpression(nonNull.Expression, environment));
+                return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
+            case AsExpressionSyntax assertion:
+                return assertion.Type.Text.Trim() == "const"
+                    ? EvaluateStandaloneComputedPropertyExpression(assertion.Expression, environment)
+                    : ResolveType(assertion.Type, environment);
+            case TypeAssertionExpressionSyntax typeAssertion:
+                return ResolveType(typeAssertion.Type, environment);
+            default:
+                return InferSimpleReturnExpressionType(expression, environment);
+        }
+    }
+
+    private TsType ResolveStandaloneComputedPropertyIdentifier(IdentifierExpressionSyntax identifier, IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (LocalValueLookup?.Invoke(identifier.Value) is { } localValue)
+        {
+            return ResolveValueTypeForInference(localValue);
+        }
+
+        if (_values.TryGetValue(identifier.Value, out var value))
+        {
+            return ResolveValueTypeForInference(value);
+        }
+
+        if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
+        {
+            return ResolveValueTypeForInference(libraryValue);
+        }
+
+        switch (identifier.Value)
+        {
+            case "undefined":
+                return PrimitiveType.Undefined;
+            case "NaN":
+            case "Infinity":
+                return PrimitiveType.Number;
+            case "globalThis":
+                return PrimitiveType.Any;
+        }
+
+        if (environment.ContainsKey(identifier.Value) ||
+            _types.ContainsKey(identifier.Value) ||
+            LocalTypeLookup?.Invoke(identifier.Value) is not null)
+        {
+            _diagnostics.ReportError(_source, identifier.Span, 2693, DiagnosticMessages.Format(2693, identifier.Value));
+            return ErrorType.Instance;
+        }
+
+        _diagnostics.ReportError(_source, identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
+        return ErrorType.Instance;
+    }
+
+    private static bool IsStandaloneStringLikeKeyPart(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" } => true,
+            LiteralType { BaseType.DisplayName: "string" } => true,
+            TemplateLiteralType => true,
+            UnionType union => union.Types.Any(IsStandaloneStringLikeKeyPart),
+            _ => false,
+        };
+    }
+
+    private static readonly UnionType ComputedPropertyNameKeyType = new(
+        [PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+
+    private static bool IsValidComputedPropertyNameType(TsType rawType, int depth)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is ErrorType or EnumType || type is PrimitiveType { IsAny: true } or PrimitiveType { IsNever: true })
+        {
+            return true;
+        }
+
+        if (ContainsNullableComputedPropertyNameType(type, depth))
+        {
+            return false;
+        }
+
+        if (type is PrimitiveType { DisplayName: "string" or "number" or "symbol" } ||
+            type is LiteralType { BaseType.DisplayName: "string" or "number" or "symbol" } ||
+            type is TemplateLiteralType)
+        {
+            return true;
+        }
+
+        return TypeRelations.IsAssignableTo(type, ComputedPropertyNameKeyType);
+    }
+
+    private static bool ContainsNullableComputedPropertyNameType(TsType rawType, int depth)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "null" or "undefined" } => true,
+            UnionType union => union.Types.Any(member => ContainsNullableComputedPropertyNameType(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } => ContainsNullableComputedPropertyNameType(constraint, depth + 1),
+            _ => false,
+        };
     }
 
     private static string UnquotePropertyName(string name) => name.Length >= 2 && (name[0] == '\'' || name[0] == '"') ? name[1..^1] : name;
