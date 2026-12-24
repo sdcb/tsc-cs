@@ -117,6 +117,7 @@ public sealed partial class Checker
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
     private int _nonNullOperandDepth;
+    private int _decoratorOuterFlowDepth;
     private int _functionNestingDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
@@ -1941,7 +1942,7 @@ public sealed partial class Checker
 
                 if (!isThisParameter && parameterSyntax.Type is null && parameterSyntax.Initializer is null && !hasContextualParameter && parameterSyntax.Name is IdentifierNameSyntax parameterName)
                 {
-                    Report(parameterSyntax.Name.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                    Report(parameterSyntax.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
                 }
             }
         }
@@ -4309,7 +4310,11 @@ public sealed partial class Checker
                 return PrimitiveType.Any;
             }
 
-            if (_nonNullOperandDepth == 0 && _flow.Assigned.TryGetValue(symbol, out var assigned) && !assigned && !IsBenignUnassigned(symbol))
+            if (_nonNullOperandDepth == 0 &&
+                _decoratorOuterFlowDepth == 0 &&
+                _flow.Assigned.TryGetValue(symbol, out var assigned) &&
+                !assigned &&
+                !IsBenignUnassigned(symbol))
             {
                 Report(identifier.Span, 2454, DiagnosticMessages.Format(2454, identifier.Value));
             }
@@ -16145,7 +16150,7 @@ public sealed partial class Checker
                 var hasContextualParameter = contextualType is not null && i < contextualType.Parameters.Count;
                 if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter && parameter.Name is IdentifierNameSyntax parameterName)
                 {
-                    Report(parameter.Name.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
+                    Report(parameter.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
                 }
             }
         }
@@ -17004,7 +17009,7 @@ public sealed partial class Checker
     {
         // Mirrors the pinned checker's legacy decorator arity resolution
         // (getArgumentArityError / isPotentiallyUncalledDecorator).
-        var decoratorType = TypeRelations.Materialize(CheckExpression(decorator.Expression));
+        var decoratorType = TypeRelations.Materialize(CheckDecoratorExpressionWithOuterFlow(decorator.Expression));
         IReadOnlyList<FunctionType> signatures = decoratorType switch
         {
             FunctionType function => [function],

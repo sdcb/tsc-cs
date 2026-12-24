@@ -1776,7 +1776,6 @@ public sealed partial class Checker
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassMemberComputedPropertyNames(declaration.Members);
         CheckClassMemberImplicitAny(declaration, inAmbientContext);
-        CheckClassDecoratorUseBeforeDeclaration(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
         CheckLegacyConstructorParameterDecorators(declaration);
         CheckClassMemberDuplicates(declaration);
