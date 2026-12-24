@@ -1,0 +1,667 @@
+{
+  "schemaVersion": 1,
+  "name": "heldout-20261224-stratified-v4",
+  "description": "Independent fourth held-out stratified sample of 60 official TypeScript compiler/conformance single-file cases outside the frozen curated manifest and held-out v1-v3, selected before execution by SHA-256 of seed tscs-heldout-v4-20261224-1330 plus source path, six per risk cluster. Mode check isolates diagnostics against the pinned oracle.",
+  "cases": [
+    {
+      "id": "heldout4/jsx/jsxandtypeassertion-aef52b62",
+      "source": "tests/cases/conformance/jsx/jsxAndTypeAssertion.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/jsx/jsxcallbackwithdestructuring-236c218c",
+      "source": "tests/cases/compiler/jsxCallbackWithDestructuring.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/jsx/jsxemptyexpressionnotcountedaschild2-a0cc64ef",
+      "source": "tests/cases/compiler/jsxEmptyExpressionNotCountedAsChild2.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/jsx/tsxattributeresolution-b7505100",
+      "source": "tests/cases/conformance/jsx/tsxAttributeResolution.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/jsx/jsxemptyexpressionnotcountedaschild-57e03234",
+      "source": "tests/cases/compiler/jsxEmptyExpressionNotCountedAsChild.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/jsx/reactdefaultpropsinferencesuccess-a3c25926",
+      "source": "tests/cases/compiler/reactDefaultPropsInferenceSuccess.tsx",
+      "mode": "check",
+      "cluster": "jsx",
+      "tags": [
+        "held-out",
+        "checking",
+        "jsx"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/usebeforedeclarationclassdecorators1-8fb21c2a",
+      "source": "tests/cases/compiler/useBeforeDeclaration_classDecorators.1.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/usingdeclarationswithesclassdecorators9-315fa08d",
+      "source": "tests/cases/conformance/statements/VariableStatements/usingDeclarations/usingDeclarationsWithESClassDecorators.9.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/decoratormetadatagenerictypevariable-715a2e6c",
+      "source": "tests/cases/compiler/decoratorMetadataGenericTypeVariable.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/usingdeclarationswithesclassdecorators5-9941c847",
+      "source": "tests/cases/conformance/statements/VariableStatements/usingDeclarations/usingDeclarationsWithESClassDecorators.5.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/parameterdecoratorsemitcrash-1e255a92",
+      "source": "tests/cases/compiler/parameterDecoratorsEmitCrash.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/decorators/esdecoratorsclassdeclarationfieldsstatic-b1744808",
+      "source": "tests/cases/conformance/esDecorators/classDeclaration/fields/esDecorators-classDeclaration-fields-static.ts",
+      "mode": "check",
+      "cluster": "decorators",
+      "tags": [
+        "held-out",
+        "checking",
+        "decorators"
+      ]
+    },
+    {
+      "id": "heldout4/modules/exportarraybindingpattern-4d141103",
+      "source": "tests/cases/compiler/exportArrayBindingPattern.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/modules/exportvariablewithaccessibletypeintypeannotation-167d0c08",
+      "source": "tests/cases/conformance/internalModules/exportDeclarations/ExportVariableWithAccessibleTypeInTypeAnnotation.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/modules/sourcemapfilewithcomments-4969ae60",
+      "source": "tests/cases/compiler/sourceMap-FileWithComments.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/modules/assignmentcompatability37-febb7af2",
+      "source": "tests/cases/compiler/assignmentCompatability37.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/modules/esmoduleinteropusesexportstarwhendefaultplusnames-f28113cc",
+      "source": "tests/cases/compiler/esModuleInteropUsesExportStarWhenDefaultPlusNames.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/modules/anonymousmodules-d1e219dc",
+      "source": "tests/cases/compiler/anonymousModules.ts",
+      "mode": "check",
+      "cluster": "modules",
+      "tags": [
+        "held-out",
+        "checking",
+        "modules"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/strictsubtypeandnarrowing-bb9efd8a",
+      "source": "tests/cases/compiler/strictSubtypeAndNarrowing.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/typeguardnarrowsindexedaccessofknownproperty10-600e8cea",
+      "source": "tests/cases/compiler/typeGuardNarrowsIndexedAccessOfKnownProperty10.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/typeguardnarrowsindexedaccessofknownproperty2-903818b6",
+      "source": "tests/cases/compiler/typeGuardNarrowsIndexedAccessOfKnownProperty2.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/controlflowselfreferentialloop-2329a733",
+      "source": "tests/cases/compiler/controlFlowSelfReferentialLoop.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/yieldexpressioninnercommentemit-5614edb5",
+      "source": "tests/cases/compiler/yieldExpressionInnerCommentEmit.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/control-flow/checkswitchstatementifcasetypeisstring-8ff3416b",
+      "source": "tests/cases/compiler/checkSwitchStatementIfCaseTypeIsString.ts",
+      "mode": "check",
+      "cluster": "control-flow",
+      "tags": [
+        "held-out",
+        "checking",
+        "control-flow"
+      ]
+    },
+    {
+      "id": "heldout4/generics/contextualtypingwithfixedtypeparameters1-f4086a1d",
+      "source": "tests/cases/compiler/contextualTypingWithFixedTypeParameters1.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/generics/jqueryinference-413ec9eb",
+      "source": "tests/cases/compiler/jqueryInference.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/generics/typeargumentinferencewithclassexpression1-c1b422ef",
+      "source": "tests/cases/conformance/es6/classExpressions/typeArgumentInferenceWithClassExpression1.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/generics/contravariantonlyinferencewithannotatedoptionalparameter-5474708a",
+      "source": "tests/cases/compiler/contravariantOnlyInferenceWithAnnotatedOptionalParameter.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/generics/conditionaloperatorconditoinisanytype-7b6844aa",
+      "source": "tests/cases/conformance/expressions/conditonalOperator/conditionalOperatorConditoinIsAnyType.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/generics/contextualsignatureinstantiation-1eae465e",
+      "source": "tests/cases/conformance/types/typeRelationships/typeInference/contextualSignatureInstantiation.ts",
+      "mode": "check",
+      "cluster": "generics",
+      "tags": [
+        "held-out",
+        "checking",
+        "generics"
+      ]
+    },
+    {
+      "id": "heldout4/classes/classextendsinterfacethatextendsclasswithprivates1-327b8dfc",
+      "source": "tests/cases/compiler/classExtendsInterfaceThatExtendsClassWithPrivates1.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/classes/staticindexsignature4-508d79bb",
+      "source": "tests/cases/conformance/classes/staticIndexSignature/staticIndexSignature4.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/classes/propertyandfunctionwithsamename-2f95bf48",
+      "source": "tests/cases/conformance/classes/propertyMemberDeclarations/propertyAndFunctionWithSameName.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/classes/scopecheckextendedclassinsidepublicmethod2-80c2be01",
+      "source": "tests/cases/compiler/scopeCheckExtendedClassInsidePublicMethod2.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/classes/computedpropertynamescontextualtype7es6-919bb88b",
+      "source": "tests/cases/conformance/es6/computedProperties/computedPropertyNamesContextualType7_ES6.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/classes/classdeclaration10-8af398c7",
+      "source": "tests/cases/compiler/ClassDeclaration10.ts",
+      "mode": "check",
+      "cluster": "classes",
+      "tags": [
+        "held-out",
+        "checking",
+        "classes"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/emitexponentiationoperatorintemplatestring1-232f99a5",
+      "source": "tests/cases/conformance/es7/exponentiationOperator/emitExponentiationOperatorInTemplateString1.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/letinconstdeclarationses5-959d9828",
+      "source": "tests/cases/compiler/letInConstDeclarations_ES5.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/optionaltupleelements1-3fb5508f",
+      "source": "tests/cases/conformance/types/tuple/optionalTupleElements1.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/variabledeclaration5es6-4fb52480",
+      "source": "tests/cases/conformance/es6/variableDeclarations/VariableDeclaration5_es6.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/duplicatepropertiesintypeassertions02-e23a1394",
+      "source": "tests/cases/conformance/expressions/typeAssertions/duplicatePropertiesInTypeAssertions02.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/declarations/declfileenums-1478dd77",
+      "source": "tests/cases/compiler/declFileEnums.ts",
+      "mode": "check",
+      "cluster": "declarations",
+      "tags": [
+        "held-out",
+        "checking",
+        "declarations"
+      ]
+    },
+    {
+      "id": "heldout4/parser/parserfunctionpropertyassignment1-086ea173",
+      "source": "tests/cases/conformance/parser/ecmascript5/PropertyAssignments/parserFunctionPropertyAssignment1.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/parser/parserforofstatement8-15103616",
+      "source": "tests/cases/conformance/parser/ecmascript6/Iterators/parserForOfStatement8.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/parser/protected2-00f4c9a6",
+      "source": "tests/cases/conformance/parser/ecmascript5/Protected/Protected2.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/parser/parsererrorrecoveryleftshift1-b93bca66",
+      "source": "tests/cases/conformance/parser/ecmascript5/ErrorRecovery/LeftShifts/parserErrorRecovery_LeftShift1.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/parser/parsercomputedpropertyname5-0166a912",
+      "source": "tests/cases/conformance/parser/ecmascript6/ComputedPropertyNames/parserComputedPropertyName5.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/parser/parserassignmentexpression1-e855909d",
+      "source": "tests/cases/conformance/parser/ecmascript5/Expressions/parserAssignmentExpression1.ts",
+      "mode": "check",
+      "cluster": "parser",
+      "tags": [
+        "held-out",
+        "checking",
+        "parser"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/es5foroftypecheck12-931996ca",
+      "source": "tests/cases/conformance/statements/for-ofStatements/ES5For-ofTypeCheck12.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/es5forof2-fd1711e5",
+      "source": "tests/cases/conformance/statements/for-ofStatements/ES5For-of2.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/decrementandincrementoperators-2ac64a64",
+      "source": "tests/cases/compiler/decrementAndIncrementOperators.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/es5foroftypecheck6-3a3f72f9",
+      "source": "tests/cases/conformance/statements/for-ofStatements/ES5For-ofTypeCheck6.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/commaoperatorwithoutoperand-ce655d80",
+      "source": "tests/cases/conformance/expressions/commaOperator/commaOperatorWithoutOperand.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/syntax/exponentiationoperatorintemplatestringwithsyntaxerror2-5812c433",
+      "source": "tests/cases/conformance/es7/exponentiationOperator/exponentiationOperatorInTemplateStringWithSyntaxError2.ts",
+      "mode": "check",
+      "cluster": "syntax",
+      "tags": [
+        "held-out",
+        "checking",
+        "syntax"
+      ]
+    },
+    {
+      "id": "heldout4/types/targettypevoidfunc-d5e60910",
+      "source": "tests/cases/compiler/targetTypeVoidFunc.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout4/types/erroronenumreferenceincondition-9ecd318d",
+      "source": "tests/cases/compiler/errorOnEnumReferenceInCondition.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout4/types/collisioncodegenenumwithenummemberconflict-769562a2",
+      "source": "tests/cases/compiler/collisionCodeGenEnumWithEnumMemberConflict.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout4/types/dontshowcompilergeneratedmembers-c83b5696",
+      "source": "tests/cases/compiler/dontShowCompilerGeneratedMembers.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout4/types/unterminatedregexatendofsource1-e8b6d4d0",
+      "source": "tests/cases/compiler/unterminatedRegexAtEndOfSource1.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    },
+    {
+      "id": "heldout4/types/modularizelibraryerrorfromusinges6featureswithonlyes5lib-c2cf0fa8",
+      "source": "tests/cases/compiler/modularizeLibrary_ErrorFromUsingES6FeaturesWithOnlyES5Lib.ts",
+      "mode": "check",
+      "cluster": "types",
+      "tags": [
+        "held-out",
+        "checking",
+        "types"
+      ]
+    }
+  ]
+}
