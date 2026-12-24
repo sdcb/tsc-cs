@@ -483,7 +483,52 @@ public sealed partial class Checker
             return false;
         }
 
-        return index == keywordLength || !IsIdentifierPart(bytes[index - keywordLength - 1]);
+        if (index != keywordLength && IsIdentifierPart(bytes[index - keywordLength - 1]))
+        {
+            return false;
+        }
+
+        var suffixIndex = SkipTriviaForward(bytes, condition.Span.End);
+        return suffixIndex < bytes.Length && bytes[suffixIndex] == (byte)')';
+    }
+
+    private static int SkipTriviaForward(ReadOnlySpan<byte> bytes, int index)
+    {
+        while (index < bytes.Length)
+        {
+            if (bytes[index] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            {
+                index++;
+                continue;
+            }
+
+            if (index + 1 < bytes.Length && bytes[index] == (byte)'/' && bytes[index + 1] == (byte)'/')
+            {
+                index += 2;
+                while (index < bytes.Length && bytes[index] is not (byte)'\r' and not (byte)'\n')
+                {
+                    index++;
+                }
+
+                continue;
+            }
+
+            if (index + 1 < bytes.Length && bytes[index] == (byte)'/' && bytes[index + 1] == (byte)'*')
+            {
+                index += 2;
+                while (index + 1 < bytes.Length && !(bytes[index] == (byte)'*' && bytes[index + 1] == (byte)'/'))
+                {
+                    index++;
+                }
+
+                index = Math.Min(index + 2, bytes.Length);
+                continue;
+            }
+
+            break;
+        }
+
+        return index;
     }
 
     private static int SkipTriviaBackward(ReadOnlySpan<byte> bytes, int index)
