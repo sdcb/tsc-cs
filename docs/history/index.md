@@ -5,8 +5,8 @@ people and AI agents who want to understand what happened in what order and whic
 to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
-- **Current remaining gaps:** [`remaining-gaps-20261224.md`](../research/remaining-gaps-20261224.md)
-- **Latest wave record:** [`Experiment 0016`](experiments/0016-v010-postrelease-correctness-wave.md)
+- **Current remaining gaps:** [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **Latest wave record:** [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
@@ -22,6 +22,7 @@ are Asia/Shanghai.
 | 2 | 2026-12-23 | Six-hour continuation: conformance expansion and hot-path work | [Six-hour log 2026-12-23](logs/20261223-six-hour-continuation.md); [Experiments 0005–0012](experiments/0005-official-conformance-wave2.md) | Curated conformance grew to 209 configurations; regression gate introduced; parser/scanner and Text/StringUtil hot paths optimized |
 | 3 | 2026-12-24 00:00–09:00 | TypeScript-Go alignment overnight wave and clean acceptance | [Alignment inventory 2026-12-24](../architecture/tsgo-alignment-20261224.md); [Experiments 0013–0014](experiments/0013-overnight-alignment-rejections.md) | Staged semantic alignment with rejected experiments recorded; clean acceptance snapshot [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a) and v0.1.0 release preparation |
 | 4 | 2026-12-24 afternoon–20:17 | v0.1.0 post-release correctness and performance wave | [Experiment 0015](experiments/0015-official-heldout-v6-and-performance-wave.md); [Experiment 0016](experiments/0016-v010-postrelease-correctness-wave.md); [Remaining gaps](../research/remaining-gaps-20261224.md) | Held-out v1–v6 reached 336/336 executed candidate-clean; 11 real projects pass check; 520 emitted files byte-identical; Native AOT `medium` 1.129× and `declarations` 1.104× Go |
+| 5 | 2026-12-24 evening → 12-25 09:00 | tscs 11-hour correctness, verification, and Rust/Go parity wave | [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md); [Overnight log 2026-12-25](logs/20261225-nightly-tscs-goal.md) | 2,093 tests; held-out v1–v8 522/522 executed candidate-clean; 16/16 real projects check PASS; 1,242 emitted files byte-identical; robustness 108/108 across four seeds; AOT `version` 0.914×, `medium` 1.201×, `declarations` 1.208×, `huge-file` 0.654× Go; four-tool gate PASS |
 
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented
@@ -48,7 +49,8 @@ introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs`
 | 0013 | [Experiment 0013: overnight alignment experiments and rejections](experiments/0013-overnight-alignment-rejections.md) | 2026-12-24 | Historical (rejections) | Broad polymorphic-`this` relaxation and all-arrow inference rejected; narrower fixes accepted |
 | 0014 | [Experiment 0014: overload relation alignment and existing-test boundary](experiments/0014-overload-relation-existing-test-conflict.md) | 2026-12-24 | Historical (rejections) | Overload-relation alignment accepted for object/intersection cases; wider rule rejected at existing-test boundary |
 | 0015 | [Experiment 0015: held-out v6 and performance parity wave](experiments/0015-official-heldout-v6-and-performance-wave.md) | 2026-12-24 | Historical snapshot | New held-out v6; 1,564 tests; AOT `medium` 1.129× / `declarations` 1.104× / `huge-file` 0.596× Go; CoreCLR slower |
-| 0016 | [Experiment 0016: v0.1.0 post-release correctness wave and performance probes](experiments/0016-v010-postrelease-correctness-wave.md) | 2026-12-24 | **Latest** | 1,583 tests; held-out v1–v6 336/336 executed candidate-clean; 11 real projects check PASS; floating-ui emit 97/97 but 65 extra check diagnostics; AOT `version` 0.951×, `medium` 1.129×, `declarations` 1.104×, `huge-file` 0.644× Go |
+| 0016 | [Experiment 0016: v0.1.0 post-release correctness wave and performance probes](experiments/0016-v010-postrelease-correctness-wave.md) | 2026-12-24 | Historical snapshot | 1,583 tests; held-out v1–v6 336/336 executed candidate-clean; 11 real projects check PASS; floating-ui emit 97/97 but 65 extra check diagnostics; AOT `version` 0.951×, `medium` 1.129×, `declarations` 1.104×, `huge-file` 0.644× Go |
+| 0017 | [Experiment 0017: tscs 11-hour correctness, verification and performance wave](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) | 2026-12-24/25 | **Latest** | 2,093 tests; held-out v1–v8 522/522 executed candidate-clean; 16 real projects check PASS and 1,242 emitted files byte-identical; robustness 108/108 across four seeds; AOT `version` 0.914×, `medium` 1.201×, `declarations` 1.208×, `huge-file` 0.654× Go; four-tool gate PASS |
 
 ## Wave logs
 
@@ -56,6 +58,7 @@ introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs`
 | --- | --- | --- |
 | [Overnight implementation log — 2026-12-22](logs/20261222-overnight-goal.md) | 2026-12-22/23 | First eight-hour continuously verified implementation and optimization session |
 | [Six-hour continuation — 2026-12-23](logs/20261223-six-hour-continuation.md) | 2026-12-23 | Continuation after provider gateway recovery; source maps, modules, JSX and semantic work |
+| [tscs 11-hour overnight wave — 2026-12-24/25](logs/20261225-nightly-tscs-goal.md) | 2026-12-24/25 | Frozen v7/v8 and real-project r5 coverage, harness upgrades, real-project correctness closure, subagent record, final verification and four-tool performance position |
 
 ## Architecture and decisions
 
@@ -74,11 +77,11 @@ introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs`
 | [Conformance regression gate](../research/conformance-regression-gate.md) | 2026-12-23 | Historical snapshot | Normalized-outcome regression gate against pinned baselines |
 | [Wave-2 checker gap map](../research/checker-gap-map.md) | 2026-12-23 | Historical snapshot | Analysis of the 70 failing wave-2 curated configurations |
 | [Extra conformance probes](../research/extra-probes.md) | 2026-12-23 | Historical snapshot | Exploratory probes beyond the pinned wave-6 manifest; frozen manifest unchanged |
-| [Remaining coverage and performance gaps](../research/remaining-gaps-20261224.md) | 2026-12-24 | **Current** | Reproducible remaining gaps after wave 0016: floating-ui 65 extra diagnostics, AOT medium/declarations gap, coverage and product limits |
+| [Remaining coverage and performance gaps](../research/remaining-gaps-20261224.md) | 2026-12-24 | Historical snapshot | Reproducible remaining gaps after wave 0016; superseded by [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) |
 
 ## Recommended reading paths
 
-- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0016`](experiments/0016-v010-postrelease-correctness-wave.md) → [`remaining-gaps-20261224.md`](../research/remaining-gaps-20261224.md)
-- **How the project evolved:** follow the timeline table from order 1 to 4, then read experiments in numeric order.
+- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
 - **AI agents / contributors:** read [`AGENTS.md`](../../AGENTS.md) first, then this index and the latest gap note before editing.
