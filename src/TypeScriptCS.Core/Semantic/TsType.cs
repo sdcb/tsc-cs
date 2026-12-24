@@ -1257,11 +1257,22 @@ public sealed class ObjectType : TsType
 
     private static IReadOnlyList<TsProperty> AddArrayDerivedMembers(
         IReadOnlyList<TsProperty> declared,
-        TsType elementType)
+        TsType elementType) =>
+        AddArrayDerivedMembers(declared, elementType, isReadonly: false);
+
+    internal static IReadOnlyList<TsProperty> CreateArrayComparableProperties(
+        TsType elementType,
+        bool isReadonly) =>
+        AddArrayDerivedMembers([], elementType, isReadonly);
+
+    private static IReadOnlyList<TsProperty> AddArrayDerivedMembers(
+        IReadOnlyList<TsProperty> declared,
+        TsType elementType,
+        bool isReadonly)
     {
         var names = declared.Select(static property => property.Name).ToHashSet(StringComparer.Ordinal);
         var properties = new List<TsProperty>(declared);
-        var arrayType = new ArrayType(elementType);
+        var arrayType = new ArrayType(elementType, isReadonly);
         var optionalElement = new UnionType([elementType, PrimitiveType.Undefined]);
 
         void Add(string name, TsType type, bool isReadonly = false)
@@ -1281,14 +1292,18 @@ public sealed class ObjectType : TsType
             resultType);
 
         Add("length", PrimitiveType.Number, isReadonly: true);
-        Add("push", new FunctionType(
-            [new ParameterType("items", new ArrayType(elementType), false, true)],
-            PrimitiveType.Number));
-        Add("pop", new FunctionType([], optionalElement));
-        Add("shift", new FunctionType([], optionalElement));
-        Add("unshift", new FunctionType(
-            [new ParameterType("items", new ArrayType(elementType), false, true)],
-            PrimitiveType.Number));
+        if (!isReadonly)
+        {
+            Add("push", new FunctionType(
+                [new ParameterType("items", new ArrayType(elementType), false, true)],
+                PrimitiveType.Number));
+            Add("pop", new FunctionType([], optionalElement));
+            Add("shift", new FunctionType([], optionalElement));
+            Add("unshift", new FunctionType(
+                [new ParameterType("items", new ArrayType(elementType), false, true)],
+                PrimitiveType.Number));
+        }
+
         Add("slice", new FunctionType(
             [
                 new ParameterType("start", PrimitiveType.Number, true, false),
@@ -1298,22 +1313,26 @@ public sealed class ObjectType : TsType
         Add("concat", new FunctionType(
             [new ParameterType("items", new ArrayType(PrimitiveType.Any), false, true)],
             new ArrayType(elementType)));
-        Add("reverse", new FunctionType([], new ArrayType(elementType)));
-        Add("sort", new FunctionType(
-            [new ParameterType("compareFn", new FunctionType(
+        if (!isReadonly)
+        {
+            Add("reverse", new FunctionType([], new ArrayType(elementType)));
+            Add("sort", new FunctionType(
+                [new ParameterType("compareFn", new FunctionType(
+                    [
+                        new ParameterType("a", elementType, false, false),
+                        new ParameterType("b", elementType, false, false),
+                    ],
+                    PrimitiveType.Number), true, false)],
+                new ArrayType(elementType)));
+            Add("splice", new FunctionType(
                 [
-                    new ParameterType("a", elementType, false, false),
-                    new ParameterType("b", elementType, false, false),
+                    new ParameterType("start", PrimitiveType.Number, false, false),
+                    new ParameterType("deleteCount", PrimitiveType.Number, true, false),
+                    new ParameterType("items", new ArrayType(elementType), false, true),
                 ],
-                PrimitiveType.Number), true, false)],
-            new ArrayType(elementType)));
-        Add("splice", new FunctionType(
-            [
-                new ParameterType("start", PrimitiveType.Number, false, false),
-                new ParameterType("deleteCount", PrimitiveType.Number, true, false),
-                new ParameterType("items", new ArrayType(elementType), false, true),
-            ],
-            new ArrayType(elementType)));
+                new ArrayType(elementType)));
+        }
+
         Add("every", new FunctionType(
             [
                 new ParameterType("predicate", Callback(PrimitiveType.Unknown), false, false),
@@ -12078,6 +12097,11 @@ public static class TypeRelations
                     depth + 1);
             }
 
+            if ((source is ArrayType or TupleType) && target is ObjectType targetArrayObject)
+            {
+                return AreArrayOrTupleComparableToObject(source, targetArrayObject, active, depth);
+            }
+
             if (source is ObjectType sourceObject && target is ObjectType targetObject)
             {
                 foreach (var targetProperty in targetObject.Properties)
@@ -12182,6 +12206,157 @@ public static class TypeRelations
         {
             active.Remove(comparison);
         }
+    }
+
+    private static bool AreArrayOrTupleComparableToObject(
+        TsType source,
+        ObjectType target,
+        HashSet<(TsType Source, TsType Target)> active,
+        int depth)
+    {
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // propertiesRelatedTo/indexSignaturesRelatedTo. Array and tuple shorthand types
+        // carry the same apparent object surface as their Array<T>/ReadonlyArray<T>
+        // library representations, so comparable relation must expose those members.
+        if (target.CallSignatures.Count > 0 || target.ConstructSignatures.Count > 0)
+        {
+            return false;
+        }
+
+        foreach (var targetSignature in target.IndexSignatures)
+        {
+            if (targetSignature.KeyType.DisplayName != "number")
+            {
+                return false;
+            }
+
+            if (source is ArrayType sourceArray)
+            {
+                if (!AreComparableDirectional(sourceArray.ElementType, targetSignature.ValueType, active, depth + 1))
+                {
+                    return false;
+                }
+            }
+            else if (source is TupleType sourceTuple &&
+                !AreTupleElementsComparableTo(sourceTuple, targetSignature.ValueType, active, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        IReadOnlyList<TsProperty>? arrayProperties = null;
+        foreach (var targetProperty in target.Properties)
+        {
+            TsType? sourcePropertyType = null;
+            if (source is TupleType tuple &&
+                TryGetTupleElementType(tuple, targetProperty.Name, out var tupleElementType))
+            {
+                sourcePropertyType = tupleElementType;
+            }
+            else if (IsArrayComparableMemberName(targetProperty.Name))
+            {
+                arrayProperties ??= ObjectType.CreateArrayComparableProperties(
+                    GetArrayOrTupleElementType(source),
+                    source is ArrayType { IsReadonly: true } or TupleType { IsReadonly: true });
+                sourcePropertyType = arrayProperties
+                    .FirstOrDefault(property => property.Name == targetProperty.Name)?.Type;
+            }
+
+            if (sourcePropertyType is null)
+            {
+                if (!targetProperty.IsOptional)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (!AreComparableDirectional(sourcePropertyType, targetProperty.Type, active, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsArrayComparableMemberName(string name) => name is
+        "length" or "push" or "pop" or "shift" or "unshift" or "slice" or "concat" or
+        "reverse" or "sort" or "splice" or "every" or "some" or "forEach" or "filter" or
+        "map" or "flatMap" or "find" or "findIndex" or "indexOf" or "includes" or "join" or
+        "at" or "reduce" or "reduceRight";
+
+    private static bool AreTupleElementsComparableTo(
+        TupleType tuple,
+        TsType target,
+        HashSet<(TsType Source, TsType Target)> active,
+        int depth)
+    {
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var elementType = tuple.IsRestElement(i) && tuple.ElementTypes[i] is ArrayType rest
+                ? rest.ElementType
+                : tuple.ElementTypes[i];
+            if (!AreComparableDirectional(elementType, target, active, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryGetTupleElementType(TupleType tuple, string name, out TsType elementType)
+    {
+        if (!TryGetNumericPropertyIndex(name, out var index))
+        {
+            elementType = null!;
+            return false;
+        }
+
+        if (index < tuple.ElementTypes.Count)
+        {
+            var element = tuple.ElementTypes[index];
+            elementType = tuple.IsRestElement(index) && element is ArrayType rest
+                ? rest.ElementType
+                : element;
+            return true;
+        }
+
+        if (tuple.ElementTypes.Count > 0 &&
+            tuple.IsRestElement(tuple.ElementTypes.Count - 1) &&
+            tuple.ElementTypes[^1] is ArrayType trailingRest)
+        {
+            elementType = trailingRest.ElementType;
+            return true;
+        }
+
+        elementType = null!;
+        return false;
+    }
+
+    private static TsType GetArrayOrTupleElementType(TsType source)
+    {
+        if (source is ArrayType array)
+        {
+            return array.ElementType;
+        }
+
+        var tuple = (TupleType)source;
+        if (tuple.ElementTypes.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var elementTypes = new List<TsType>(tuple.ElementTypes.Count);
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var element = tuple.ElementTypes[i];
+            elementTypes.Add(tuple.IsRestElement(i) && element is ArrayType rest ? rest.ElementType : element);
+        }
+
+        return elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);
     }
 
     private static bool AreFunctionsComparable(
