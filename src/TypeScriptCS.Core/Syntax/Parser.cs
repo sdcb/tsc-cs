@@ -71,7 +71,7 @@ public sealed class Parser
                         _source,
                         _current.Span,
                         1109,
-                        DiagnosticMessages.Format(1109));
+                        "Expression expected.");
                     break;
                 }
                 statements.Add(statement);
@@ -2355,6 +2355,7 @@ public sealed class Parser
 
     private TypeSyntax ParseTypeCore(bool allowConditional)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         if (IsStartOfFunctionType(out var isConstructor))
         {
@@ -4501,6 +4502,7 @@ public sealed class Parser
         JsxOpeningElementSyntax? openingTag,
         bool mustBeUnary)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         var opening = ParseJsxOpeningOrSelfClosingElementOrOpeningFragment(inExpressionContext);
         ExpressionSyntax result;
