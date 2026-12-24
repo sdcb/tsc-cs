@@ -3773,6 +3773,15 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        if (Materialize(source.Target) is not (TypeParameterType or DeferredType))
+        {
+            var resolvedSource = TypeOperations.ResolveKeyOf(source);
+            if (resolvedSource is not null && resolvedSource is not KeyOfType)
+            {
+                return IsAssignableTo(resolvedSource, target, active, out failure);
+            }
+        }
+
         if (target is KeyOfType targetKeyOf)
         {
             return RelateKeyOfToKeyOf(source, targetKeyOf, active, out failure);
@@ -3884,6 +3893,15 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        if (Materialize(target.Target) is not (TypeParameterType or DeferredType))
+        {
+            var resolvedTarget = TypeOperations.ResolveKeyOf(target);
+            if (resolvedTarget is not null && resolvedTarget is not KeyOfType)
+            {
+                return IsAssignableTo(source, resolvedTarget, active, out failure);
+            }
+        }
+
         if (source is KeyOfType sourceKeyOf)
         {
             return RelateKeyOfToKeyOf(sourceKeyOf, target, active, out failure);

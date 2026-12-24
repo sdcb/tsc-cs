@@ -50,6 +50,17 @@ public sealed class HeldoutV6TypeRelationDiagnosticsRegressionTests
             failure.Format());
     }
 
+    [Fact]
+    public void LiteralIsAssignableToConcreteKeyOf()
+    {
+        var diagnostics = CompileCheck("""
+            declare let key: keyof { integer: "integer"; float: "float" };
+            key = "integer";
+            """);
+
+        Assert.Empty(diagnostics);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
