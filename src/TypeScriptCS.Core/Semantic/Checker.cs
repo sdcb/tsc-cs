@@ -1984,26 +1984,9 @@ public sealed partial class Checker
         var functionFlow = new FlowState();
         if (_sourceFile.IsExternalModule)
         {
-            var capturedVariables = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
-            var skipFunctionScope = true;
-            foreach (var scope in _localScopes)
-            {
-                if (skipFunctionScope)
-                {
-                    skipFunctionScope = false;
-                    continue;
-                }
-
-                foreach (var captured in scope.Values)
-                {
-                    capturedVariables.Add(captured);
-                }
-            }
-
-            foreach (var topLevel in _values.Values)
-            {
-                capturedVariables.Add(topLevel);
-            }
+            var capturedVariables = new HashSet<ValueSymbol>(
+                _values.Values,
+                ReferenceEqualityComparer.Instance);
 
             functionFlow.OuterVariables = capturedVariables;
             foreach (var assignment in _flow.Assigned)

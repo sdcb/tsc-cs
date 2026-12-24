@@ -51,4 +51,21 @@ public sealed class HeldoutV7CapturedUnassignedTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
     }
+
+    [Fact]
+    public void NestedFunctionAssignedInSiblingCallbackDoesNotReportUnassigned()
+    {
+        const string source = """
+            export {};
+            const register = () => {
+                let container: string;
+                const setup = () => { container = "ready"; };
+                const test = function() { return container.length; };
+                setup();
+                return test();
+            };
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
+    }
 }
