@@ -5055,7 +5055,9 @@ public sealed class TypeResolver
             var existing = properties[existingIndex];
             properties[existingIndex] = property with
             {
-                Type = new UnionType([existing.Type, property.Type]),
+                Type = property.IsOptional
+                    ? new UnionType([existing.Type, property.Type])
+                    : property.Type,
                 IsOptional = existing.IsOptional && property.IsOptional,
                 IsReadonly = existing.IsReadonly && property.IsReadonly,
             };

@@ -4380,7 +4380,9 @@ public sealed partial class Checker
             var existing = properties[index];
             properties[index] = property with
             {
-                Type = new UnionType([existing.Type, property.Type]),
+                Type = property.IsOptional
+                    ? new UnionType([existing.Type, property.Type])
+                    : property.Type,
                 IsOptional = existing.IsOptional && property.IsOptional,
                 IsReadonly = existing.IsReadonly && property.IsReadonly,
             };
