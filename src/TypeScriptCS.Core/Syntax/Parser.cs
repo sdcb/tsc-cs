@@ -471,6 +471,7 @@ public sealed class Parser
 
     private DecoratorSyntax ParseDecorator()
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         Expect(SyntaxKind.AtToken, 1005, "'@' expected.");
         var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
@@ -809,6 +810,7 @@ public sealed class Parser
 
     private ClassExpressionSyntax ParseClassExpression(SyntaxModifiers modifiers = SyntaxModifiers.None)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         Expect(SyntaxKind.ClassKeyword, 1005, "'class' expected.");
         IdentifierNameSyntax? name = null;
@@ -1449,13 +1451,24 @@ public sealed class Parser
 
     private ModuleDeclarationSyntax ParseModuleOrNamespaceDeclaration(int start, SyntaxModifiers modifiers, SyntaxKind keyword)
     {
-        var name = ParseBindingIdentifier("namespace name");
-        SyntaxNode? body;
-        if (Take(SyntaxKind.DotToken))
+        var segments = new List<(int Start, IdentifierNameSyntax Name, SyntaxModifiers Modifiers)>();
+        var segmentStart = start;
+        var segmentModifiers = modifiers;
+        while (true)
         {
-            body = ParseModuleOrNamespaceDeclaration(_current.Start, SyntaxModifiers.Export, keyword);
+            var name = ParseBindingIdentifier("namespace name");
+            segments.Add((segmentStart, name, segmentModifiers));
+            if (!Take(SyntaxKind.DotToken))
+            {
+                break;
+            }
+
+            segmentStart = _current.Start;
+            segmentModifiers = SyntaxModifiers.Export;
         }
-        else if (At(SyntaxKind.OpenBraceToken))
+
+        SyntaxNode? body;
+        if (At(SyntaxKind.OpenBraceToken))
         {
             body = ParseModuleBlock();
         }
@@ -1465,7 +1478,21 @@ public sealed class Parser
             body = null;
         }
 
-        return new ModuleDeclarationSyntax(_source, SpanFrom(start), modifiers, keyword, name, body);
+        var innermost = segments[^1];
+        var declaration = new ModuleDeclarationSyntax(
+            _source,
+            SpanFrom(innermost.Start),
+            innermost.Modifiers,
+            keyword,
+            innermost.Name,
+            body);
+        for (var index = segments.Count - 2; index >= 0; index--)
+        {
+            var segment = segments[index];
+            declaration = new ModuleDeclarationSyntax(_source, SpanFrom(segment.Start), segment.Modifiers, keyword, segment.Name, declaration);
+        }
+
+        return declaration;
     }
 
     private ModuleBlockSyntax ParseModuleBlock()
@@ -2534,20 +2561,14 @@ public sealed class Parser
 
     private TypeSyntax ParseTypeOperator()
     {
-        var start = _current.Start;
-        if (At(SyntaxKind.KeyOfKeyword) || At(SyntaxKind.UniqueKeyword) || At(SyntaxKind.ReadonlyKeyword))
+        List<(int Start, SyntaxKind Kind)>? operators = null;
+        while (At(SyntaxKind.KeyOfKeyword) || At(SyntaxKind.UniqueKeyword) || At(SyntaxKind.ReadonlyKeyword))
         {
-            var operatorKind = _current.Kind;
+            (operators ??= []).Add((_current.Start, _current.Kind));
             NextToken();
-            var operand = ParseTypeOperator();
-            if (operatorKind == SyntaxKind.KeyOfKeyword)
-            {
-                return new KeyOfTypeSyntax(_source, TextSpan.FromBounds(start, operand.Span.End), operand);
-            }
-
-            return new TypeOperatorSyntax(_source, TextSpan.FromBounds(start, operand.Span.End), operatorKind, operand);
         }
 
+        var inferStart = _current.Start;
         if (Take(SyntaxKind.InferKeyword))
         {
             var name = ParseBindingIdentifier("inferred type name");
@@ -2557,10 +2578,29 @@ public sealed class Parser
                 constraint = ParseUnionType();
             }
 
-            return new InferTypeSyntax(_source, SpanFrom(start), name, constraint);
+            TypeSyntax inferred = new InferTypeSyntax(_source, SpanFrom(inferStart), name, constraint);
+            return WrapTypeOperators(operators, inferred);
         }
 
-        return ParsePostfixType();
+        return WrapTypeOperators(operators, ParsePostfixType());
+    }
+
+    private TypeSyntax WrapTypeOperators(List<(int Start, SyntaxKind Kind)>? operators, TypeSyntax type)
+    {
+        if (operators is null)
+        {
+            return type;
+        }
+
+        for (var index = operators.Count - 1; index >= 0; index--)
+        {
+            var (start, kind) = operators[index];
+            type = kind == SyntaxKind.KeyOfKeyword
+                ? new KeyOfTypeSyntax(_source, TextSpan.FromBounds(start, type.Span.End), type)
+                : new TypeOperatorSyntax(_source, TextSpan.FromBounds(start, type.Span.End), kind, type);
+        }
+
+        return type;
     }
 
     private TypeSyntax ParsePostfixType()
@@ -3385,17 +3425,27 @@ public sealed class Parser
         }
     }
 
-    private bool IsParenthesizedGroupFollowedByCloseParen()
+    private void AbsorbFlattenableParenthesizedGroups(List<int> openStarts)
     {
         if (!At(SyntaxKind.OpenParenToken))
         {
-            return false;
+            return;
         }
 
-        var state = CaptureState();
-        var depth = 0;
+        var initialState = CaptureState();
+        var openCount = 0;
+        var followedByCloseParen = Array.Empty<bool>();
+        var initialGroupClosed = false;
         try
         {
+            while (At(SyntaxKind.OpenParenToken))
+            {
+                openCount++;
+                NextToken();
+            }
+
+            followedByCloseParen = new bool[openCount + 1];
+            var depth = openCount;
             while (!At(SyntaxKind.EndOfFileToken))
             {
                 if (At(SyntaxKind.TemplateHead))
@@ -3413,16 +3463,18 @@ public sealed class Parser
 
                 if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.CloseBraceToken))
                 {
+                    var completedDepth = depth;
                     depth--;
                     NextToken();
-                    if (depth == 0)
+                    if (completedDepth >= 1 && completedDepth <= openCount)
                     {
-                        return At(SyntaxKind.CloseParenToken);
+                        initialGroupClosed = true;
+                        followedByCloseParen[completedDepth] = At(SyntaxKind.CloseParenToken);
                     }
 
-                    if (depth < 0)
+                    if (depth <= 0)
                     {
-                        return false;
+                        break;
                     }
 
                     continue;
@@ -3430,12 +3482,56 @@ public sealed class Parser
 
                 NextToken();
             }
-
-            return false;
         }
         finally
         {
-            RestoreState(state);
+            RestoreState(initialState);
+        }
+
+        var innermostLooksLikeArrow = false;
+        if (followedByCloseParen[openCount])
+        {
+            var rewindState = CaptureState();
+            try
+            {
+                for (var index = 1; index < openCount; index++)
+                {
+                    NextToken();
+                }
+
+                innermostLooksLikeArrow = LooksLikeArrowFunction();
+            }
+            finally
+            {
+                RestoreState(rewindState);
+            }
+        }
+
+        var absorbedCount = 0;
+        if (!initialGroupClosed)
+        {
+            // All consecutive opens enclose the remaining expression to EOF. Flattening
+            // them iteratively matches the recursive recovery AST while avoiding one full
+            // lookahead scan at every nested open.
+            absorbedCount = openCount;
+        }
+        else
+        {
+            for (var index = 1; index <= openCount; index++)
+            {
+                if (!followedByCloseParen[index] || index == openCount && innermostLooksLikeArrow)
+                {
+                    break;
+                }
+
+                absorbedCount++;
+            }
+        }
+
+        for (var index = 0; index < absorbedCount; index++)
+        {
+            openStarts.Add(_current.Start);
+            NextToken();
         }
     }
 
@@ -3651,6 +3747,7 @@ public sealed class Parser
 
     private ExpressionSyntax ParseNewExpression()
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         var start = _current.Start;
         NextToken();
         if (At(SyntaxKind.DotToken) && PeekKind(1) == SyntaxKind.Identifier)
@@ -3842,13 +3939,7 @@ public sealed class Parser
         {
             var openStarts = new List<int>(4) { start };
             NextToken();
-            while (At(SyntaxKind.OpenParenToken) &&
-                   !LooksLikeArrowFunction() &&
-                   IsParenthesizedGroupFollowedByCloseParen())
-            {
-                openStarts.Add(_current.Start);
-                NextToken();
-            }
+            AbsorbFlattenableParenthesizedGroups(openStarts);
 
             var inner = ParseExpression();
             for (var index = openStarts.Count - 1; index >= 0; index--)
@@ -4373,6 +4464,7 @@ public sealed class Parser
 
     private NameSyntax ParseBindingNameOrPattern(string expected)
     {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
         if (At(SyntaxKind.OpenBraceToken))
         {
             return ParseObjectBindingPattern();
