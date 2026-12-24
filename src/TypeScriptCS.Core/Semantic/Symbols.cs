@@ -28,11 +28,41 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
 {
     public abstract TsType Type { get; }
 
+    private const int InstantiationKeyCacheSize = 256;
+
+    private sealed class InstantiationKeyCacheEntry
+    {
+        public int Count;
+        public TsType? First;
+        public TsType? Second;
+        public TsType? Third;
+        public TsType? Fourth;
+        public TsType[]? Rest;
+        public string Key = string.Empty;
+    }
+
+    [ThreadStatic]
+    private static InstantiationKeyCacheEntry[]? t_instantiationKeyCache;
+
     internal static string BuildInstantiationKey(IReadOnlyList<TsType> arguments)
     {
         if (arguments.Count == 0)
         {
             return string.Empty;
+        }
+
+        var cache = t_instantiationKeyCache ??= new InstantiationKeyCacheEntry[InstantiationKeyCacheSize];
+        uint hash = 2166136261;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            hash = unchecked((hash ^ (uint)RuntimeHelpers.GetHashCode(arguments[i])) * 16777619);
+        }
+
+        var slotIndex = (int)(hash & (InstantiationKeyCacheSize - 1));
+        var slot = cache[slotIndex] ??= new InstantiationKeyCacheEntry();
+        if (slot.Count == arguments.Count && MatchesCachedArguments(slot, arguments))
+        {
+            return slot.Key;
         }
 
         var builder = new System.Text.StringBuilder();
@@ -45,7 +75,69 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
             builder.Append(';');
         }
 
-        return builder.ToString();
+        var key = builder.ToString();
+        StoreCachedArguments(slot, arguments, key);
+        return key;
+    }
+
+    private static bool MatchesCachedArguments(InstantiationKeyCacheEntry slot, IReadOnlyList<TsType> arguments)
+    {
+        if ((arguments.Count > 0 && !ReferenceEquals(slot.First, arguments[0])) ||
+            (arguments.Count > 1 && !ReferenceEquals(slot.Second, arguments[1])) ||
+            (arguments.Count > 2 && !ReferenceEquals(slot.Third, arguments[2])) ||
+            (arguments.Count > 3 && !ReferenceEquals(slot.Fourth, arguments[3])))
+        {
+            return false;
+        }
+
+        if (arguments.Count <= 4)
+        {
+            return true;
+        }
+
+        var rest = slot.Rest;
+        if (rest is null || rest.Length != arguments.Count - 4)
+        {
+            return false;
+        }
+
+        for (var i = 4; i < arguments.Count; i++)
+        {
+            if (!ReferenceEquals(rest[i - 4], arguments[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void StoreCachedArguments(
+        InstantiationKeyCacheEntry slot,
+        IReadOnlyList<TsType> arguments,
+        string key)
+    {
+        slot.Count = arguments.Count;
+        slot.First = arguments.Count > 0 ? arguments[0] : null;
+        slot.Second = arguments.Count > 1 ? arguments[1] : null;
+        slot.Third = arguments.Count > 2 ? arguments[2] : null;
+        slot.Fourth = arguments.Count > 3 ? arguments[3] : null;
+        if (arguments.Count > 4)
+        {
+            var rest = new TsType[arguments.Count - 4];
+            for (var i = 4; i < arguments.Count; i++)
+            {
+                rest[i - 4] = arguments[i];
+            }
+
+            slot.Rest = rest;
+        }
+        else
+        {
+            slot.Rest = null;
+        }
+
+        slot.Key = key;
     }
 
     internal static string InstantiationKeyPart(TsType type)
