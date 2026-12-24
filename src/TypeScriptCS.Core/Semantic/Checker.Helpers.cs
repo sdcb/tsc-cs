@@ -5114,12 +5114,14 @@ public sealed partial class Checker
     {
         SyncTypeRelationStrictness();
         var properties = new List<TsProperty>();
-        var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
-        var directExcessSpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
-        var dynamicStringValues = new List<TsType>();
-        var dynamicNumberValues = new List<TsType>();
-        var dynamicSymbolValues = new List<TsType>();
-        var symbolPropertyNames = new HashSet<string>(StringComparer.Ordinal);
+        Dictionary<string, TextSpan>? propertySpans = null;
+        Dictionary<string, TextSpan>? directExcessSpans = null;
+        List<TsType>? dynamicStringValues = null;
+        List<TsType>? dynamicNumberValues = null;
+        List<TsType>? dynamicSymbolValues = null;
+        HashSet<string>? symbolPropertyNames = null;
+        Dictionary<string, int>? propertyIndices = null;
+        const int LinearPropertySearchLimit = 8;
         var hasComputedStringProperty = false;
         var hasComputedNumberProperty = false;
         var hasComputedSymbolProperty = false;
@@ -5136,8 +5138,10 @@ public sealed partial class Checker
         // intersections contribute their merged properties. Spread expressions are
         // evaluated once up front so the any-spread result is known before property
         // diagnostics are emitted.
-        if (literal.Properties.Any(static element => element is SpreadAssignmentSyntax))
+        var hasSpread = literal.Properties.Any(static element => element is SpreadAssignmentSyntax);
+        if (hasSpread)
         {
+            propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
             spreadTypes = new Dictionary<SpreadAssignmentSyntax, TsType>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
             spreadProperties = new Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
             foreach (var element in literal.Properties)
@@ -5165,25 +5169,56 @@ public sealed partial class Checker
 
         var effectiveReportMemberErrors = reportMemberErrors && !hasSpreadAny;
 
+        int FindPropertyIndex(string name)
+        {
+            if (propertyIndices is not null)
+            {
+                return propertyIndices.TryGetValue(name, out var index) ? index : -1;
+            }
+
+            return properties.FindIndex(existing => existing.Name == name);
+        }
+
+        void AddProperty(TsProperty property)
+        {
+            properties.Add(property);
+            if (propertyIndices is not null)
+            {
+                propertyIndices.Add(property.Name, properties.Count - 1);
+                return;
+            }
+
+            if (properties.Count <= LinearPropertySearchLimit)
+            {
+                return;
+            }
+
+            propertyIndices = new Dictionary<string, int>(properties.Count, StringComparer.Ordinal);
+            for (var index = 0; index < properties.Count; index++)
+            {
+                propertyIndices.Add(properties[index].Name, index);
+            }
+        }
+
         void SetProperty(TsProperty property)
         {
-            var index = properties.FindIndex(existing => existing.Name == property.Name);
+            var index = FindPropertyIndex(property.Name);
             if (index >= 0)
             {
                 properties[index] = property;
             }
             else
             {
-                properties.Add(property);
+                AddProperty(property);
             }
         }
 
         void MergeSpreadProperty(TsProperty property)
         {
-            var index = properties.FindIndex(existing => existing.Name == property.Name);
+            var index = FindPropertyIndex(property.Name);
             if (index < 0)
             {
-                properties.Add(property);
+                AddProperty(property);
                 return;
             }
 
@@ -5352,7 +5387,7 @@ public sealed partial class Checker
             {
                 if (effectiveReportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
                 {
-                    directExcessSpans[name] = nameSpan;
+                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[name] = nameSpan;
                 }
             }
 
@@ -5365,10 +5400,14 @@ public sealed partial class Checker
                     inConstContext,
                     NameSpan: nameSpan,
                     IsObjectLiteralDirectProperty: true));
-                propertySpans[name] = nameSpan;
+                if (propertySpans is not null)
+                {
+                    propertySpans[name] = nameSpan;
+                }
+
                 if (resolvedKey.IsSymbolKey)
                 {
-                    symbolPropertyNames.Add(name);
+                    (symbolPropertyNames ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
                 }
             }
             else
@@ -5377,15 +5416,15 @@ public sealed partial class Checker
                 {
                     case "number":
                         hasComputedNumberProperty = true;
-                        dynamicNumberValues.Add(effectiveValueType);
+                        (dynamicNumberValues ??= []).Add(effectiveValueType);
                         break;
                     case "symbol":
                         hasComputedSymbolProperty = true;
-                        dynamicSymbolValues.Add(effectiveValueType);
+                        (dynamicSymbolValues ??= []).Add(effectiveValueType);
                         break;
                     default:
                         hasComputedStringProperty = true;
-                        dynamicStringValues.Add(effectiveValueType);
+                        (dynamicStringValues ??= []).Add(effectiveValueType);
                         break;
                 }
             }
@@ -5411,14 +5450,22 @@ public sealed partial class Checker
                 var values = new List<TsType>();
                 foreach (var property in objectProperties)
                 {
-                    if (!symbolPropertyNames.Contains(property.Name))
+                    if (symbolPropertyNames?.Contains(property.Name) != true)
                     {
                         values.Add(property.Type);
                     }
                 }
 
-                values.AddRange(dynamicStringValues);
-                values.AddRange(dynamicNumberValues);
+                if (dynamicStringValues is not null)
+                {
+                    values.AddRange(dynamicStringValues);
+                }
+
+                if (dynamicNumberValues is not null)
+                {
+                    values.AddRange(dynamicNumberValues);
+                }
+
                 signatures.Add(new IndexSignatureType(PrimitiveType.String, UnionOrSingle(values)));
             }
 
@@ -5433,7 +5480,11 @@ public sealed partial class Checker
                     }
                 }
 
-                values.AddRange(dynamicNumberValues);
+                if (dynamicNumberValues is not null)
+                {
+                    values.AddRange(dynamicNumberValues);
+                }
+
                 signatures.Add(new IndexSignatureType(PrimitiveType.Number, UnionOrSingle(values)));
             }
 
@@ -5442,13 +5493,17 @@ public sealed partial class Checker
                 var values = new List<TsType>();
                 foreach (var property in objectProperties)
                 {
-                    if (symbolPropertyNames.Contains(property.Name))
+                    if (symbolPropertyNames?.Contains(property.Name) == true)
                     {
                         values.Add(property.Type);
                     }
                 }
 
-                values.AddRange(dynamicSymbolValues);
+                if (dynamicSymbolValues is not null)
+                {
+                    values.AddRange(dynamicSymbolValues);
+                }
+
                 signatures.Add(new IndexSignatureType(PrimitiveType.Symbol, UnionOrSingle(values)));
             }
 
@@ -5525,7 +5580,7 @@ public sealed partial class Checker
                     {
                         if (effectiveReportMemberErrors)
                         {
-                            directExcessSpans[shorthand.Name.Value] = shorthand.Name.Span;
+                            (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[shorthand.Name.Value] = shorthand.Name.Span;
                         }
                     }
 
@@ -5536,7 +5591,11 @@ public sealed partial class Checker
                         inConstContext,
                         NameSpan: shorthand.Name.Span,
                         IsObjectLiteralDirectProperty: true));
-                    propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
+                    if (propertySpans is not null)
+                    {
+                        propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
+                    }
+
                     break;
                 case MethodDeclarationSyntax method:
                     {
@@ -5628,7 +5687,7 @@ public sealed partial class Checker
                                 }
                                 else if (context is not null && effectiveReportMemberErrors)
                                 {
-                                    directExcessSpans[methodName] = method.Name.Span;
+                                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[methodName] = method.Name.Span;
                                 }
                             }
                         }
@@ -5640,7 +5699,11 @@ public sealed partial class Checker
                             inConstContext,
                             NameSpan: method.Name.Span,
                             IsObjectLiteralDirectProperty: true));
-                        propertySpans[methodName] = method.Name.Span;
+                        if (propertySpans is not null)
+                        {
+                            propertySpans[methodName] = method.Name.Span;
+                        }
+
                         break;
                     }
                 case GetAccessorDeclarationSyntax getter:
@@ -5661,7 +5724,11 @@ public sealed partial class Checker
                         true,
                         NameSpan: getter.Name.Span,
                         IsObjectLiteralDirectProperty: true));
-                    propertySpans[getterName] = getter.Name.Span;
+                    if (propertySpans is not null)
+                    {
+                        propertySpans[getterName] = getter.Name.Span;
+                    }
+
                     break;
                 case SetAccessorDeclarationSyntax setter:
                     CheckComputedPropertyName(setter.Name);
@@ -5677,7 +5744,11 @@ public sealed partial class Checker
                             IsObjectLiteralDirectProperty: true));
                     }
 
-                    propertySpans[setterName] = setter.Name.Span;
+                    if (propertySpans is not null)
+                    {
+                        propertySpans[setterName] = setter.Name.Span;
+                    }
+
                     break;
                 case SpreadAssignmentSyntax spread:
                     var spreadType = spreadTypes is not null && spreadTypes.TryGetValue(spread, out var precomputedSpreadType)
@@ -5692,14 +5763,15 @@ public sealed partial class Checker
                             // TS2783 applies only when a spread overwrites an explicit property written
                             // earlier in the literal. Spread-over-spread is intentional and must not
                             // manufacture an error with an empty/default source span.
-                            if (propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
+                            if (propertySpans is not null &&
+                                propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
                                 !spreadProperty.IsOptional &&
                                 reportMemberErrors)
                             {
                                 Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
                             }
 
-                            directExcessSpans.Remove(spreadProperty.Name);
+                            directExcessSpans?.Remove(spreadProperty.Name);
                             MergeSpreadProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                         }
                     }
@@ -5795,6 +5867,7 @@ public sealed partial class Checker
         if (context is not null &&
             effectiveReportMemberErrors &&
             !hadError &&
+            directExcessSpans is not null &&
             directExcessSpans.Count > 0)
         {
             foreach (var property in properties)
