@@ -1866,6 +1866,13 @@ public static class TypeRelations
             return true;
         }
 
+        if (source is PrimitiveType boxablePrimitive &&
+            target is ObjectType boxedTarget &&
+            IsAssignableToBoxedPrimitive(boxablePrimitive, boxedTarget))
+        {
+            return true;
+        }
+
         if ((sourceFlags & TypeFlags.Union) != 0 && source is UnionType sourceUnion)
         {
             RelationFailure? lastFailure = null;
@@ -7752,6 +7759,18 @@ public static class TypeRelations
     private static bool IsNumericEnumMemberValue(EnumType enumType, LiteralType literal) =>
         literal.Value.Length > enumType.Name.Length + 1 &&
         literal.Value.StartsWith(enumType.Name + ".", StringComparison.Ordinal);
+
+    private static bool IsAssignableToBoxedPrimitive(PrimitiveType source, ObjectType target) =>
+        target.Name switch
+        {
+            "String" => source.DisplayName == "string",
+            "Number" => source.DisplayName == "number",
+            "Boolean" => source.DisplayName == "boolean",
+            "BigInt" => source.DisplayName == "bigint",
+            "Symbol" => source.DisplayName == "symbol",
+            "Object" => source.DisplayName is "string" or "number" or "boolean" or "bigint" or "symbol" or "object",
+            _ => false,
+        };
 
     private static bool TryParseNumber(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
