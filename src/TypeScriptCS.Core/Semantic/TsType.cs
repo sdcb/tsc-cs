@@ -2552,6 +2552,26 @@ public static class TypeRelations
         source = UnwrapMappedIntersectionObject(source);
         target = UnwrapMappedIntersectionObject(target);
 
+        if (source is IntersectionType deferredIntersection &&
+            deferredIntersection.Types.Any(static type => IsEmptyObjectType(type)) &&
+            deferredIntersection.Types.Any(static type => type is DeferredType))
+        {
+            var resolvedMembers = new TsType[deferredIntersection.Types.Count];
+            var changed = false;
+            for (var i = 0; i < resolvedMembers.Length; i++)
+            {
+                var member = deferredIntersection.Types[i];
+                resolvedMembers[i] = member is DeferredType ? Materialize(member) : member;
+                changed |= !ReferenceEquals(member, resolvedMembers[i]);
+            }
+
+            if (changed)
+            {
+                var resolvedSource = IntersectionType.CreateNormalized(resolvedMembers);
+                return IsAssignableTo(resolvedSource, rawTarget, active, out failure);
+            }
+        }
+
         if (ReferenceEquals(source, target))
         {
             return true;
