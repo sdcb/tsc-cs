@@ -5413,6 +5413,7 @@ public sealed partial class Checker
 
         var parameterIsFunction = TypeRelations.Materialize(parameterType) is FunctionType;
         var argumentIsTypeParameter = TypeRelations.Materialize(argumentType) is TypeParameterType;
+        var argumentIsAny = TypeRelations.Materialize(argumentType).IsAny;
         var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
@@ -5433,7 +5434,7 @@ public sealed partial class Checker
         // An any-like contextual return binding carries no useful inference information; an
         // argument-derived candidate (or the constraint fallback when it is rejected) takes
         // precedence, mirroring InferencePriorityReturnType losing to argument inference.
-        var hasAnyTypedProvisional = mapping.Any(pair =>
+        var hasAnyTypedProvisional = argumentIsAny || mapping.Any(pair =>
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
             ContainsAnyInInferenceCandidate(provisional));
@@ -5487,7 +5488,7 @@ public sealed partial class Checker
                         static _ => true,
                         new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                         0);
-                var replaceAnyProvisional = ContainsAnyInInferenceCandidate(provisional);
+                var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
                 if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional)
                 {
                     mapping[pair.Key] = pair.Value;

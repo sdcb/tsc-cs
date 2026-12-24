@@ -220,6 +220,21 @@ public sealed class ReverseMappedIntersectionContextualWaveTests
         Assert.Equal("Parameter 'untyped' implicitly has an 'any' type.", diagnostic.Message);
     }
 
+    [Fact]
+    public void AnyArgumentOverridesContextualReverseMappedReturnInference()
+    {
+        const string source = """
+            declare function stringifyPair<T extends readonly [any, any]>(
+              arr: T
+            ): { -readonly [K in keyof T]: string };
+            let value: [any, any] = stringifyPair(void 0 as any);
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Contains("Type 'string[]' is not assignable to type '[any, any]'.", diagnostic.Message);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         const string config = """
