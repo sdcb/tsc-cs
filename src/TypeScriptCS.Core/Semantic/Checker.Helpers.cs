@@ -1372,6 +1372,7 @@ public sealed partial class Checker
             GenericSymbol = obj.GenericSymbol,
             GenericArguments = obj.GenericArguments,
             IsFreshLiteral = obj.IsFreshLiteral,
+            IsMaterializedMappedType = obj.IsMaterializedMappedType,
             IsSyntheticOverloadHolder = obj.IsSyntheticOverloadHolder,
         };
         normalized = rebuilt;
@@ -5641,8 +5642,14 @@ public sealed partial class Checker
                         spreadUnionMembers ??= [];
                         spreadUnionMembers.AddRange(spreadUnion.Types);
                     }
-                    else if (!hasSpreadAny && context is null && spreadType is TypeParameterType)
+                    else if (!hasSpreadAny &&
+                             (context is null && spreadType is TypeParameterType ||
+                              IsGenericObjectSpreadSource(spreadType)))
                     {
+                        // Provenance: pinned internal/checker/checker.go getSpreadType keeps
+                        // generic object operands in an intersection instead of flattening them
+                        // into concrete properties that may be unavailable while mapped members
+                        // are still deferred.
                         genericSpreadTypes ??= [];
                         genericSpreadTypes.Add(spreadType);
                     }
@@ -5703,7 +5710,11 @@ public sealed partial class Checker
 
         if (genericSpreadTypes is not null)
         {
-            resultType = new IntersectionType([resultType, .. genericSpreadTypes]);
+            resultType = properties.Count == 0 &&
+                spreadUnionMembers is null &&
+                genericSpreadTypes.Count == 1
+                ? genericSpreadTypes[0]
+                : new IntersectionType([resultType, .. genericSpreadTypes]);
         }
 
         // Provenance: pinned typescript-go 89d5d5b internal/checker/relater.go
@@ -5806,6 +5817,9 @@ public sealed partial class Checker
         {
             switch (TypeRelations.Materialize(raw))
             {
+                case ObjectType { MappedIntersectionSource: not null }:
+                case ObjectType { SourceMappedType: not null }:
+                    return false;
                 case ObjectType obj:
                     target.AddRange(obj.Properties.Where(IsSpreadableProperty));
                     return true;
@@ -5836,6 +5850,18 @@ public sealed partial class Checker
         {
             _objectSpreadContextDepth--;
         }
+    }
+
+    private static bool IsGenericObjectSpreadSource(TsType rawType)
+    {
+        return TypeRelations.Materialize(rawType) switch
+        {
+            MappedType => true,
+            ObjectType { MappedIntersectionSource: not null } => true,
+            ObjectType { SourceMappedType: not null } => true,
+            IntersectionType intersection => intersection.Types.Any(IsGenericObjectSpreadSource),
+            _ => false,
+        };
     }
 
     // Provenance: ported from pinned typescript-go 89d5d5b internal/checker/checker.go

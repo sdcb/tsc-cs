@@ -1075,6 +1075,13 @@ public sealed class ObjectType : TsType
     /// <summary>True for an object type produced directly from an object literal expression.</summary>
     internal bool IsFreshLiteral { get; init; }
 
+    /// <summary>
+    /// True when this object is the resolved form of a mapped type. The distinction matters for
+    /// key-set relations under <c>NoIndexSignatures</c>: a mapped string index contributes its
+    /// numeric key counterpart, while an explicit string index signature does not.
+    /// </summary>
+    internal bool IsMaterializedMappedType { get; init; }
+
     public ObjectType(
         string? name,
         Func<IReadOnlyList<TsProperty>>? propertyResolver = null,
@@ -2549,6 +2556,11 @@ public static class TypeRelations
         failure = null;
         var source = MaterializeIfDeferred(rawSource);
         var target = MaterializeIfDeferred(rawTarget);
+        // UnwrapMappedIntersectionObject drops the alias wrapper that carries the generic
+        // instantiation identity. Keep the original target for union-member short-circuiting so
+        // a constituent that is the same generic alias instantiation as the target still matches
+        // by identity, just as the direct target comparison does.
+        var unionRelationTarget = target;
         source = UnwrapMappedIntersectionObject(source);
         target = UnwrapMappedIntersectionObject(target);
 
@@ -2780,6 +2792,16 @@ public static class TypeRelations
             RelationFailure? lastFailure = null;
             foreach (var type in sourceUnion.Types)
             {
+                // Provenance: pinned typescript-go internal/checker/relater.go
+                // isRelatedToEx. Identical generic instantiations relate before their
+                // structural intersection views are compared.
+                if (type.InstantiationIdentity is { } memberInstantiationIdentity &&
+                    unionRelationTarget.InstantiationIdentity is { } targetInstantiationIdentity &&
+                    InstantiationIdentitiesEqual(memberInstantiationIdentity, targetInstantiationIdentity))
+                {
+                    continue;
+                }
+
                 if (!IsAssignableTo(type, target, active, out var itemFailure))
                 {
                     lastFailure = itemFailure ?? Mismatch(type, target);
@@ -4338,13 +4360,13 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        var includeOptional = GetCombinedMappedTypeOptionality(target) > 0;
+        var sourceKeys = GetKeyOfTypeWithoutIndexSignatures(source);
         if (target.NameType is null &&
             TryGetIndexedAccessParts(target.ValueType, out var templateObject, out var templateIndex) &&
             templateIndex is TypeParameterType indexParameter &&
             ReferenceEquals(indexParameter.Identity, target.Parameter.Identity))
         {
-            var includeOptional = GetCombinedMappedTypeOptionality(target) > 0;
-            var sourceKeys = GetKeyOfTypeWithoutIndexSignatures(source);
             if ((includeOptional
                     ? KeyTypesOverlap(target.Constraint, sourceKeys, active)
                     : IsAssignableTo(target.Constraint, sourceKeys, active, out _)) &&
@@ -4355,30 +4377,50 @@ public static class TypeRelations
         }
         else if (target.NameType is null &&
                  source is ObjectType sourceObject &&
-                 GetCombinedMappedTypeOptionality(target) > 0 &&
-                 target.ValueType is { } templateValue)
+                 includeOptional &&
+                 target.ValueType is { } templateValue &&
+                 KeyTypesOverlap(target.Constraint, sourceKeys, active))
         {
-            // General generic mapped target case: { [P in Q]?: T }. Every source property whose
-            // key can occur in Q must be assignable to the template type.
-            var allPropertiesMatch = true;
+            // General generic mapped target case: { [P in Q]?: T }. Every source value whose
+            // key can occur in Q must be assignable to the template type. Include applicable
+            // index signatures here; an index-only source has no concrete properties to visit.
+            var constraint = Materialize(target.Constraint);
+            var allValuesMatch = true;
             foreach (var property in sourceObject.Properties)
             {
                 var keyType = TypeOperations.StringLiteral(property.Name);
-                var constraint = Materialize(target.Constraint);
                 if (constraint is not (DeferredType or TypeParameterType) &&
                     !IsAssignableTo(keyType, constraint, active, out _))
                 {
                     continue;
                 }
 
-                if (!IsAssignableTo(property.Type, templateValue, active, out _))
+                var propertyTemplate = Substitute(
+                    templateValue,
+                    TypeMapper.Simple(target.Parameter, keyType));
+                if (!IsAssignableToMappedTemplateValue(property.Type, propertyTemplate, active))
                 {
-                    allPropertiesMatch = false;
+                    allValuesMatch = false;
                     break;
                 }
             }
 
-            if (allPropertiesMatch)
+            if (allValuesMatch)
+            {
+                foreach (var signature in sourceObject.IndexSignatures)
+                {
+                    if (!IndexSignatureMayApplyToMappedConstraint(signature.KeyType, constraint) ||
+                        IsAssignableToMappedTemplateValue(signature.ValueType, templateValue, active))
+                    {
+                        continue;
+                    }
+
+                    allValuesMatch = false;
+                    break;
+                }
+            }
+
+            if (allValuesMatch)
             {
                 return true;
             }
@@ -4397,9 +4439,34 @@ public static class TypeRelations
         if (materialized is ObjectType obj)
         {
             var keys = new List<TsType>();
+            var keyNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in obj.Properties)
             {
-                keys.Add(TypeOperations.StringLiteral(property.Name));
+                var key = TypeOperations.StringLiteral(property.Name);
+                if (keyNames.Add(key.DisplayName))
+                {
+                    keys.Add(key);
+                }
+            }
+
+            // Provenance: internal/checker/checker.go getIndexTypeEx with
+            // IndexFlagsNoIndexSignatures. Numeric and symbol index signatures contribute their
+            // key types. A materialized mapped string index also retains its numeric counterpart,
+            // because getIndexTypeForMappedType maps string keys to string | number before
+            // filtering the broad string index out. An explicit string index signature does not.
+            foreach (var signature in obj.IndexSignatures)
+            {
+                TsType? key = signature.KeyType.DisplayName switch
+                {
+                    "number" => PrimitiveType.Number,
+                    "symbol" => PrimitiveType.Symbol,
+                    "string" when obj.IsMaterializedMappedType => PrimitiveType.Number,
+                    _ => null,
+                };
+                if (key is not null && keyNames.Add(key.DisplayName))
+                {
+                    keys.Add(key);
+                }
             }
 
             return keys.Count switch
@@ -4411,6 +4478,73 @@ public static class TypeRelations
         }
 
         return TypeOperations.ResolveKeyOf(new KeyOfType(materialized)) ?? new KeyOfType(materialized);
+    }
+
+    private static bool IsAssignableToMappedTemplateValue(
+        TsType sourceValue,
+        TsType templateValue,
+        HashSet<ComparisonPair> active,
+        int depth = 0)
+    {
+        var source = MaterializeIfDeferred(sourceValue);
+        if (source.IsAny || source.IsNever)
+        {
+            return true;
+        }
+
+        var template = MaterializeIfDeferred(templateValue);
+        if (depth < 8 && template is ConditionalType conditional)
+        {
+            // A generic mapped template reached through a uniform source property or index
+            // signature must satisfy every applicable conditional branch. The pinned relater
+            // checks those branches instead of treating an unresolved conditional as universally
+            // assignable.
+            var trueType = conditional.TrueType;
+            var falseType = conditional.FalseType;
+            if ((!ReferenceEquals(trueType, conditional) &&
+                 !IsAssignableToMappedTemplateValue(sourceValue, trueType, active, depth + 1)) ||
+                (!ReferenceEquals(falseType, conditional) &&
+                 !IsAssignableToMappedTemplateValue(sourceValue, falseType, active, depth + 1)))
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(trueType, conditional) || !ReferenceEquals(falseType, conditional))
+            {
+                return true;
+            }
+        }
+
+        return IsAssignableTo(sourceValue, templateValue, active, out _);
+    }
+
+    private static bool IndexSignatureMayApplyToMappedConstraint(TsType indexKey, TsType constraint)
+    {
+        if (constraint is DeferredType or TypeParameterType)
+        {
+            return true;
+        }
+
+        var members = constraint is UnionType union ? union.Types : [constraint];
+        var indexName = indexKey.DisplayName;
+        foreach (var member in members)
+        {
+            if (member.IsAny || member.DisplayName == indexName)
+            {
+                return true;
+            }
+
+            if (member is LiteralType literal)
+            {
+                var literalBase = literal.BaseType.DisplayName;
+                if (literalBase == indexName || indexName == "string" && literalBase == "number")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool KeyTypesOverlap(TsType targetKeys, TsType sourceKeys, HashSet<ComparisonPair> active)
@@ -10412,6 +10546,7 @@ public static class TypeRelations
                     UnresolvedMappedKeyConstraint = obj.UnresolvedMappedKeyConstraint,
                     SourceMappedType = obj.SourceMappedType,
                     IsContextualMappedObject = obj.IsContextualMappedObject,
+                    IsMaterializedMappedType = obj.IsMaterializedMappedType,
                 };
                 _objects[obj] = result;
                 return result;

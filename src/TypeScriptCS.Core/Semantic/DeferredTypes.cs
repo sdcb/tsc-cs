@@ -1286,7 +1286,10 @@ internal static class TypeOperations
             () => properties,
             indexValueType: stringIndex,
             aliasDisplayName: indexSignatures.Count > 0 ? mapped.AliasDisplayName : null,
-            indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null);
+            indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
+        {
+            IsMaterializedMappedType = true,
+        };
     }
 
     private static bool NeedsDeferredHomomorphicSource(TsType rawSource)
@@ -1547,6 +1550,7 @@ internal static class TypeOperations
         var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
         {
             AliasDisplayName = mapped.AliasDisplayName ?? aliasDisplayName,
+            IsMaterializedMappedType = true,
         };
         return obj;
     }
@@ -1798,6 +1802,7 @@ internal static class TypeOperations
                 indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
             {
                 AliasDisplayName = bound.AliasDisplayName,
+                IsMaterializedMappedType = true,
             };
         }
 
@@ -1967,6 +1972,7 @@ internal static class TypeOperations
             indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
         {
             AliasDisplayName = bound.AliasDisplayName,
+            IsMaterializedMappedType = true,
         };
     }
 
