@@ -3971,6 +3971,45 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        if (call.Expression is CallExpressionSyntax)
+        {
+            var nodeCount = 1;
+            var probe = call;
+            while (probe.Expression is CallExpressionSyntax nested)
+            {
+                nodeCount++;
+                probe = nested;
+            }
+
+            if (nodeCount > 256)
+            {
+                var nodes = new List<CallExpressionSyntax>(nodeCount);
+                var current = call;
+                while (true)
+                {
+                    nodes.Add(current);
+                    if (current.Expression is CallExpressionSyntax nested)
+                    {
+                        current = nested;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                var chainedType = CheckCall(nodes[^1], contextualReturnType: null);
+                for (var i = nodes.Count - 2; i >= 0; i--)
+                {
+                    chainedType = CheckCallWithCallee(
+                        nodes[i],
+                        WithResolvedDeclaredDefaults(chainedType, receiverType: null),
+                        i == 0 ? contextualReturnType : null);
+                }
+
+                return chainedType;
+            }
+        }
+
         var isIife = UnwrapParentheses(call.Expression) is ArrowFunctionSyntax or FunctionExpressionSyntax;
         if (isIife)
         {
@@ -3981,7 +4020,6 @@ public sealed partial class Checker
         try
         {
             callee = CheckExpression(call.Expression);
-            callee = WithResolvedDeclaredDefaults(callee, receiverType: null);
         }
         finally
         {
@@ -3991,6 +4029,17 @@ public sealed partial class Checker
             }
         }
 
+        return CheckCallWithCallee(
+            call,
+            WithResolvedDeclaredDefaults(callee, receiverType: null),
+            contextualReturnType);
+    }
+
+    private TsType CheckCallWithCallee(
+        CallExpressionSyntax call,
+        TsType callee,
+        TsType? contextualReturnType)
+    {
         var explicitTypeArguments = call.TypeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         TsType[] argumentTypes;
         IReadOnlyDictionary<object, TsType> inferredTypeArguments;
@@ -9512,7 +9561,45 @@ public sealed partial class Checker
 
     private TsType CheckPropertyAccess(PropertyAccessExpressionSyntax access)
     {
+        var nodeCount = 1;
+        var probe = access;
+        while (probe.Expression is PropertyAccessExpressionSyntax nested)
+        {
+            nodeCount++;
+            probe = nested;
+        }
+
+        if (nodeCount > 256)
+        {
+            var nodes = new List<PropertyAccessExpressionSyntax>(nodeCount);
+            var current = access;
+            while (true)
+            {
+                nodes.Add(current);
+                if (current.Expression is PropertyAccessExpressionSyntax nested)
+                {
+                    current = nested;
+                    continue;
+                }
+
+                break;
+            }
+
+            var chainedType = CheckExpression(nodes[^1].Expression);
+            for (var i = nodes.Count - 1; i >= 0; i--)
+            {
+                chainedType = CheckPropertyAccessWithBase(nodes[i], chainedType);
+            }
+
+            return chainedType;
+        }
+
         var expressionType = CheckExpression(access.Expression);
+        return CheckPropertyAccessWithBase(access, expressionType);
+    }
+
+    private TsType CheckPropertyAccessWithBase(PropertyAccessExpressionSyntax access, TsType expressionType)
+    {
         CheckStaticBlockPropertyAccess(access);
         CheckPrivateIdentifierAccess(access, expressionType);
         if (expressionType is ModuleNamespaceType namespaceType)

@@ -46,6 +46,26 @@ public sealed class CheckerDeepRecursionWaveTests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void ChecksDeepPropertyAccessChainsWithoutStackOverflow()
+    {
+        const int depth = 1000;
+        var source = "declare const value: any;\nconst result = value" +
+            string.Concat(Enumerable.Repeat(".prop", depth)) + ";\n";
+
+        Assert.Empty(CompileCheck(source));
+    }
+
+    [Fact]
+    public void ChecksDeepCallChainsWithoutStackOverflow()
+    {
+        const int depth = 1000;
+        var source = "declare const value: any;\nconst result = value" +
+            string.Concat(Enumerable.Repeat("()", depth)) + ";\n";
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static (int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

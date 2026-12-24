@@ -3771,49 +3771,83 @@ public sealed partial class Checker
 
     private bool TryGetStructuralFlowPath(ExpressionSyntax expression, out FlowPath path)
     {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        var properties = new List<string>();
+        while (true)
         {
-            expression = parenthesized.Expression;
-        }
+            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+            }
 
-        if (expression is IdentifierExpressionSyntax identifier && TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
-        {
-            path = new FlowPath(symbol, null);
-            return true;
-        }
+            ValueSymbol? root = null;
+            if (expression is IdentifierExpressionSyntax identifier &&
+                TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+            {
+                root = symbol;
+            }
+            else if (expression is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedIdentifier } &&
+                     TryLookupValueIncludingGlobals(assignedIdentifier.Value, out var assignedSymbol))
+            {
+                root = assignedSymbol;
+            }
+            else if (expression is ThisExpressionSyntax)
+            {
+                root = TryGetThisFlowSymbol();
+            }
 
-        if (expression is AssignmentExpressionSyntax { Left: IdentifierExpressionSyntax assignedIdentifier } &&
-            TryLookupValueIncludingGlobals(assignedIdentifier.Value, out var assignedSymbol))
-        {
-            path = new FlowPath(assignedSymbol, null);
-            return true;
-        }
+            if (root is not null)
+            {
+                if (properties.Count == 0)
+                {
+                    path = new FlowPath(root, null);
+                    return true;
+                }
 
-        if (expression is ThisExpressionSyntax && TryGetThisFlowSymbol() is { } thisSymbol)
-        {
-            path = new FlowPath(thisSymbol, null);
-            return true;
-        }
+                var builder = new System.Text.StringBuilder(properties.Count * 4);
+                for (var i = properties.Count - 1; i >= 0; i--)
+                {
+                    if (builder.Length > 0)
+                    {
+                        builder.Append(FlowPathSeparator);
+                    }
 
-        if (expression is PropertyAccessExpressionSyntax access &&
-            TryGetStructuralFlowPath(access.Expression, out var accessRoot) &&
-            accessRoot.Root is not null)
-        {
-            path = new FlowPath(accessRoot.Root, AppendFlowPathProperty(accessRoot.Property, access.Name.Value));
-            return true;
-        }
+                    builder.Append(properties[i]);
+                }
 
-        if (expression is ElementAccessExpressionSyntax element &&
-            TryEvalPropertyKey(element.ArgumentExpression, out var propertyName) &&
-            TryGetStructuralFlowPath(element.Expression, out var elementRoot) &&
-            elementRoot.Root is not null)
-        {
-            path = new FlowPath(elementRoot.Root, AppendFlowPathProperty(elementRoot.Property, propertyName));
-            return true;
-        }
+                path = new FlowPath(root, builder.ToString());
+                return true;
+            }
 
-        path = default;
-        return false;
+            if (expression is PropertyAccessExpressionSyntax access)
+            {
+                if (properties.Count >= 256)
+                {
+                    path = default;
+                    return false;
+                }
+
+                properties.Add(access.Name.Value);
+                expression = access.Expression;
+                continue;
+            }
+
+            if (expression is ElementAccessExpressionSyntax element &&
+                TryEvalPropertyKey(element.ArgumentExpression, out var propertyName))
+            {
+                if (properties.Count >= 256)
+                {
+                    path = default;
+                    return false;
+                }
+
+                properties.Add(propertyName);
+                expression = element.Expression;
+                continue;
+            }
+
+            path = default;
+            return false;
+        }
     }
 
     private bool TryGetOptionalAccessFlowPath(ExpressionSyntax expression, out FlowPath path)
