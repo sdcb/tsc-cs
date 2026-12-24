@@ -931,7 +931,7 @@ public sealed partial class Checker
             ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
             : initializerType;
         if (declaredType is not null && checkedInitializerType is not null && !hadContextualError &&
-            !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+            !IsSameInstantiationOrAssignable(checkedInitializerType, declaredType))
         {
             var displayedInitializerType = GetFreshLiteralRelationDisplayType(
                 checkedInitializerType,
@@ -945,7 +945,7 @@ public sealed partial class Checker
             var targetType = primaryType;
             var flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
             if (TypeRelations.Materialize(initializerType).IsAny ||
-                !TypeRelations.IsAssignableTo(initializerType, targetType))
+                !IsSameInstantiationOrAssignable(initializerType, targetType))
             {
                 flowType = targetType;
             }
@@ -1164,9 +1164,10 @@ public sealed partial class Checker
             if (declaredType is not null && initializerType is not null)
             {
                 initializerAssignable = initializerType.IsAny ||
-                    declaredType is ObjectType
+                    (declaredType is ObjectType
                         ? ReferenceEquals(checkedInitializerType, declaredType) || ReferenceEquals(initializerType, declaredType) || initializerType.IsAny
-                        : TypeRelations.IsAssignableTo(initializerType, declaredType);
+                        : TypeRelations.IsAssignableTo(initializerType, declaredType)) ||
+                    checkedInitializerType is not null && HaveSameGenericInstantiation(checkedInitializerType, declaredType);
             }
 
             if (initializerType is not null &&
@@ -1184,7 +1185,7 @@ public sealed partial class Checker
                 {
                     flowType = WidenFlowInitializerType(initializerType, symbol.Type, preserveInitializer: false);
                     if (TypeRelations.Materialize(initializerType).IsAny ||
-                        !TypeRelations.IsAssignableTo(initializerType, symbol.Type))
+                        !IsSameInstantiationOrAssignable(initializerType, symbol.Type))
                     {
                         flowType = symbol.Type;
                     }
@@ -1842,7 +1843,7 @@ public sealed partial class Checker
                         {
                             flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
                             if (TypeRelations.Materialize(initializerType).IsAny ||
-                                !TypeRelations.IsAssignableTo(initializerType, targetType))
+                                !IsSameInstantiationOrAssignable(initializerType, targetType))
                             {
                                 flowType = targetType;
                             }
@@ -4103,7 +4104,7 @@ public sealed partial class Checker
             if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
             {
                 var patternType = initializerType ?? declaredType ?? PrimitiveType.Any;
-                if (declaredType is not null && initializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(initializerType, declaredType))
+                if (declaredType is not null && initializerType is not null && !hadContextualError && !IsSameInstantiationOrAssignable(initializerType, declaredType))
                 {
                     var displayedInitializerType = GetFreshLiteralRelationDisplayType(
                         initializerType,
@@ -4174,7 +4175,7 @@ public sealed partial class Checker
             var checkedInitializerType = declaredType is not null && initializerType is not null
                 ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
                 : initializerType;
-            if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+            if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !IsSameInstantiationOrAssignable(checkedInitializerType, declaredType))
             {
                 var displayedInitializerType = GetFreshLiteralRelationDisplayType(
                     checkedInitializerType,
@@ -4196,7 +4197,7 @@ public sealed partial class Checker
                 if (declaredType is not null &&
                     (TypeRelations.Materialize(initializerType).IsAny ||
                      checkedInitializerType is not null &&
-                     !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType)))
+                     !IsSameInstantiationOrAssignable(checkedInitializerType, declaredType)))
                 {
                     // Provenance: flow analysis must not narrow an explicitly typed
                     // declaration to an incompatible or any initializer type. An any
@@ -6866,7 +6867,9 @@ public sealed partial class Checker
             TsType parameterType,
             TsType argumentType,
             bool replaceReturnIntersectionProvisional = false,
-            bool argumentIsContextIndependent = false)
+            bool argumentIsContextIndependent = false,
+            bool replaceContextSensitiveDirectProvisional = false,
+            bool argumentIsNestedCall = false)
         {
             var existingKeys = new HashSet<object>(mapping.Keys, ReferenceEqualityComparer.Instance);
             InferArgumentTypeArguments(
@@ -6877,7 +6880,9 @@ public sealed partial class Checker
                 typeParameters,
                 replaceReturnIntersectionProvisional,
                 argumentInferredIdentities,
-                argumentIsContextIndependent);
+                argumentIsContextIndependent,
+                replaceContextSensitiveDirectProvisional,
+                argumentIsNestedCall);
             foreach (var key in mapping.Keys)
             {
                 if (!existingKeys.Contains(key))
@@ -6925,7 +6930,11 @@ public sealed partial class Checker
                         _diagnosticSuppressionDepth--;
                     }
 
-                    InferArgument(deferredParameter.Type, deferredType, argumentIsContextIndependent: true);
+                    InferArgument(
+                        deferredParameter.Type,
+                        deferredType,
+                        argumentIsContextIndependent: true,
+                        argumentIsNestedCall: UnwrapParentheses(arguments[deferredIndex]) is CallExpressionSyntax);
                 }
             }
         }
@@ -7315,11 +7324,15 @@ public sealed partial class Checker
                     continue;
                 }
 
+                var argumentIsContextIndependent = IsContextIndependentArgument(arguments[i]);
                 InferArgument(
                     inferenceTarget,
                     argumentTypes[i],
                     replaceReturnIntersectionProvisional,
-                    IsContextIndependentArgument(arguments[i]));
+                    argumentIsContextIndependent,
+                    !argumentIsContextIndependent &&
+                    UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax,
+                    UnwrapParentheses(arguments[i]) is CallExpressionSyntax);
             }
         }
 
@@ -7731,7 +7744,9 @@ public sealed partial class Checker
         IReadOnlyList<TypeParameterType> typeParameters,
         bool replaceReturnIntersectionProvisional = false,
         HashSet<object>? argumentInferredIdentities = null,
-        bool argumentIsContextIndependent = false)
+        bool argumentIsContextIndependent = false,
+        bool replaceContextSensitiveDirectProvisional = false,
+        bool argumentIsNestedCall = false)
     {
         if (contextualReturnMapping.Count == 0)
         {
@@ -7782,8 +7797,22 @@ public sealed partial class Checker
             }
         }
 
-        var parameterIsFunction = TypeRelations.Materialize(parameterType) is FunctionType;
-        var parameterIsDirectTypeParameter = TypeRelations.Materialize(parameterType) is TypeParameterType;
+        var materializedParameterType = TypeRelations.Materialize(parameterType);
+        var parameterIsFunction = materializedParameterType is FunctionType;
+        var parameterIsDirectTypeParameter = materializedParameterType is TypeParameterType;
+        var directParameterIdentity = materializedParameterType is TypeParameterType directSignatureParameter
+            ? directSignatureParameter.Identity
+            : null;
+        var hasDirectContextualReturnProvisional = false;
+        TsType? directContextualReturnProvisional = null;
+        if (directParameterIdentity is not null &&
+            contextualReturnMapping.TryGetValue(directParameterIdentity, out var provisionalCandidate) &&
+            mapping.TryGetValue(directParameterIdentity, out var boundCandidate) &&
+            ReferenceEquals(boundCandidate, provisionalCandidate))
+        {
+            hasDirectContextualReturnProvisional = true;
+            directContextualReturnProvisional = provisionalCandidate;
+        }
         var argumentIsTypeParameter = TypeRelations.Materialize(argumentType) is TypeParameterType;
         var argumentIsAny = TypeRelations.Materialize(argumentType).IsAny;
         var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
@@ -7826,23 +7855,25 @@ public sealed partial class Checker
         // provisional bindings so they cannot make the inference state appear complete
         // and suppress the argument candidates.
         var hasClosedContextIndependentArgumentProvisional = argumentIsContextIndependent &&
+            !argumentIsNestedCall &&
             mapping.Any(pair =>
                 contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional) &&
                 IsClosedContextualReturnProvisional(provisional));
-        var hasContextIndependentArgumentProvisional = hasClosedContextIndependentArgumentProvisional ||
+        var hasDirectOpenContextIndependentArgumentProvisional =
             argumentIsContextIndependent &&
-            parameterIsDirectTypeParameter &&
-            mapping.Any(pair =>
-                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
-                ReferenceEquals(pair.Value, provisional) &&
-                IsForwardedTypeParameterProvisional(provisional));
+            hasDirectContextualReturnProvisional &&
+            IsOpenContextualReturnProvisional(directContextualReturnProvisional!);
+        var hasDirectContextSensitiveArgumentProvisional =
+            replaceContextSensitiveDirectProvisional && hasDirectContextualReturnProvisional;
+        var hasContextIndependentArgumentProvisional = hasClosedContextIndependentArgumentProvisional ||
+            hasDirectOpenContextIndependentArgumentProvisional;
         var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
             TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectParameterProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -7903,17 +7934,20 @@ public sealed partial class Checker
                 var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
                 var replaceContextIndependentArgumentProvisional =
                     argumentIsContextIndependent &&
-                    (IsClosedContextualReturnProvisional(provisional) ||
+                    (!argumentIsNestedCall && IsClosedContextualReturnProvisional(provisional) ||
                      parameterIsDirectTypeParameter &&
-                     IsForwardedTypeParameterProvisional(provisional) &&
+                     IsOpenContextualReturnProvisional(provisional) &&
                      !IsAssignableToConsideringUnconstrainedTypeParameter(pair.Value, provisional));
+                var replaceDirectContextSensitiveArgumentProvisional =
+                    hasDirectContextSensitiveArgumentProvisional &&
+                    ReferenceEquals(directParameterIdentity, pair.Key);
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectParameterProvisional)
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional)
                 {
                     var replacement = pair.Value;
-                    if (replaceContextIndependentArgumentProvisional &&
+                    if ((replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional) &&
                         TryGetClosedConstraint(typeParameters, pair.Key, mapping, out var constraint) &&
                         !IsAssignableToConsideringUnconstrainedTypeParameter(replacement, constraint) &&
                         !AreKnownIdentical(replacement, constraint))
@@ -7949,25 +7983,15 @@ public sealed partial class Checker
             new HashSet<TsType>(ReferenceEqualityComparer.Instance),
             0);
 
-    // Direct generic parameters can receive an outer type parameter (or `T | undefined`)
-    // from a contextual array return, for example matching `U[]` against `T[]` or
-    // `(T | undefined)[]`. A wider non-callable value argument may replace that provisional.
-    private static bool IsForwardedTypeParameterProvisional(TsType rawType, int depth = 0)
-    {
-        if (depth > 16)
-        {
-            return false;
-        }
-
-        return TypeRelations.Materialize(rawType) switch
-        {
-            TypeParameterType => true,
-            PrimitiveType { DisplayName: "null" or "undefined" } => true,
-            UnionType union => union.Types.Count > 0 &&
-                union.Types.All(member => IsForwardedTypeParameterProvisional(member, depth + 1)),
-            _ => false,
-        };
-    }
+    // A contextual-return provisional that contains an outer type parameter is not a
+    // concrete inference result. Direct parameters may still be inferred from their
+    // arguments, including object-shaped contextual returns such as `FormState<T>`.
+    private static bool IsOpenContextualReturnProvisional(TsType rawType) =>
+        ContainsAnyTypeParameterIdentityCore(
+            rawType,
+            static _ => true,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
 
     // Used only when replacing a closed contextual-return provisional with an
     // argument-derived candidate: an invalid candidate falls back to the declared
@@ -8152,13 +8176,8 @@ public sealed partial class Checker
             knownArgumentTypes[i] = argumentType;
         }
 
-        bool HasValidArity(IReadOnlyList<ParameterType> parameters)
-        {
-            var required = GetMinimumArgumentCount(parameters);
-            var hasRest = parameters.LastOrDefault()?.IsRest == true;
-            return arguments.Count >= required &&
-                (hasRest || arguments.Count <= parameters.Count);
-        }
+        bool HasValidArity(IReadOnlyList<ParameterType> parameters) =>
+            HasValidArgumentCount(parameters, arguments.Count);
 
         static ParameterType? ParameterAt(IReadOnlyList<ParameterType> parameters, int index)
         {
@@ -9421,9 +9440,40 @@ public sealed partial class Checker
         if (signatures.Count > 1)
         {
             var last = signatures[^1];
-            if (TryMatchSignature(last.TypeParameters, last.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters))
+            var failureCandidate = last;
+            var compatibleCount = 0;
+            if (!HasValidArgumentCount(last.Parameters, argumentTypes.Count))
             {
-                var returnType = SubstituteFunctionResultType(last.ReturnType, mapping);
+                (FunctionType Signature, int Score)? bestCompatible = null;
+                foreach (var candidate in signatures)
+                {
+                    if (!HasValidArgumentCount(candidate.Parameters, argumentTypes.Count))
+                    {
+                        continue;
+                    }
+
+                    var score = ScoreOverloadCandidate(candidate.Parameters, argumentExpressions);
+                    if (bestCompatible is null || score >= bestCompatible.Value.Score)
+                    {
+                        bestCompatible = (candidate, score);
+                    }
+                }
+
+                if (bestCompatible is { } compatible)
+                {
+                    failureCandidate = compatible.Signature;
+                    compatibleCount = signatures.Count(candidate => HasValidArgumentCount(candidate.Parameters, argumentTypes.Count));
+                }
+            }
+
+            if (!ReferenceEquals(failureCandidate, last) && compatibleCount == 1)
+            {
+                return InvokeFunction(failureCandidate, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
+            }
+
+            if (TryMatchSignature(failureCandidate.TypeParameters, failureCandidate.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters))
+            {
+                var returnType = SubstituteFunctionResultType(failureCandidate.ReturnType, mapping);
                 ReportLastOverloadFailure(substitutedParameters, argumentTypes, argumentExpressions);
                 return returnType;
             }
@@ -9550,9 +9600,7 @@ public sealed partial class Checker
             return false;
         }
 
-        var required = GetMinimumArgumentCount(parameters);
-        var hasRest = parameters.LastOrDefault()?.IsRest == true;
-        if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
+        if (!HasValidArgumentCount(parameters, argumentTypes.Count))
         {
             mapping = null;
             substitutedParameters = parameters;
@@ -9629,7 +9677,11 @@ public sealed partial class Checker
             var recordLikeConstraint =
                 inferredType is TypeParameterType { ActualConstraint: null } &&
                 AcceptsNonStrictUnconstrainedTypeParameter(constraint);
+            var definiteObjectConstraintMismatch =
+                constraint is PrimitiveType { DisplayName: "object" } &&
+                ContainsDefinitelyNonObjectType(inferredType);
             var validateConstraint = recordLikeConstraint ||
+                definiteObjectConstraintMismatch ||
                 !recordLikeOnly && IsLiteralLikeConstraint(constraint);
             if (ContainsAnyTypeParameterIdentityCore(
                     constraint,
@@ -9759,6 +9811,21 @@ public sealed partial class Checker
 
         return TypeRelations.AreIdentical(left, right);
     }
+
+    private static bool HaveSameGenericInstantiation(TsType left, TsType right)
+    {
+        var materializedLeft = TypeRelations.Materialize(left);
+        var materializedRight = TypeRelations.Materialize(right);
+        return materializedLeft.InstantiationIdentity is { } leftIdentity &&
+            materializedRight.InstantiationIdentity is { } rightIdentity &&
+            TypeRelations.InstantiationIdentitiesEqual(leftIdentity, rightIdentity);
+    }
+
+    // Independently materialized instances of the same generic alias can share an instantiation
+    // identity while still exposing different deferred/structural shells to the relation walker.
+    // Treat that identity as a sound assignability fast path before the structural relation.
+    private static bool IsSameInstantiationOrAssignable(TsType source, TsType target) =>
+        HaveSameGenericInstantiation(source, target) || TypeRelations.IsAssignableTo(source, target);
 
     private static bool IsGenericFunctionAssignableToTarget(TsType rawArgument, TsType rawTarget)
     {
@@ -10059,6 +10126,24 @@ public sealed partial class Checker
         };
     }
 
+    private static bool ContainsDefinitelyNonObjectType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            UnionType union => union.Types.Any(member => ContainsDefinitelyNonObjectType(member, depth + 1)),
+            LiteralType => true,
+            PrimitiveType { DisplayName: "string" or "number" or "boolean" or "symbol" or "bigint" } => true,
+            PrimitiveType { DisplayName: "null" or "undefined" or "void" } => TypeRelations.StrictNullChecks,
+            _ => false,
+        };
+    }
+
     // Provenance: upstream getApparentType (internal/checker/checker.go) maps an
     // unconstrained type parameter to unknown, whose apparent type in non-strict
     // null-check mode is the empty object type. In relater.go indexSignaturesRelatedTo,
@@ -10071,7 +10156,7 @@ public sealed partial class Checker
         TsType target,
         int depth = 0)
     {
-        if (TypeRelations.IsAssignableTo(source, target))
+        if (IsSameInstantiationOrAssignable(source, target))
         {
             return true;
         }
@@ -14121,6 +14206,13 @@ public sealed partial class Checker
         return minimum;
     }
 
+    private static bool HasValidArgumentCount(IReadOnlyList<ParameterType> parameters, int argumentCount)
+    {
+        var required = GetMinimumArgumentCount(parameters);
+        var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        return argumentCount >= required && (hasRest || argumentCount <= parameters.Count);
+    }
+
     private static bool ParameterTypeIncludesVoid(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
@@ -17830,7 +17922,7 @@ public sealed partial class Checker
         }
 
         var checkedRightType = target.Type is not null ? WidenForAssignmentPreservingUniqueSymbols(rightType, target.Type) : rightType;
-        var relationFailed = target.Type is not null && !TypeRelations.IsAssignableTo(checkedRightType, target.Type);
+        var relationFailed = target.Type is not null && !IsSameInstantiationOrAssignable(checkedRightType, target.Type);
         if (!relationFailed && !hadContextualError && target.Type is not null)
         {
             hadContextualError = ReportFreshObjectLiteralExcessProperties(rightType, target.Type, assignment.Right);
@@ -17860,7 +17952,7 @@ public sealed partial class Checker
                     SetFlowType(
                         _flow,
                         symbol,
-                        TypeRelations.IsAssignableTo(assignedType, symbol.Type)
+                        IsSameInstantiationOrAssignable(assignedType, symbol.Type)
                             ? assignedType
                             : symbol.Type);
                 }

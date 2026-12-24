@@ -4491,6 +4491,15 @@ public sealed partial class Checker
                 {
                     hadError = true;
                 }
+                else if (validationType is not null && HaveSameGenericInstantiation(effectiveValueType, validationType))
+                {
+                    // Preserve the target's canonical representation when both types are
+                    // known identical. Distinct alias instantiations can carry different
+                    // deferred/structural shells even though they denote the same type; keeping
+                    // the source shell here makes the enclosing object relation fail on an
+                    // otherwise identical property.
+                    effectiveValueType = validationType;
+                }
                 else if (validationType is not null &&
                     !TypeRelations.IsAssignableToPropertyValue(effectiveValueType, targetProperty, validationType))
                 {
@@ -4510,6 +4519,10 @@ public sealed partial class Checker
                 if (valueResult.HadError)
                 {
                     hadError = true;
+                }
+                else if (HaveSameGenericInstantiation(effectiveValueType, targetType))
+                {
+                    effectiveValueType = targetType;
                 }
                 else if (!TypeRelations.IsAssignableTo(effectiveValueType, targetType))
                 {
@@ -4662,7 +4675,11 @@ public sealed partial class Checker
                     }
                     else if (targetProperty is not null)
                     {
-                        if (validationType is not null &&
+                        if (validationType is not null && HaveSameGenericInstantiation(effectiveShorthandType, validationType))
+                        {
+                            effectiveShorthandType = validationType;
+                        }
+                        else if (validationType is not null &&
                             !TypeRelations.IsAssignableToPropertyValue(effectiveShorthandType, targetProperty, validationType))
                         {
                             if (effectiveReportMemberErrors)
@@ -4675,7 +4692,11 @@ public sealed partial class Checker
                     }
                     else if (targetType is not null)
                     {
-                        if (!TypeRelations.IsAssignableTo(effectiveShorthandType, targetType))
+                        if (HaveSameGenericInstantiation(effectiveShorthandType, targetType))
+                        {
+                            effectiveShorthandType = targetType;
+                        }
+                        else if (!TypeRelations.IsAssignableTo(effectiveShorthandType, targetType))
                         {
                             if (effectiveReportMemberErrors)
                             {
