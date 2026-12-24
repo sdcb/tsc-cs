@@ -10238,12 +10238,12 @@ public sealed class TypeResolver
             return true;
         }
 
-        // Uniform generic families (for example Array.from) remain overload sets. For mixed
-        // families, preserve declaration order when every generic signature is meaningfully
-        // constrained and returns a non-void result: the broad string/object fallback then
-        // stays last while the generic signatures compute results from inferred arguments.
-        // Unconstrained mixed families and void event-listener families retain their existing
-        // fallback because contextual typing and interface heritage relations depend on it.
+        // Uniform generic families (for example Array.from) remain overload sets. Preserve
+        // declaration order for non-void mixed families when their constrained generic
+        // parameters or multi-argument accumulator parameters (for example Array.reduce)
+        // distinguish the generic overload from a broad fallback. Void families retain
+        // their established last-signature fallback because DOM event-listener heritage
+        // depends on that public signature.
         if (all.All(static signature => signature.TypeParameters.Count > 0))
         {
             return true;
@@ -10255,9 +10255,10 @@ public sealed class TypeResolver
                 .Where(static signature => signature.TypeParameters.Count > 0)
                 .ToArray();
             if (genericSignatures.Any(static signature =>
-                    signature.TypeParameters.Any(static parameter =>
-                        parameter.Constraint is null ||
-                        TypeRelations.Materialize(parameter.Constraint) is PrimitiveType { DisplayName: "any" or "unknown" })))
+                    signature.TypeParameters.Any(parameter =>
+                        (parameter.Constraint is null ||
+                         TypeRelations.Materialize(parameter.Constraint) is PrimitiveType { DisplayName: "any" or "unknown" }) &&
+                        !IsTypeParameterInferableFromMultipleParameters(signature, parameter))))
             {
                 return false;
             }
@@ -10281,7 +10282,34 @@ public sealed class TypeResolver
             return false;
         }
 
-        return all.All(signature => signature.Parameters.Count == all[0].Parameters.Count);
+        // Non-generic overloads may differ in arity and parameter shapes (for example
+        // ReadableStream.getReader). Preserve declaration order for all non-rest families.
+        return true;
+    }
+
+    private static bool IsTypeParameterInferableFromMultipleParameters(
+        FunctionType signature,
+        TypeParameterType typeParameter)
+    {
+        var matches = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+        {
+            [typeParameter.Identity] = typeParameter,
+        };
+        var parameterCount = 0;
+        foreach (var parameter in signature.Parameters)
+        {
+            if (TypeSubstitutionHelpers.ContainsIdentity(
+                    parameter.Type,
+                    matches,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0) &&
+                ++parameterCount >= 2)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)

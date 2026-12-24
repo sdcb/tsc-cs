@@ -6733,52 +6733,11 @@ public sealed partial class Checker
         var signature = FindContextualSignature(callee, isNew);
         if (signature is null && callee is ObjectType overloadedCallee)
         {
-            FunctionType? selectedCandidate = null;
-            ConstructorType? selectedConstructor = null;
-            var bestScore = int.MinValue;
-            if (!isNew && overloadedCallee.CallSignatures.Count > 1)
-            {
-                foreach (var candidate in overloadedCallee.CallSignatures)
-                {
-                    var required = GetMinimumArgumentCount(candidate.Parameters);
-                    var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
-                    if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
-                    {
-                        var score = ScoreOverloadCandidate(candidate.Parameters, arguments);
-                        if (score > bestScore)
-                        {
-                            selectedCandidate = candidate;
-                            bestScore = score;
-                        }
-                    }
-                }
-            }
-            else if (isNew && overloadedCallee.ConstructSignatures.Count > 1)
-            {
-                foreach (var candidate in overloadedCallee.ConstructSignatures)
-                {
-                    var required = GetMinimumArgumentCount(candidate.Parameters);
-                    var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
-                    if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
-                    {
-                        var score = ScoreOverloadCandidate(candidate.Parameters, arguments);
-                        if (score > bestScore)
-                        {
-                            selectedConstructor = candidate;
-                            bestScore = score;
-                        }
-                    }
-                }
-            }
-
-            if (selectedCandidate is not null)
-            {
-                signature = (selectedCandidate.Parameters, selectedCandidate.TypeParameters, selectedCandidate.ReturnType);
-            }
-            else if (selectedConstructor is not null)
-            {
-                signature = (selectedConstructor.Parameters, selectedConstructor.TypeParameters, selectedConstructor.InstanceType);
-            }
+            signature = SelectOverloadCandidateForContext(
+                overloadedCallee,
+                arguments,
+                explicitTypeArguments,
+                isNew);
         }
 
         if (signature is null)
@@ -7794,6 +7753,7 @@ public sealed partial class Checker
         }
 
         var parameterIsFunction = TypeRelations.Materialize(parameterType) is FunctionType;
+        var parameterIsDirectTypeParameter = TypeRelations.Materialize(parameterType) is TypeParameterType;
         var argumentIsTypeParameter = TypeRelations.Materialize(argumentType) is TypeParameterType;
         var argumentIsAny = TypeRelations.Materialize(argumentType).IsAny;
         var hasFunctionTypedProvisional = !parameterIsFunction && mapping.Any(pair =>
@@ -7835,11 +7795,18 @@ public sealed partial class Checker
         // return type (ReturnType). Re-run inference in a mapping without those
         // provisional bindings so they cannot make the inference state appear complete
         // and suppress the argument candidates.
-        var hasContextIndependentArgumentProvisional = argumentIsContextIndependent &&
+        var hasClosedContextIndependentArgumentProvisional = argumentIsContextIndependent &&
             mapping.Any(pair =>
                 contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional) &&
                 IsClosedContextualReturnProvisional(provisional));
+        var hasContextIndependentArgumentProvisional = hasClosedContextIndependentArgumentProvisional ||
+            argumentIsContextIndependent &&
+            parameterIsDirectTypeParameter &&
+            mapping.Any(pair =>
+                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(pair.Value, provisional) &&
+                IsForwardedTypeParameterProvisional(provisional));
         var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
             TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
@@ -7868,7 +7835,7 @@ public sealed partial class Checker
             argumentMapping,
             typeParameters,
             constraintRejected: constraintRejected,
-            deferWidening: hasContextIndependentArgumentProvisional);
+            deferWidening: hasClosedContextIndependentArgumentProvisional);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -7905,7 +7872,11 @@ public sealed partial class Checker
                 var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
                 var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
                 var replaceContextIndependentArgumentProvisional =
-                    argumentIsContextIndependent && IsClosedContextualReturnProvisional(provisional);
+                    argumentIsContextIndependent &&
+                    (IsClosedContextualReturnProvisional(provisional) ||
+                     parameterIsDirectTypeParameter &&
+                     IsForwardedTypeParameterProvisional(provisional) &&
+                     !IsAssignableToConsideringUnconstrainedTypeParameter(pair.Value, provisional));
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
@@ -7947,6 +7918,26 @@ public sealed partial class Checker
             static _ => true,
             new HashSet<TsType>(ReferenceEqualityComparer.Instance),
             0);
+
+    // Direct generic parameters can receive an outer type parameter (or `T | undefined`)
+    // from a contextual array return, for example matching `U[]` against `T[]` or
+    // `(T | undefined)[]`. A wider non-callable value argument may replace that provisional.
+    private static bool IsForwardedTypeParameterProvisional(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            TypeParameterType => true,
+            PrimitiveType { DisplayName: "null" or "undefined" } => true,
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(member => IsForwardedTypeParameterProvisional(member, depth + 1)),
+            _ => false,
+        };
+    }
 
     // Used only when replacing a closed contextual-return provisional with an
     // argument-derived candidate: an invalid candidate falls back to the declared
@@ -8062,6 +8053,205 @@ public sealed partial class Checker
                 IsContextIndependentArgument(element)),
             _ => false,
         };
+    }
+
+    private (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? SelectOverloadCandidateForContext(
+        ObjectType overloadedCallee,
+        IReadOnlyList<ExpressionSyntax> arguments,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        bool isNew)
+    {
+        var candidates = new List<(IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)>();
+        if (!isNew && overloadedCallee.CallSignatures.Count > 1)
+        {
+            foreach (var candidate in overloadedCallee.CallSignatures)
+            {
+                candidates.Add((candidate.Parameters, candidate.TypeParameters, candidate.ReturnType));
+            }
+        }
+        else if (isNew && overloadedCallee.ConstructSignatures.Count > 1)
+        {
+            foreach (var candidate in overloadedCallee.ConstructSignatures)
+            {
+                candidates.Add((candidate.Parameters, candidate.TypeParameters, candidate.InstanceType));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        // Check arguments that do not depend on contextual typing before choosing which
+        // overload supplies callback parameter contexts. In particular, a non-generic
+        // overload such as Array.reduce(callback, initialValue: T) is applicable to an
+        // any[] receiver, while an initial value incompatible with T must leave the later
+        // generic accumulator overload selectable. Diagnostics are suppressed here because
+        // the selected overload is checked normally below and overload failure is reported
+        // against the last candidate by InvokeOverloads.
+        var knownArgumentTypes = new Dictionary<int, TsType>(arguments.Count);
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var argument = arguments[i];
+            if (argument is SpreadElementSyntax || IsContextSensitiveArgument(argument))
+            {
+                continue;
+            }
+
+            TsType argumentType;
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                argumentType = CheckExpression(argument);
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+            }
+
+            argumentType = TypeRelations.Materialize(argumentType);
+            if (argumentType is ErrorType or DeferredType or InferTypePlaceholder ||
+                IsSingleGenericCallSignatureValue(argumentType))
+            {
+                continue;
+            }
+
+            knownArgumentTypes[i] = argumentType;
+        }
+
+        bool HasValidArity(IReadOnlyList<ParameterType> parameters)
+        {
+            var required = GetMinimumArgumentCount(parameters);
+            var hasRest = parameters.LastOrDefault()?.IsRest == true;
+            return arguments.Count >= required &&
+                (hasRest || arguments.Count <= parameters.Count);
+        }
+
+        static ParameterType? ParameterAt(IReadOnlyList<ParameterType> parameters, int index)
+        {
+            if (index < parameters.Count)
+            {
+                return parameters[index];
+            }
+
+            return parameters.LastOrDefault()?.IsRest == true ? parameters[^1] : null;
+        }
+
+        bool IsApplicable((IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType) candidate)
+        {
+            if (explicitTypeArguments.Count > candidate.TypeParameters.Count)
+            {
+                return false;
+            }
+
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < candidate.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
+            {
+                mapping[candidate.TypeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+
+            if (candidate.TypeParameters.Count > 0)
+            {
+                var inferenceState = new InferenceState(
+                    mapping,
+                    candidate.TypeParameters,
+                    stepBudget: 8192,
+                    collectCandidates: true);
+                foreach (var pair in knownArgumentTypes)
+                {
+                    var parameter = ParameterAt(candidate.Parameters, pair.Key);
+                    if (parameter is null)
+                    {
+                        return false;
+                    }
+
+                    var parameterType = TypeRelations.Materialize(parameter.Type);
+                    if (parameter.IsRest && parameterType is not ArrayType)
+                    {
+                        // Tuple-rest parameter shapes require the full argument span and are
+                        // validated by the ordinary overload invocation path.
+                        continue;
+                    }
+
+                    var inferenceTarget = parameter.IsRest
+                        ? ((ArrayType)parameterType).ElementType
+                        : parameter.Type;
+                    inferenceState.Visited.Clear();
+                    inferenceState.ActiveChecks.Clear();
+                    InferTypeArgumentsCore(inferenceTarget, pair.Value, inferenceState, 0);
+                }
+
+                inferenceState.FinalizeCollectedCandidates(candidate.ReturnType, mapping);
+                EnforceInferredTypeParameterConstraints(mapping, candidate.TypeParameters);
+                CompleteGenericMapping(mapping, candidate.TypeParameters);
+            }
+
+            foreach (var pair in knownArgumentTypes)
+            {
+                var parameter = ParameterAt(candidate.Parameters, pair.Key);
+                if (parameter is null)
+                {
+                    return false;
+                }
+
+                TsType target = parameter.Type;
+                if (parameter.IsRest)
+                {
+                    if (TypeRelations.Materialize(target) is not ArrayType restArray)
+                    {
+                        continue;
+                    }
+
+                    target = restArray.ElementType;
+                }
+
+                if (candidate.TypeParameters.Count > 0)
+                {
+                    target = TypeRelations.Substitute(target, mapping);
+                }
+
+                target = TypeRelations.Materialize(target);
+                if (!AcceptsOptionalUndefinedArgument(parameter, pair.Value, target) &&
+                    !IsAssignableToConsideringUnconstrainedTypeParameter(pair.Value, target) &&
+                    !AreKnownIdentical(pair.Value, target) &&
+                    !IsGenericFunctionAssignableToTarget(pair.Value, target))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        var hasApplicableCandidate = false;
+        var applicableScore = int.MinValue;
+        var fallbackScore = int.MinValue;
+        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? bestApplicable = null;
+        (IReadOnlyList<ParameterType> Parameters, IReadOnlyList<TypeParameterType> TypeParameters, TsType ReturnType)? bestFallback = null;
+        foreach (var candidate in candidates)
+        {
+            if (!HasValidArity(candidate.Parameters))
+            {
+                continue;
+            }
+
+            var score = ScoreOverloadCandidate(candidate.Parameters, arguments);
+            if (bestFallback is null || score > fallbackScore)
+            {
+                bestFallback = candidate;
+                fallbackScore = score;
+            }
+
+            if (IsApplicable(candidate) &&
+                (!hasApplicableCandidate || score > applicableScore))
+            {
+                bestApplicable = candidate;
+                applicableScore = score;
+                hasApplicableCandidate = true;
+            }
+        }
+
+        return hasApplicableCandidate ? bestApplicable : bestFallback;
     }
 
     private static int ScoreOverloadCandidate(
@@ -13603,15 +13793,32 @@ public sealed partial class Checker
         }
     }
 
-    private static bool TryGetIterableElementType(TsType rawType, out TsType elementType)
+    private const int MaxIterableElementTypeDepth = 16;
+
+    private static bool TryGetIterableElementType(TsType rawType, out TsType elementType) =>
+        TryGetIterableElementTypeCore(rawType, out elementType, depth: 0);
+
+    private static bool TryGetIterableElementTypeCore(TsType rawType, out TsType elementType, int depth)
     {
+        if (depth > MaxIterableElementTypeDepth)
+        {
+            elementType = PrimitiveType.Any;
+            return false;
+        }
+
         var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
         if (type is UnionType union)
         {
             var elements = new List<TsType>();
             foreach (var member in union.Types)
             {
-                if (!TryGetIterableElementType(member, out var memberElement))
+                if (!TryGetIterableElementTypeCore(member, out var memberElement, depth + 1))
                 {
                     elementType = PrimitiveType.Any;
                     return false;
@@ -13626,6 +13833,27 @@ public sealed partial class Checker
             return true;
         }
 
+        if (type is IntersectionType intersection)
+        {
+            var elements = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (TryGetIterableElementTypeCore(member, out var memberElement, depth + 1))
+                {
+                    elements.Add(memberElement);
+                }
+            }
+
+            if (elements.Count == 0)
+            {
+                elementType = PrimitiveType.Any;
+                return false;
+            }
+
+            elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
+            return true;
+        }
+
         switch (type)
         {
             case ArrayType array:
@@ -13634,40 +13862,127 @@ public sealed partial class Checker
             case TupleType tuple when tuple.ElementTypes.Count > 0:
                 elementType = new UnionType(tuple.ElementTypes);
                 return true;
-            case ObjectType objectType:
-                if (objectType.ArrayElementType is { } arrayElement)
+            case TypeParameterType parameter:
+                if (parameter.Constraint is { } constraint &&
+                    TryGetIterableElementTypeCore(constraint, out elementType, depth + 1))
                 {
-                    elementType = arrayElement;
                     return true;
                 }
 
-                var arguments = objectType.GenericArguments is { Count: > 0 } genericArguments
-                    ? genericArguments
-                    : objectType.TypeArguments?.Values.ToArray();
-                if (arguments is { Count: > 0 })
+                if (parameter.DeclaredConstraint is { } declaredConstraint &&
+                    !ReferenceEquals(declaredConstraint, parameter.Constraint) &&
+                    TryGetIterableElementTypeCore(declaredConstraint, out elementType, depth + 1))
                 {
-                    var name = BaseGenericName(objectType.Name ?? objectType.AliasDisplayName ?? string.Empty);
-                    if ((name is "Map" or "ReadonlyMap" or "WeakMap") && arguments.Count >= 2)
-                    {
-                        elementType = new TupleType([arguments[0], arguments[1]]);
-                        return true;
-                    }
-
-                    if (name is "Array" or "ReadonlyArray")
-                    {
-                        elementType = arguments[0];
-                        return true;
-                    }
-
-                    if (name is "Set" or "ReadonlySet" or "WeakSet" or "Iterable" or "Iterator" or "Generator" ||
-                        name.Contains("Iterator", StringComparison.Ordinal))
-                    {
-                        elementType = arguments[0];
-                        return true;
-                    }
+                    return true;
                 }
 
                 break;
+            case ObjectType objectType:
+                return TryGetObjectIterableElementType(objectType, out elementType, depth);
+        }
+
+        elementType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryGetObjectIterableElementType(
+        ObjectType objectType,
+        out TsType elementType,
+        int depth)
+    {
+        if (objectType.ArrayElementType is { } arrayElement)
+        {
+            elementType = arrayElement;
+            return true;
+        }
+
+        var arguments = objectType.GenericArguments is { Count: > 0 } genericArguments
+            ? genericArguments
+            : objectType.TypeArguments?.Values.ToArray();
+        if (arguments is { Count: > 0 })
+        {
+            var name = BaseGenericName(objectType.Name ?? objectType.AliasDisplayName ?? string.Empty);
+            if ((name is "Map" or "ReadonlyMap" or "WeakMap") && arguments.Count >= 2)
+            {
+                elementType = new TupleType([arguments[0], arguments[1]]);
+                return true;
+            }
+
+            if (name is "Array" or "ReadonlyArray")
+            {
+                elementType = arguments[0];
+                return true;
+            }
+
+            if (name is "Set" or "ReadonlySet" or "WeakSet" or "Iterable" or "Iterator" or "Generator" ||
+                name.Contains("Iterator", StringComparison.Ordinal))
+            {
+                elementType = arguments[0];
+                return true;
+            }
+        }
+
+        // Prefer the actual iterator protocol, matching typescript-go's
+        // getIterationTypesOfIterableSlow. Fall back to array-like numeric indexing only when
+        // there is no usable [Symbol.iterator]() signature.
+        var iteratorProperty = objectType.Properties.FirstOrDefault(static property =>
+            property.Name == "[Symbol.iterator]" && !property.IsOptional);
+        if (iteratorProperty is not null &&
+            TryGetSymbolIteratorElementType(iteratorProperty.Type, out elementType, depth + 1))
+        {
+            return true;
+        }
+
+        foreach (var signature in objectType.IndexSignatures)
+        {
+            if (TypeRelations.Materialize(signature.KeyType) is PrimitiveType { DisplayName: "number" })
+            {
+                elementType = signature.ValueType;
+                return true;
+            }
+        }
+
+        elementType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryGetSymbolIteratorElementType(TsType rawIteratorType, out TsType elementType, int depth)
+    {
+        var iteratorType = TypeRelations.Materialize(rawIteratorType);
+        if (iteratorType.IsAny)
+        {
+            elementType = PrimitiveType.Any;
+            return true;
+        }
+
+        IReadOnlyList<FunctionType> signatures = iteratorType switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+
+        var elements = new List<TsType>();
+        foreach (var signature in signatures)
+        {
+            if (GetMinimumArgumentCount(signature.Parameters) != 0)
+            {
+                continue;
+            }
+
+            if (!TryGetIterableElementTypeCore(signature.ReturnType, out var returnElement, depth + 1))
+            {
+                elementType = PrimitiveType.Any;
+                return false;
+            }
+
+            elements.Add(returnElement);
+        }
+
+        if (elements.Count > 0)
+        {
+            elementType = elements.Count == 1 ? elements[0] : new IntersectionType(elements);
+            return true;
         }
 
         elementType = PrimitiveType.Any;
