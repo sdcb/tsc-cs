@@ -84,7 +84,6 @@ public sealed partial class Checker
     private int _topLevelInitializerFlowDepth;
     private int _nonNullOperandDepth;
     private int _functionNestingDepth;
-    private int _computedTypeMemberNameDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
     private int _suppressYieldImplicitAnyDepth;
@@ -118,7 +117,6 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
-        _resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
@@ -135,7 +133,6 @@ public sealed partial class Checker
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
-        _resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
     }
 
@@ -166,19 +163,6 @@ public sealed partial class Checker
         {
             _flow = previousFlow;
             _typeEnvironments.Pop();
-        }
-    }
-
-    private TsType? EvaluateComputedPropertyNameExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
-    {
-        _computedTypeMemberNameDepth++;
-        try
-        {
-            return EvaluateHeritageExpression(expression, environment);
-        }
-        finally
-        {
-            _computedTypeMemberNameDepth--;
         }
     }
 
@@ -3120,11 +3104,7 @@ public sealed partial class Checker
 
             if (imported.IsTypeOnlyImport)
             {
-                if (_computedTypeMemberNameDepth == 0)
-                {
-                    Report(span, 1361, DiagnosticMessages.Format(1361, name));
-                }
-
+                Report(span, 1361, DiagnosticMessages.Format(1361, name));
                 return ErrorType.Instance;
             }
 
@@ -3142,11 +3122,7 @@ public sealed partial class Checker
         }
         else if (symbol is NamespaceValueSymbol { IsTypeOnlyImport: true, Target: not null })
         {
-            if (_computedTypeMemberNameDepth == 0)
-            {
-                Report(span, 1361, DiagnosticMessages.Format(1361, name));
-            }
-
+            Report(span, 1361, DiagnosticMessages.Format(1361, name));
             return ErrorType.Instance;
         }
 
@@ -6238,7 +6214,6 @@ public sealed partial class Checker
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
-            resolver.ComputedPropertyNameEvaluator = EvaluateComputedPropertyNameExpression;
             _silentDefaultTypeResolver = resolver;
         }
 

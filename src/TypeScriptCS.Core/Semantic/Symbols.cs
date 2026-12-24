@@ -55,7 +55,9 @@ public abstract class TypeSymbol(string name, TextSpan span) : TsSymbol(name, sp
         uint hash = 2166136261;
         for (var i = 0; i < arguments.Count; i++)
         {
-            hash = unchecked((hash ^ (uint)RuntimeHelpers.GetHashCode(arguments[i])) * 16777619);
+            var argument = arguments[i];
+            var identityHash = argument.EnsureIdentityHashCode();
+            hash = unchecked((hash ^ (uint)identityHash) * 16777619);
         }
 
         var slotIndex = (int)(hash & (InstantiationKeyCacheSize - 1));
@@ -257,6 +259,7 @@ public sealed class InterfaceSymbol : TypeSymbol
 
         _mergedDeclarations.Add((declaration, resolver));
         _type = null;
+        _instances.Clear();
     }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
@@ -307,10 +310,6 @@ public sealed class InterfaceSymbol : TypeSymbol
         if (arguments.Count == _declaration.TypeParameters.Count)
         {
             canonicalArguments = arguments as TsType[] ?? arguments.ToArray();
-            if (_instances.TryGetValue(BuildInstantiationKey(canonicalArguments), out var fullCached))
-            {
-                return fullCached;
-            }
         }
         else
         {
@@ -325,7 +324,7 @@ public sealed class InterfaceSymbol : TypeSymbol
         }
 
         environment ??= _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = $"{Name}<{string.Join(", ", canonicalArguments.Select(static argument => argument.DisplayName))}>";
+        var displayName = FormatArguments(Name, canonicalArguments);
         var instance = CreateObjectType(displayName, environment);
         instance.GenericSymbol = this;
         instance.GenericArguments = canonicalArguments;
@@ -333,10 +332,43 @@ public sealed class InterfaceSymbol : TypeSymbol
         return instance;
     }
 
-    private TsType[] CanonicalArguments(IReadOnlyDictionary<string, TsType> environment) =>
-        _declaration.TypeParameters
-            .Select(parameter => environment.TryGetValue(parameter.Name.Value, out var argument) ? argument : PrimitiveType.Unknown)
-            .ToArray();
+    private TsType[] CanonicalArguments(IReadOnlyDictionary<string, TsType> environment)
+    {
+        var parameters = _declaration.TypeParameters;
+        var arguments = new TsType[parameters.Count];
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            arguments[i] = environment.TryGetValue(parameters[i].Name.Value, out var argument)
+                ? argument
+                : PrimitiveType.Unknown;
+        }
+
+        return arguments;
+    }
+
+    internal static string FormatArguments(string name, IReadOnlyList<TsType> arguments)
+    {
+        if (arguments.Count == 0)
+        {
+            return name + "<>";
+        }
+
+        var builder = new System.Text.StringBuilder(name.Length + arguments.Count * 12 + 2);
+        builder.Append(name);
+        builder.Append('<');
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            if (i > 0)
+            {
+                builder.Append(", ");
+            }
+
+            builder.Append(arguments[i].DisplayName);
+        }
+
+        builder.Append('>');
+        return builder.ToString();
+    }
 
     internal IReadOnlyList<TsType?> GetInstantiationConstraints(ObjectType instance)
     {
@@ -448,7 +480,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
     private readonly TypeAliasDeclarationSyntax _declaration;
 
     [ThreadStatic]
-    private static HashSet<string>? t_activeInstantiations;
+    private static HashSet<(TypeAliasSymbol Symbol, string ArgumentsKey)>? t_activeInstantiations;
 
     [ThreadStatic]
     private static List<TypeAliasSymbol>? t_resolutionStack;
@@ -560,9 +592,9 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return new TypeAliasReference(this, arguments);
         }
 
-        var active = t_activeInstantiations ??= new HashSet<string>(StringComparer.Ordinal);
+        var active = t_activeInstantiations ??= [];
         var argumentsKey = BuildInstantiationKey(arguments);
-        var key = $"{RuntimeHelpers.GetHashCode(this)}:{argumentsKey}";
+        var activeKey = (this, argumentsKey);
         if (Links.InstantiationDepth == 0 &&
             Links.Instantiations is not null &&
             Links.Instantiations.TryGetValue(argumentsKey, out var cached))
@@ -570,10 +602,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return cached;
         }
 
-        if (active.Contains(key))
+        if (active.Contains(activeKey))
         {
             if (Links.ActiveRecursiveInstantiations is not null &&
-                Links.ActiveRecursiveInstantiations.TryGetValue(key, out var recursive))
+                Links.ActiveRecursiveInstantiations.TryGetValue(argumentsKey, out var recursive))
             {
                 return recursive;
             }
@@ -591,14 +623,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return new TypeAliasReference(this, arguments);
         }
 
-        active.Add(key);
+        active.Add(activeKey);
         Links.InstantiationDepth++;
         RecursiveAliasInstantiation? recursiveSlot = null;
         if (IsStructuralRecursiveAlias(_declaration.Type))
         {
             var displayName = $"{Name}<{string.Join(", ", arguments.Select(static argument => argument.DisplayName))}>";
             recursiveSlot = new RecursiveAliasInstantiation(displayName);
-            (Links.ActiveRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[key] = recursiveSlot;
+            (Links.ActiveRecursiveInstantiations ??= new Dictionary<string, RecursiveAliasInstantiation>(StringComparer.Ordinal))[argumentsKey] = recursiveSlot;
         }
 
         var stack = t_resolutionStack ??= [];
@@ -695,12 +727,12 @@ public sealed class TypeAliasSymbol : TypeSymbol
         {
             if (recursiveSlot is not null)
             {
-                Links.ActiveRecursiveInstantiations?.Remove(key);
+                Links.ActiveRecursiveInstantiations?.Remove(argumentsKey);
             }
 
             stack.RemoveAt(stack.Count - 1);
             Links.InstantiationDepth--;
-            active.Remove(key);
+            active.Remove(activeKey);
         }
     }
 
@@ -744,6 +776,7 @@ public sealed class ClassSymbol : TypeSymbol
     private readonly TypeResolver _resolver;
     private readonly ClassDeclarationSyntax _declaration;
     private readonly List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> _mergedInterfaces = [];
+    private readonly Dictionary<string, ObjectType> _instances = new(StringComparer.Ordinal);
     private ObjectType? _type;
 
     public ClassSymbol(string name, ClassDeclarationSyntax declaration, TypeResolver resolver)
@@ -767,6 +800,7 @@ public sealed class ClassSymbol : TypeSymbol
 
         _mergedInterfaces.Add((declaration, resolver));
         _type = null;
+        _instances.Clear();
     }
 
     public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
@@ -778,9 +812,17 @@ public sealed class ClassSymbol : TypeSymbol
             return Type;
         }
 
+        var key = BuildInstantiationKey(arguments);
+        if (_instances.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
         var environment = _resolver.CreateEnvironment(_declaration.TypeParameters, arguments);
-        var displayName = $"{Name}<{string.Join(", ", arguments.Select(static type => type.DisplayName))}>";
-        return CreateObjectType(displayName, environment);
+        var displayName = InterfaceSymbol.FormatArguments(Name, arguments);
+        var instance = CreateObjectType(displayName, environment);
+        _instances[key] = instance;
+        return instance;
     }
 
     private ObjectType CreateObjectType(string displayName, IReadOnlyDictionary<string, TsType> environment)

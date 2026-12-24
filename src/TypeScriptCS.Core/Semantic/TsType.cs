@@ -19,6 +19,24 @@ public abstract class TsType
 
     internal string? InstantiationKeyCache { get; set; }
 
+    // Lazily assigned identity hash for reference-keyed caches (zero means unassigned).
+    internal int IdentityHashCode;
+
+    private static int s_nextIdentityHashCode;
+
+    internal int EnsureIdentityHashCode()
+    {
+        var hash = IdentityHashCode;
+        if (hash != 0)
+        {
+            return hash;
+        }
+
+        hash = System.Threading.Interlocked.Increment(ref s_nextIdentityHashCode);
+        IdentityHashCode = hash;
+        return hash;
+    }
+
     public abstract string DisplayName { get; }
 
     public virtual bool IsAny => false;
@@ -160,6 +178,13 @@ public sealed class UnionType : TsType
         : this(types, types.ToArray())
     {
     }
+
+    /// <summary>
+    /// Constructs a type-level union from already-resolved syntax elements without marking
+    /// array elements as fresh literals (which <see cref="UnionType(TsType[])"/> intentionally does).
+    /// </summary>
+    internal static UnionType CreateFromResolvedTypes(TsType[] types) =>
+        new(types, freshLiteralElements: null);
 
     private UnionType(IEnumerable<TsType> types, TsType[]? freshLiteralElements)
     {
@@ -1688,10 +1713,13 @@ public static class TypeRelations
     }
 
     [ThreadStatic]
-    private static HashSet<ComparisonPair>? t_active;
+    private static Stack<HashSet<ComparisonPair>>? t_activePool;
 
     [ThreadStatic]
     private static Dictionary<object, int>? t_relationFamilyCounts;
+
+    [ThreadStatic]
+    private static Stack<Dictionary<object, int>>? t_relationFamilyCountPool;
 
     private const int MaxRelationFamilyDepth = 5;
 
@@ -1726,10 +1754,14 @@ public static class TypeRelations
 
     private static bool CheckAssignable(TsType source, TsType target, out RelationFailure? failure)
     {
-        var pooled = t_active ??= [];
-        var active = pooled.Count == 0 ? pooled : [];
+        var active = t_activePool is { Count: > 0 } activePool
+            ? activePool.Pop()
+            : new HashSet<ComparisonPair>(16);
+        var families = t_relationFamilyCountPool is { Count: > 0 } familyPool
+            ? familyPool.Pop()
+            : new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
         var previousFamilies = t_relationFamilyCounts;
-        t_relationFamilyCounts = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
+        t_relationFamilyCounts = families;
         try
         {
             return IsAssignableTo(source, target, active, out failure);
@@ -1737,10 +1769,10 @@ public static class TypeRelations
         finally
         {
             t_relationFamilyCounts = previousFamilies;
-            if (ReferenceEquals(active, pooled))
-            {
-                active.Clear();
-            }
+            active.Clear();
+            (t_activePool ??= new Stack<HashSet<ComparisonPair>>()).Push(active);
+            families.Clear();
+            (t_relationFamilyCountPool ??= new Stack<Dictionary<object, int>>()).Push(families);
         }
     }
 
@@ -1825,12 +1857,27 @@ public static class TypeRelations
             (TypeFlagsClassifier.GetFlags(target) & TypeFlags.Union) != 0 &&
             IsDefinitelyNonNullable(source))
         {
-            var nonNullish = nullableTarget.Types
-                .Where(static type => type is not PrimitiveType { DisplayName: "null" or "undefined" })
-                .ToArray();
-            if (nonNullish.Length == 1 && nonNullish.Length < nullableTarget.Types.Count)
+            TsType? nonNullish = null;
+            var nonNullishCount = 0;
+            var nullableTypes = nullableTarget.Types;
+            for (var i = 0; i < nullableTypes.Count; i++)
             {
-                target = nonNullish[0];
+                var type = nullableTypes[i];
+                if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+                {
+                    continue;
+                }
+
+                nonNullish = type;
+                if (++nonNullishCount > 1)
+                {
+                    break;
+                }
+            }
+
+            if (nonNullishCount == 1)
+            {
+                target = nonNullish!;
             }
         }
 
