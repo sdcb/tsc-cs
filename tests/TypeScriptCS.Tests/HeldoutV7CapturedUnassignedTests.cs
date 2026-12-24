@@ -2,6 +2,44 @@ namespace TypeScriptCS.Tests;
 
 public sealed class HeldoutV7CapturedUnassignedTests
 {
+    private static readonly IReadOnlyDictionary<string, string> AllowedCases = new Dictionary<string, string>
+    {
+        ["AllowsCapturedVariableAssignedBeforeFunctionDeclaration"] = """
+            export {};
+            let cond: boolean;
+            cond = true;
+            function f() {
+                while (cond) {}
+            }
+            """,
+        ["ParameterShadowDoesNotInheritOuterUnassignedState"] = """
+            export {};
+            let cond: boolean;
+            function f(cond: boolean) {
+                while (cond) {}
+            }
+            """,
+        ["NestedFunctionAssignedInSiblingCallbackDoesNotReportUnassigned"] = """
+            export {};
+            const register = () => {
+                let container: string;
+                const setup = () => { container = "ready"; };
+                const test = function() { return container.length; };
+                setup();
+                return test();
+            };
+            """,
+        ["FunctionReadingLaterConstDeclarationDoesNotReportUnassigned"] = """
+            export {};
+            export function readValue() {
+                return laterValue();
+            }
+            const laterValue = () => 1;
+            """,
+    };
+
+    public static TheoryData<string> AllowedCaseNames => new(AllowedCases.Keys);
+
     [Fact]
     public void ReportsCapturedTopLevelVariableWithNoAssignment()
     {
@@ -23,62 +61,11 @@ public sealed class HeldoutV7CapturedUnassignedTests
         Assert.Equal("Variable 'cond' is used before being assigned.", diagnostic.Message);
     }
 
-    [Fact]
-    public void AllowsCapturedVariableAssignedBeforeFunctionDeclaration()
+    [Theory]
+    [MemberData(nameof(AllowedCaseNames))]
+    public void AllowsCapturedVariableWithoutUnassignedDiagnostic(string caseName)
     {
-        const string source = """
-            export {};
-            let cond: boolean;
-            cond = true;
-            function f() {
-                while (cond) {}
-            }
-            """;
-
-        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
-    }
-
-    [Fact]
-    public void ParameterShadowDoesNotInheritOuterUnassignedState()
-    {
-        const string source = """
-            export {};
-            let cond: boolean;
-            function f(cond: boolean) {
-                while (cond) {}
-            }
-            """;
-
-        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
-    }
-
-    [Fact]
-    public void NestedFunctionAssignedInSiblingCallbackDoesNotReportUnassigned()
-    {
-        const string source = """
-            export {};
-            const register = () => {
-                let container: string;
-                const setup = () => { container = "ready"; };
-                const test = function() { return container.length; };
-                setup();
-                return test();
-            };
-            """;
-
-        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
-    }
-
-    [Fact]
-    public void FunctionReadingLaterConstDeclarationDoesNotReportUnassigned()
-    {
-        const string source = """
-            export {};
-            export function readValue() {
-                return laterValue();
-            }
-            const laterValue = () => 1;
-            """;
+        var source = AllowedCases[caseName];
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
     }

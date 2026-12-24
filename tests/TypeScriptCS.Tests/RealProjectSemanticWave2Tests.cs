@@ -5,10 +5,9 @@ namespace TypeScriptCS.Tests;
 
 public sealed class RealProjectSemanticWave2Tests
 {
-    [Fact]
-    public void ResolvesEntityNameImportEqualsForTypesAndValues()
+    private static readonly IReadOnlyDictionary<string, string> NoDiagnosticCases = new Dictionary<string, string>
     {
-        const string source = """
+        ["ResolvesEntityNameImportEqualsForTypesAndValues"] = """
             namespace M {
               export interface Magma<A> { concat(x: A, y: A): A }
               export const label = 'm';
@@ -18,15 +17,8 @@ public sealed class RealProjectSemanticWave2Tests
             declare const s: Magma<string>
             const result: string = s.concat('a', 'b')
             const tag: 'm' = label
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ContextuallyTypesNestedArrowsAndIndexedFunctionProperties()
-    {
-        const string source = """
+            """,
+        ["ContextuallyTypesNestedArrowsAndIndexedFunctionProperties"] = """
             interface Fun<F> {
               map: <A, B>(fa: F, f: (a: A) => B) => F;
             }
@@ -48,15 +40,8 @@ public sealed class RealProjectSemanticWave2Tests
             interface Meet<A> { meet: (x: A, y: A) => A }
             interface Both<A> extends Join<A>, Meet<A> {}
             const both: Both<boolean> = { join: (x, y) => x || y, meet: (x, y) => x && y };
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void NarrowsTypePredicatesAndSwitchDiscriminants()
-    {
-        const string source = """
+            """,
+        ["NarrowsTypePredicatesAndSwitchDiscriminants"] = """
             interface Left<E> { readonly _tag: 'Left'; readonly left: E }
             interface Right<A> { readonly _tag: 'Right'; readonly right: A }
             type Either<E, A> = Left<E> | Right<A>
@@ -89,15 +74,8 @@ public sealed class RealProjectSemanticWave2Tests
               }
               return 'simple'
             }
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ResolvesTypeQueryMembersAndTupleConstrainedInference()
-    {
-        const string source = """
+            """,
+        ["ResolvesTypeQueryMembersAndTupleConstrainedInference"] = """
             const arrayToEnum = <T extends string, U extends [T, ...T[]]>(items: U): { [K in U[number]]: K } => {
               const obj: any = {};
               for (const item of items) obj[item] = item;
@@ -115,29 +93,15 @@ public sealed class RealProjectSemanticWave2Tests
               }
               return '';
             }
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void MapsGenericSignatureParametersByName()
-    {
-        const string source = """
+            """,
+        ["MapsGenericSignatureParametersByName"] = """
             interface Left<E> { readonly _tag: 'Left'; readonly left: E }
             interface Right<A> { readonly _tag: 'Right'; readonly right: A }
             type Either<E, A> = Left<E> | Right<A>
             declare const source: <A, E = never>(a: A) => Either<E, A>
             export const target: <E = never, A = never>(a: A) => Either<E, A> = source
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void NarrowsPropertyAccessTypePredicates()
-    {
-        const string source = """
+            """,
+        ["NarrowsPropertyAccessTypePredicates"] = """
             const isObject = (value: unknown): value is Object => typeof value === 'object' && value !== null
             export function sizeOf(pattern: any): number {
               if (isObject(pattern) && Array.isArray(pattern)) {
@@ -150,15 +114,8 @@ public sealed class RealProjectSemanticWave2Tests
               if (Array.isArray(value)) return true
               return value.constructor !== undefined
             }
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ContextualizesGenericReturnsAndOverloadedArrayMethods()
-    {
-        const string source = """
+            """,
+        ["ContextualizesGenericReturnsAndOverloadedArrayMethods"] = """
             interface HKT<F, A> { readonly _F: F; readonly _A: A }
             interface Applicative<F> {
               of: <A>(a: A) => HKT<F, A>
@@ -187,15 +144,8 @@ public sealed class RealProjectSemanticWave2Tests
               filter<A>(fa: A[], p: (a: A) => boolean): A[]
             }
             const impl: Flt['filter'] = <A>(fa: A[], p: (a: A) => boolean) => fa
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void BindsNamespaceLocalsSelfReferencesAndDestructuring()
-    {
-        const string source = """
+            """,
+        ["BindsNamespaceLocalsSelfReferencesAndDestructuring"] = """
             export namespace N {
               export type T = string
               export const f = (x?: T): string | undefined => x
@@ -222,15 +172,8 @@ public sealed class RealProjectSemanticWave2Tests
               const process = (n: number): number => n <= 0 ? 0 : process(n - 1)
               return process(3)
             }
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ContextualizesAssignmentCallbacksAndSimpleGenericDefaults()
-    {
-        const string source = """
+            """,
+        ["ContextualizesAssignmentCallbacksAndSimpleGenericDefaults"] = """
             interface Box<T = string> { value: T }
             declare const box: Box
             const text: string = box.value
@@ -242,15 +185,8 @@ public sealed class RealProjectSemanticWave2Tests
             const api = {} as Api
             api.run = (value) => value
             api.map = (value, index) => value + index
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void InstantiatesNestedGenericDefaultsAndSubstitutesFunctionConstraints()
-    {
-        const string source = """
+            """,
+        ["InstantiatesNestedGenericDefaultsAndSubstitutesFunctionConstraints"] = """
             interface Wrapper<T> { value: T }
             interface Box<T = [string, Wrapper<number>]> { item: T }
             declare const box: Box
@@ -262,15 +198,8 @@ public sealed class RealProjectSemanticWave2Tests
             }
             declare const holder: Holder<number>
             const call: <U extends number>(value: U) => U = holder.call
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ResolvesPolymorphicThisAndConstructSignatureInference()
-    {
-        const string source = """
+            """,
+        ["ResolvesPolymorphicThisAndConstructSignatureInference"] = """
             type Out<T> = T extends { _zod: { output: any } } ? Required<T['_zod']>['output'] : unknown
             interface Base {
               readonly _zod: { output: string }
@@ -288,15 +217,8 @@ public sealed class RealProjectSemanticWave2Tests
             declare function make<T extends { x: number }>(schema: SchemaClass<T>): T
             declare const derivedCtor: Ctor<{ x: number; y: string }>
             const made: { x: number; y: string } = make(derivedCtor)
-            """;
-
-        Assert.Empty(CompileCheck(source, strict: true));
-    }
-
-    [Fact]
-    public void ResolvesGenericHeritageAndInferPatternsWithoutUnboundedExpansion()
-    {
-        const string source = """
+            """,
+        ["ResolvesGenericHeritageAndInferPatternsWithoutUnboundedExpansion"] = """
             type MakeReadonly<T> = T extends Map<infer K, infer V> ? ReadonlyMap<K, V> : T;
             interface Base<O, D, I> {
               readonly _output: O
@@ -312,9 +234,16 @@ public sealed class RealProjectSemanticWave2Tests
             class StringArray extends MyArray<string> {}
             declare const strings: StringArray
             const array: string[] = strings
-            """;
+            """,
+    };
 
-        Assert.Empty(CompileCheck(source, strict: true));
+    public static TheoryData<string> NoDiagnosticCaseNames => new(NoDiagnosticCases.Keys);
+
+    [Theory]
+    [MemberData(nameof(NoDiagnosticCaseNames))]
+    public void CompilesWithoutDiagnostics(string caseName)
+    {
+        Assert.Empty(CompileCheck(NoDiagnosticCases[caseName], strict: true));
     }
 
     private static IReadOnlyList<TypeScriptCS.Diagnostics.Diagnostic> CompileCheck(string source, bool strict= false) =>
