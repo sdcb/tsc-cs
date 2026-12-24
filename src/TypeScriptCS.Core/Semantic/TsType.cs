@@ -2241,10 +2241,8 @@ public static class TypeRelations
             return false;
         }
 
-        // Track the exact instantiation identity pair so recursive cutoff cannot collapse
-        // nested instantiations (for example Box<Box<number>> vs Box<Box<string>>) onto
-        // an inner pair with the same leaf difference.
-        var comparison = new ComparisonPair(GetComparisonKey(source), GetComparisonKey(target));
+        var (sourceComparisonKey, targetComparisonKey) = GetComparisonPairKeys(source, target);
+        var comparison = new ComparisonPair(sourceComparisonKey, targetComparisonKey);
         if (!active.Add(comparison))
         {
             // Recursive generic/object structures are checked coinductively: a pair already
@@ -7834,6 +7832,228 @@ public static class TypeRelations
 
     private static bool TryParseNumber(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+
+    private sealed class EqualComparisonArgument;
+
+    private sealed class DifferenceComparisonArgument(string signature)
+    {
+        private readonly string _signature = signature;
+
+        public override bool Equals(object? obj) =>
+            obj is DifferenceComparisonArgument other && _signature == other._signature;
+
+        public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(_signature);
+    }
+
+    private sealed class InstantiationComparisonKey(
+        TypeInstantiationIdentity left,
+        TypeInstantiationIdentity right)
+    {
+        private static readonly EqualComparisonArgument EqualArgument = new();
+
+        private readonly object[] _arguments = BuildArguments(left, right);
+
+        private static object[] BuildArguments(
+            TypeInstantiationIdentity left,
+            TypeInstantiationIdentity right)
+        {
+            var count = Math.Max(left.Parameters.Count, Math.Max(left.Arguments.Count, right.Arguments.Count));
+            var arguments = new object[count];
+            for (var i = 0; i < count; i++)
+            {
+                var hasLeft = left.TryGetEffectiveArgument(i, out var leftArgument);
+                var hasRight = right.TryGetEffectiveArgument(i, out var rightArgument);
+                if ((!hasLeft && !hasRight) ||
+                    (hasLeft && hasRight && TypeArgumentKeyEquals(leftArgument, rightArgument, 0)))
+                {
+                    arguments[i] = EqualArgument;
+                    continue;
+                }
+
+                if (hasLeft && hasRight)
+                {
+                    arguments[i] = new DifferenceComparisonArgument(
+                        GetDirectionalDifferenceSignature(leftArgument, rightArgument));
+                }
+                else
+                {
+                    var leftShape = hasLeft ? GetCoarseTypeShape(leftArgument) : "default";
+                    var rightShape = hasRight ? GetCoarseTypeShape(rightArgument) : "default";
+                    arguments[i] = new DifferenceComparisonArgument($"presence:{leftShape}->{rightShape}:{i}");
+                }
+            }
+
+            return arguments;
+        }
+
+        public override bool Equals(object? obj)
+        {
+            if (obj is not InstantiationComparisonKey other ||
+                !ReferenceEquals(left.Symbol, other.LeftSymbol) ||
+                _arguments.Length != other._arguments.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < _arguments.Length; i++)
+            {
+                var leftArgument = _arguments[i];
+                var rightArgument = other._arguments[i];
+                if (ReferenceEquals(leftArgument, EqualArgument) || ReferenceEquals(rightArgument, EqualArgument))
+                {
+                    if (!ReferenceEquals(leftArgument, EqualArgument) || !ReferenceEquals(rightArgument, EqualArgument))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (!leftArgument.Equals(rightArgument))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private TypeSymbol LeftSymbol => left.Symbol;
+
+        public override int GetHashCode() => left.Symbol.GetHashCode();
+    }
+
+    private static (object SourceKey, object TargetKey) GetComparisonPairKeys(TsType source, TsType target)
+    {
+        if (source.InstantiationIdentity is { } sourceIdentity &&
+            target.InstantiationIdentity is { } targetIdentity &&
+            ReferenceEquals(sourceIdentity.Symbol, targetIdentity.Symbol))
+        {
+            return (
+                new InstantiationComparisonKey(sourceIdentity, targetIdentity),
+                new InstantiationComparisonKey(sourceIdentity, targetIdentity));
+        }
+
+        return (GetComparisonKey(source), GetComparisonKey(target));
+    }
+
+    private static string GetDirectionalDifferenceSignature(TsType left, TsType right)
+    {
+        var differences = new SortedSet<string>(StringComparer.Ordinal);
+        CollectDirectionalDifferences(left, right, differences, 0);
+        return differences.Count == 0 ? "equivalent" : string.Join("|", differences);
+    }
+
+    private static void CollectDirectionalDifferences(
+        TsType left,
+        TsType right,
+        SortedSet<string> differences,
+        int depth)
+    {
+        if (TypeArgumentKeyEquals(left, right, 0))
+        {
+            return;
+        }
+
+        if (depth >= 12)
+        {
+            differences.Add($"{depth}:{GetCoarseTypeShape(left)}->{GetCoarseTypeShape(right)}");
+            return;
+        }
+
+        if (left is ObjectType leftObject && right is ObjectType rightObject &&
+            leftObject.Name is not null && rightObject.Name is not null &&
+            BaseGenericName(leftObject.Name) == BaseGenericName(rightObject.Name) &&
+            leftObject.TypeArguments is not null && rightObject.TypeArguments is not null)
+        {
+            var keys = leftObject.TypeArguments.Keys
+                .Concat(rightObject.TypeArguments.Keys)
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(static key => key, StringComparer.Ordinal);
+            foreach (var key in keys)
+            {
+                var hasLeft = leftObject.TypeArguments.TryGetValue(key, out var leftArgument);
+                var hasRight = rightObject.TypeArguments.TryGetValue(key, out var rightArgument);
+                if (hasLeft && hasRight)
+                {
+                    CollectDirectionalDifferences(leftArgument!, rightArgument!, differences, depth + 1);
+                }
+                else
+                {
+                    var leftShape = hasLeft ? GetCoarseTypeShape(leftArgument!) : "missing";
+                    var rightShape = hasRight ? GetCoarseTypeShape(rightArgument!) : "missing";
+                    differences.Add($"{depth}:{key}:{leftShape}->{rightShape}");
+                }
+            }
+
+            return;
+        }
+
+        if (left is TupleType leftTuple && right is TupleType rightTuple &&
+            leftTuple.ElementTypes.Count == rightTuple.ElementTypes.Count)
+        {
+            for (var i = 0; i < leftTuple.ElementTypes.Count; i++)
+            {
+                CollectDirectionalDifferences(
+                    leftTuple.ElementTypes[i],
+                    rightTuple.ElementTypes[i],
+                    differences,
+                    depth + 1);
+            }
+
+            return;
+        }
+
+        if (left is ArrayType leftArray && right is ArrayType rightArray)
+        {
+            CollectDirectionalDifferences(leftArray.ElementType, rightArray.ElementType, differences, depth + 1);
+            return;
+        }
+
+        if (left is UnionType leftUnion && right is UnionType rightUnion &&
+            leftUnion.Types.Count == rightUnion.Types.Count)
+        {
+            for (var i = 0; i < leftUnion.Types.Count; i++)
+            {
+                CollectDirectionalDifferences(leftUnion.Types[i], rightUnion.Types[i], differences, depth + 1);
+            }
+
+            return;
+        }
+
+        if (left is IntersectionType leftIntersection && right is IntersectionType rightIntersection &&
+            leftIntersection.Types.Count == rightIntersection.Types.Count)
+        {
+            for (var i = 0; i < leftIntersection.Types.Count; i++)
+            {
+                CollectDirectionalDifferences(leftIntersection.Types[i], rightIntersection.Types[i], differences, depth + 1);
+            }
+
+            return;
+        }
+
+        differences.Add($"{depth}:{GetCoarseTypeShape(left)}->{GetCoarseTypeShape(right)}");
+    }
+
+    private static string GetCoarseTypeShape(TsType type) => type switch
+    {
+        TypeParameterType parameter => $"typeparam:{parameter.Name}#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(parameter.Identity)}",
+        InferTypePlaceholder infer => $"infer:{infer.Name}#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(infer.Identity)}",
+        PrimitiveType primitive => "primitive:" + primitive.DisplayName,
+        LiteralType literal => $"literal:{literal.BaseType.DisplayName}:{literal.Value}",
+        EnumType enumType => "enum:" + enumType.Name,
+        ObjectType { Name: not null } obj => "object:" + BaseGenericName(obj.Name),
+        ObjectType { AliasDisplayName: not null } obj => "object:" + BaseGenericName(obj.AliasDisplayName),
+        ObjectType => "object:anonymous",
+        ArrayType => "array",
+        TupleType tuple => $"tuple:{tuple.ElementTypes.Count}",
+        UnionType union => $"union:{union.Types.Count}",
+        IntersectionType intersection => $"intersection:{intersection.Types.Count}",
+        FunctionType => "function",
+        ConstructorType => "constructor",
+        DeferredType deferred => "deferred:" + deferred.GetType().Name,
+        _ => type.GetType().Name,
+    };
 
     private static object GetComparisonKey(TsType type)
     {
