@@ -43,4 +43,23 @@ public sealed class GenericConstraintRegressionsTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void InfersParametersTupleThroughGenericRestPattern()
+    {
+        const string source = """
+            type BivariantCallback<T extends (...args: any[]) => any> = {
+              bivariance(...args: Parameters<T>): ReturnType<T>;
+            }['bivariance'];
+
+            type Callback = BivariantCallback<(open: boolean, label?: string) => void>;
+            declare const callback: Callback;
+            callback(true, 'ok');
+
+            declare const args: Parameters<(open: boolean) => void>;
+            const exact: [open: boolean] = args;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

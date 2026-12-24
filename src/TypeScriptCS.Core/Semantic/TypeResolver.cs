@@ -1745,11 +1745,94 @@ internal sealed class InferenceConditionalType(
             }
 
             BindInferTypes(checkFunction.ReturnType, patternFunction.ReturnType, bindings, visited, requiredIdentities, depth + 1);
-            for (var i = 0; i < Math.Min(patternFunction.Parameters.Count, checkFunction.Parameters.Count); i++)
+            for (var i = 0; i < patternFunction.Parameters.Count; i++)
             {
-                BindInferTypes(checkFunction.Parameters[i].Type, patternFunction.Parameters[i].Type, bindings, visited, requiredIdentities, depth + 1);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+
+                var patternParameter = patternFunction.Parameters[i];
+                if (patternParameter.IsRest)
+                {
+                    BindInferTypes(
+                        CreateRestParameterInferenceType(checkFunction.Parameters, i),
+                        patternParameter.Type,
+                        bindings,
+                        visited,
+                        requiredIdentities,
+                        depth + 1);
+                    break;
+                }
+
+                if (i >= checkFunction.Parameters.Count)
+                {
+                    break;
+                }
+
+                BindInferTypes(
+                    checkFunction.Parameters[i].Type,
+                    patternParameter.Type,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth + 1);
             }
         }
+    }
+
+    private static TsType CreateRestParameterInferenceType(
+        IReadOnlyList<ParameterType> parameters,
+        int startIndex)
+    {
+        if (startIndex >= parameters.Count)
+        {
+            return new TupleType([]);
+        }
+
+        if (startIndex == 0 && parameters[^1].IsRest)
+        {
+            var onlyRest = TypeRelations.Materialize(parameters[^1].Type);
+            return onlyRest is ArrayType or TupleType
+                ? onlyRest
+                : new ArrayType(onlyRest);
+        }
+
+        var elementTypes = new List<TsType>();
+        var optionalElements = new List<bool>();
+        var hasOptional = false;
+        for (var i = startIndex; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            if (parameter.IsRest)
+            {
+                var restType = TypeRelations.Materialize(parameter.Type);
+                if (restType is TupleType tuple)
+                {
+                    elementTypes.AddRange(tuple.ElementTypes);
+                    for (var j = 0; j < tuple.ElementTypes.Count; j++)
+                    {
+                        optionalElements.Add(tuple.IsOptionalElement(j));
+                        hasOptional |= tuple.IsOptionalElement(j);
+                    }
+                }
+                else
+                {
+                    elementTypes.Add(restType is ArrayType ? restType : new ArrayType(restType));
+                    optionalElements.Add(false);
+                }
+
+                break;
+            }
+
+            elementTypes.Add(parameter.Type);
+            optionalElements.Add(parameter.IsOptional);
+            hasOptional |= parameter.IsOptional;
+        }
+
+        return new TupleType(
+            elementTypes,
+            optionalElements: hasOptional ? optionalElements : null);
     }
 
     private static void BindInferFromUnion(
