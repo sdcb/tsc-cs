@@ -83,7 +83,7 @@ public sealed partial class Checker
     private readonly Stack<List<TsType>> _returnTypeCollectors = new();
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
-    private readonly Dictionary<VariableDeclarationSyntax, TsType> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -738,11 +738,6 @@ public sealed partial class Checker
                 }
             }
 
-            if (initializerType is not null && CanReusePrecheckedTopLevelInitializer(declaration.Initializer))
-            {
-                _precheckedTopLevelInitializerTypes[declaration] = initializerType;
-            }
-
             var nullishInitializedEvolvingAny = declaredType is null &&
                 !symbol.IsConst &&
                 declaration.Name is IdentifierNameSyntax &&
@@ -770,7 +765,28 @@ public sealed partial class Checker
             var checkedInitializerType = declaredType is not null && initializerType is not null
                 ? WidenForAssignment(initializerType, declaredType)
                 : initializerType;
-            if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+            var initializerAssignable = true;
+            if (declaredType is not null && initializerType is not null)
+            {
+                initializerAssignable = initializerType.IsAny ||
+                    declaredType is ObjectType
+                        ? ReferenceEquals(checkedInitializerType, declaredType) || ReferenceEquals(initializerType, declaredType) || initializerType.IsAny
+                        : TypeRelations.IsAssignableTo(initializerType, declaredType);
+            }
+
+            if (initializerType is not null &&
+                CanReusePrecheckedTopLevelInitializer(declaration.Initializer) &&
+                declaration.Name is IdentifierNameSyntax)
+            {
+                var flowType = declaredType is null || initializerType.IsAny || !initializerAssignable
+                    ? declaredType ?? initializerType
+                    : declaredType is IntersectionType
+                        ? declaredType
+                        : checkedInitializerType ?? initializerType;
+                _precheckedTopLevelInitializerTypes[declaration] = (initializerType, flowType);
+            }
+
+            if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !initializerAssignable)
             {
                 var mismatchSpan = symbol.IsConst ? declaration.Initializer!.Span : declaration.Name.Span;
                 var displayedInitializerType = GetFreshLiteralRelationDisplayType(
@@ -1176,9 +1192,17 @@ public sealed partial class Checker
                 }
 
                 TsType? initializerType = null;
+                var hasPrecheckedInitializer = false;
+                TsType? precheckedFlowType = null;
                 if (declaration.Initializer is { } initializer)
                 {
-                    if (!_precheckedTopLevelInitializerTypes.TryGetValue(declaration, out initializerType))
+                    if (_precheckedTopLevelInitializerTypes.TryGetValue(declaration, out var prechecked))
+                    {
+                        initializerType = prechecked.InitializerType;
+                        precheckedFlowType = prechecked.FlowType;
+                        hasPrecheckedInitializer = true;
+                    }
+                    else
                     {
                         initializerType = declaredType is null
                             ? CheckExpression(initializer)
@@ -1195,11 +1219,19 @@ public sealed partial class Checker
                     if (assigned && initializerType is not null)
                     {
                         var targetType = symbol.Type;
-                        var flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
-                        if (TypeRelations.Materialize(initializerType).IsAny ||
-                            !TypeRelations.IsAssignableTo(initializerType, targetType))
+                        TsType flowType;
+                        if (hasPrecheckedInitializer && precheckedFlowType is not null)
                         {
-                            flowType = targetType;
+                            flowType = precheckedFlowType;
+                        }
+                        else
+                        {
+                            flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
+                            if (TypeRelations.Materialize(initializerType).IsAny ||
+                                !TypeRelations.IsAssignableTo(initializerType, targetType))
+                            {
+                                flowType = targetType;
+                            }
                         }
 
                         SetFlowType(_flow, symbol, flowType);
@@ -3562,6 +3594,23 @@ public sealed partial class Checker
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
             expression = parenthesized.Expression;
+        }
+
+        if (expression is not (
+                ObjectLiteralExpressionSyntax or
+                ConditionalExpressionSyntax or
+                BinaryExpressionSyntax or
+                CallExpressionSyntax or
+                NewExpressionSyntax or
+                AssignmentExpressionSyntax or
+                ArrowFunctionSyntax or
+                AsExpressionSyntax or
+                FunctionExpressionSyntax or
+                YieldExpressionSyntax or
+                SpreadElementSyntax or
+                ArrayLiteralExpressionSyntax))
+        {
+            return;
         }
 
         if (rawContext is null)
