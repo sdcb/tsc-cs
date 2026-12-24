@@ -1434,21 +1434,28 @@ public sealed partial class Checker
         {
             var materializedContext = TypeRelations.Materialize(context);
             if (expression is ObjectLiteralExpressionSyntax literal &&
-                TryGetContextualObjectType(materializedContext, out var objectContext, literal))
+                TryGetContextualObjectType(
+                    materializedContext,
+                    out var objectContext,
+                    out var collapsedUnionContext,
+                    literal))
             {
                 var result = CheckObjectLiteralWithContext(
                     literal,
                     objectContext,
                     reportMemberErrors: reportContextualMismatches);
                 if (_objectSpreadContextDepth == 0 &&
+                    !collapsedUnionContext &&
                     literal.Properties.Count == 0 &&
                     objectContext.CallSignatures.Count == 0 &&
                     objectContext.ConstructSignatures.Count == 0 &&
                     objectContext.Properties.All(static property => property.IsOptional))
                 {
                     // Keep the existing nullish-fallback behavior for all-optional contextual
-                    // objects. Spread operands, however, treat `{}` as an empty contribution and
-                    // must not adopt the enclosing object target as a branch type.
+                    // objects. A collapsed union contributes synthetic optional properties (for
+                    // example PromiseLike.then in an async return context), which an empty object
+                    // literal does not contain, so it must keep its own `{}` type. Spread operands
+                    // likewise treat `{}` as an empty contribution rather than the enclosing target.
                     return new ContextCheckResult(objectContext, result.HadError);
                 }
 
@@ -3926,8 +3933,16 @@ public sealed partial class Checker
     private bool TryGetContextualObjectType(
         TsType rawContext,
         out ObjectType objectContext,
+        ObjectLiteralExpressionSyntax? literal = null) =>
+        TryGetContextualObjectType(rawContext, out objectContext, out _, literal);
+
+    private bool TryGetContextualObjectType(
+        TsType rawContext,
+        out ObjectType objectContext,
+        out bool collapsedUnionContext,
         ObjectLiteralExpressionSyntax? literal = null)
     {
+        collapsedUnionContext = false;
         var context = TypeRelations.Materialize(rawContext);
         if (context is ObjectType directObject)
         {
@@ -3943,7 +3958,7 @@ public sealed partial class Checker
 
         if (context is TypeParameterType { Constraint: { } constraint })
         {
-            return TryGetContextualObjectType(constraint, out objectContext, literal);
+            return TryGetContextualObjectType(constraint, out objectContext, out collapsedUnionContext, literal);
         }
 
         if (context is not UnionType union)
@@ -3977,6 +3992,7 @@ public sealed partial class Checker
 
         var displayName = wasReduced ? GetReducedContextUnionDisplayName(reduced) : union.AliasDisplayName;
         objectContext = CreateCollapsedContextObject(reduced, displayName);
+        collapsedUnionContext = true;
         return true;
 
         void CollectContextObjectCandidates(TsType rawType, List<TsType> result, HashSet<TsType> seen, int depth)
