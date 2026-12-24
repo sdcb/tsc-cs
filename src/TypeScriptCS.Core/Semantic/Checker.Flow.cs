@@ -3936,7 +3936,6 @@ public sealed partial class Checker
     private static bool RequiresPredicateSourceProperties(TsType source) =>
         source switch
         {
-            ObjectType { Name: null } => false,
             ObjectType { IsArrayDerived: true } or ArrayType or TupleType => false,
             _ => true,
         };
