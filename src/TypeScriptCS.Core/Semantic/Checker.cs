@@ -2824,9 +2824,9 @@ public sealed partial class Checker
             _returnTypeCollectors.Peek().Add(expressionType is LiteralType ? WidenType(expressionType) : expressionType);
         }
 
-        var matchesDeclaredReturn = TypeRelations.IsAssignableTo(expressionType, _currentReturnType);
+        var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentReturnType);
         var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
-            TypeRelations.IsAssignableTo(expressionType, _currentAsyncReturnType);
+            IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentAsyncReturnType);
         if (hasReliableReturnType && !_currentReturnTypeWasInferred && !returnCheckHadError && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
         {
             var failureType = _currentAsyncReturnType is not null && IsPromiseReturnType(expressionType)
@@ -5552,7 +5552,7 @@ public sealed partial class Checker
             for (var i = 0; i < argumentTypes.Count; i++)
             {
                 var target = TypeRelations.Materialize(TypeRelations.Substitute(candidate.ElementTypes[i], mapping));
-                if (!TypeRelations.IsAssignableTo(argumentTypes[i], target))
+                if (!IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target))
                 {
                     matches = false;
                     break;
@@ -5673,7 +5673,7 @@ public sealed partial class Checker
                 : parameter.Type);
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (acceptsOptionalUndefined ||
-                TypeRelations.IsAssignableTo(argumentTypes[i], target) ||
+                IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) ||
                 AreKnownIdentical(argumentTypes[i], target) ||
                 IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
             {
@@ -5826,9 +5826,10 @@ public sealed partial class Checker
     // contextual typing; normalize those candidates with the same constraint fallback so
     // overload applicability checks the instantiated signature instead of accepting a
     // constrained type parameter bound to an incompatible type variable.
-    private static void EnforceInferredTypeParameterConstraints(
+    private void EnforceInferredTypeParameterConstraints(
         Dictionary<object, TsType> mapping,
-        IReadOnlyList<TypeParameterType> typeParameters)
+        IReadOnlyList<TypeParameterType> typeParameters,
+        bool recordLikeOnly = false)
     {
         foreach (var typeParameter in typeParameters)
         {
@@ -5839,13 +5840,19 @@ public sealed partial class Checker
             }
 
             var constraint = TypeRelations.Materialize(TypeRelations.Substitute(declaredConstraint, mapping));
+            var inferredType = TypeRelations.Materialize(inferred);
+            var recordLikeConstraint =
+                inferredType is TypeParameterType { ActualConstraint: null } &&
+                AcceptsNonStrictUnconstrainedTypeParameter(constraint);
+            var validateConstraint = recordLikeConstraint ||
+                !recordLikeOnly && IsLiteralLikeConstraint(constraint);
             if (ContainsAnyTypeParameterIdentityCore(
                     constraint,
                     static _ => true,
                     new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                     0) ||
-                !IsLiteralLikeConstraint(constraint) ||
-                TypeRelations.IsAssignableTo(inferred, constraint) ||
+                !validateConstraint ||
+                IsAssignableToConsideringUnconstrainedTypeParameter(inferred, constraint) ||
                 AreKnownIdentical(inferred, constraint))
             {
                 continue;
@@ -5913,7 +5920,7 @@ public sealed partial class Checker
             var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (!acceptsOptionalUndefined &&
-                !TypeRelations.IsAssignableTo(argumentTypes[i], target) &&
+                !IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) &&
                 !AreKnownIdentical(argumentTypes[i], target) &&
                 !IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
             {
@@ -6078,6 +6085,7 @@ public sealed partial class Checker
 
         if (completeUnmapped)
         {
+            EnforceInferredTypeParameterConstraints(mapping, typeParameters, recordLikeOnly: true);
             CompleteGenericMapping(mapping, typeParameters);
         }
 
@@ -6185,6 +6193,94 @@ public sealed partial class Checker
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
             _ => false,
         };
+    }
+
+    // Provenance: upstream getApparentType (internal/checker/checker.go) maps an
+    // unconstrained type parameter to unknown, whose apparent type in non-strict
+    // null-check mode is the empty object type. In relater.go indexSignaturesRelatedTo,
+    // that non-inferable apparent object is accepted by a string index signature whose
+    // value type is any, while required properties and other index signatures still
+    // reject it. Keep this fallback at checker relation boundaries instead of treating
+    // an open caller type parameter as universally assignable.
+    private static bool IsAssignableToConsideringUnconstrainedTypeParameter(
+        TsType source,
+        TsType target,
+        int depth = 0)
+    {
+        if (TypeRelations.IsAssignableTo(source, target))
+        {
+            return true;
+        }
+
+        if (TypeRelations.StrictNullChecks || depth > 16)
+        {
+            return false;
+        }
+
+        var materializedSource = TypeRelations.Materialize(source);
+        if (materializedSource is not TypeParameterType { ActualConstraint: null })
+        {
+            return false;
+        }
+
+        var apparentSource = new ObjectType(null);
+        var materializedTarget = TypeRelations.Materialize(target);
+        if (materializedTarget is UnionType targetUnion)
+        {
+            return targetUnion.Types.Any(member =>
+                IsAssignableToConsideringUnconstrainedTypeParameter(source, member, depth + 1));
+        }
+
+        if (materializedTarget is IntersectionType targetIntersection)
+        {
+            return targetIntersection.Types.All(member =>
+                IsAssignableToConsideringUnconstrainedTypeParameter(source, member, depth + 1));
+        }
+
+        if (materializedTarget is ObjectType targetObject && targetObject.IndexSignatures.Count > 0)
+        {
+            var hasStringIndex = targetObject.IndexSignatures.Any(static signature =>
+                TypeRelations.Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
+            if (!hasStringIndex || targetObject.IndexSignatures.Any(static signature =>
+                    !TypeRelations.Materialize(signature.ValueType).IsAny))
+            {
+                return false;
+            }
+        }
+
+        return TypeRelations.IsAssignableTo(apparentSource, materializedTarget);
+    }
+
+    private static bool AcceptsNonStrictUnconstrainedTypeParameter(TsType rawConstraint)
+    {
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        if (constraint is UnionType union)
+        {
+            return union.Types.Any(AcceptsNonStrictUnconstrainedTypeParameter);
+        }
+
+        if (constraint is IntersectionType intersection)
+        {
+            return intersection.Types.All(AcceptsNonStrictUnconstrainedTypeParameter);
+        }
+
+        if (constraint is not ObjectType target ||
+            target.CallSignatures.Count > 0 ||
+            target.ConstructSignatures.Count > 0 ||
+            target.Properties.Any(static property => !property.IsOptional))
+        {
+            return false;
+        }
+
+        if (target.IndexSignatures.Count == 0)
+        {
+            return true;
+        }
+
+        var hasStringIndex = target.IndexSignatures.Any(static signature =>
+            TypeRelations.Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
+        return hasStringIndex && target.IndexSignatures.All(static signature =>
+            TypeRelations.Materialize(signature.ValueType).IsAny);
     }
 
     private TsType WithResolvedDeclaredDefaults(TsType rawType, TsType? receiverType)
@@ -8387,7 +8483,7 @@ public sealed partial class Checker
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (!contextualError &&
                 !acceptsOptionalUndefined &&
-                !TypeRelations.IsAssignableTo(argumentTypes[i], target) &&
+                !IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) &&
                 !IsDiscriminatedObjectAssignableToUnion(argumentTypes[i], target) &&
                 !AreKnownIdentical(argumentTypes[i], target) &&
                 !IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
@@ -11830,7 +11926,7 @@ public sealed partial class Checker
                 propagationFlow = _flow.Clone();
                 if (explicitReturnType is not null)
                 {
-                    if (!TypeRelations.IsAssignableTo(expressionType, bodyReturnType))
+                    if (!IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType))
                     {
                         var displayedExpressionType = GetFreshLiteralRelationDisplayType(
                             expressionType,
