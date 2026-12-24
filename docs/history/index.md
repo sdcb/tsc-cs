@@ -10,7 +10,7 @@ to read next.
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
-separate files. Committed history consists of numbered experiment records, two wave logs,
+separate files. Committed history consists of numbered experiment records, three wave logs,
 architecture decisions, and research notes. Experiment numbers are chronological; all dates
 are Asia/Shanghai.
 
