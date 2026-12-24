@@ -91,7 +91,7 @@ public sealed record CompilationWorkMetrics(
     }
 }
 
-public sealed class Compiler
+public sealed partial class Compiler
 {
     public static FileCompilation CompileFile(string filePath)
     {
@@ -128,7 +128,8 @@ public sealed class Compiler
         // Checker resolves omitted/explicit values through the Effective* properties, keeping
         // CompilerProject.Options' raw omitted state intact.
         phaseStarted = Stopwatch.GetTimestamp();
-        var graph = ModuleGraph.Build(project, new ModuleResolver(options));
+        var moduleResolver = new ModuleResolver(options);
+        var graph = ModuleGraph.Build(project, moduleResolver);
         var buildModuleGraphElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         phaseStarted = Stopwatch.GetTimestamp();
         IReadOnlyList<string> referencedLibraries = options.NoLib
@@ -234,6 +235,9 @@ public sealed class Compiler
         }
 
         var checkedModules = new List<(SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(graph.Modules.Count);
+        var externalHelperModuleCache = options.ImportHelpers
+            ? new Dictionary<string, SourceModule?>(StringComparer.Ordinal)
+            : null;
         foreach (var module in graph.Modules)
         {
             if (hasOptionErrors)
@@ -286,6 +290,12 @@ public sealed class Compiler
             else
             {
                 semantics = module.Checker.Check();
+                ReportExternalHelperDiagnostics(
+                    module,
+                    project,
+                    graph.Context,
+                    moduleResolver,
+                    externalHelperModuleCache);
                 module.Diagnostics.SortAndDeduplicate();
             }
             module.Diagnostics.SortAndDeduplicate();
