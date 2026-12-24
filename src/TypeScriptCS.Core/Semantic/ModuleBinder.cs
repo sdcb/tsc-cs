@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -80,6 +81,278 @@ internal static class NamespaceDeclarationSyntaxHelpers
             declaration.Keyword,
             declaration.Name,
             body);
+    }
+}
+
+internal readonly record struct ModuleScopedVarDeclaration(
+    VariableDeclarationSyntax Declaration,
+    SyntaxModifiers Modifiers,
+    bool IsDeclarationVisible,
+    bool IsDirectVariableStatement,
+    bool IsForInInitializer = false);
+
+/// <summary>
+/// Collects function-scoped <c>var</c> declarations belonging to a module or namespace
+/// container. The pinned binder keeps <c>var</c> in the enclosing function/source/namespace
+/// locals even when it is nested in a block, <c>if</c>, loop, <c>catch</c>, or <c>switch</c>;
+/// nested function-like and namespace/class bodies own their declarations and are not entered.
+/// </summary>
+internal static class ModuleScopeVarScanner
+{
+    public static bool HasPrivateVarDeclaration(
+        IReadOnlyList<StatementSyntax> statements,
+        bool isGlobalScript,
+        bool isAmbientScope)
+    {
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (VisitForPrivateVar(statements[i], isDirect: true, isGlobalScript, isAmbientScope))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static void Collect(
+        IReadOnlyList<StatementSyntax> statements,
+        bool isGlobalScript,
+        bool isAmbientScope,
+        List<ModuleScopedVarDeclaration> results)
+    {
+        for (var i = 0; i < statements.Count; i++)
+        {
+            Visit(statements[i], isDirect: true, isGlobalScript, isAmbientScope, results);
+        }
+    }
+
+    public static bool CanContainHoistedVarDeclarations(StatementSyntax statement) => statement is
+        BlockSyntax or IfStatementSyntax or ForStatementSyntax or ForInStatementSyntax or
+        ForOfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or TryStatementSyntax or
+        SwitchStatementSyntax or WithStatementSyntax or LabeledStatementSyntax;
+
+    public static void CollectStatement(
+        StatementSyntax statement,
+        bool isGlobalScript,
+        bool isAmbientScope,
+        List<ModuleScopedVarDeclaration> results)
+    {
+        Visit(statement, isDirect: true, isGlobalScript, isAmbientScope, results);
+    }
+
+    private static void Visit(
+        StatementSyntax statement,
+        bool isDirect,
+        bool isGlobalScript,
+        bool isAmbientScope,
+        List<ModuleScopedVarDeclaration> results)
+    {
+        switch (statement)
+        {
+            case VariableStatementSyntax variableStatement
+                when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    results.Add(new ModuleScopedVarDeclaration(
+                        declaration,
+                        variableStatement.Modifiers,
+                        IsDeclarationVisible: isDirect,
+                        IsDirectVariableStatement: isDirect));
+                }
+
+                break;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInitializer)
+                {
+                    AddForInitializer(
+                        forInitializer,
+                        isDirect && (isGlobalScript || isAmbientScope),
+                        results);
+                }
+
+                Visit(forStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case ForInStatementSyntax forInStatement:
+                if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forInInitializer)
+                {
+                    AddForInitializer(
+                        forInInitializer,
+                        isDirect && (isGlobalScript || isAmbientScope),
+                        results,
+                        isForInInitializer: true);
+                }
+
+                Visit(forInStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } forOfInitializer)
+                {
+                    AddForInitializer(
+                        forOfInitializer,
+                        isDirect && (isGlobalScript || isAmbientScope),
+                        results);
+                }
+
+                Visit(forOfStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    Visit(child, isDirect: false, isGlobalScript, isAmbientScope, results);
+                }
+
+                break;
+            case IfStatementSyntax ifStatement:
+                Visit(ifStatement.ThenStatement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                if (ifStatement.ElseStatement is not null)
+                {
+                    Visit(ifStatement.ElseStatement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                Visit(whileStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case DoStatementSyntax doStatement:
+                Visit(doStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case WithStatementSyntax withStatement:
+                Visit(withStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                Visit(labeledStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope, results);
+                break;
+            case TryStatementSyntax tryStatement:
+                Visit(tryStatement.TryBlock, isDirect: false, isGlobalScript, isAmbientScope, results);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    Visit(catchClause.Block, isDirect: false, isGlobalScript, isAmbientScope, results);
+                }
+
+                if (tryStatement.FinallyBlock is { } finallyBlock)
+                {
+                    Visit(finallyBlock, isDirect: false, isGlobalScript, isAmbientScope, results);
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.CaseBlock.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        Visit(child, isDirect: false, isGlobalScript, isAmbientScope, results);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static bool VisitForPrivateVar(
+        StatementSyntax statement,
+        bool isDirect,
+        bool isGlobalScript,
+        bool isAmbientScope)
+    {
+        switch (statement)
+        {
+            case VariableStatementSyntax variableStatement
+                when variableStatement.DeclarationList.DeclarationKind == SyntaxKind.VarKeyword:
+                return !isDirect;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                    !(isDirect && (isGlobalScript || isAmbientScope)))
+                {
+                    return true;
+                }
+
+                return VisitForPrivateVar(forStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case ForInStatementSyntax forInStatement:
+                if (forInStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                    !(isDirect && (isGlobalScript || isAmbientScope)))
+                {
+                    return true;
+                }
+
+                return VisitForPrivateVar(forInStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case ForOfStatementSyntax forOfStatement:
+                if (forOfStatement.InitializerDeclaration is { DeclarationKind: SyntaxKind.VarKeyword } &&
+                    !(isDirect && (isGlobalScript || isAmbientScope)))
+                {
+                    return true;
+                }
+
+                return VisitForPrivateVar(forOfStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    if (VisitForPrivateVar(child, isDirect: false, isGlobalScript, isAmbientScope))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case IfStatementSyntax ifStatement:
+                return VisitForPrivateVar(ifStatement.ThenStatement, isDirect: false, isGlobalScript, isAmbientScope) ||
+                       ifStatement.ElseStatement is not null &&
+                       VisitForPrivateVar(ifStatement.ElseStatement, isDirect: false, isGlobalScript, isAmbientScope);
+            case WhileStatementSyntax whileStatement:
+                return VisitForPrivateVar(whileStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case DoStatementSyntax doStatement:
+                return VisitForPrivateVar(doStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case WithStatementSyntax withStatement:
+                return VisitForPrivateVar(withStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case LabeledStatementSyntax labeledStatement:
+                return VisitForPrivateVar(labeledStatement.Statement, isDirect: false, isGlobalScript, isAmbientScope);
+            case TryStatementSyntax tryStatement:
+                if (VisitForPrivateVar(tryStatement.TryBlock, isDirect: false, isGlobalScript, isAmbientScope))
+                {
+                    return true;
+                }
+
+                if (tryStatement.CatchClause is { } catchClause &&
+                    VisitForPrivateVar(catchClause.Block, isDirect: false, isGlobalScript, isAmbientScope))
+                {
+                    return true;
+                }
+
+                return tryStatement.FinallyBlock is not null &&
+                       VisitForPrivateVar(tryStatement.FinallyBlock, isDirect: false, isGlobalScript, isAmbientScope);
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.CaseBlock.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        if (VisitForPrivateVar(child, isDirect: false, isGlobalScript, isAmbientScope))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static void AddForInitializer(
+        VariableDeclarationListSyntax initializer,
+        bool isDeclarationVisible,
+        List<ModuleScopedVarDeclaration> results,
+        bool isForInInitializer = false)
+    {
+        foreach (var declaration in initializer.Declarations)
+        {
+            results.Add(new ModuleScopedVarDeclaration(
+                declaration,
+                SyntaxModifiers.None,
+                isDeclarationVisible,
+                IsDirectVariableStatement: false,
+                isForInInitializer));
+        }
     }
 }
 
@@ -335,6 +608,37 @@ internal sealed class ModuleLinkContext
         }
 
         _exportLookupCacheEnabled = true;
+
+        // The pinned command-line pipeline adds declaration diagnostics for no-emit
+        // compilations when declarations were requested, provided earlier phases found no
+        // errors. Compilation cannot call the emitter when NoEmit is set, so run the same
+        // declaration visibility pass here (it only reports diagnostics and writes nothing).
+        if (Options.NoEmit && Options.HasCompositeOrDeclaration)
+        {
+            var projectFilesByPath = DeclarationEmitter.BuildProjectFileIndex(
+                _orderedModules.Select(static module => module.Syntax));
+            var declarationResolver = new ModuleResolver(Options);
+            for (var moduleIndex = 0; moduleIndex < _orderedModules.Count; moduleIndex++)
+            {
+                var module = _orderedModules[moduleIndex];
+                if (module.IsDeclarationFile ||
+                    module.IsJsonFile ||
+                    module.IsGeneratedLibrary ||
+                    module.Diagnostics.HasErrors)
+                {
+                    continue;
+                }
+
+                var emitter = new DeclarationEmitter(
+                    Options.EffectiveStrictNullChecks,
+                    projectFilesByPath,
+                    Options.Module,
+                    Options.EffectiveResolveJsonModule,
+                    declarationResolver,
+                    module.Diagnostics);
+                emitter.ReportNoEmitDeclarationDiagnostics(module.Syntax);
+            }
+        }
     }
 
     private static void BindUmdGlobalNamespaces(IReadOnlyList<ModuleBinder> binders)
@@ -923,6 +1227,7 @@ internal sealed partial class ModuleBinder
             }
         }
 
+        List<ModuleScopedVarDeclaration>? hoistedVars = null;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
@@ -1072,9 +1377,53 @@ internal sealed partial class ModuleBinder
 
                     break;
             }
+
+            if (ModuleScopeVarScanner.CanContainHoistedVarDeclarations(statement))
+            {
+                hoistedVars ??= [];
+                hoistedVars.Clear();
+                ModuleScopeVarScanner.CollectStatement(
+                    statement,
+                    isGlobalScript: !_module.Syntax.IsExternalModule,
+                    isAmbientScope: _module.IsAmbientContext,
+                    hoistedVars);
+                for (var hoistedIndex = 0; hoistedIndex < hoistedVars.Count; hoistedIndex++)
+                {
+                    var item = hoistedVars[hoistedIndex];
+                    if (item.IsDirectVariableStatement)
+                    {
+                        continue;
+                    }
+
+                    RegisterHoistedVarBinding(item);
+                }
+            }
         }
 
         ReportDuplicateFunctionImplementations(reportedDuplicateFunctionStarts);
+    }
+
+    private void RegisterHoistedVarBinding(ModuleScopedVarDeclaration item)
+    {
+        var boundNames = new List<IdentifierNameSyntax>();
+        CollectBoundIdentifierNames(item.Declaration.Name, boundNames);
+        for (var i = 0; i < boundNames.Count; i++)
+        {
+            var boundName = boundNames[i];
+            var symbol = new ValueSymbol(boundName.Value, boundName.Span)
+            {
+                Modifiers = item.Modifiers,
+                DeclarationKind = SyntaxKind.VarKeyword,
+                VariableDeclaration = item.Declaration,
+            };
+            if (item.IsForInInitializer)
+            {
+                symbol.Type = PrimitiveType.String;
+                symbol.IsTypeResolved = true;
+            }
+
+            RegisterValue(symbol);
+        }
     }
 
     private void CreateNestedNamespaceBinders()
@@ -3807,6 +4156,7 @@ internal sealed partial class ModuleBinder
             blockDeclarations[name] = blockDeclarations.GetValueOrDefault(name) | flags;
         }
 
+        List<ModuleScopedVarDeclaration>? hoistedVars = null;
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
@@ -4012,6 +4362,55 @@ internal sealed partial class ModuleBinder
                         nestedAmbient,
                         nestedLocalVisibilityOnly);
                     break;
+            }
+
+            if (!ModuleScopeVarScanner.CanContainHoistedVarDeclarations(statement))
+            {
+                continue;
+            }
+
+            hoistedVars ??= [];
+            hoistedVars.Clear();
+            ModuleScopeVarScanner.CollectStatement(
+                statement,
+                isGlobalScript: false,
+                isAmbientScope: isAmbientNamespace,
+                hoistedVars);
+            for (var hoistedIndex = 0; hoistedIndex < hoistedVars.Count; hoistedIndex++)
+            {
+                var item = hoistedVars[hoistedIndex];
+                // Direct namespace variable statements are registered by the switch above.
+                if (item.IsDirectVariableStatement)
+                {
+                    continue;
+                }
+
+                var boundNames = new List<IdentifierNameSyntax>();
+                CollectBoundIdentifierNames(item.Declaration.Name, boundNames);
+                for (var boundIndex = 0; boundIndex < boundNames.Count; boundIndex++)
+                {
+                    var boundName = boundNames[boundIndex];
+                    RecordBlockDeclaration(boundName.Value, SymbolFlags.FunctionScopedVariable);
+                    if (NamespaceValueExists(namespacePath, boundName.Value))
+                    {
+                        NamespaceValuesOverriddenByValue.Add(
+                            GetNamespaceValueKey(namespacePath, boundName.Value));
+                    }
+
+                    var symbol = new ValueSymbol(boundName.Value, boundName.Span)
+                    {
+                        Modifiers = item.Modifiers,
+                        DeclarationKind = SyntaxKind.VarKeyword,
+                        VariableDeclaration = item.Declaration,
+                    };
+                    if (item.IsForInInitializer)
+                    {
+                        symbol.Type = PrimitiveType.String;
+                        symbol.IsTypeResolved = true;
+                    }
+
+                    _resolver.RegisterNamespaceMember(namespacePath, null, symbol, isExported: false);
+                }
             }
         }
     }

@@ -236,6 +236,11 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
+        _currentDeclarationScope = CreateScopeVisibilityIfNeeded(
+            sourceFile.Statements,
+            isGlobalScript: !sourceFile.IsExternalModule,
+            isAmbientScope: false,
+            outer: null);
         _typePrinter.SetMappingEnabled(_sourceMap is not null);
         var normalizedSourcePath = NormalizeProjectPathCached(sourceFile.Source.FilePath);
         if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
@@ -1257,6 +1262,7 @@ public sealed partial class DeclarationEmitter
             var explicitType = declaration.Type;
             if (explicitType is not null)
             {
+                ReportVariableDeclarationPrivateNames(declaration, _currentDeclarationScope);
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(explicitType, parentContext);
                 ExitNode(declaration);
@@ -2268,33 +2274,46 @@ public sealed partial class DeclarationEmitter
         _writer.Write('{');
         _writer.WriteLine();
         _writer.Indent();
-        if (ambient)
+        var previousVisibilityScope = _currentDeclarationScope;
+        _currentDeclarationScope = CreateScopeVisibilityIfNeeded(
+            block.Statements,
+            isGlobalScript: false,
+            isAmbientScope: ambient,
+            outer: previousVisibilityScope);
+        try
         {
-            foreach (var statement in block.Statements)
+            if (ambient)
             {
-                if (IsDeclarationStatement(statement))
+                foreach (var statement in block.Statements)
                 {
-                    EmitNestedStatement(statement, keepExport: false, ambientNamespace: true);
+                    if (IsDeclarationStatement(statement))
+                    {
+                        EmitNestedStatement(statement, keepExport: false, ambientNamespace: true);
+                    }
+                }
+            }
+            else
+            {
+                var selected = SelectNamespaceMembers(block.Statements, out var needsMarker);
+                foreach (var statement in block.Statements)
+                {
+                    if (!selected.Contains(statement) || !IsDeclarationStatement(statement))
+                    {
+                        continue;
+                    }
+
+                    EmitNestedStatement(statement, keepExport: needsMarker, ambientNamespace: false);
+                }
+
+                if (needsMarker)
+                {
+                    _writer.WriteLine("export {};");
                 }
             }
         }
-        else
+        finally
         {
-            var selected = SelectNamespaceMembers(block.Statements, out var needsMarker);
-            foreach (var statement in block.Statements)
-            {
-                if (!selected.Contains(statement) || !IsDeclarationStatement(statement))
-                {
-                    continue;
-                }
-
-                EmitNestedStatement(statement, keepExport: needsMarker, ambientNamespace: false);
-            }
-
-            if (needsMarker)
-            {
-                _writer.WriteLine("export {};");
-            }
+            _currentDeclarationScope = previousVisibilityScope;
         }
 
         _writer.Unindent();

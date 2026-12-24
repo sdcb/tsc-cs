@@ -3872,7 +3872,7 @@ public sealed class TypeResolver
             return true;
         }
 
-        if (LocalValueLookup?.Invoke(name) is { } localValue)
+        if (LookupLocalValue(name) is { } localValue)
         {
             type = localValue.IsTypeResolved
                 ? ResolveValueTypeForInference(localValue)
@@ -6900,7 +6900,7 @@ public sealed class TypeResolver
             return PrimitiveType.Any;
         }
 
-        if (LocalValueLookup?.Invoke(name) is { } localValue)
+        if (LookupLocalValue(name) is { } localValue)
         {
             return ResolveValueTypeForInference(localValue);
         }
@@ -7059,7 +7059,7 @@ public sealed class TypeResolver
 
     private bool TryResolveTypeQueryValue(string name, out TsType type)
     {
-        if (LocalValueLookup?.Invoke(name) is { } localValue)
+        if (LookupLocalValue(name) is { } localValue)
         {
             type = ResolveValueTypeForInference(localValue);
             return true;
@@ -7086,6 +7086,47 @@ public sealed class TypeResolver
         }
 
         return symbol.Type;
+    }
+
+    private ValueSymbol? LookupLocalValue(string name)
+    {
+        var localValue = LocalValueLookup?.Invoke(name);
+        if (localValue is null ||
+            !localValue.IsTypeResolved ||
+            localValue.Span.Start != 0 ||
+            localValue.Span.Length != 0 ||
+            localValue.VariableDeclaration is not null ||
+            localValue.FunctionDeclaration is not null ||
+            localValue.ClassDeclaration is not null ||
+            localValue.EnumDeclaration is not null ||
+            localValue.Type is not PrimitiveType { IsAny: true })
+        {
+            return localValue;
+        }
+
+        // Checker creates synthetic `any` placeholders for namespace-scope names before
+        // checking the namespace block. A hoisted `var` whose declaration lives in a nested
+        // block is not visited by the namespace checker's direct-statement pass, so bind the
+        // placeholder to the real namespace symbol registered by ModuleBinder on demand.
+        foreach (var namespaceScope in _namespaceScopes)
+        {
+            if (!namespaceScope.Values.TryGetValue(name, out var scopedValue) ||
+                ReferenceEquals(scopedValue, localValue) ||
+                scopedValue.VariableDeclaration is null)
+            {
+                continue;
+            }
+
+            var resolved = ResolveValueTypeForInference(scopedValue);
+            if (resolved is not null)
+            {
+                localValue.Type = resolved;
+            }
+
+            break;
+        }
+
+        return localValue;
     }
 
     private bool TryGetNamespaceType(
@@ -8210,7 +8251,7 @@ public sealed class TypeResolver
             return false;
         }
 
-        ValueSymbol? rootValue = LocalValueLookup?.Invoke(root.Value);
+        ValueSymbol? rootValue = LookupLocalValue(root.Value);
         if (rootValue is null && !_values.TryGetValue(root.Value, out rootValue))
         {
             return false;
@@ -8420,7 +8461,7 @@ public sealed class TypeResolver
 
     private TsType ResolveStandaloneComputedPropertyIdentifier(IdentifierExpressionSyntax identifier, IReadOnlyDictionary<string, TsType> environment)
     {
-        if (LocalValueLookup?.Invoke(identifier.Value) is { } localValue)
+        if (LookupLocalValue(identifier.Value) is { } localValue)
         {
             return ResolveValueTypeForInference(localValue);
         }
