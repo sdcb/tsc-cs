@@ -3136,6 +3136,16 @@ public static class TypeRelations
                 return IsConstructorAssignableTo(sourceConstructor, directTargetConstructor, active, out failure);
             }
 
+            if (source is FunctionType && target is ConstructorType directConstructTarget)
+            {
+                // Provenance: internal/checker/relater.go signaturesRelatedTo. A callable-only
+                // source has no construct signatures to relate to a direct constructor type.
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchConstructSignature(directConstructTarget)}'."]);
+                return false;
+            }
+
             if (source is ObjectType constructable && target is ConstructorType targetConstructor &&
                 constructable.ConstructSignatures.Count > 0)
             {
@@ -3302,9 +3312,20 @@ public static class TypeRelations
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
                 : targetPropertyTypeBound;
-            if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out _))
+            if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var propertyFailure))
             {
-                failure = Mismatch(source, target);
+                var outer = Mismatch(source, target);
+                var lines = new List<string>
+                {
+                    $"  Types of property '{targetProperty.Name}' are incompatible.",
+                };
+                if (propertyFailure is not null)
+                {
+                    lines.Add("    " + propertyFailure.Message);
+                    lines.AddRange(propertyFailure.Chain.Select(static line => "    " + line));
+                }
+
+                failure = new RelationFailure(outer.Message, lines, outer.PreferredCode);
                 return false;
             }
         }
@@ -3413,8 +3434,15 @@ public static class TypeRelations
     [ThreadStatic]
     private static int t_materializeSteps;
 
+    private static string FormatDiagnosticTypeDisplay(TsType type) =>
+        type is ConstructorType { Name: null } anonymousConstructor
+            ? FormatConstructorSignatureDisplay(anonymousConstructor)
+            : type.DisplayName;
+
     private static RelationFailure Mismatch(TsType source, TsType target) =>
-        RelationFailure.Simple($"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.", 2322);
+        RelationFailure.Simple(
+            $"Type '{FormatDiagnosticTypeDisplay(source)}' is not assignable to type '{FormatDiagnosticTypeDisplay(target)}'.",
+            2322);
 
     private static bool IsBroadPropertyKeyConstraint(TsType? constraint) =>
         constraint is PrimitiveType { IsAny: true } or KeyOfType { Target: PrimitiveType { IsAny: true } } ||
@@ -5577,7 +5605,7 @@ public static class TypeRelations
                 {
                     failure = new RelationFailure(
                         Mismatch(sourceDisplay, targetDisplay).Message,
-                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchCallSignature(displayTargetSignature)}'."]);
+                        [$"  Type '{FormatDiagnosticTypeDisplay(sourceDisplay)}' provides no match for the signature '{FormatNoMatchCallSignature(displayTargetSignature)}'."]);
                 }
 
                 return false;
@@ -5636,7 +5664,7 @@ public static class TypeRelations
                 {
                     failure = new RelationFailure(
                         Mismatch(sourceDisplay, targetDisplay).Message,
-                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(displayTargetSignature)}'."]);
+                        [$"  Type '{FormatDiagnosticTypeDisplay(sourceDisplay)}' provides no match for the signature '{FormatNoMatchConstructSignature(displayTargetSignature)}'."]);
                 }
 
                 return false;
