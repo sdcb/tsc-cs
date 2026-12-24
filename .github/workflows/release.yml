@@ -226,7 +226,7 @@ jobs:
             </packageSources>
           </configuration>
           EOF
-          dotnet new console --framework net11.0 --no-restore --output "$consumer"
+          dotnet new console --framework net11.0 --no-restore --name consumer --output "$consumer"
           dotnet add "$consumer/consumer.csproj" package Sdcb.TypeScriptCS.Core --version "$version" --source "$feed"
           cat > "$consumer/Program.cs" <<'EOF'
           using TypeScriptCS.Diagnostics;
