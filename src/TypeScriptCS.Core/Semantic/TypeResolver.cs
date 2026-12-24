@@ -7103,6 +7103,16 @@ public sealed class TypeResolver
 
     private TsType ResolveTypeQuery(TypeQuerySyntax query, IReadOnlyDictionary<string, TsType> environment)
     {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getTypeFromTypeQueryNode -> checkExpressionWithTypeArguments,
+        // where checkSourceElements(node.TypeArguments()) runs before resolving ExprName.
+        // Resolve every parsed type argument so unresolved names and nested type errors are
+        // reported even though the base value is resolved independently below.
+        foreach (var typeArgument in query.TypeArguments)
+        {
+            _ = ResolveType(typeArgument, environment);
+        }
+
         if (query.ExpressionName is QualifiedNameSyntax qualifiedName)
         {
             return ResolveQualifiedTypeQuery(query, qualifiedName);

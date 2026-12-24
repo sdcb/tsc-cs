@@ -4985,8 +4985,7 @@ public sealed partial class Checker
             case SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.AsteriskAsteriskToken or
                 SyntaxKind.SlashToken or SyntaxKind.PercentToken or SyntaxKind.AmpersandToken or SyntaxKind.BarToken or
                 SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
-                SyntaxKind.GreaterThanGreaterThanGreaterThanToken or SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
-                SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken:
+                SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
                 left = CheckNonNullishBinaryOperand(expression.Left, left);
                 right = CheckNonNullishBinaryOperand(expression.Right, right);
                 break;
@@ -5017,10 +5016,16 @@ public sealed partial class Checker
             }
         }
 
+        if (expression.OperatorToken is SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
+            SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken)
+        {
+            CheckRelationalComparison(expression, left, right);
+        }
+
         if (expression.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or
             SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken)
         {
-            if (!TypeRelations.AreComparable(left, right))
+            if (!AreTypesComparableForBinaryComparison(left, right))
             {
                 Report(expression.Span, 2367, DiagnosticMessages.Format(2367, left.DisplayName, right.DisplayName));
             }
@@ -5061,6 +5066,226 @@ public sealed partial class Checker
 
     private static bool IsAnyBinaryOperand(TsType rawType) =>
         TypeRelations.Materialize(rawType) is PrimitiveType { IsAny: true };
+
+    private static readonly UnionType NumberOrBigIntType = new([PrimitiveType.Number, PrimitiveType.BigInt]);
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkBinaryLikeExpression (relational comparison branch),
+    // checkForDisallowedESSymbolOperand, getBaseTypeOfLiteralTypeForComparison,
+    // reportOperatorErrorUnless, and internal/checker/relater.go comparableRelation.
+    private void CheckRelationalComparison(BinaryExpressionSyntax expression, TsType leftType, TsType rightType)
+    {
+        if (!CheckForDisallowedESSymbolOperand(
+                expression.Left,
+                expression.Right,
+                leftType,
+                rightType,
+                expression.OperatorToken))
+        {
+            return;
+        }
+
+        leftType = GetBaseTypeOfLiteralTypeForComparison(
+            CheckNonNullishComparisonOperand(expression.Left, leftType));
+        rightType = GetBaseTypeOfLiteralTypeForComparison(
+            CheckNonNullishComparisonOperand(expression.Right, rightType));
+        if (AreRelationalOperandsComparable(leftType, rightType))
+        {
+            return;
+        }
+
+        Report(
+            expression.Span,
+            2365,
+            DiagnosticMessages.Format(
+                2365,
+                expression.OperatorToken.GetText(),
+                leftType.DisplayName,
+                rightType.DisplayName));
+    }
+
+    private TsType CheckNonNullishComparisonOperand(ExpressionSyntax operand, TsType rawType)
+    {
+        var original = TypeRelations.Materialize(rawType);
+        var checkedType = CheckNonNullishBinaryOperand(operand, original);
+        // Provenance: pinned typescript-go checkNonNullTypeWithReporter returns errorType
+        // when removing nullability leaves a nullable or never type. Preserve that so a
+        // nullish-only operand does not cascade into TS2365 after TS18047/TS18048/TS18049.
+        if (StrictNullChecks &&
+            checkedType is PrimitiveType { IsNever: true } &&
+            original is not PrimitiveType { IsNever: true })
+        {
+            return ErrorType.Instance;
+        }
+
+        return checkedType;
+    }
+
+    private bool CheckForDisallowedESSymbolOperand(
+        ExpressionSyntax left,
+        ExpressionSyntax right,
+        TsType leftType,
+        TsType rightType,
+        SyntaxKind operatorToken)
+    {
+        ExpressionSyntax? offendingOperand = null;
+        if (MaybeTypeOfKindConsideringBaseConstraint(leftType, TypeFlags.ESSymbolLike))
+        {
+            offendingOperand = left;
+        }
+        else if (MaybeTypeOfKindConsideringBaseConstraint(rightType, TypeFlags.ESSymbolLike))
+        {
+            offendingOperand = right;
+        }
+
+        if (offendingOperand is null)
+        {
+            return true;
+        }
+
+        Report(offendingOperand.Span, 2469, DiagnosticMessages.Format(2469, operatorToken.GetText()));
+        return false;
+    }
+
+    private static bool MaybeTypeOfKindConsideringBaseConstraint(TsType rawType, TypeFlags kind, int depth = 0)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (MaybeTypeOfKind(type, kind))
+        {
+            return true;
+        }
+
+        return depth < 48 &&
+            type is TypeParameterType { ActualConstraint: { } constraint } &&
+            MaybeTypeOfKindConsideringBaseConstraint(constraint, kind, depth + 1);
+    }
+
+    private static bool MaybeTypeOfKind(TsType rawType, TypeFlags kind)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if ((TypeFlagsClassifier.GetFlags(type) & kind) != 0)
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(member => MaybeTypeOfKind(member, kind)),
+            IntersectionType intersection => intersection.Types.Any(member => MaybeTypeOfKind(member, kind)),
+            _ => false,
+        };
+    }
+
+    private static TsType GetBaseTypeOfLiteralTypeForComparison(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
+            TemplateLiteralType => PrimitiveType.String,
+            LiteralType { BaseType.DisplayName: "number" } => PrimitiveType.Number,
+            EnumType => PrimitiveType.Number,
+            LiteralType { BaseType.DisplayName: "bigint" } => PrimitiveType.BigInt,
+            LiteralType { BaseType.DisplayName: "boolean" } => PrimitiveType.Boolean,
+            UnionType union => CreateCollapsedUnion(union.Types.Select(GetBaseTypeOfLiteralTypeForComparison)),
+            _ => type,
+        };
+    }
+
+    private static bool AreRelationalOperandsComparable(TsType left, TsType right)
+    {
+        if (IsAnyOrErrorBinaryOperand(left) || IsAnyOrErrorBinaryOperand(right) ||
+            TypeRelations.Materialize(left) is OpaqueType || TypeRelations.Materialize(right) is OpaqueType)
+        {
+            return true;
+        }
+
+        var leftAssignableToNumber = TypeRelations.IsAssignableTo(left, NumberOrBigIntType);
+        var rightAssignableToNumber = TypeRelations.IsAssignableTo(right, NumberOrBigIntType);
+        if (leftAssignableToNumber && rightAssignableToNumber)
+        {
+            return true;
+        }
+
+        if (leftAssignableToNumber || rightAssignableToNumber)
+        {
+            return false;
+        }
+
+        return AreTypesComparableForBinaryComparison(left, right);
+    }
+
+    private static bool IsAnyOrErrorBinaryOperand(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is ErrorType or PrimitiveType { IsAny: true };
+    }
+
+    private static bool AreTypesComparableForBinaryComparison(TsType rawLeft, TsType rawRight)
+    {
+        var left = TypeRelations.Materialize(rawLeft);
+        var right = TypeRelations.Materialize(rawRight);
+        if (left is not TypeParameterType && right is not TypeParameterType)
+        {
+            return TypeRelations.AreComparable(left, right);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // structuredTypeRelatedToWorker comparableRelation carve-out: a type parameter is
+        // comparable to another type parameter only when its constraint contains a top-level
+        // type parameter (or the reverse direction satisfies that rule).
+        return AreComparableDirectionalForRelationalComparison(left, right, 0) ||
+            AreComparableDirectionalForRelationalComparison(right, left, 0);
+    }
+
+    private static bool AreComparableDirectionalForRelationalComparison(
+        TsType rawSource,
+        TsType rawTarget,
+        int depth)
+    {
+        if (depth >= 48)
+        {
+            return true;
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (source is TypeParameterType sourceParameter && target is TypeParameterType targetParameter)
+        {
+            if (ReferenceEquals(sourceParameter.Identity, targetParameter.Identity))
+            {
+                return true;
+            }
+
+            if (sourceParameter.ActualConstraint is { } constraint)
+            {
+                var materializedConstraint = TypeRelations.Materialize(constraint);
+                if (ContainsTopLevelTypeParameter(materializedConstraint))
+                {
+                    return AreComparableDirectionalForRelationalComparison(
+                        materializedConstraint,
+                        targetParameter,
+                        depth + 1);
+                }
+            }
+
+            return false;
+        }
+
+        return TypeRelations.AreComparable(source, target);
+    }
+
+    private static bool ContainsTopLevelTypeParameter(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            TypeParameterType => true,
+            UnionType union => union.Types.Any(static member =>
+                TypeRelations.Materialize(member) is TypeParameterType),
+            _ => false,
+        };
+    }
 
     private static bool IsArithmeticBinaryOperator(SyntaxKind operatorToken) =>
         operatorToken is SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.AsteriskAsteriskToken or
