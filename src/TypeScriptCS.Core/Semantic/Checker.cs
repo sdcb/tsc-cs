@@ -6556,9 +6556,11 @@ public sealed partial class Checker
             }
             else
             {
-                argumentTypes = [TryGetIterableElementType(spreadType, out var spreadElement)
-                    ? spreadElement
-                    : spreadType];
+                argumentTypes = [spreadType is TypeParameterType
+                    ? spreadType
+                    : TryGetIterableElementType(spreadType, out var spreadElement)
+                        ? spreadElement
+                        : spreadType];
                 inferredTypeArguments = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
             }
         }
@@ -8045,6 +8047,9 @@ public sealed partial class Checker
             PropertyAccessExpressionSyntax propertyAccess => IsContextIndependentArgument(propertyAccess.Expression),
             ElementAccessExpressionSyntax elementAccess => IsContextIndependentArgument(elementAccess.Expression),
             NonNullExpressionSyntax nonNull => IsContextIndependentArgument(nonNull.Expression),
+            CallExpressionSyntax call => IsContextIndependentArgument(call.Expression) &&
+                call.Arguments.All(static argument =>
+                    argument is not SpreadElementSyntax && IsContextIndependentArgument(argument)),
             ObjectLiteralExpressionSyntax objectLiteral => objectLiteral.Properties.All(static property =>
                 property is PropertyAssignmentSyntax assignment &&
                 IsContextIndependentArgument(assignment.Initializer)),
@@ -13860,23 +13865,24 @@ public sealed partial class Checker
                 elementType = array.ElementType;
                 return true;
             case TupleType tuple when tuple.ElementTypes.Count > 0:
-                elementType = new UnionType(tuple.ElementTypes);
+                var tupleElements = new List<TsType>(tuple.ElementTypes.Count);
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    var tupleElement = tuple.ElementTypes[i];
+                    if (tuple.RestElements is not null &&
+                        tuple.IsRestElement(i) &&
+                        TryGetIterableElementTypeCore(tupleElement, out var restElement, depth + 1))
+                    {
+                        tupleElements.Add(restElement);
+                    }
+                    else
+                    {
+                        tupleElements.Add(tupleElement);
+                    }
+                }
+
+                elementType = tupleElements.Count == 1 ? tupleElements[0] : new UnionType(tupleElements);
                 return true;
-            case TypeParameterType parameter:
-                if (parameter.Constraint is { } constraint &&
-                    TryGetIterableElementTypeCore(constraint, out elementType, depth + 1))
-                {
-                    return true;
-                }
-
-                if (parameter.DeclaredConstraint is { } declaredConstraint &&
-                    !ReferenceEquals(declaredConstraint, parameter.Constraint) &&
-                    TryGetIterableElementTypeCore(declaredConstraint, out elementType, depth + 1))
-                {
-                    return true;
-                }
-
-                break;
             case ObjectType objectType:
                 return TryGetObjectIterableElementType(objectType, out elementType, depth);
         }
