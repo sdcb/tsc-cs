@@ -4191,7 +4191,7 @@ public sealed partial class Checker
                 TryGetContextualObjectType(contextualType, out var objectContext, objectLiteral)
                 ? CheckObjectLiteralWithContext(objectLiteral, objectContext, inConstContext: inConstContext).Type
                 : CheckObjectLiteral(objectLiteral, inConstContext),
-            ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
+            ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral, inConstContext),
             PrefixUnaryExpressionSyntax prefix => CheckPrefixUnaryOrChain(prefix),
             PostfixUnaryExpressionSyntax postfix => CheckPostfixUnary(postfix),
             BinaryExpressionSyntax binary => CheckBinary(binary, contextualType),
@@ -4732,9 +4732,18 @@ public sealed partial class Checker
     private TsType CheckObjectLiteral(ObjectLiteralExpressionSyntax literal, bool inConstContext = false) =>
         CheckObjectLiteralWithContext(literal, null, inConstContext: inConstContext).Type;
 
-    private ArrayType CheckArrayLiteral(ArrayLiteralExpressionSyntax literal)
+    private TsType CheckArrayLiteral(ArrayLiteralExpressionSyntax literal, bool inConstContext = false)
     {
-        var elementTypes = literal.Elements.Select(element => WidenType(CheckExpression(element))).ToArray();
+        var elementTypes = literal.Elements
+            .Select(element => inConstContext
+                ? CheckExpression(element, contextualType: null, inConstContext: true)
+                : WidenType(CheckExpression(element)))
+            .ToArray();
+        if (inConstContext)
+        {
+            return new TupleType(elementTypes, isReadonly: true);
+        }
+
         TsType elementType = elementTypes.Length == 0 ? PrimitiveType.Any : new UnionType(elementTypes);
         return new ArrayType(elementType);
     }
