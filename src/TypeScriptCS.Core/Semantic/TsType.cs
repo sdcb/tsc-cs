@@ -7826,12 +7826,25 @@ public static class TypeRelations
         }
 
         var continuation = new InferenceContinuation();
-        var count = Math.Min(source.Parameters.Count, target.Parameters.Count);
+        // Provenance: internal/checker/checker.go instantiateSignatureInContextOf uses
+        // applyToParameterTypes, so a rest tuple contributes its element types positionally
+        // rather than one aggregate tuple type. For example, assigning `<T>(x: T) => T`
+        // to `(...args: [1]) => unknown` must infer `T = 1`, not `T = [1]`.
+        var count = Math.Max(
+            GetSignatureParameterCount(source),
+            GetSignatureParameterCount(target));
         for (var i = 0; i < count && !AllTargetsMapped(targetIdentities, mapping); i++)
         {
+            var sourceParameterType = TryGetSignatureParameterTypeAtPosition(source, i);
+            var targetParameterType = TryGetSignatureParameterTypeAtPosition(target, i);
+            if (sourceParameterType is null || targetParameterType is null)
+            {
+                continue;
+            }
+
             InferFromType(
-                target.Parameters[i].Type,
-                source.Parameters[i].Type,
+                targetParameterType,
+                sourceParameterType,
                 mapping,
                 targetIdentities,
                 continuation,

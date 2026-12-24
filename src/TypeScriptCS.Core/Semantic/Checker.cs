@@ -9140,6 +9140,23 @@ public sealed partial class Checker
             mapping[typeParameters[i].Identity] = explicitTypeArguments[i];
         }
 
+        // When contextual argument checking already inferred a partial mapping, do not
+        // feed that mapping back into the parameter pass. Fixing one inferred parameter
+        // while inferring another can make a nested generic function instantiate its
+        // parameters from the fixed result (for example A = [1] turning `(x: T) => T`
+        // into `(x: [1]) => [1]` and incorrectly binding T). Infer missing parameters in
+        // a fresh mapping and merge only identities that were not already inferred.
+        var inferenceMapping = inferredTypeArguments is null
+            ? mapping
+            : new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        if (inferredTypeArguments is not null)
+        {
+            for (var i = 0; i < typeParameters.Count && i < explicitTypeArguments.Count; i++)
+            {
+                inferenceMapping[typeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+        }
+
         for (var i = 0; i < parameters.Count && i < argumentTypes.Count; i++)
         {
             var parameter = parameters[i];
@@ -9149,22 +9166,33 @@ public sealed partial class Checker
                 {
                     for (var j = i; j < argumentTypes.Count; j++)
                     {
-                        InferTypeArguments(array.ElementType, argumentTypes[j], mapping, typeParameters);
+                        InferTypeArguments(array.ElementType, argumentTypes[j], inferenceMapping, typeParameters);
                     }
                 }
                 else if (IsTupleRestParameter(parameter.Type))
                 {
-                    InferTypeArguments(parameter.Type, new TupleType(argumentTypes.Skip(i).ToArray()), mapping, typeParameters);
+                    InferTypeArguments(parameter.Type, new TupleType(argumentTypes.Skip(i).ToArray()), inferenceMapping, typeParameters);
                 }
                 else
                 {
-                    InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
+                    InferTypeArguments(parameter.Type, argumentTypes[i], inferenceMapping, typeParameters);
                 }
 
                 break;
             }
 
-            InferTypeArguments(parameter.Type, argumentTypes[i], mapping, typeParameters);
+            InferTypeArguments(parameter.Type, argumentTypes[i], inferenceMapping, typeParameters);
+        }
+
+        if (inferredTypeArguments is not null)
+        {
+            foreach (var pair in inferenceMapping)
+            {
+                if (!mapping.ContainsKey(pair.Key))
+                {
+                    mapping[pair.Key] = pair.Value;
+                }
+            }
         }
 
         if (completeUnmapped)
