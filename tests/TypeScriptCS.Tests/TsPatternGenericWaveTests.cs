@@ -138,32 +138,8 @@ public sealed class TsPatternGenericWaveTests
         Assert.Equal(2322, diagnostic.Code);
     }
 
-    private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
-    {
-        var config = JsonSerializer.Serialize(new Dictionary<string, object?>
-        {
-            ["compilerOptions"] = new Dictionary<string, object?>
-            {
-                ["target"] = "esnext",
-                ["strict"] = true,
-                ["noEmit"] = true,
-                ["skipDefaultLibCheck"] = true,
-            },
-            ["files"] = new[] { "index.ts" },
-        });
-        using var project = TemporaryProject.Create(config, ("index.ts", source));
-        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
-        return result.Diagnostics
-            .OrderBy(static diagnostic => diagnostic.Span.Start)
-            .ThenBy(static diagnostic => diagnostic.Code)
-            .Select(diagnostic =>
-            {
-                var file = result.Files.First(candidate => candidate.Source.FilePath == diagnostic.FilePath);
-                var position = file.Source.GetLinePosition(diagnostic.Span.Start);
-                return (position.Line + 1, position.Character + 1, diagnostic.Code, diagnostic.Message);
-            })
-            .ToArray();
-    }
+    private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
+        TestCompiler.CompileDiagnosticsWithPositions(source, target: "esnext", sortByFile: false);
 
     private sealed class TemporaryProject(string directory) : IDisposable
     {
