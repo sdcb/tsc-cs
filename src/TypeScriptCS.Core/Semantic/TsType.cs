@@ -2572,6 +2572,26 @@ public static class TypeRelations
             }
         }
 
+        if (target is IntersectionType deferredTargetIntersection &&
+            deferredTargetIntersection.Types.Any(static type => IsEmptyObjectType(type)) &&
+            deferredTargetIntersection.Types.Any(static type => type is DeferredType))
+        {
+            var resolvedMembers = new TsType[deferredTargetIntersection.Types.Count];
+            var changed = false;
+            for (var i = 0; i < resolvedMembers.Length; i++)
+            {
+                var member = deferredTargetIntersection.Types[i];
+                resolvedMembers[i] = member is DeferredType ? Materialize(member) : member;
+                changed |= !ReferenceEquals(member, resolvedMembers[i]);
+            }
+
+            if (changed)
+            {
+                var resolvedTarget = IntersectionType.CreateNormalized(resolvedMembers);
+                return IsAssignableTo(rawSource, resolvedTarget, active, out failure);
+            }
+        }
+
         if (ReferenceEquals(source, target))
         {
             return true;

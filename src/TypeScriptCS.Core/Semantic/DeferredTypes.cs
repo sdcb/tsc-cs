@@ -821,7 +821,11 @@ internal static class TypeOperations
             }
         }
 
-        if (obj is DeferredType || ContainsUnresolved(obj))
+        // Projecting an array or tuple element does not require resolving every member of
+        // that element first; concrete DOM types can contain recursive polymorphic `this`
+        // members that otherwise leave `T[] [number]` deferred and eventually widen to any.
+        if (obj is DeferredType ||
+            obj is not ArrayType and not TupleType && ContainsUnresolved(obj))
         {
             return null;
         }
