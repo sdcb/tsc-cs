@@ -3201,6 +3201,7 @@ public sealed partial class JavaScriptEmitter
                     conditional.WhenFalse.Span.Start,
                     ":");
                 var lineBreakBeforeQuestion = questionPos >= 0 &&
+                    !ConditionIsLoweredNullish(conditional.Condition) &&
                     HasLineBreakBetween(conditional.Source, conditionEnd, questionPos);
                 var lineBreakAfterQuestion = questionPos >= 0 &&
                     HasLineBreakBetween(conditional.Source, questionPos + 1, conditional.WhenTrue.Span.Start);

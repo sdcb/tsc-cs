@@ -525,20 +525,12 @@ public sealed partial class JavaScriptEmitter
         };
     }
 
-    private bool ConditionEmitsLoweredConditional(ExpressionSyntax expression)
+    private bool ConditionIsLoweredNullish(ExpressionSyntax expression)
     {
         while (true)
         {
-            if (ExpressionEmitsLoweredConditional(expression))
-            {
-                return true;
-            }
-
             switch (expression)
             {
-                case ParenthesizedExpressionSyntax parenthesized:
-                    expression = parenthesized.Expression;
-                    continue;
                 case AsExpressionSyntax assertion:
                     expression = assertion.Expression;
                     continue;
@@ -548,6 +540,9 @@ public sealed partial class JavaScriptEmitter
                 case NonNullExpressionSyntax nonNull:
                     expression = nonNull.Expression;
                     continue;
+                case BinaryExpressionSyntax { OperatorToken: SyntaxKind.QuestionQuestionToken } binary:
+                    return _legacy2020ExpressionPlansStorage is { } plans &&
+                        plans.ContainsKey(binary);
                 default:
                     return false;
             }
