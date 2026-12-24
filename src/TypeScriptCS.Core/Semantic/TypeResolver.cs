@@ -2495,6 +2495,8 @@ public sealed class TypeResolver
                 return ResolveType(typeAssertion.Type, environment);
             case CallExpressionSyntax call:
                 return InferSimpleCallReturnType(call, environment);
+            case NewExpressionSyntax newExpression:
+                return InferSimpleNewExpressionType(newExpression, environment);
             case ObjectLiteralExpressionSyntax objectLiteral:
                 return InferSimpleObjectLiteralType(objectLiteral, environment);
             case ArrayLiteralExpressionSyntax arrayLiteral:
@@ -2672,6 +2674,107 @@ public sealed class TypeResolver
             ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures[^1].ReturnType,
             _ => PrimitiveType.Any,
         };
+    }
+
+    private TsType InferSimpleNewExpressionType(NewExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
+    {
+        var explicitTypeArguments = expression.TypeArguments
+            .Select(typeArgument => ResolveType(typeArgument, environment))
+            .ToArray();
+        var callee = TypeRelations.Materialize(InferSimpleReturnExpressionType(expression.Expression, environment));
+        if (callee is ObjectType { ConstructSignatures.Count: > 0 } constructable)
+        {
+            var signature = SelectSimpleConstructSignature(
+                constructable.ConstructSignatures,
+                explicitTypeArguments,
+                expression.Arguments.Count);
+            if (signature is not null &&
+                TryInstantiateSimpleConstructor(signature, explicitTypeArguments, out var instanceType))
+            {
+                return instanceType;
+            }
+        }
+        else if (callee is ConstructorType constructor &&
+            TryInstantiateSimpleConstructor(constructor, explicitTypeArguments, out var instanceType))
+        {
+            return instanceType;
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private static ConstructorType? SelectSimpleConstructSignature(
+        IReadOnlyList<ConstructorType> signatures,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        int argumentCount)
+    {
+        foreach (var signature in signatures)
+        {
+            if (!AcceptsSimpleConstructArgumentCount(signature.Parameters, argumentCount))
+            {
+                continue;
+            }
+
+            if (explicitTypeArguments.Count == 0)
+            {
+                if (signature.TypeParameters.Count == 0)
+                {
+                    return signature;
+                }
+
+                continue;
+            }
+
+            if (signature.TypeParameters.Count == explicitTypeArguments.Count)
+            {
+                return signature;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool AcceptsSimpleConstructArgumentCount(IReadOnlyList<ParameterType> parameters, int argumentCount)
+    {
+        var hasRest = parameters.Count > 0 && parameters[^1].IsRest;
+        var required = 0;
+        foreach (var parameter in parameters)
+        {
+            if (!parameter.IsOptional && !parameter.IsRest)
+            {
+                required++;
+            }
+        }
+
+        return argumentCount >= required && (hasRest || argumentCount <= parameters.Count);
+    }
+
+    private static bool TryInstantiateSimpleConstructor(
+        ConstructorType constructor,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        out TsType instanceType)
+    {
+        if (constructor.TypeParameters.Count == 0)
+        {
+            if (explicitTypeArguments.Count != 0)
+            {
+                instanceType = PrimitiveType.Any;
+                return false;
+            }
+
+            instanceType = TypeRelations.Materialize(constructor.InstanceType);
+            return true;
+        }
+
+        if (constructor.TypeParameters.Count != explicitTypeArguments.Count)
+        {
+            instanceType = PrimitiveType.Any;
+            return false;
+        }
+
+        var mapper = CreateTypeParameterMapper(constructor.TypeParameters, explicitTypeArguments);
+        instanceType = TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapper));
+        return true;
     }
 
     private static TsType InferSimplePropertyType(TsType type, string propertyName)
