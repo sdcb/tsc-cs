@@ -6762,7 +6762,11 @@ public sealed partial class Checker
             ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
             : null;
         var argumentInferredIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        void InferArgument(TsType parameterType, TsType argumentType, bool replaceReturnIntersectionProvisional = false)
+        void InferArgument(
+            TsType parameterType,
+            TsType argumentType,
+            bool replaceReturnIntersectionProvisional = false,
+            bool argumentIsContextIndependent = false)
         {
             var existingKeys = new HashSet<object>(mapping.Keys, ReferenceEqualityComparer.Instance);
             InferArgumentTypeArguments(
@@ -6772,7 +6776,8 @@ public sealed partial class Checker
                 contextualReturnMapping,
                 typeParameters,
                 replaceReturnIntersectionProvisional,
-                argumentInferredIdentities);
+                argumentInferredIdentities,
+                argumentIsContextIndependent);
             foreach (var key in mapping.Keys)
             {
                 if (!existingKeys.Contains(key))
@@ -6820,7 +6825,7 @@ public sealed partial class Checker
                         _diagnosticSuppressionDepth--;
                     }
 
-                    InferArgument(deferredParameter.Type, deferredType);
+                    InferArgument(deferredParameter.Type, deferredType, argumentIsContextIndependent: true);
                 }
             }
         }
@@ -7210,7 +7215,11 @@ public sealed partial class Checker
                     continue;
                 }
 
-                InferArgument(inferenceTarget, argumentTypes[i], replaceReturnIntersectionProvisional);
+                InferArgument(
+                    inferenceTarget,
+                    argumentTypes[i],
+                    replaceReturnIntersectionProvisional,
+                    IsContextIndependentArgument(arguments[i]));
             }
         }
 
@@ -7621,7 +7630,8 @@ public sealed partial class Checker
         Dictionary<object, TsType> contextualReturnMapping,
         IReadOnlyList<TypeParameterType> typeParameters,
         bool replaceReturnIntersectionProvisional = false,
-        HashSet<object>? argumentInferredIdentities = null)
+        HashSet<object>? argumentInferredIdentities = null,
+        bool argumentIsContextIndependent = false)
     {
         if (contextualReturnMapping.Count == 0)
         {
@@ -7709,12 +7719,22 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
             IsOpenTypeParameterUnion(provisional));
+        // A context-independent argument has argument-inference priority (None), which
+        // outranks the provisional binding supplied by inference from the contextual
+        // return type (ReturnType). Re-run inference in a mapping without those
+        // provisional bindings so they cannot make the inference state appear complete
+        // and suppress the argument candidates.
+        var hasContextIndependentArgumentProvisional = argumentIsContextIndependent &&
+            mapping.Any(pair =>
+                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(pair.Value, provisional) &&
+                IsClosedContextualReturnProvisional(provisional));
         var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
             TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasDirectParameterProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -7731,7 +7751,13 @@ public sealed partial class Checker
         }
 
         var constraintRejected = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        InferTypeArguments(parameterType, argumentType, argumentMapping, typeParameters, constraintRejected: constraintRejected);
+        InferTypeArguments(
+            parameterType,
+            argumentType,
+            argumentMapping,
+            typeParameters,
+            constraintRejected: constraintRejected,
+            deferWidening: hasContextIndependentArgumentProvisional);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -7748,9 +7774,10 @@ public sealed partial class Checker
                 // lower priority than argument inference. When a union contextual return
                 // (for example foldMapWithIndex's overload union) provisionally binds a
                 // type parameter to a stale function type from one union arm, a concrete
-                // non-function argument candidate must replace it. Literal/object
-                // provisional bindings remain because the argument may have been shaped
-                // by that contextual type.
+                // non-function argument candidate must replace it. Context-sensitive
+                // literal/object provisional bindings remain because the argument may have
+                // been shaped by that contextual type; context-independent arguments use
+                // their lower-priority candidate, validated against a closed constraint.
                 var replaceFunctionProvisional =
                     !parameterIsFunction &&
                     IsFunctionTypedInferenceCandidate(provisional) &&
@@ -7766,12 +7793,23 @@ public sealed partial class Checker
                         0);
                 var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
                 var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
+                var replaceContextIndependentArgumentProvisional =
+                    argumentIsContextIndependent && IsClosedContextualReturnProvisional(provisional);
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceDirectParameterProvisional)
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectParameterProvisional)
                 {
-                    mapping[pair.Key] = pair.Value;
+                    var replacement = pair.Value;
+                    if (replaceContextIndependentArgumentProvisional &&
+                        TryGetClosedConstraint(typeParameters, pair.Key, mapping, out var constraint) &&
+                        !IsAssignableToConsideringUnconstrainedTypeParameter(replacement, constraint) &&
+                        !AreKnownIdentical(replacement, constraint))
+                    {
+                        replacement = constraint;
+                    }
+
+                    mapping[pair.Key] = replacement;
                     contextualReturnMapping.Remove(pair.Key);
                 }
             }
@@ -7790,6 +7828,53 @@ public sealed partial class Checker
                 }
             }
         }
+    }
+
+    private static bool IsClosedContextualReturnProvisional(TsType provisional) =>
+        !ContainsAnyTypeParameterIdentityCore(
+            provisional,
+            static _ => true,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+
+    // Used only when replacing a closed contextual-return provisional with an
+    // argument-derived candidate: an invalid candidate falls back to the declared
+    // constraint, as upstream getInferredType does, so argument checking still reports
+    // the constraint violation instead of accepting the broader candidate.
+    private static bool TryGetClosedConstraint(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        object identity,
+        IReadOnlyDictionary<object, TsType> mapping,
+        out TsType constraint)
+    {
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!ReferenceEquals(typeParameter.Identity, identity))
+            {
+                continue;
+            }
+
+            if (typeParameter.ActualConstraint is not { } declaredConstraint)
+            {
+                break;
+            }
+
+            constraint = TypeRelations.Materialize(TypeRelations.Substitute(declaredConstraint, mapping));
+            if (!ContainsAnyTypeParameterIdentityCore(
+                    constraint,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0) &&
+                !TypeOperations.ContainsUnresolved(constraint))
+            {
+                return true;
+            }
+
+            break;
+        }
+
+        constraint = null!;
+        return false;
     }
 
     // An any-like contextual-return provisional (any, any[], tuples/unions containing any)
@@ -9946,7 +10031,8 @@ public sealed partial class Checker
         IReadOnlyList<TypeParameterType> typeParameters,
         bool preserveGenericFunctionParameters = false,
         InferencePriority priority = InferencePriority.None,
-        HashSet<object>? constraintRejected = null)
+        HashSet<object>? constraintRejected = null,
+        bool deferWidening = false)
     {
         if (typeParameters.Count == 0)
         {
@@ -9958,6 +10044,7 @@ public sealed partial class Checker
             typeParameters,
             1024,
             preserveGenericFunctionParameters,
+            deferWidening: deferWidening,
             priority: priority)
         {
             ConstraintRejected = constraintRejected,
