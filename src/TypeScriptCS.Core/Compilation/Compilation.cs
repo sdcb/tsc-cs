@@ -409,6 +409,7 @@ public sealed class Compiler
             ExperimentalDecorators = options.EffectiveExperimentalDecorators,
             PreserveConstEnums = options.PreserveConstEnums == true,
             NoEmitHelpers = options.NoEmitHelpers,
+            ImportHelpers = options.ImportHelpers,
             EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
             SourceRoot = options.SourceRoot ?? string.Empty,
             MapRoot = options.MapRoot ?? string.Empty,

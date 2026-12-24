@@ -54,7 +54,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitAwaiterHelperIfNeeded()
     {
-        if (!_needsAwaiterHelper || _options.NoEmitHelpers)
+        if (!_needsAwaiterHelper || _options.NoEmitHelpers || _usesExternalHelpers)
         {
             return;
         }

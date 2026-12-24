@@ -230,7 +230,9 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.Write("const ");
             _writer.Write(resultName);
-            _writer.Write(" = __disposeResources(");
+            _writer.Write(" = ");
+            WriteHelperReference(EmitHelperKind.DisposeResources);
+            _writer.Write("(");
             _writer.Write(envName);
             _writer.WriteLine(");");
             _writer.Write("if (");
@@ -244,7 +246,8 @@ public sealed partial class JavaScriptEmitter
         }
         else
         {
-            _writer.Write("__disposeResources(");
+            WriteHelperReference(EmitHelperKind.DisposeResources);
+            _writer.Write("(");
             _writer.Write(envName);
             _writer.WriteLine(");");
         }
@@ -269,7 +272,9 @@ public sealed partial class JavaScriptEmitter
             }
 
             _writer.Write(identifier.Value);
-            _writer.Write(" = __addDisposableResource(");
+            _writer.Write(" = ");
+            WriteHelperReference(EmitHelperKind.AddDisposableResource);
+            _writer.Write("(");
             _writer.Write(envName);
             _writer.Write(", ");
             if (declaration.Initializer is not null) WriteExpression(declaration.Initializer);
@@ -306,7 +311,9 @@ public sealed partial class JavaScriptEmitter
         _writer.Indent();
         _writer.Write("const ");
         _writer.Write(localName);
-        _writer.Write(" = __addDisposableResource(");
+        _writer.Write(" = ");
+        WriteHelperReference(EmitHelperKind.AddDisposableResource);
+        _writer.Write("(");
         _writer.Write(envName);
         _writer.Write(", ");
         _writer.Write(tempName);
@@ -347,7 +354,9 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.Write("const ");
             _writer.Write(resultName);
-            _writer.Write(" = __disposeResources(");
+            _writer.Write(" = ");
+            WriteHelperReference(EmitHelperKind.DisposeResources);
+            _writer.Write("(");
             _writer.Write(envName);
             _writer.WriteLine(");");
             _writer.Write("if (");
@@ -361,7 +370,8 @@ public sealed partial class JavaScriptEmitter
         }
         else
         {
-            _writer.Write("__disposeResources(");
+            WriteHelperReference(EmitHelperKind.DisposeResources);
+            _writer.Write("(");
             _writer.Write(envName);
             _writer.WriteLine(");");
         }

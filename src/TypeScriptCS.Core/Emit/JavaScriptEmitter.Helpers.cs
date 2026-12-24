@@ -1,3 +1,5 @@
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -20,6 +22,7 @@ internal enum EmitHelperKind
     ClassPrivateFieldIn,
     AddDisposableResource,
     DisposeResources,
+    Awaiter,
 }
 
 public sealed partial class JavaScriptEmitter
@@ -38,6 +41,10 @@ public sealed partial class JavaScriptEmitter
 
     private readonly List<EmitHelperKind> _requestedHelpers = [];
     private readonly HashSet<EmitHelperKind> _requestedHelperSet = [];
+    private bool _usesExternalHelpers;
+    private string? _externalHelpersModuleName;
+    private Dictionary<string, string>? _esmHelperReferences;
+    private HashSet<string>? _reservedLiteralValues;
 
     private void RequestHelper(EmitHelperKind helper)
     {
@@ -47,10 +54,277 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    // Mirrors createExternalHelpersImportDeclarationIfNeeded and emitIdentifierReference in the
+    // pinned typescript-go oracle: unscoped helpers are imported from "tslib" for external
+    // modules and referenced through the CommonJS module temp or an ESM named import.
+    private string GetHelperReference(EmitHelperKind helper)
+    {
+        var importName = EmitHelperTexts.GetImportName(helper);
+        if (!_usesExternalHelpers)
+        {
+            return importName;
+        }
+
+        if (_options.IsCommonJs)
+        {
+            var moduleName = _externalHelpersModuleName
+                ?? throw new InvalidOperationException("External helpers module name was not allocated.");
+            return moduleName + "." + importName;
+        }
+
+        return _esmHelperReferences is not null &&
+               _esmHelperReferences.TryGetValue(importName, out var reference)
+            ? reference
+            : importName;
+    }
+
+    private void WriteHelperReference(EmitHelperKind helper) => _writer.Write(GetHelperReference(helper));
+
+    private void FinalizeExternalHelpers(SourceFileSyntax sourceFile)
+    {
+        _usesExternalHelpers = _options.ImportHelpers &&
+            sourceFile.IsExternalModule &&
+            (_requestedHelpers.Count > 0 || _needsAwaiterHelper);
+        if (!_usesExternalHelpers)
+        {
+            return;
+        }
+
+        if (_options.IsCommonJs)
+        {
+            _externalHelpersModuleName ??= AllocateFileLevelSuffixedName("tslib");
+            return;
+        }
+
+        var importNames = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var helper in _requestedHelpers)
+        {
+            var importName = EmitHelperTexts.GetImportName(helper);
+            if (importName.Length > 0)
+            {
+                importNames.Add(importName);
+            }
+        }
+
+        if (_needsAwaiterHelper)
+        {
+            importNames.Add(EmitHelperTexts.GetImportName(EmitHelperKind.Awaiter));
+        }
+
+        _esmHelperReferences = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var importName in importNames)
+        {
+            if (IsFileLevelNameAvailable(importName))
+            {
+                _reservedIdentifiers.Add(importName);
+                _esmHelperReferences[importName] = importName;
+            }
+            else
+            {
+                _esmHelperReferences[importName] = AllocateFileLevelSuffixedName(importName);
+            }
+        }
+    }
+
+    private void PrepareCommonJsExternalHelpersModuleName(
+        SourceFileSyntax sourceFile,
+        HashSet<string> usedImportNames,
+        bool allowUnusedImportElision)
+    {
+        if (!_options.ImportHelpers ||
+            !sourceFile.IsExternalModule ||
+            _externalHelpersModuleName is not null ||
+            !WillRequestCommonJsModuleHelper(sourceFile, usedImportNames, allowUnusedImportElision))
+        {
+            return;
+        }
+
+        _externalHelpersModuleName = AllocateFileLevelSuffixedName("tslib");
+    }
+
+    // Pre-scan the CommonJS module transform so the tslib temp is allocated before user import
+    // temps, matching statement-order name generation in the printer (for example, tslib_1 for
+    // helpers and tslib_2 for a user import from "tslib").
+    private bool WillRequestCommonJsModuleHelper(
+        SourceFileSyntax sourceFile,
+        HashSet<string> usedImportNames,
+        bool allowUnusedImportElision)
+    {
+        if (_requestedHelpers.Count > 0 || _needsAwaiterHelper)
+        {
+            return true;
+        }
+
+        foreach (var statement in sourceFile.Statements)
+        {
+            switch (statement)
+            {
+                case ImportDeclarationSyntax import when !IsTypeOnlyImport(import):
+                    var namedValues = import.NamedImports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
+                    var hasDefault = import.DefaultImport is not null;
+                    var hasNamespace = import.NamespaceImport is not null;
+                    if (!hasDefault && !hasNamespace && namedValues.Length == 0)
+                    {
+                        break;
+                    }
+
+                    var localNames = new List<string>(1 + namedValues.Length);
+                    if (import.DefaultImport is not null) localNames.Add(import.DefaultImport.Value);
+                    if (import.NamespaceImport is not null) localNames.Add(import.NamespaceImport.Value);
+                    localNames.AddRange(namedValues.Select(static specifier => specifier.LocalName.Value));
+                    if (allowUnusedImportElision && !localNames.Any(usedImportNames.Contains))
+                    {
+                        break;
+                    }
+
+                    var defaultReferenceCount = namedValues.Count(static specifier => IsDefaultModuleExportName(specifier.ImportedName));
+                    var needsStar = hasNamespace ||
+                        (hasDefault && namedValues.Length > 0) ||
+                        (defaultReferenceCount > 0 && defaultReferenceCount != namedValues.Length);
+                    var needsDefault = !needsStar && (hasDefault || defaultReferenceCount > 0);
+                    if (needsStar || needsDefault)
+                    {
+                        return true;
+                    }
+
+                    break;
+                case ExportDeclarationSyntax exportDeclaration
+                    when !exportDeclaration.IsTypeOnly && exportDeclaration.ModuleSpecifier is not null:
+                    if (exportDeclaration.NamespaceExport is not null ||
+                        exportDeclaration.NamedExports.Count == 0 ||
+                        exportDeclaration.NamedExports.Any(static specifier =>
+                            !specifier.IsTypeOnly && IsDefaultModuleExportName(specifier.LocalName)))
+                    {
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        var scan = new LegacyTransformScan();
+        scan.VisitStatements(sourceFile.Statements);
+        return scan.NeedsDynamicImport || (ShouldDownlevelAsyncFunctions && scan.NeedsAwaiter);
+    }
+
+    // Mirrors makeUniqueName(baseName, optimistic: false) in the pinned name generator: always
+    // start at baseName_1 and advance past identifiers or literal values present in the file.
+    private string AllocateFileLevelSuffixedName(string baseName)
+    {
+        var suffix = 1;
+        while (true)
+        {
+            var candidate = baseName + "_" + suffix++.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (IsFileLevelNameAvailable(candidate))
+            {
+                _reservedIdentifiers.Add(candidate);
+                return candidate;
+            }
+        }
+    }
+
+    private bool IsFileLevelNameAvailable(string name)
+    {
+        if (_reservedIdentifiers.Contains(name))
+        {
+            return false;
+        }
+
+        if (_sourceFile is null)
+        {
+            return true;
+        }
+
+        _reservedLiteralValues ??= CollectReservedLiteralValues(_sourceFile);
+        return !_reservedLiteralValues.Contains(name);
+    }
+
+    private static HashSet<string> CollectReservedLiteralValues(SourceFileSyntax sourceFile)
+    {
+        var values = new HashSet<string>(StringComparer.Ordinal);
+        var scanner = new Scanner(sourceFile.Source, new DiagnosticBag());
+        var bytes = sourceFile.Source.Bytes;
+        scanner.NextToken();
+        while (scanner.Token.Kind != SyntaxKind.EndOfFileToken)
+        {
+            var token = scanner.Token;
+            if (token.Span.Length > 0 && token.Span.Start >= 0 && token.Span.End <= bytes.Length)
+            {
+                if (token.Kind == SyntaxKind.StringLiteral)
+                {
+                    var decoded = JsStringLiteralDecoder.DecodeQuoted(bytes.Slice(token.Span.Start, token.Span.Length));
+                    if (decoded.IsValid)
+                    {
+                        values.Add(decoded.Value);
+                    }
+                }
+                else if (token.Kind == SyntaxKind.NoSubstitutionTemplateLiteral)
+                {
+                    var decoded = JsStringLiteralDecoder.DecodeTemplate(bytes.Slice(token.Span.Start, token.Span.Length));
+                    if (decoded.IsValid)
+                    {
+                        values.Add(decoded.Value);
+                    }
+                }
+            }
+
+            scanner.NextToken();
+        }
+
+        return values;
+    }
+
+    private void EmitExternalHelpersRequireIfNeeded()
+    {
+        if (!_usesExternalHelpers || !_options.IsCommonJs || _externalHelpersModuleName is null)
+        {
+            return;
+        }
+
+        _writer.Write("const ");
+        _writer.Write(_externalHelpersModuleName);
+        _writer.WriteLine(" = require(\"tslib\");");
+    }
+
+    private void EmitExternalHelpersImportIfNeeded()
+    {
+        if (!_usesExternalHelpers || _options.IsCommonJs || _esmHelperReferences is null || _esmHelperReferences.Count == 0)
+        {
+            return;
+        }
+
+        var importNames = _esmHelperReferences.Keys
+            .OrderBy(static name => name, StringComparer.Ordinal)
+            .ToArray();
+        _writer.Write("import { ");
+        for (var i = 0; i < importNames.Length; i++)
+        {
+            if (i > 0)
+            {
+                _writer.Write(", ");
+            }
+
+            var importName = importNames[i];
+            var reference = _esmHelperReferences[importName];
+            _writer.Write(importName);
+            if (!string.Equals(reference, importName, StringComparison.Ordinal))
+            {
+                _writer.Write(" as ");
+                _writer.Write(reference);
+            }
+        }
+
+        _writer.WriteLine(" } from \"tslib\";");
+    }
+
     private void PreAnalyzeSourceFile(SourceFileSyntax sourceFile)
     {
         _requestedHelpers.Clear();
         _requestedHelperSet.Clear();
+        _usesExternalHelpers = false;
+        _externalHelpersModuleName = null;
+        _esmHelperReferences = null;
+        _reservedLiteralValues = null;
         _emittedLeadingComments.Clear();
         _emittedNamespaceDeclarations.Clear();
         _sourceFile = sourceFile;
@@ -112,6 +386,8 @@ public sealed partial class JavaScriptEmitter
         {
             ResetLogicalAssignmentFeatures();
         }
+
+        FinalizeExternalHelpers(sourceFile);
     }
 
     private PreAnalyzeFeatures ScanPreAnalyzeFeatures(SourceFileSyntax sourceFile)
@@ -220,6 +496,7 @@ public sealed partial class JavaScriptEmitter
         var needsReservedIdentifiers =
             hasClass ||
             hasDecorator ||
+            (_options.ImportHelpers && sourceFile.IsExternalModule) ||
             hasUsing && !_options.IsTargetEsNext ||
             _options.IsCommonJs && sourceFile.IsExternalModule ||
             hasOptionalChain && !_options.IsTargetAtLeast(2020) ||
@@ -326,7 +603,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitRequestedHelpers()
     {
-        if (_options.NoEmitHelpers || _requestedHelpers.Count == 0)
+        if (_usesExternalHelpers || _options.NoEmitHelpers || _requestedHelpers.Count == 0)
         {
             return;
         }
@@ -456,6 +733,28 @@ public sealed partial class JavaScriptEmitter
 // 89d5d5b2849a0db0957065889ca58536fa6d2e4a (internal/printer/helpers.go).
 internal static class EmitHelperTexts
 {
+    public static string GetImportName(EmitHelperKind helper) => helper switch
+    {
+        EmitHelperKind.Decorate => "__decorate",
+        EmitHelperKind.Metadata => "__metadata",
+        EmitHelperKind.Param => "__param",
+        EmitHelperKind.AddDisposableResource => "__addDisposableResource",
+        EmitHelperKind.DisposeResources => "__disposeResources",
+        EmitHelperKind.ClassPrivateFieldGet => "__classPrivateFieldGet",
+        EmitHelperKind.ClassPrivateFieldSet => "__classPrivateFieldSet",
+        EmitHelperKind.ClassPrivateFieldIn => "__classPrivateFieldIn",
+        EmitHelperKind.EsDecorate => "__esDecorate",
+        EmitHelperKind.RunInitializers => "__runInitializers",
+        EmitHelperKind.SetFunctionName => "__setFunctionName",
+        EmitHelperKind.CreateBinding => "__createBinding",
+        EmitHelperKind.SetModuleDefault => "__setModuleDefault",
+        EmitHelperKind.ImportStar => "__importStar",
+        EmitHelperKind.ImportDefault => "__importDefault",
+        EmitHelperKind.ExportStar => "__exportStar",
+        EmitHelperKind.Awaiter => "__awaiter",
+        _ => string.Empty,
+    };
+
     public static string Get(EmitHelperKind helper) => helper switch
     {
         EmitHelperKind.Decorate => Decorate,

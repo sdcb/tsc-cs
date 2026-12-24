@@ -1409,7 +1409,8 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine();
                 if (plan!.ClassExpressionAssignedName is not null)
                 {
-                    _writer.Write("__setFunctionName(");
+                    WriteHelperReference(EmitHelperKind.SetFunctionName);
+                    _writer.Write("(");
                     _writer.Write(plan.ConstructorTempName!);
                     _writer.Write(", ");
                     _writer.Write(QuoteJavaScriptString(plan.ClassExpressionAssignedName));
@@ -2228,7 +2229,8 @@ public sealed partial class JavaScriptEmitter
             return true;
         }
 
-        _writer.Write("__classPrivateFieldGet(");
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+        _writer.Write("(");
         WriteExpression(access.Expression);
         _writer.Write(", ");
         if (info.IsStatic)
@@ -2258,7 +2260,8 @@ public sealed partial class JavaScriptEmitter
             return false;
         }
 
-        _writer.Write("__classPrivateFieldSet(");
+        WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+        _writer.Write("(");
         WriteExpression(access.Expression);
         _writer.Write(", ");
         if (info.IsStatic)

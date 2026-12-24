@@ -113,6 +113,8 @@ public sealed class CompilerOptions
 
     public bool NoEmitHelpers { get; set; }
 
+    public bool ImportHelpers { get; set; }
+
     public string Jsx
     {
         get => _jsx;

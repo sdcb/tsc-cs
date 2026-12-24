@@ -344,7 +344,8 @@ public sealed partial class JavaScriptEmitter
                 var expression = decorator.Expression;
                 expressions.Add(() =>
                 {
-                    _writer.Write("__param(");
+                    WriteHelperReference(EmitHelperKind.Param);
+                    _writer.Write("(");
                     _writer.Write(index.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     _writer.Write(", ");
                     WriteExpression(expression);
@@ -363,7 +364,8 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        _writer.WriteLine("__decorate([");
+        WriteHelperReference(EmitHelperKind.Decorate);
+        _writer.WriteLine("([");
         _writer.Indent();
         for (var i = 0; i < expressions.Count; i++)
         {
@@ -437,7 +439,8 @@ public sealed partial class JavaScriptEmitter
                     var expression = decorator.Expression;
                     expressions.Add(() =>
                     {
-                        _writer.Write("__param(");
+                        WriteHelperReference(EmitHelperKind.Param);
+                        _writer.Write("(");
                         _writer.Write(index.ToString(System.Globalization.CultureInfo.InvariantCulture));
                         _writer.Write(", ");
                         WriteExpression(expression);
@@ -451,7 +454,8 @@ public sealed partial class JavaScriptEmitter
         {
             expressions.Add(() =>
             {
-                _writer.Write("__metadata(\"design:paramtypes\", [");
+                WriteHelperReference(EmitHelperKind.Metadata);
+                _writer.Write("(\"design:paramtypes\", [");
                 if (constructor is not null)
                 {
                     for (var i = 0; i < constructor.Parameters.Count; i++)
@@ -468,7 +472,9 @@ public sealed partial class JavaScriptEmitter
         if (expressions.Count > 0)
         {
             _writer.Write(localName);
-            _writer.WriteLine(" = __decorate([");
+            _writer.Write(" = ");
+            WriteHelperReference(EmitHelperKind.Decorate);
+            _writer.WriteLine("([");
             _writer.Indent();
             for (var i = 0; i < expressions.Count; i++)
             {
@@ -491,11 +497,13 @@ public sealed partial class JavaScriptEmitter
             case MethodDeclarationSyntax method:
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:type\", Function)");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:type\", Function)");
                 });
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:paramtypes\", [");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:paramtypes\", [");
                     for (var i = 0; i < method.Parameters.Count; i++)
                     {
                         if (i > 0) _writer.Write(", ");
@@ -507,7 +515,8 @@ public sealed partial class JavaScriptEmitter
 
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:returntype\", ");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:returntype\", ");
                     if (method.ReturnType is null) _writer.Write("void 0");
                     else WriteDecoratorMetadataType(method.ReturnType);
                     _writer.Write(')');
@@ -516,7 +525,8 @@ public sealed partial class JavaScriptEmitter
             case GetAccessorDeclarationSyntax getter:
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:type\", ");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:type\", ");
                     if (getter.ReturnType is null) _writer.Write("Object");
                     else WriteDecoratorMetadataType(getter.ReturnType);
                     _writer.Write(')');
@@ -525,7 +535,8 @@ public sealed partial class JavaScriptEmitter
             case SetAccessorDeclarationSyntax setter:
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:type\", ");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:type\", ");
                     WriteDecoratorMetadataType(setter.Parameters.Count > 0 ? setter.Parameters[0].Type : null);
                     _writer.Write(')');
                 });
@@ -533,7 +544,8 @@ public sealed partial class JavaScriptEmitter
             case PropertyDeclarationSyntax property:
                 expressions.Add(() =>
                 {
-                    _writer.Write("__metadata(\"design:type\", ");
+                    WriteHelperReference(EmitHelperKind.Metadata);
+                    _writer.Write("(\"design:type\", ");
                     if (property.Type is not null)
                     {
                         WriteDecoratorMetadataType(property.Type);

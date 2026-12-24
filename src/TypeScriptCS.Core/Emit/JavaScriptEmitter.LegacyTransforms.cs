@@ -55,7 +55,9 @@ public sealed partial class JavaScriptEmitter
                 Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
             })
         {
-            _writer.Write("Promise.resolve().then(() => __importStar(require(");
+            _writer.Write("Promise.resolve().then(() => ");
+            WriteHelperReference(EmitHelperKind.ImportStar);
+            _writer.Write("(require(");
             WriteExpression(argument);
             _writer.Write(")))");
             return true;
@@ -63,7 +65,9 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Write("Promise.resolve(`${");
         WriteExpression(argument);
-        _writer.Write("}`).then(s => __importStar(require(s)))");
+        _writer.Write("}`).then(s => ");
+        WriteHelperReference(EmitHelperKind.ImportStar);
+        _writer.Write("(require(s)))");
         return true;
     }
 
@@ -217,7 +221,8 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("return ");
         }
 
-        _writer.Write("__awaiter(");
+        WriteHelperReference(EmitHelperKind.Awaiter);
+        _writer.Write("(");
         _writer.Write(thisArg);
         _writer.Write(", void 0, void 0, function* () ");
         var previousCapture = _asyncArgumentsCaptureName;
@@ -242,7 +247,8 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteAsyncAwaiterExpression(string thisArg, ExpressionSyntax body, string? argumentsCapture)
     {
-        _writer.Write("__awaiter(");
+        WriteHelperReference(EmitHelperKind.Awaiter);
+        _writer.Write("(");
         _writer.Write(thisArg);
         _writer.Write(", void 0, void 0, function* () { return ");
         var previousCapture = _asyncArgumentsCaptureName;

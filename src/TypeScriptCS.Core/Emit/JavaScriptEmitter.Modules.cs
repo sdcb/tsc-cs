@@ -21,7 +21,7 @@ public sealed partial class JavaScriptEmitter
 
         public string? ModuleTempName { get; set; }
 
-        public string? HelperName { get; set; }
+        public EmitHelperKind? HelperKind { get; set; }
 
         public string? NamespaceLocal { get; set; }
 
@@ -156,6 +156,7 @@ public sealed partial class JavaScriptEmitter
             AddDecoratorMetadataImportReferences(sourceFile, usedImportNames);
         }
         var allowUnusedImportElision = !_jsxTransformEnabled && !HasConfiguredJsxValueReferences();
+        PrepareCommonJsExternalHelpersModuleName(sourceFile, usedImportNames, allowUnusedImportElision);
         foreach (var statement in sourceFile.Statements)
         {
             if (statement is not ImportDeclarationSyntax import || IsTypeOnlyImport(import))
@@ -189,12 +190,12 @@ public sealed partial class JavaScriptEmitter
             if (needsStar)
             {
                 RequestImportStarHelpers();
-                info.HelperName = "__importStar";
+                info.HelperKind = EmitHelperKind.ImportStar;
             }
             else if (needsDefault)
             {
                 RequestHelper(EmitHelperKind.ImportDefault);
-                info.HelperName = "__importDefault";
+                info.HelperKind = EmitHelperKind.ImportDefault;
             }
 
             if (hasNamespace && !hasDefault && namedValues.Length == 0)
@@ -747,7 +748,9 @@ public sealed partial class JavaScriptEmitter
         }
 
         var requireCall = "require(" + specifier + ")";
-        var initializer = info.HelperName is not null ? info.HelperName + "(" + requireCall + ")" : requireCall;
+        var initializer = info.HelperKind is { } helperKind
+            ? GetHelperReference(helperKind) + "(" + requireCall + ")"
+            : requireCall;
         _writer.Write("const ");
         if (info.NamespaceIsDirectConst)
         {
@@ -893,7 +896,9 @@ public sealed partial class JavaScriptEmitter
         if (exportDeclaration.NamespaceExport is not null)
         {
             _writer.Write(GetExportAccess(ToExportName(exportDeclaration.NamespaceExport)));
-            _writer.Write(" = __importStar(require(");
+            _writer.Write(" = ");
+            WriteHelperReference(EmitHelperKind.ImportStar);
+            _writer.Write("(require(");
             _writer.Write(specifier);
             _writer.WriteLine("));");
             return;
@@ -901,7 +906,8 @@ public sealed partial class JavaScriptEmitter
 
         if (exportDeclaration.NamedExports.Count == 0)
         {
-            _writer.Write("__exportStar(require(");
+            WriteHelperReference(EmitHelperKind.ExportStar);
+            _writer.Write("(require(");
             _writer.Write(specifier);
             _writer.WriteLine("), exports);");
             return;
@@ -917,7 +923,7 @@ public sealed partial class JavaScriptEmitter
             if (exportSpecifier.IsTypeOnly) continue;
             var importedName = GetModuleExportNameText(exportSpecifier.LocalName);
             var value = IsDefaultModuleExportName(exportSpecifier.LocalName)
-                ? "__importDefault(" + info.ModuleTempName! + ").default"
+                ? GetHelperReference(EmitHelperKind.ImportDefault) + "(" + info.ModuleTempName! + ").default"
                 : CreateModulePropertyAccess(info.ModuleTempName!, importedName, exportSpecifier.LocalName);
             EmitExportGetter(ToExportName(exportSpecifier.ExportedName), value);
         }

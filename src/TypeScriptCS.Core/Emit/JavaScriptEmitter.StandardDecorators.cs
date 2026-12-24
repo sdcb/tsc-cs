@@ -1380,7 +1380,9 @@ public sealed partial class JavaScriptEmitter
 
             if (plan.RequiresNamedEvaluation)
             {
-                _writer.Write("static { __setFunctionName(");
+                _writer.Write("static { ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 _writer.Write(plan.IsClassExpression && plan.AssignedName is not null ? (plan.ClassThisName ?? "this") : "this");
                 _writer.Write(", ");
                 _writer.Write(QuoteJavaScriptString(plan.AssignedName ?? plan.ClassName));
@@ -2889,7 +2891,8 @@ public sealed partial class JavaScriptEmitter
     private void WriteStandardEsDecorateClassStatement(StandardClassPlan plan)
     {
         MapSourcePosition(GetStartPastDecorators(plan.Node));
-        _writer.Write("__esDecorate(null, ");
+        WriteHelperReference(EmitHelperKind.EsDecorate);
+        _writer.Write("(null, ");
         _writer.Write(plan.ClassDescriptorName!);
         _writer.Write(" = { value: ");
         _writer.Write(plan.ClassThisName!);
@@ -2907,7 +2910,8 @@ public sealed partial class JavaScriptEmitter
     private void WriteStandardEsDecorateStatement(StandardClassPlan plan, StandardMemberPlan memberPlan)
     {
         MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-        _writer.Write("__esDecorate(");
+        WriteHelperReference(EmitHelperKind.EsDecorate);
+        _writer.Write("(");
         if (memberPlan.IsField)
         {
             _writer.Write("null");
@@ -2964,7 +2968,9 @@ public sealed partial class JavaScriptEmitter
         {
             case StandardDecoratorMemberKind.Method when memberPlan.Member is MethodDeclarationSyntax method:
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                _writer.Write("value: __setFunctionName(");
+                _writer.Write("value: ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 _writer.Write("function ");
                 WriteParameterListPreservingDecorators(method.Parameters);
@@ -2979,7 +2985,9 @@ public sealed partial class JavaScriptEmitter
                 break;
             case StandardDecoratorMemberKind.Getter when memberPlan.Member is GetAccessorDeclarationSyntax getter:
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                _writer.Write("get: __setFunctionName(");
+                _writer.Write("get: ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 _writer.Write("function ");
                 WriteParameterListPreservingDecorators(getter.Parameters);
@@ -2994,7 +3002,9 @@ public sealed partial class JavaScriptEmitter
                 break;
             case StandardDecoratorMemberKind.Setter when memberPlan.Member is SetAccessorDeclarationSyntax setter:
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                _writer.Write("set: __setFunctionName(");
+                _writer.Write("set: ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 _writer.Write("function ");
                 WriteParameterListPreservingDecorators(setter.Parameters);
@@ -3013,7 +3023,9 @@ public sealed partial class JavaScriptEmitter
                 var receiver = plan.Native2022 || !memberPlan.IsStatic ? "this" : plan.MemberCtorName;
                 var state = plan.ClassThisName ?? plan.MemberCtorName;
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                _writer.Write("get: __setFunctionName(");
+                _writer.Write("get: ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 if (useNativeBackingField)
                 {
@@ -3023,7 +3035,9 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    _writer.Write("function () { return __classPrivateFieldGet(");
+                    _writer.Write("function () { return ");
+                    WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+                    _writer.Write("(");
                     _writer.Write(receiver);
                     _writer.Write(", ");
                     if (isInstanceDownlevelPrivate)
@@ -3048,7 +3062,9 @@ public sealed partial class JavaScriptEmitter
                 MapSourcePosition(SourceMapRanges.GetEnd(memberPlan.Member));
                 _writer.Write(", ");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
-                _writer.Write("set: __setFunctionName(");
+                _writer.Write("set: ");
+                WriteHelperReference(EmitHelperKind.SetFunctionName);
+                _writer.Write("(");
                 MapSourcePosition(GetStartPastDecorators(memberPlan.Member));
                 if (useNativeBackingField)
                 {
@@ -3058,7 +3074,9 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    _writer.Write("function (value) { __classPrivateFieldSet(");
+                    _writer.Write("function (value) { ");
+                    WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+                    _writer.Write("(");
                     _writer.Write(receiver);
                     _writer.Write(", ");
                     if (isInstanceDownlevelPrivate)
@@ -3144,7 +3162,9 @@ public sealed partial class JavaScriptEmitter
         }
         else if (memberPlan.IsPrivate)
         {
-            _writer.Write("has: obj => __classPrivateFieldIn(");
+            _writer.Write("has: obj => ");
+            WriteHelperReference(EmitHelperKind.ClassPrivateFieldIn);
+            _writer.Write("(");
             _writer.Write(state);
             _writer.Write(", obj)");
         }
@@ -3169,7 +3189,8 @@ public sealed partial class JavaScriptEmitter
             }
             else if (memberPlan.IsPrivate)
             {
-                _writer.Write("__classPrivateFieldGet(obj, ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+                _writer.Write("(obj, ");
                 _writer.Write(state);
                 _writer.Write(", ");
                 _writer.Write(QuoteJavaScriptString(memberPlan.IsField ? "f" : "a"));
@@ -3218,7 +3239,8 @@ public sealed partial class JavaScriptEmitter
             }
             else if (memberPlan.IsPrivate)
             {
-                _writer.Write("__classPrivateFieldSet(obj, ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+                _writer.Write("(obj, ");
                 _writer.Write(state);
                 _writer.Write(", value, ");
                 _writer.Write(QuoteJavaScriptString(memberPlan.IsField ? "f" : "a"));
@@ -3266,7 +3288,8 @@ public sealed partial class JavaScriptEmitter
             MapSourcePosition(plan.Name is not null
                 ? SourceMapRanges.GetStart(plan.Name)
                 : GetStartPastDecorators(plan.Node));
-            _writer.Write("__runInitializers(");
+            WriteHelperReference(EmitHelperKind.RunInitializers);
+            _writer.Write("(");
             _writer.Write(receiver);
             _writer.Write(", ");
             _writer.Write(pending.VariableName);
@@ -3277,7 +3300,8 @@ public sealed partial class JavaScriptEmitter
         }
         else
         {
-            _writer.Write("__runInitializers(");
+            WriteHelperReference(EmitHelperKind.RunInitializers);
+            _writer.Write("(");
             _writer.Write(receiver);
             _writer.Write(", ");
             _writer.Write(pending.VariableName);
@@ -3333,7 +3357,8 @@ public sealed partial class JavaScriptEmitter
 
             if (memberPlan.InitializersName is not null)
             {
-                _writer.Write("__runInitializers(");
+                WriteHelperReference(EmitHelperKind.RunInitializers);
+                _writer.Write("(");
                 _writer.Write(receiver);
                 _writer.Write(", ");
                 _writer.Write(memberPlan.InitializersName);
@@ -3822,7 +3847,9 @@ public sealed partial class JavaScriptEmitter
             var receiver = plan.StaticReceiverName;
             if (isGetter)
             {
-                _writer.Write("() { return __classPrivateFieldGet(");
+                _writer.Write("() { return ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+                _writer.Write("(");
                 _writer.Write(receiver);
                 _writer.Write(", ");
                 _writer.Write(receiver);
@@ -3832,7 +3859,9 @@ public sealed partial class JavaScriptEmitter
             }
             else
             {
-                _writer.Write("(value) { __classPrivateFieldSet(");
+                _writer.Write("(value) { ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+                _writer.Write("(");
                 _writer.Write(receiver);
                 _writer.Write(", ");
                 _writer.Write(receiver);
@@ -3856,7 +3885,8 @@ public sealed partial class JavaScriptEmitter
             }
             else
             {
-                _writer.Write("__classPrivateFieldGet(this, ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldGet);
+                _writer.Write("(this, ");
                 _writer.Write(memberPlan.BackingStorageVarName!);
                 _writer.Write(", \"f\")");
             }
@@ -3874,7 +3904,8 @@ public sealed partial class JavaScriptEmitter
             }
             else
             {
-                _writer.Write("__classPrivateFieldSet(this, ");
+                WriteHelperReference(EmitHelperKind.ClassPrivateFieldSet);
+                _writer.Write("(this, ");
                 _writer.Write(memberPlan.BackingStorageVarName!);
                 _writer.Write(", value, \"f\");");
             }
@@ -3904,7 +3935,8 @@ public sealed partial class JavaScriptEmitter
             MapSourcePosition(plan.Name is not null
                 ? SourceMapRanges.GetStart(plan.Name)
                 : GetStartPastDecorators(plan.Node));
-            _writer.Write("__runInitializers(");
+            WriteHelperReference(EmitHelperKind.RunInitializers);
+            _writer.Write("(");
             _writer.Write(receiver);
             _writer.Write(", ");
             _writer.Write(plan.ClassExtraInitializersName);
@@ -4045,7 +4077,8 @@ public sealed partial class JavaScriptEmitter
 
         if (plan.RequiresNamedEvaluation)
         {
-            _writer.Write("__setFunctionName(");
+            WriteHelperReference(EmitHelperKind.SetFunctionName);
+            _writer.Write("(");
             _writer.Write(plan.MetadataTargetName);
             _writer.Write(", ");
             _writer.Write(QuoteJavaScriptString(plan.AssignedName ?? plan.ClassName));

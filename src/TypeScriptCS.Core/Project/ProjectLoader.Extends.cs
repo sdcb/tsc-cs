@@ -343,6 +343,7 @@ public static partial class ProjectLoader
         ApplyBoolean(compilerOptions, "noEmit", value => options.NoEmit = value);
         ApplyBoolean(compilerOptions, "noEmitOnError", value => options.NoEmitOnError = value);
         ApplyBoolean(compilerOptions, "noEmitHelpers", value => options.NoEmitHelpers = value);
+        ApplyBoolean(compilerOptions, "importHelpers", value => options.ImportHelpers = value);
         ApplyString(compilerOptions, "jsxFactory", value => options.JsxFactory = value);
         ApplyString(compilerOptions, "jsxFragmentFactory", value => options.JsxFragmentFactory = value);
         ApplyString(compilerOptions, "jsxImportSource", value => options.JsxImportSource = value);

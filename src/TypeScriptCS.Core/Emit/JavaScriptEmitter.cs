@@ -55,7 +55,8 @@ public sealed partial class JavaScriptEmitter
         }
 
         var jsxRuntimeImport = _jsxAutoImport && !_options.IsCommonJs;
-        if (jsxRuntimeImport)
+        var deferJsxRuntimeImport = jsxRuntimeImport && _usesExternalHelpers;
+        if (jsxRuntimeImport && !deferJsxRuntimeImport)
         {
             EmitJsxRuntimeImportIfNeeded();
         }
@@ -78,11 +79,21 @@ public sealed partial class JavaScriptEmitter
             }
 
             EmitDetachedLeadingFileComments();
+            if (_usesExternalHelpers)
+            {
+                EmitHoistedTempDeclarations();
+            }
+
             EmitRequestedHelpers();
             EmitAwaiterHelperIfNeeded();
             EmitCommonJsPrologue();
+            EmitExternalHelpersRequireIfNeeded();
             EmitJsxRuntimeRequireIfNeeded();
-            EmitHoistedTempDeclarations();
+            if (!_usesExternalHelpers)
+            {
+                EmitHoistedTempDeclarations();
+            }
+
             emittedRuntimeStatement = true;
         }
         else if (!sourceFile.IsExternalModule && !jsxRuntimeImport)
@@ -111,9 +122,21 @@ public sealed partial class JavaScriptEmitter
         else
         {
             EmitDetachedLeadingFileComments();
-            EmitRequestedHelpers();
-            EmitAwaiterHelperIfNeeded();
-            EmitHoistedTempDeclarations();
+            if (_usesExternalHelpers)
+            {
+                EmitHoistedTempDeclarations();
+                EmitExternalHelpersImportIfNeeded();
+                if (deferJsxRuntimeImport)
+                {
+                    EmitJsxRuntimeImportIfNeeded();
+                }
+            }
+            else
+            {
+                EmitRequestedHelpers();
+                EmitAwaiterHelperIfNeeded();
+                EmitHoistedTempDeclarations();
+            }
         }
 
         for (var statementIndex = startIndex; statementIndex < sourceFile.Statements.Count; statementIndex++)
