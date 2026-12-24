@@ -59,6 +59,25 @@ internal static class TestCompiler
             .ToArray();
     }
 
+    internal static (int Line, int Code, string Message)[] CompileDiagnosticsWithLineCode(
+        string source,
+        string target = "es2022",
+        bool? strict = true,
+        bool noErrorTruncation = false,
+        string? module = null)
+    {
+        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module);
+        return result.Diagnostics
+            .OrderBy(static diagnostic => diagnostic.Span.Start)
+            .ThenBy(static diagnostic => diagnostic.Code)
+            .Select(diagnostic =>
+            {
+                var file = result.Files.First(candidate => candidate.Source.FilePath == diagnostic.FilePath);
+                return (file.Source.GetLinePosition(diagnostic.Span.Start).Line + 1, diagnostic.Code, diagnostic.Message);
+            })
+            .ToArray();
+    }
+
     private static CompilationResult CompileSingleFile(
         string source,
         string target,
