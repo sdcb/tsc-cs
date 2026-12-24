@@ -3530,14 +3530,14 @@ public sealed partial class Checker
                     };
                     DeclareLocal(symbol);
                     _flow.Assigned[symbol] = true;
-                    SetFlowType(_flow, symbol, WidenForAssignment(elementType, declaredType));
+                    SetFlowType(_flow, symbol, WidenForAssignment(elementType, declaredType, reduceToDeclared: true));
                 }
             }
             else if (forOfStatement.InitializerExpression is IdentifierExpressionSyntax identifier &&
                 TryLookupValueIncludingGlobals(identifier.Value, out var targetSymbol))
             {
                 _flow.Assigned[targetSymbol] = true;
-                SetFlowType(_flow, targetSymbol, WidenForAssignment(elementType, targetSymbol.Type));
+                SetFlowType(_flow, targetSymbol, WidenForAssignment(elementType, targetSymbol.Type, reduceToDeclared: true));
             }
 
             var bodyResult = CheckStatement(forOfStatement.Statement);
@@ -4344,7 +4344,7 @@ public sealed partial class Checker
             return declaredType;
         }
 
-        return WidenForAssignment(initializerType, declaredType);
+        return WidenForAssignment(initializerType, declaredType, reduceToDeclared: true);
     }
 
     private TsType ResolveValueUse(ValueSymbol symbol, string name, TextSpan span, bool applyFlow = false)
@@ -14764,11 +14764,11 @@ public sealed partial class Checker
                 if (logicalTarget.Symbol is { } logicalSymbol)
                 {
                     _flow.Assigned[logicalSymbol] = true;
-                    SetFlowType(_flow, logicalSymbol, WidenForAssignment(logicalRightType, logicalSymbol.Type));
+                    SetFlowType(_flow, logicalSymbol, WidenForAssignment(logicalRightType, logicalSymbol.Type, reduceToDeclared: true));
                 }
                 else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
                 {
-                    _flow.Paths[logicalPath] = WidenForAssignment(logicalRightType, logicalTarget.Type);
+                    _flow.Paths[logicalPath] = WidenForAssignment(logicalRightType, logicalTarget.Type, reduceToDeclared: true);
                 }
 
                 return logicalRightType;
@@ -14898,7 +14898,7 @@ public sealed partial class Checker
             _flow.Assigned[symbol] = true;
             // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
             // assignment keeps the declared type instead of narrowing to the right-hand side.
-            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignment(rightType, symbol.Type));
+            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignment(rightType, symbol.Type, reduceToDeclared: true));
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
         {
@@ -14908,7 +14908,7 @@ public sealed partial class Checker
             }
             else
             {
-                _flow.Paths[path] = WidenForAssignment(rightType, target.Type);
+                _flow.Paths[path] = WidenForAssignment(rightType, target.Type, reduceToDeclared: true);
             }
         }
 

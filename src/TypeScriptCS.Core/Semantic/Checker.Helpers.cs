@@ -411,7 +411,7 @@ public sealed partial class Checker
         };
     }
 
-    private static TsType WidenForAssignment(TsType source, TsType target)
+    private static TsType WidenForAssignment(TsType source, TsType target, bool reduceToDeclared = false)
     {
         source = TypeRelations.Materialize(source);
         target = TypeRelations.Materialize(target);
@@ -424,7 +424,13 @@ public sealed partial class Checker
                 : new AnyTargetAssignmentValue(WidenType(source));
         }
 
-        if (target is ObjectType && TypeRelations.IsAssignableTo(source, target))
+        // Provenance: pinned typescript-go internal/checker/flow.go getAssignmentReducedType.
+        // Assignment only narrows a declared union type to the assigned constituent; for every
+        // other declared type the flow type after a successful assignment remains the declared
+        // type. Returning the declared type also keeps object/mapped/type-parameter bindings
+        // from being retargeted to the right-hand side of an earlier assignment.
+        if ((target is ObjectType || reduceToDeclared && target is not UnionType) &&
+            TypeRelations.IsAssignableTo(source, target))
         {
             return target;
         }
@@ -432,7 +438,7 @@ public sealed partial class Checker
         if (source is ArrayType sourceArray && target is ArrayType targetArray)
         {
             return new ArrayType(
-                WidenForAssignment(sourceArray.ElementType, targetArray.ElementType),
+                WidenForAssignment(sourceArray.ElementType, targetArray.ElementType, reduceToDeclared),
                 sourceArray.IsReadonly);
         }
 
@@ -454,10 +460,10 @@ public sealed partial class Checker
                 return CreateCollapsedUnion(union.Types.Select(member =>
                     TypeRelations.Materialize(member) is LiteralType { BaseType.DisplayName: "boolean" }
                         ? member
-                        : WidenForAssignment(member, target)));
+                        : WidenForAssignment(member, target, reduceToDeclared)));
             }
 
-            return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target)));
+            return CreateCollapsedUnion(union.Types.Select(member => WidenForAssignment(member, target, reduceToDeclared)));
         }
 
         return source;
@@ -2816,6 +2822,12 @@ public sealed partial class Checker
             return true;
         }
 
+        if (context is MappedType mapped && literal is not null &&
+            TryGetContextualMappedObjectType(mapped, literal, out objectContext))
+        {
+            return true;
+        }
+
         if (context is TypeParameterType { Constraint: { } constraint })
         {
             return TryGetContextualObjectType(constraint, out objectContext);
@@ -2928,6 +2940,168 @@ public sealed partial class Checker
             }
         }
     }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getTypeOfPropertyOfContextualTypeEx and
+    // getIndexedMappedTypeSubstitutedTypeOfContextualType. A generic homomorphic mapped type
+    // whose source is still an unfixed inference variable (for example ComputedOf<C> for
+    // type ComputedOf<T> = { [K in keyof T]: () => T[K] }) has no materialized property table
+    // yet, but upstream still yields a contextual type for each object literal property by
+    // substituting the mapped parameter with the literal key and instantiating the unfixed
+    // source parameter with its constraint (or unknown), the default produced by
+    // inference.getInferredType when no candidates exist.
+    private static bool TryGetContextualMappedObjectType(
+        MappedType mapped,
+        ObjectLiteralExpressionSyntax literal,
+        out ObjectType objectContext)
+    {
+        objectContext = null!;
+        if (mapped.ValueType is null)
+        {
+            return false;
+        }
+
+        var homomorphicSource = mapped.HomomorphicSource ??
+            (mapped.Constraint is KeyOfType { Target: var keyOfTarget } ? keyOfTarget : null);
+        if (homomorphicSource is null ||
+            TypeRelations.Materialize(homomorphicSource) is not TypeParameterType materializedSource)
+        {
+            return false;
+        }
+
+        var sourceParameter = mapped.HomomorphicSourceParameter ?? materializedSource;
+
+        var sourceInstantiation = sourceParameter.Constraint is { } declaredConstraint
+            ? TypeRelations.Materialize(declaredConstraint)
+            : PrimitiveType.Unknown;
+        var properties = new List<TsProperty>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var element in literal.Properties)
+        {
+            var propertyName = element switch
+            {
+                PropertyAssignmentSyntax property => property.Name,
+                ShorthandPropertyAssignmentSyntax shorthand => shorthand.Name,
+                MethodDeclarationSyntax method => method.Name,
+                _ => null,
+            };
+            if (propertyName is null)
+            {
+                continue;
+            }
+
+            var name = GetPropertyName(propertyName);
+            if (!seen.Add(name))
+            {
+                continue;
+            }
+
+            var keyType = TypeOperations.StringLiteral(name);
+            if (sourceInstantiation is not (TypeParameterType or DeferredType) &&
+                sourceInstantiation is not PrimitiveType { DisplayName: "unknown" })
+            {
+                var keySet = TypeOperations.ResolveKeyOf(new KeyOfType(sourceInstantiation));
+                if (keySet is null || !TypeRelations.IsAssignableTo(keyType, keySet))
+                {
+                    continue;
+                }
+            }
+
+            var templateMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [mapped.Parameter.Identity] = keyType,
+                [sourceParameter.Identity] = sourceInstantiation,
+            };
+            var propertyType = RewriteContextualMappedTemplate(
+                TypeRelations.Substitute(mapped.ValueType, templateMapping),
+                0);
+            properties.Add(new TsProperty(
+                name,
+                propertyType,
+                mapped.IsOptional && !mapped.RemoveOptional,
+                mapped.IsReadonly && !mapped.RemoveReadonly));
+        }
+
+        objectContext = new ObjectType(null, () => properties)
+        {
+            IsContextualMappedObject = true,
+        };
+        return true;
+    }
+
+    private static TsType RewriteContextualMappedTemplate(TsType rawType, int depth)
+    {
+        if (depth > 16)
+        {
+            return rawType;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case IndexedAccessType indexed when MaterializesToUnknown(indexed.ObjectType):
+                return PrimitiveType.Unknown;
+            case IntersectionAwareIndexedAccess intersectionIndexed when MaterializesToUnknown(intersectionIndexed.ObjectType):
+                return PrimitiveType.Unknown;
+            case FunctionType function:
+                return new FunctionType(
+                    function.Parameters.Select(parameter => parameter with
+                    {
+                        Type = RewriteContextualMappedTemplate(parameter.Type, depth + 1),
+                    }).ToArray(),
+                    RewriteContextualMappedTemplate(function.ReturnType, depth + 1),
+                    function.Name,
+                    typeParameterNames: function.TypeParameterNames,
+                    typeParameters: function.TypeParameters,
+                    typePredicate: function.TypePredicate is null
+                        ? null
+                        : function.TypePredicate with
+                        {
+                            AssertedType = RewriteContextualMappedTemplate(function.TypePredicate.AssertedType, depth + 1),
+                        },
+                    aliasDisplayName: function.AliasDisplayName);
+            case ArrayType array:
+                return new ArrayType(RewriteContextualMappedTemplate(array.ElementType, depth + 1), array.IsReadonly);
+            case TupleType tuple:
+                return new TupleType(
+                    tuple.ElementTypes.Select(element => RewriteContextualMappedTemplate(element, depth + 1)).ToArray(),
+                    tuple.IsReadonly,
+                    tuple.OptionalElements,
+                    tuple.DeclaredElementTypes?.Select(element => RewriteContextualMappedTemplate(element, depth + 1)).ToArray(),
+                    tuple.RestElements);
+            case UnionType union:
+                return new UnionType(union.Types.Select(member => RewriteContextualMappedTemplate(member, depth + 1)).ToArray());
+            case IntersectionType intersection:
+                return IntersectionType.CreateNormalized(intersection.Types
+                    .Select(member => RewriteContextualMappedTemplate(member, depth + 1))
+                    .ToArray());
+            case ObjectType { Name: null } obj:
+            {
+                var rewrittenProperties = obj.Properties
+                    .Select(property => property with
+                    {
+                        Type = RewriteContextualMappedTemplate(property.Type, depth + 1),
+                    })
+                    .ToArray();
+                return new ObjectType(
+                    obj.Name,
+                    () => rewrittenProperties,
+                    obj.TypeArguments,
+                    obj.IndexValueType is null ? null : RewriteContextualMappedTemplate(obj.IndexValueType, depth + 1),
+                    obj.ConstructSignatures,
+                    obj.CallSignatures,
+                    obj.ArrayElementType,
+                    obj.IsArrayDerived,
+                    obj.AliasDisplayName,
+                    obj.IndexSignatures);
+            }
+            default:
+                return type;
+        }
+    }
+
+    private static bool MaterializesToUnknown(TsType rawType) =>
+        TypeRelations.Materialize(rawType) is PrimitiveType { DisplayName: "unknown" };
 
     private static bool TryGetContextualArrayType(TsType rawContext, out ArrayType arrayContext)
     {
@@ -3304,6 +3478,10 @@ public sealed partial class Checker
                     {
                         ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
                         hadError = true;
+                        // The property mismatch was already reported at the property; continuing
+                        // with the contextual type matches upstream elaboration, which suppresses
+                        // a second outer argument/assignment diagnostic for the same property.
+                        effectiveValueType = validationType!;
                     }
                 }
             }
@@ -3377,6 +3555,7 @@ public sealed partial class Checker
                             {
                                 ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
                                 hadError = true;
+                                effectiveShorthandType = validationType!;
                             }
                         }
                     }

@@ -1202,6 +1202,7 @@ internal static class TypeOperations
             IndexValueResolver = keyType => ResolveUnresolvedMappedKey(mapped, constraint, keyType),
             IsUnresolvedMappedProxy = true,
             UnresolvedMappedKeyConstraint = constraint.Constraint,
+            SourceMappedType = mapped,
         };
     }
 

@@ -1156,7 +1156,20 @@ public sealed class ObjectType : TsType
 
     internal bool IsUnresolvedMappedProxy { get; init; }
 
+    /// <summary>
+    /// True for the contextual object synthesized for an object literal from a generic
+    /// homomorphic mapped type whose source is still an unfixed inference variable.
+    /// </summary>
+    internal bool IsContextualMappedObject { get; init; }
+
     internal TsType? UnresolvedMappedKeyConstraint { get; init; }
+
+    /// <summary>
+    /// Generic mapped type whose unresolved members this proxy stands for. Upstream resolves
+    /// mapped members lazily on the mapped type itself, so relations must retain the original
+    /// mapped declaration for key-constraint and template comparisons.
+    /// </summary>
+    internal MappedType? SourceMappedType { get; init; }
 
     private static bool MatchesIndexKey(TsType keyType, TsType indexKeyType)
     {
@@ -2217,6 +2230,37 @@ public static class TypeRelations
             }
         }
 
+        if (source is KeyOfType sourceKeyOfBeforeUnion)
+        {
+            return RelateKeyOfSource(sourceKeyOfBeforeUnion, target, active, out failure);
+        }
+
+        if (target is KeyOfType targetKeyOfBeforeUnion)
+        {
+            return RelateKeyOfTarget(source, targetKeyOfBeforeUnion, active, out failure);
+        }
+
+        if (source is UnionType unionToTypeParameter && target is TypeParameterType targetTypeParameterForUnion)
+        {
+            var allMembersRelated = true;
+            foreach (var member in unionToTypeParameter.Types)
+            {
+                if (!IsAssignableTo(member, targetTypeParameterForUnion, active, out _))
+                {
+                    allMembersRelated = false;
+                    break;
+                }
+            }
+
+            if (allMembersRelated)
+            {
+                return true;
+            }
+
+            failure = TypeParameterTargetFailure(unionToTypeParameter, targetTypeParameterForUnion, active);
+            return false;
+        }
+
         if ((sourceFlags & TypeFlags.Union) != 0 && source is UnionType sourceUnion)
         {
             RelationFailure? lastFailure = null;
@@ -2304,19 +2348,33 @@ public static class TypeRelations
             return RelateMappedIndexedAccess(mappedAccess, target, out failure);
         }
 
-        if (source is MappedType sourceMapped && target is MappedType targetMapped)
+        var sourceMapped = source as MappedType ?? (source as ObjectType)?.SourceMappedType;
+        var targetMapped = target as MappedType ?? (target as ObjectType)?.SourceMappedType;
+        if (sourceMapped is not null && targetMapped is not null)
         {
             if (TryRelateHomomorphicMappedTypes(sourceMapped, targetMapped, active, out var related, out failure))
             {
                 return related;
             }
 
-            if (sourceMapped.Constraint is KeyOfType && targetMapped.Constraint is KeyOfType &&
-                sourceMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess &&
-                targetMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess)
-            {
-                return RelateMappedTypes(sourceMapped, targetMapped, active, out failure);
-            }
+            return RelateGenericMappedTypes(sourceMapped, targetMapped, active, out failure);
+        }
+
+        if (sourceMapped is not null && target is TypeParameterType mappedTargetParameter &&
+            IsHomomorphicMappedOver(sourceMapped, mappedTargetParameter) &&
+            IsMappedTemplateDirectlyBasedOnProjection(sourceMapped))
+        {
+            return RelateMappedTypeToTypeParameter(
+                sourceMapped,
+                mappedTargetParameter,
+                active,
+                out failure);
+        }
+
+        if (target is MappedType targetRawMapped && sourceMapped is null &&
+            source is not TypeParameterType && !IsEmptyObjectType(source) && source is not MappedType)
+        {
+            return RelateSourceToGenericMappedTarget(source, targetRawMapped, active, out failure);
         }
 
         if (source is IndexedAccessType sourceIndexed && target is IndexedAccessType targetIndexed)
@@ -2338,18 +2396,8 @@ public static class TypeRelations
                 out failure);
         }
 
-        if (source is MappedType mappedToParameter && target is TypeParameterType targetParameterForMapped &&
-            IsHomomorphicMappedOver(mappedToParameter, targetParameterForMapped) &&
-            IsMappedTemplateDirectlyBasedOnProjection(mappedToParameter))
-        {
-            return RelateMappedTypeToTypeParameter(
-                mappedToParameter,
-                targetParameterForMapped,
-                active,
-                out failure);
-        }
-
-        if (source is TypeParameterType sourceParameterForMapped && target is MappedType mappedFromParameter &&
+        if (source is TypeParameterType sourceParameterForMapped &&
+            target is MappedType mappedFromParameter &&
             IsHomomorphicMappedOver(mappedFromParameter, sourceParameterForMapped) &&
             IsMappedTemplateDirectlyBasedOnProjection(mappedFromParameter))
         {
@@ -2617,11 +2665,7 @@ public static class TypeRelations
                     return false;
                 }
 
-                failure = new RelationFailure(
-                    $"Type '{source.DisplayName}' is not assignable to type '{differentTarget.DisplayName}'.",
-                    differentTarget.ActualConstraint is null
-                        ? [$"  '{differentTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]
-                        : []);
+                failure = TypeParameterTargetFailure(source, differentTarget, active);
                 return false;
             }
 
@@ -2637,19 +2681,7 @@ public static class TypeRelations
                 return true;
             }
 
-            if (source is UnionType sourceUnionWithParameter && sourceUnionWithParameter.Types.Any(item => item is TypeParameterType p && ReferenceEquals(p.Identity, nakedTarget.Identity)))
-            {
-                return true;
-            }
-
-            var explanation = nakedTarget.ActualConstraint is { } targetConstraint &&
-                              !ReferenceEquals(targetConstraint, nakedTarget) &&
-                              IsAssignableTo(source, targetConstraint, active, out _)
-                ? $"  '{source.DisplayName}' is assignable to the constraint of type '{nakedTarget.DisplayName}', but '{nakedTarget.DisplayName}' could be instantiated with a different subtype of constraint '{targetConstraint.DisplayName}'."
-                : $"  '{nakedTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'.";
-            failure = new RelationFailure(
-                $"Type '{source.DisplayName}' is not assignable to type '{nakedTarget.DisplayName}'.",
-                [explanation]);
+            failure = TypeParameterTargetFailure(source, nakedTarget, active);
             return false;
         }
 
@@ -3443,14 +3475,24 @@ public static class TypeRelations
         return false;
     }
 
-    private static bool RelateMappedTypes(
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/relater.go mappedTypeRelatedTo. Generic mapped types compare their key
+    // constraints contravariantly and their templates covariantly after aligning the mapped
+    // parameters.
+    private static bool RelateGenericMappedTypes(
         MappedType source,
         MappedType target,
         HashSet<ComparisonPair> active,
         out RelationFailure? failure)
     {
         failure = null;
-        if (!IsAssignableTo(source.Constraint, target.Constraint, active, out var constraintFailure))
+        if (GetCombinedMappedTypeOptionality(source) > GetCombinedMappedTypeOptionality(target))
+        {
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        if (!IsAssignableTo(target.Constraint, source.Constraint, active, out var constraintFailure))
         {
             failure = constraintFailure is null
                 ? Mismatch(source, target)
@@ -3458,20 +3500,15 @@ public static class TypeRelations
             return false;
         }
 
-        var alignedTargetValue = target.ValueType;
-        if (alignedTargetValue is not null)
-        {
-            alignedTargetValue = Substitute(
-                alignedTargetValue,
-                new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-                {
-                    [target.Parameter.Identity] = source.Parameter,
-                });
-        }
-
         var sourceValue = source.ValueType ?? PrimitiveType.Any;
-        var targetValue = alignedTargetValue ?? PrimitiveType.Any;
-        if (!IsAssignableTo(sourceValue, targetValue, active, out var valueFailure))
+        var targetValue = target.ValueType ?? PrimitiveType.Any;
+        var alignedSourceValue = Substitute(
+            sourceValue,
+            new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [source.Parameter.Identity] = target.Parameter,
+            });
+        if (!IsAssignableTo(alignedSourceValue, targetValue, active, out var valueFailure))
         {
             failure = valueFailure is null
                 ? Mismatch(source, target)
@@ -3480,6 +3517,404 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go structuredTypeRelatedTo
+    // generic mapped target case. A concrete source S is related to { [P in Q]: Obj[P] } when
+    // Q is applicable to source keys and S is related to Obj; the optionality modifier filters
+    // applicability to the keys shared with the source.
+    private static bool RelateSourceToGenericMappedTarget(
+        TsType source,
+        MappedType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (target.NameType is null &&
+            TryGetIndexedAccessParts(target.ValueType, out var templateObject, out var templateIndex) &&
+            templateIndex is TypeParameterType indexParameter &&
+            ReferenceEquals(indexParameter.Identity, target.Parameter.Identity))
+        {
+            var includeOptional = GetCombinedMappedTypeOptionality(target) > 0;
+            var sourceKeys = GetKeyOfTypeWithoutIndexSignatures(source);
+            if ((includeOptional
+                    ? KeyTypesOverlap(target.Constraint, sourceKeys, active)
+                    : IsAssignableTo(target.Constraint, sourceKeys, active, out _)) &&
+                IsAssignableTo(source, ResolveMappedTemplateObject(target, templateObject), active, out _))
+            {
+                return true;
+            }
+        }
+        else if (target.NameType is null &&
+                 source is ObjectType sourceObject &&
+                 GetCombinedMappedTypeOptionality(target) > 0 &&
+                 target.ValueType is { } templateValue)
+        {
+            // General generic mapped target case: { [P in Q]?: T }. Every source property whose
+            // key can occur in Q must be assignable to the template type.
+            var allPropertiesMatch = true;
+            foreach (var property in sourceObject.Properties)
+            {
+                var keyType = TypeOperations.StringLiteral(property.Name);
+                var constraint = Materialize(target.Constraint);
+                if (constraint is not (DeferredType or TypeParameterType) &&
+                    !IsAssignableTo(keyType, constraint, active, out _))
+                {
+                    continue;
+                }
+
+                if (!IsAssignableTo(property.Type, templateValue, active, out _))
+                {
+                    allPropertiesMatch = false;
+                    break;
+                }
+            }
+
+            if (allPropertiesMatch)
+            {
+                return true;
+            }
+        }
+
+        failure = Mismatch(source, target);
+        return false;
+    }
+
+    private static TsType GetKeyOfTypeWithoutIndexSignatures(TsType source)
+    {
+        var materialized = Materialize(source);
+        if (materialized is ObjectType obj)
+        {
+            var keys = new List<TsType>();
+            foreach (var property in obj.Properties)
+            {
+                keys.Add(TypeOperations.StringLiteral(property.Name));
+            }
+
+            return keys.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => keys[0],
+                _ => new UnionType(keys),
+            };
+        }
+
+        return TypeOperations.ResolveKeyOf(new KeyOfType(materialized)) ?? new KeyOfType(materialized);
+    }
+
+    private static bool KeyTypesOverlap(TsType targetKeys, TsType sourceKeys, HashSet<ComparisonPair> active)
+    {
+        var target = Materialize(targetKeys);
+        var source = Materialize(sourceKeys);
+        if (target is PrimitiveType { DisplayName: "never" } ||
+            source is PrimitiveType { DisplayName: "never" })
+        {
+            return false;
+        }
+
+        if (target is DeferredType or TypeParameterType)
+        {
+            return true;
+        }
+
+        var sourceMembers = source is UnionType sourceUnion ? sourceUnion.Types : [source];
+        foreach (var member in sourceMembers)
+        {
+            if (IsAssignableTo(member, target, active, out _))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go reportRelationError. The
+    // constraint explanation uses the base constraint of the target type parameter (for example
+    // keyof T has base constraint string | number | symbol) and reports the first failing union
+    // constituent below it.
+    private static RelationFailure TypeParameterTargetFailure(
+        TsType source,
+        TypeParameterType target,
+        HashSet<ComparisonPair> active,
+        int depth = 0)
+    {
+        var message = $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
+        var baseConstraint = GetBaseConstraintOfTypeForRelation(target);
+        if (baseConstraint is null ||
+            !IsAssignableTo(source, baseConstraint, active, out _))
+        {
+            return new RelationFailure(
+                message,
+                [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
+        }
+
+        var explanation = $"  '{source.DisplayName}' is assignable to the constraint of type '{target.DisplayName}', but '{target.DisplayName}' could be instantiated with a different subtype of constraint '{baseConstraint.DisplayName}'.";
+        if (depth < 4 && source is UnionType union)
+        {
+            foreach (var member in union.Types)
+            {
+                if (!IsAssignableTo(member, target, active, out _))
+                {
+                    var memberFailure = TypeParameterTargetFailure(member, target, active, depth + 1);
+                    return new RelationFailure(
+                        message,
+                        new[] { explanation, "    " + memberFailure.Message }
+                            .Concat(memberFailure.Chain.Select(static line => "    " + line))
+                            .ToArray());
+                }
+            }
+        }
+
+        return new RelationFailure(message, [explanation]);
+    }
+
+    private static TsType? GetBaseConstraintOfTypeForRelation(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        var type = Materialize(rawType);
+        return type switch
+        {
+            TypeParameterType parameter =>
+                parameter.ActualConstraint is { } constraint && !ReferenceEquals(constraint, parameter)
+                    ? GetBaseConstraintOfTypeForRelation(constraint, depth + 1)
+                    : null,
+            KeyOfType keyOf => GetBaseConstraintOfKeyOf(keyOf, depth + 1),
+            _ => type,
+        };
+    }
+
+    private static TsType? GetBaseConstraintOfKeyOf(KeyOfType keyOf, int depth)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        var target = Materialize(keyOf.Target);
+        if (target is TypeParameterType parameter &&
+            parameter.ActualConstraint is { } constraint &&
+            !ReferenceEquals(constraint, parameter))
+        {
+            var constraintType = Materialize(constraint);
+            if (constraintType is KeyOfType nestedKeyOf)
+            {
+                return GetBaseConstraintOfKeyOf(nestedKeyOf, depth + 1);
+            }
+
+            if (constraintType is TypeParameterType nestedParameter)
+            {
+                var nestedBase = GetBaseConstraintOfTypeForRelation(nestedParameter, depth + 1);
+                if (nestedBase is KeyOfType nestedBaseKeyOf)
+                {
+                    return GetBaseConstraintOfKeyOf(nestedBaseKeyOf, depth + 1);
+                }
+
+                if (nestedBase is not null)
+                {
+                    var nestedResolved = TypeOperations.ResolveKeyOf(new KeyOfType(nestedBase));
+                    if (nestedResolved is not null)
+                    {
+                        return nestedResolved;
+                    }
+                }
+            }
+            else
+            {
+                var resolved = TypeOperations.ResolveKeyOf(new KeyOfType(constraintType));
+                if (resolved is not null)
+                {
+                    return resolved;
+                }
+            }
+        }
+
+        return new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go structuredTypeRelatedTo
+    // source TypeFlagsIndex and target TypeFlagsIndex cases.
+    private static bool RelateKeyOfSource(
+        KeyOfType source,
+        TsType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (target is KeyOfType targetKeyOf)
+        {
+            return RelateKeyOfToKeyOf(source, targetKeyOf, active, out failure);
+        }
+
+        var sourceBase = GetBaseConstraintOfTypeForRelation(source);
+        if (target is TypeParameterType targetParameter)
+        {
+            RelationFailure? innerFailure = null;
+            if (sourceBase is not null &&
+                IsAssignableTo(sourceBase, target, active, out innerFailure))
+            {
+                return true;
+            }
+
+            var message = $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.";
+            var chain = new List<string>();
+            var targetBase = GetBaseConstraintOfTypeForRelation(target);
+            if (targetBase is not null &&
+                IsAssignableTo(source, targetBase, active, out _))
+            {
+                chain.Add($"  '{source.DisplayName}' is assignable to the constraint of type '{target.DisplayName}', but '{target.DisplayName}' could be instantiated with a different subtype of constraint '{targetBase.DisplayName}'.");
+            }
+            else
+            {
+                chain.Add($"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'.");
+            }
+
+            if (innerFailure is not null)
+            {
+                chain.Add("    " + innerFailure.Message);
+                chain.AddRange(innerFailure.Chain.Select(static line => "    " + line));
+            }
+
+            failure = new RelationFailure(message, chain);
+            return false;
+        }
+
+        if (sourceBase is not null)
+        {
+            if (IsAssignableTo(sourceBase, target, active, out var baseFailure))
+            {
+                return true;
+            }
+
+            failure = baseFailure is null
+                ? Mismatch(source, target)
+                : NestFailure(Mismatch(source, target), baseFailure);
+            return false;
+        }
+
+        failure = Mismatch(source, target);
+        return false;
+    }
+
+    private static bool RelateKeyOfToKeyOf(
+        KeyOfType source,
+        KeyOfType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        var sourceTarget = Materialize(source.Target);
+        var targetTarget = Materialize(target.Target);
+        if (AreStructurallyEquivalent(sourceTarget, targetTarget))
+        {
+            return true;
+        }
+
+        // keyof S is related to keyof T if T is related to S.
+        if (IsAssignableTo(targetTarget, sourceTarget, active, out _))
+        {
+            return true;
+        }
+
+        var targetBase = GetBaseConstraintOfTypeForRelation(targetTarget);
+        if (targetBase is not null && !ReferenceEquals(targetBase, targetTarget))
+        {
+            var baseTargetKeys = Materialize(new KeyOfType(targetBase));
+            if (baseTargetKeys is not KeyOfType &&
+                IsAssignableTo(source, baseTargetKeys, active, out _))
+            {
+                return true;
+            }
+        }
+
+        var sourceBase = GetBaseConstraintOfTypeForRelation(source);
+        RelationFailure? baseFailure = null;
+        if (sourceBase is not null &&
+            IsAssignableTo(sourceBase, target, active, out baseFailure))
+        {
+            return true;
+        }
+
+        failure = baseFailure is null
+            ? Mismatch(source, target)
+            : new RelationFailure(
+                $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                new[] { "  " + baseFailure.Message }
+                    .Concat(baseFailure.Chain.Select(static line => "  " + line))
+                    .ToArray());
+        return false;
+    }
+
+    private static bool RelateKeyOfTarget(
+        TsType source,
+        KeyOfType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (source is KeyOfType sourceKeyOf)
+        {
+            return RelateKeyOfToKeyOf(sourceKeyOf, target, active, out failure);
+        }
+
+        if (source is UnionType union)
+        {
+            RelationFailure? firstFailure = null;
+            var allRelated = true;
+            foreach (var member in union.Types)
+            {
+                if (!RelateKeyOfTarget(member, target, active, out var memberFailure))
+                {
+                    allRelated = false;
+                    firstFailure ??= memberFailure ?? Mismatch(member, target);
+                }
+            }
+
+            if (allRelated)
+            {
+                return true;
+            }
+
+            failure = new RelationFailure(
+                $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                new[] { "  " + firstFailure!.Message }
+                    .Concat(firstFailure.Chain.Select(static line => "  " + line))
+                    .ToArray());
+            return false;
+        }
+
+        if (source is TypeParameterType sourceParameter)
+        {
+            if (sourceParameter.ActualConstraint is { } constraint &&
+                !ReferenceEquals(constraint, sourceParameter))
+            {
+                return IsAssignableTo(constraint, target, active, out failure);
+            }
+
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        var targetTarget = Materialize(target.Target);
+        if (targetTarget is TypeParameterType targetParameter)
+        {
+            var targetBase = GetBaseConstraintOfTypeForRelation(targetParameter);
+            if (targetBase is not null && !ReferenceEquals(targetBase, targetParameter))
+            {
+                var baseTargetKeys = Materialize(new KeyOfType(targetBase));
+                if (baseTargetKeys is not KeyOfType)
+                {
+                    return IsAssignableTo(source, baseTargetKeys, active, out failure);
+                }
+            }
+        }
+
+        failure = Mismatch(source, target);
+        return false;
     }
 
     private static bool IsEmptyObjectType(TsType type) =>
@@ -8164,6 +8599,8 @@ public static class TypeRelations
                     IndexValueResolver = obj.IndexValueResolver,
                     IsUnresolvedMappedProxy = obj.IsUnresolvedMappedProxy,
                     UnresolvedMappedKeyConstraint = obj.UnresolvedMappedKeyConstraint,
+                    SourceMappedType = obj.SourceMappedType,
+                    IsContextualMappedObject = obj.IsContextualMappedObject,
                 };
                 _objects[obj] = result;
                 return result;
@@ -8213,6 +8650,7 @@ public static class TypeRelations
             {
                 IsUnresolvedMappedProxy = true,
                 UnresolvedMappedKeyConstraint = keyConstraint,
+                SourceMappedType = sourceProxy.SourceMappedType,
             };
             return true;
         }
