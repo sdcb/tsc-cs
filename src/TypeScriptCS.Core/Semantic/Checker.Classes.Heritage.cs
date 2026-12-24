@@ -1,0 +1,650 @@
+using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
+
+namespace TypeScriptCS.Semantic;
+
+public sealed partial class Checker
+{
+    private Dictionary<ClassDeclarationSyntax, ClassHeritageDeclarationInfo>? _classHeritageDeclarations;
+    private IReadOnlyList<ClassDeclarationSyntax>? _classHeritageDeclarationOrder;
+    private HashSet<ClassDeclarationSyntax>? _cyclicClassHeritageDeclarations;
+    private readonly HashSet<ClassDeclarationSyntax> _reportedClassHeritageDeclarations =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+
+    private sealed class ClassHeritageDeclarationInfo(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath,
+        bool isAmbient)
+    {
+        public ClassDeclarationSyntax Declaration { get; } = declaration;
+        public IReadOnlyList<string> NamespacePath { get; } = namespacePath;
+        public bool IsAmbient { get; } = isAmbient;
+        public List<ClassHeritageBaseInfo> Bases { get; } = [];
+    }
+
+    private sealed class ClassHeritageBaseInfo
+    {
+        public ClassDeclarationSyntax? TargetClass { get; set; }
+        public List<ClassHeritageClassReference> ClassReferences { get; } = [];
+    }
+
+    private readonly record struct ClassHeritageClassReference(
+        ClassDeclarationSyntax Declaration,
+        TextSpan ReferenceSpan);
+
+    private readonly record struct HeritageRootResolution(
+        bool Found,
+        ClassDeclarationSyntax? ClassDeclaration,
+        NamespaceScope? NamespaceScope,
+        ModuleBinder? NamespaceBinder,
+        bool IsAlias);
+
+    private readonly record struct HeritageMemberResolution(
+        bool Found,
+        ClassDeclarationSyntax? ClassDeclaration,
+        NamespaceScope? NamespaceScope,
+        ModuleBinder? NamespaceBinder,
+        bool HasNamespace,
+        bool IsAlias);
+
+    private void PrepareClassHeritageDeclarations()
+    {
+        if (_classHeritageDeclarations is not null)
+        {
+            return;
+        }
+
+        var collected = new List<ClassHeritageDeclarationInfo>();
+        CollectClassHeritageDeclarations(_sourceFile.Statements, [], inAmbientContext: false, collected);
+
+        var declarations = new Dictionary<ClassDeclarationSyntax, ClassHeritageDeclarationInfo>(
+            SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        foreach (var info in collected)
+        {
+            declarations[info.Declaration] = info;
+            foreach (var heritage in info.Declaration.HeritageClauses
+                .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+                .SelectMany(static clause => clause.Types))
+            {
+                var baseInfo = new ClassHeritageBaseInfo();
+                ResolveClassHeritageBase(heritage, info.NamespacePath, baseInfo);
+                info.Bases.Add(baseInfo);
+            }
+        }
+
+        _classHeritageDeclarations = declarations;
+        _classHeritageDeclarationOrder = collected.Select(static info => info.Declaration).ToArray();
+        _cyclicClassHeritageDeclarations = FindCyclicClassHeritageDeclarations(collected, declarations);
+    }
+
+    private void CollectClassHeritageDeclarations(
+        IReadOnlyList<StatementSyntax> statements,
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext,
+        List<ClassHeritageDeclarationInfo> collected)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case ClassDeclarationSyntax classDeclaration:
+                    collected.Add(new ClassHeritageDeclarationInfo(
+                        classDeclaration,
+                        namespacePath,
+                        inAmbientContext || (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0));
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration:
+                    CollectClassHeritageModuleDeclaration(
+                        moduleDeclaration,
+                        namespacePath,
+                        inAmbientContext,
+                        collected);
+                    break;
+            }
+        }
+    }
+
+    private void CollectClassHeritageModuleDeclaration(
+        ModuleDeclarationSyntax moduleDeclaration,
+        IReadOnlyList<string> namespacePath,
+        bool inAmbientContext,
+        List<ClassHeritageDeclarationInfo> collected)
+    {
+        if (moduleDeclaration.Keyword == SyntaxKind.GlobalKeyword ||
+            moduleDeclaration.Name is not IdentifierNameSyntax namespaceName)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> nestedPath = namespacePath.Count == 0
+            ? [namespaceName.Value]
+            : [.. namespacePath, namespaceName.Value];
+        var nestedAmbient = inAmbientContext || (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
+        switch (moduleDeclaration.Body)
+        {
+            case ModuleBlockSyntax moduleBlock:
+                CollectClassHeritageDeclarations(moduleBlock.Statements, nestedPath, nestedAmbient, collected);
+                break;
+            case ModuleDeclarationSyntax nestedModule:
+                CollectClassHeritageModuleDeclaration(nestedModule, nestedPath, nestedAmbient, collected);
+                break;
+        }
+    }
+
+    private void ResolveClassHeritageBase(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyList<string> namespacePath,
+        ClassHeritageBaseInfo baseInfo)
+    {
+        if (!TryExtractHeritageEntityName(heritage.Expression, out var root, out var segments))
+        {
+            return;
+        }
+
+        var rootResolution = ResolveHeritageRoot(root.Value, namespacePath);
+        if (!rootResolution.Found)
+        {
+            return;
+        }
+
+        if (segments.Count == 0)
+        {
+            if (rootResolution.ClassDeclaration is { } directClass)
+            {
+                if (!rootResolution.IsAlias)
+                {
+                    baseInfo.ClassReferences.Add(new ClassHeritageClassReference(directClass, root.Span));
+                }
+
+                baseInfo.TargetClass = directClass;
+            }
+
+            return;
+        }
+
+        if (!rootResolution.IsAlias && rootResolution.ClassDeclaration is { } rootClass)
+        {
+            baseInfo.ClassReferences.Add(new ClassHeritageClassReference(rootClass, root.Span));
+        }
+
+        var namespaceScope = rootResolution.NamespaceScope;
+        var namespaceBinder = rootResolution.NamespaceBinder;
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var segment = segments[i];
+            HeritageMemberResolution member;
+            if (namespaceScope is not null)
+            {
+                member = ResolveExportedNamespaceMember(namespaceScope, segment.Value);
+            }
+            else if (namespaceBinder is not null)
+            {
+                member = ResolveExportedBinderMember(namespaceBinder, segment.Value);
+            }
+            else
+            {
+                return;
+            }
+
+            if (!member.Found)
+            {
+                return;
+            }
+
+            if (!member.IsAlias && member.ClassDeclaration is { } referencedClass)
+            {
+                baseInfo.ClassReferences.Add(new ClassHeritageClassReference(referencedClass, segment.Span));
+            }
+
+            if (i == segments.Count - 1)
+            {
+                baseInfo.TargetClass = member.ClassDeclaration;
+                return;
+            }
+
+            if (!member.HasNamespace)
+            {
+                return;
+            }
+
+            namespaceScope = member.NamespaceScope;
+            namespaceBinder = member.NamespaceBinder;
+        }
+    }
+
+    private static bool TryExtractHeritageEntityName(
+        ExpressionSyntax expression,
+        out IdentifierExpressionSyntax root,
+        out IReadOnlyList<IdentifierNameSyntax> segments)
+    {
+        var names = new List<IdentifierNameSyntax>();
+        while (true)
+        {
+            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+            }
+
+            switch (expression)
+            {
+                case IdentifierExpressionSyntax identifier:
+                    names.Reverse();
+                    root = identifier;
+                    segments = names;
+                    return true;
+                case PropertyAccessExpressionSyntax { IsOptional: false } access:
+                    names.Add(access.Name);
+                    expression = access.Expression;
+                    continue;
+                case NonNullExpressionSyntax nonNull:
+                    expression = nonNull.Expression;
+                    continue;
+                default:
+                    root = null!;
+                    segments = [];
+                    return false;
+            }
+        }
+    }
+
+    private HeritageRootResolution ResolveHeritageRoot(
+        string name,
+        IReadOnlyList<string> namespacePath)
+    {
+        for (var length = namespacePath.Count; length > 0; length--)
+        {
+            var scope = _resolver.FindNamespaceScope(namespacePath.Take(length).ToArray());
+            if (scope is null)
+            {
+                continue;
+            }
+
+            var resolution = ResolveHeritageRootInNamespaceScope(scope, name);
+            if (resolution.Found)
+            {
+                return resolution;
+            }
+        }
+
+        if (_values.TryGetValue(name, out var value))
+        {
+            var classDeclaration = GetClassDeclaration(value);
+            var namespaceBinder = GetNamespaceBinder(value);
+            var namespaceScope = classDeclaration is not null ||
+                                 namespaceBinder is not null ||
+                                 ValueSymbol.IsNamespaceValueSymbol(value)
+                ? _resolver.FindNamespaceScope([name])
+                : null;
+            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            {
+                return new HeritageRootResolution(
+                    true,
+                    classDeclaration,
+                    namespaceScope,
+                    namespaceBinder,
+                    IsAlias: false);
+            }
+
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
+        }
+
+        if (_resolver.FindNamespaceScope([name]) is { } topLevelScope)
+        {
+            return new HeritageRootResolution(true, null, topLevelScope, null, IsAlias: false);
+        }
+
+        if (_types.TryGetValue(name, out var type) && type is ClassSymbol classSymbol)
+        {
+            return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false);
+        }
+
+        if (_resolver.FindGlobalNamespaceScope([name]) is { } globalScope)
+        {
+            return new HeritageRootResolution(true, null, globalScope, null, IsAlias: false);
+        }
+
+        return default;
+    }
+
+    private HeritageRootResolution ResolveHeritageRootInNamespaceScope(
+        NamespaceScope rawScope,
+        string name)
+    {
+        var scope = ResolveNamespaceAlias(rawScope);
+        ValueSymbol? value = null;
+        var hasValue = scope.Values.TryGetValue(name, out value) ||
+                       scope.NamespaceValueDeclarations.TryGetValue(name, out value);
+        var hasNested = scope.Namespaces.TryGetValue(name, out var rawNested);
+        if (hasValue)
+        {
+            var classDeclaration = GetClassDeclaration(value!);
+            var namespaceBinder = GetNamespaceBinder(value!);
+            var namespaceCapable = classDeclaration is not null ||
+                                   namespaceBinder is not null ||
+                                   ValueSymbol.IsNamespaceValueSymbol(value!);
+            NamespaceScope? namespaceScope = null;
+            if (hasNested && namespaceCapable)
+            {
+                namespaceScope = ResolveNamespaceAlias(rawNested!);
+                if (ReferenceEquals(namespaceScope, rawNested) && rawNested!.AliasTargetPath is { } aliasPath)
+                {
+                    var aliasResolution = ResolveNamespaceAliasTarget(aliasPath);
+                    if (aliasResolution.Found)
+                    {
+                        classDeclaration ??= aliasResolution.ClassDeclaration;
+                        namespaceScope = aliasResolution.NamespaceScope ?? namespaceScope;
+                        namespaceBinder ??= aliasResolution.NamespaceBinder;
+                    }
+                }
+            }
+
+            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            {
+                return new HeritageRootResolution(
+                    true,
+                    classDeclaration,
+                    namespaceScope,
+                    namespaceBinder,
+                    IsAlias: false);
+            }
+
+            return new HeritageRootResolution(true, null, null, null, IsAlias: false);
+        }
+
+        if (hasNested)
+        {
+            var namespaceScope = ResolveNamespaceAlias(rawNested!);
+            if (!ReferenceEquals(namespaceScope, rawNested) || rawNested!.AliasTargetPath is null)
+            {
+                return new HeritageRootResolution(true, null, namespaceScope, null, IsAlias: false);
+            }
+
+            var aliasResolution = ResolveNamespaceAliasTarget(rawNested.AliasTargetPath);
+            if (aliasResolution.Found)
+            {
+                return aliasResolution with { IsAlias = true };
+            }
+
+            return new HeritageRootResolution(true, null, null, null, IsAlias: true);
+        }
+
+        if (scope.Types.TryGetValue(name, out var type) && type is ClassSymbol classSymbol)
+        {
+            return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false);
+        }
+
+        return default;
+    }
+
+    private HeritageMemberResolution ResolveExportedNamespaceMember(
+        NamespaceScope rawScope,
+        string name)
+    {
+        var scope = ResolveNamespaceAlias(rawScope);
+        var hasValue = scope.ExportedValues.TryGetValue(name, out var value);
+        var hasType = scope.ExportedTypes.TryGetValue(name, out var type);
+        var classDeclaration = hasValue ? GetClassDeclaration(value!) : null;
+        classDeclaration ??= type is ClassSymbol classSymbol ? classSymbol.Declaration : null;
+        var namespaceBinder = hasValue ? GetNamespaceBinder(value!) : null;
+        var namespaceCapable = !hasValue ||
+                               classDeclaration is not null ||
+                               namespaceBinder is not null ||
+                               ValueSymbol.IsNamespaceValueSymbol(value!);
+
+        NamespaceScope? namespaceScope = null;
+        var hasNamespace = false;
+        var isAlias = false;
+        if (namespaceCapable && scope.Namespaces.TryGetValue(name, out var rawNested))
+        {
+            var exportedNamespace = scope.ExportedNamespaces.Contains(name);
+            if (exportedNamespace || classDeclaration is not null)
+            {
+                var resolvedNamespace = ResolveNamespaceAlias(rawNested);
+                if (!ReferenceEquals(resolvedNamespace, rawNested) || rawNested.AliasTargetPath is null)
+                {
+                    namespaceScope = resolvedNamespace;
+                    hasNamespace = true;
+                }
+                else
+                {
+                    var aliasResolution = ResolveNamespaceAliasTarget(rawNested.AliasTargetPath);
+                    if (aliasResolution.Found)
+                    {
+                        classDeclaration ??= aliasResolution.ClassDeclaration;
+                        namespaceScope = aliasResolution.NamespaceScope;
+                        namespaceBinder ??= aliasResolution.NamespaceBinder;
+                        hasNamespace = namespaceScope is not null || namespaceBinder is not null;
+                        isAlias = classDeclaration is not null || aliasResolution.IsAlias;
+                    }
+                }
+            }
+        }
+
+        if (!hasValue && !hasType && !hasNamespace && namespaceBinder is null)
+        {
+            return default;
+        }
+
+        return new HeritageMemberResolution(
+            true,
+            classDeclaration,
+            namespaceScope,
+            namespaceBinder,
+            hasNamespace || namespaceBinder is not null,
+            isAlias);
+    }
+
+    private HeritageMemberResolution ResolveExportedBinderMember(ModuleBinder binder, string name)
+    {
+        var lookup = binder.ResolveExportCore(name, new HashSet<ExportLookupKey>());
+        if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is not { } binding)
+        {
+            return default;
+        }
+
+        var classDeclaration = GetClassDeclaration(binding.ValueSymbol) ??
+            (binding.TypeSymbol as ClassSymbol)?.Declaration;
+        var namespaceBinder = GetNamespaceBinder(binding.ValueSymbol);
+        return new HeritageMemberResolution(
+            true,
+            classDeclaration,
+            null,
+            namespaceBinder,
+            namespaceBinder is not null,
+            IsAlias: false);
+    }
+
+    private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope)
+    {
+        for (var depth = 0; depth < 16 && scope.AliasTargetPath is { Count: > 0 } targetPath; depth++)
+        {
+            var target = _resolver.FindNamespaceScope(targetPath);
+            if (target is null || ReferenceEquals(target, scope))
+            {
+                break;
+            }
+
+            scope = target;
+        }
+
+        return scope;
+    }
+
+    private HeritageRootResolution ResolveNamespaceAliasTarget(IReadOnlyList<string> targetPath)
+    {
+        if (targetPath.Count == 0)
+        {
+            return default;
+        }
+
+        if (_resolver.FindNamespaceScope(targetPath) is { } targetScope)
+        {
+            return new HeritageRootResolution(true, null, targetScope, null, IsAlias: true);
+        }
+
+        if (targetPath.Count >= 2)
+        {
+            var prefixScope = _resolver.FindNamespaceScope(targetPath.Take(targetPath.Count - 1).ToArray());
+            if (prefixScope is not null)
+            {
+                var member = ResolveExportedNamespaceMember(prefixScope, targetPath[^1]);
+                if (member.Found)
+                {
+                    return new HeritageRootResolution(
+                        true,
+                        member.ClassDeclaration,
+                        member.NamespaceScope,
+                        member.NamespaceBinder,
+                        IsAlias: true);
+                }
+            }
+        }
+
+        if (targetPath.Count == 1 && _values.TryGetValue(targetPath[0], out var value))
+        {
+            var classDeclaration = GetClassDeclaration(value);
+            var namespaceScope = _resolver.FindNamespaceScope([targetPath[0]]);
+            var namespaceBinder = GetNamespaceBinder(value);
+            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            {
+                return new HeritageRootResolution(
+                    true,
+                    classDeclaration,
+                    namespaceScope,
+                    namespaceBinder,
+                    IsAlias: true);
+            }
+        }
+
+        return default;
+    }
+
+    private static ClassDeclarationSyntax? GetClassDeclaration(ValueSymbol? value) =>
+        value?.ClassDeclaration ?? (value?.DeclarationTypeSymbol as ClassSymbol)?.Declaration;
+
+    private static ModuleBinder? GetNamespaceBinder(ValueSymbol? value)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        if (value is NamespaceValueSymbol { Target: { } target })
+        {
+            return target;
+        }
+
+        if (value.Type is ModuleNamespaceType namespaceType)
+        {
+            return namespaceType.Target;
+        }
+
+        foreach (var mergedNamespace in value.MergedNamespaceValues)
+        {
+            if (mergedNamespace.Type is ModuleNamespaceType mergedType)
+            {
+                return mergedType.Target;
+            }
+        }
+
+        return null;
+    }
+
+    private static HashSet<ClassDeclarationSyntax> FindCyclicClassHeritageDeclarations(
+        IReadOnlyList<ClassHeritageDeclarationInfo> declarations,
+        IReadOnlyDictionary<ClassDeclarationSyntax, ClassHeritageDeclarationInfo> byDeclaration)
+    {
+        var state = new Dictionary<ClassDeclarationSyntax, int>(
+            SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        var stack = new List<ClassDeclarationSyntax>();
+        var stackIndex = new Dictionary<ClassDeclarationSyntax, int>(
+            SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        var cyclic = new HashSet<ClassDeclarationSyntax>(
+            SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+
+        void Visit(ClassDeclarationSyntax declaration)
+        {
+            state[declaration] = 1;
+            stackIndex[declaration] = stack.Count;
+            stack.Add(declaration);
+
+            foreach (var baseInfo in byDeclaration[declaration].Bases)
+            {
+                var target = baseInfo.TargetClass;
+                if (target is null || !byDeclaration.ContainsKey(target))
+                {
+                    continue;
+                }
+
+                var targetState = state.GetValueOrDefault(target);
+                if (targetState == 0)
+                {
+                    Visit(target);
+                }
+                else if (targetState == 1 && stackIndex.TryGetValue(target, out var cycleStart))
+                {
+                    for (var i = cycleStart; i < stack.Count; i++)
+                    {
+                        cyclic.Add(stack[i]);
+                    }
+                }
+            }
+
+            stackIndex.Remove(declaration);
+            stack.RemoveAt(stack.Count - 1);
+            state[declaration] = 2;
+        }
+
+        foreach (var declaration in declarations)
+        {
+            if (!state.ContainsKey(declaration.Declaration))
+            {
+                Visit(declaration.Declaration);
+            }
+        }
+
+        return cyclic;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getBaseConstructorTypeOfClass reports TS2506 when base
+    // constructor resolution re-enters a class declaration. checkPropertyNotUsedBeforeDeclaration
+    // and checkResolvedBlockScopedVariable report TS2449 for a non-ambient class referenced in
+    // a heritage expression before its declaration in the same source file.
+    private void CheckClassHeritageDeclarationDiagnostics(ClassDeclarationSyntax declaration)
+    {
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is null ||
+            _cyclicClassHeritageDeclarations is null ||
+            !_classHeritageDeclarations.TryGetValue(declaration, out var info) ||
+            !_reportedClassHeritageDeclarations.Add(declaration) ||
+            declaration.Name is not { } className)
+        {
+            return;
+        }
+
+        if (_cyclicClassHeritageDeclarations.Contains(declaration))
+        {
+            Report(className.Span, 2506, DiagnosticMessages.Format(2506, className.Value));
+        }
+
+        foreach (var baseInfo in info.Bases)
+        {
+            foreach (var reference in baseInfo.ClassReferences)
+            {
+                if (!_classHeritageDeclarations.TryGetValue(reference.Declaration, out var targetInfo) ||
+                    targetInfo.IsAmbient ||
+                    !ReferenceEquals(reference.Declaration.Source, declaration.Source) ||
+                    reference.Declaration.Span.Start <= reference.ReferenceSpan.Start ||
+                    reference.Declaration.Name is not { } targetName)
+                {
+                    continue;
+                }
+
+                Report(reference.ReferenceSpan, 2449, DiagnosticMessages.Format(2449, targetName.Value));
+            }
+        }
+    }
+}
+

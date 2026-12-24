@@ -34,10 +34,19 @@ public sealed partial class Checker
         }
 
         CheckPrivateIdentifierAssignmentsOutsideClassBodies();
+        PrepareClassHeritageDeclarations();
 
         foreach (var statement in _sourceFile.Statements)
         {
             CheckClassDeclarationStatement(statement, [], inAmbientContext: false);
+        }
+
+        if (_classHeritageDeclarationOrder is not null)
+        {
+            foreach (var declaration in _classHeritageDeclarationOrder)
+            {
+                CheckClassHeritageDeclarationDiagnostics(declaration);
+            }
         }
     }
 
@@ -1082,7 +1091,8 @@ public sealed partial class Checker
                 CheckInterfaceMemberDuplicates(interfaceDeclaration);
                 CheckInterfaceDeclarationHeritage(interfaceDeclaration, namespacePath);
                 break;
-            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
+            case ModuleDeclarationSyntax module
+                when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(module) is { } moduleBlock:
                 var ambient = inAmbientContext || (module.Modifiers & SyntaxModifiers.Declare) != 0;
                 var nestedPath = module.Name is IdentifierNameSyntax moduleName
                     ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
@@ -1774,6 +1784,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
+        CheckClassHeritageDeclarationDiagnostics(declaration);
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassExtendsConstructorTypes(declaration);
         CheckClassMemberComputedPropertyNames(declaration.Members);
