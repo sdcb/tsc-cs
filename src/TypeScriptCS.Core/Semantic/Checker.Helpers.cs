@@ -3400,6 +3400,13 @@ public sealed partial class Checker
             }
         }
 
+        return ReduceContextCandidatesByDiscriminants(candidates, discriminators);
+    }
+
+    private List<TsType> ReduceContextCandidatesByDiscriminants(
+        IReadOnlyList<TsType> candidates,
+        IReadOnlyList<(string Name, TsType SourceType)> discriminators)
+    {
         if (discriminators.Count == 0)
         {
             return candidates.ToList();
@@ -3534,6 +3541,189 @@ public sealed partial class Checker
         return nonUniform &&
             hasLiteral &&
             !propertyTypes.Any(ContainsUnresolvedTypeParameter);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/jsx.go discriminateContextualTypeByJSXAttributes. When props are a union,
+    // direct JSX attributes act like object-literal discriminants before contextual property
+    // lookup. Optional union properties omitted from the JSX attributes contribute undefined.
+    private TsType DiscriminateJsxContextualProps(JsxAttributesSyntax attributes, TsType rawProps)
+    {
+        var props = TypeRelations.Materialize(rawProps);
+        if (props is not UnionType union || union.Types.Count < 2)
+        {
+            return props;
+        }
+
+        var candidates = union.Types;
+        var discriminators = new List<(string Name, TsType SourceType)>();
+        var directlySpecified = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var element in attributes.Properties)
+        {
+            if (element is not JsxAttributeSyntax attribute)
+            {
+                continue;
+            }
+
+            var name = attribute.Name.Value;
+            directlySpecified.Add(name);
+            if (IsUnionDiscriminantProperty(candidates, name) &&
+                TryGetJsxAttributeDiscriminantType(attribute, out var sourceType))
+            {
+                discriminators.Add((name, sourceType));
+            }
+        }
+
+        var propertyNames = new List<string>();
+        var seenPropertyNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in candidates)
+        {
+            CollectDeclaredJsxPropertyNames(candidate, propertyNames, seenPropertyNames, 0);
+        }
+
+        foreach (var name in propertyNames)
+        {
+            if (directlySpecified.Contains(name) ||
+                !IsUnionDiscriminantProperty(candidates, name) ||
+                !IsOptionalUnionProperty(candidates, name))
+            {
+                continue;
+            }
+
+            discriminators.Add((name, PrimitiveType.Undefined));
+        }
+
+        if (discriminators.Count == 0)
+        {
+            return props;
+        }
+
+        var reduced = ReduceContextCandidatesByDiscriminants(candidates, discriminators);
+        if (reduced.Count == candidates.Count)
+        {
+            return props;
+        }
+
+        if (reduced.Count == 1)
+        {
+            return reduced[0];
+        }
+
+        return new UnionType(reduced) { AliasDisplayName = union.AliasDisplayName };
+    }
+
+    private static bool TryGetJsxAttributeDiscriminantType(JsxAttributeSyntax attribute, out TsType type)
+    {
+        if (attribute.Initializer is null)
+        {
+            type = new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean);
+            return true;
+        }
+
+        if (attribute.Initializer is JsxExpressionSyntax expression)
+        {
+            if (expression.Expression is null)
+            {
+                type = PrimitiveType.Any;
+                return false;
+            }
+
+            return TryGetLiteralDiscriminantType(expression.Expression, out type);
+        }
+
+        return TryGetLiteralDiscriminantType(attribute.Initializer, out type);
+    }
+
+    private static void CollectDeclaredJsxPropertyNames(
+        TsType rawType,
+        List<string> names,
+        HashSet<string> seen,
+        int depth)
+    {
+        if (depth > 32)
+        {
+            return;
+        }
+
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType obj:
+                foreach (var property in obj.Properties)
+                {
+                    if (seen.Add(property.Name))
+                    {
+                        names.Add(property.Name);
+                    }
+                }
+
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectDeclaredJsxPropertyNames(member, names, seen, depth + 1);
+                }
+
+                break;
+            case TypeParameterType { Constraint: { } constraint }:
+                CollectDeclaredJsxPropertyNames(constraint, names, seen, depth + 1);
+                break;
+        }
+    }
+
+    private static bool IsOptionalUnionProperty(IReadOnlyList<TsType> candidates, string name)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (!TryGetDeclaredJsxPropertyOptionality(candidate, name, out var isOptional, 0) || isOptional)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryGetDeclaredJsxPropertyOptionality(
+        TsType rawType,
+        string name,
+        out bool isOptional,
+        int depth)
+    {
+        isOptional = false;
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType obj:
+                var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                if (property is null)
+                {
+                    return false;
+                }
+
+                isOptional = property.IsOptional;
+                return true;
+            case IntersectionType intersection:
+                var found = false;
+                isOptional = true;
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetDeclaredJsxPropertyOptionality(member, name, out var memberOptional, depth + 1))
+                    {
+                        found = true;
+                        isOptional &= memberOptional;
+                    }
+                }
+
+                return found;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetDeclaredJsxPropertyOptionality(constraint, name, out isOptional, depth + 1);
+            default:
+                return false;
+        }
     }
 
     private static bool TryGetDeclaredPropertyTypeForDiscriminant(
@@ -5275,11 +5465,26 @@ public sealed partial class Checker
         TsType ReturnType,
         bool IsConstruct);
 
+    private sealed class JsxSpreadResult(JsxSpreadAttributeSyntax syntax)
+    {
+        public JsxSpreadAttributeSyntax Syntax { get; } = syntax;
+
+        public List<TsProperty> Properties { get; set; } = [];
+    }
+
+    private readonly record struct JsxAttributeOperation(int DirectIndex, int SpreadIndex, bool IsChildren);
+
     private sealed class JsxAttributesResult
     {
         public List<TsProperty> RawProperties { get; } = [];
 
         public List<(JsxAttributeSyntax Attribute, string Name, TextSpan NameSpan, TsType RawType)> Direct { get; } = [];
+
+        public List<JsxSpreadResult> Spreads { get; } = [];
+
+        public List<JsxAttributeOperation> Operations { get; } = [];
+
+        public TsProperty? ChildrenProperty { get; set; }
 
         public bool HasSpread { get; set; }
 
@@ -5713,7 +5918,8 @@ public sealed partial class Checker
         if (IsJsxIntrinsicTagName(tagName))
         {
             var intrinsicProps = ResolveJsxIntrinsicAttributesType(tagName, elementSpan, reportDiagnostics: true);
-            var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps, children: children);
+            var intrinsicContextProps = DiscriminateJsxContextualProps(attributes, intrinsicProps);
+            var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicContextProps, children: children);
             CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
             CheckJsxElementTypeConstraint(
                 tagName,
@@ -5765,7 +5971,8 @@ public sealed partial class Checker
             if (TryFindJsxProperty(intrinsicElementsType, literalTagName, out var intrinsicProperty))
             {
                 var intrinsicProps = GetJsxAssignablePropertyType(intrinsicProperty);
-                var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps, children: children);
+                var intrinsicContextProps = DiscriminateJsxContextualProps(attributes, intrinsicProps);
+                var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicContextProps, children: children);
                 CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
                 CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
 
@@ -5837,7 +6044,7 @@ public sealed partial class Checker
         var elementType = elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);
         if (propsForCheck is not null)
         {
-            RecheckJsxAttributeCallbacks(rawAttributes, propsForCheck, propsForContext);
+            RecheckJsxAttributeCallbacks(rawAttributes, attributes, propsForCheck, propsForContext);
             CheckJsxAttributes(tagName, rawAttributes, propsForCheck);
         }
 
@@ -5893,12 +6100,43 @@ public sealed partial class Checker
                     {
                         rawType = EvaluateRawJsxAttribute(attribute, attributeContext);
                     }
+                    var directIndex = result.Direct.Count;
                     result.Direct.Add((attribute, name, attribute.Name.Span, rawType));
+                    result.Operations.Add(new JsxAttributeOperation(directIndex, -1, false));
                     SetJsxAttributeProperty(result.RawProperties, new TsProperty(name, rawType, false, false));
                     break;
                 case JsxSpreadAttributeSyntax spread:
                     result.HasSpread = true;
-                    var rawSpreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                    var deferredSpread = deferCallbackDiagnostics && effectiveProps is null;
+                    TsType rawSpreadType;
+                    if (deferredSpread)
+                    {
+                        _diagnosticSuppressionDepth++;
+                        try
+                        {
+                            rawSpreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                        }
+                        finally
+                        {
+                            _diagnosticSuppressionDepth--;
+                        }
+                    }
+                    else if (effectiveProps is not null && !IsJsxUnconstrainedProps(effectiveProps))
+                    {
+                        rawSpreadType = TypeRelations.Materialize(CheckExpressionWithContextResult(
+                            spread.Expression,
+                            effectiveProps,
+                            reportContextualMismatches: false).Type);
+                    }
+                    else
+                    {
+                        rawSpreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                    }
+
+                    var spreadIndex = result.Spreads.Count;
+                    var spreadResult = new JsxSpreadResult(spread);
+                    result.Spreads.Add(spreadResult);
+                    result.Operations.Add(new JsxAttributeOperation(-1, spreadIndex, false));
                     if (rawSpreadType.IsAny)
                     {
                         result.HasSpreadAny = true;
@@ -5907,6 +6145,7 @@ public sealed partial class Checker
 
                     if (rawSpreadType is ObjectType spreadObject)
                     {
+                        spreadResult.Properties = spreadObject.Properties.ToList();
                         foreach (var spreadProperty in spreadObject.Properties)
                         {
                             SetJsxAttributeProperty(result.RawProperties, spreadProperty);
@@ -5939,13 +6178,14 @@ public sealed partial class Checker
                     }
 
                     result.ChildrenPropertyName = childrenPropertyName;
-                    SetJsxAttributeProperty(
-                        result.RawProperties,
-                        new TsProperty(
-                            childrenPropertyName,
-                            BuildJsxChildrenType(childTypes, effectiveProps, childrenPropertyName),
-                            false,
-                            false));
+                    var childrenProperty = new TsProperty(
+                        childrenPropertyName,
+                        BuildJsxChildrenType(childTypes, effectiveProps, childrenPropertyName),
+                        false,
+                        false);
+                    result.ChildrenProperty = childrenProperty;
+                    SetJsxAttributeProperty(result.RawProperties, childrenProperty);
+                    result.Operations.Add(new JsxAttributeOperation(-1, -1, true));
                 }
             }
         }
@@ -6031,11 +6271,44 @@ public sealed partial class Checker
         }
     }
 
+    private static void RebuildJsxRawProperties(JsxAttributesResult raw)
+    {
+        raw.RawProperties.Clear();
+        foreach (var operation in raw.Operations)
+        {
+            if (operation.DirectIndex >= 0)
+            {
+                var entry = raw.Direct[operation.DirectIndex];
+                SetJsxAttributeProperty(
+                    raw.RawProperties,
+                    new TsProperty(entry.Name, entry.RawType, false, false));
+            }
+            else if (operation.SpreadIndex >= 0)
+            {
+                foreach (var property in raw.Spreads[operation.SpreadIndex].Properties)
+                {
+                    SetJsxAttributeProperty(raw.RawProperties, property);
+                }
+            }
+            else if (operation.IsChildren && raw.ChildrenProperty is { } childrenProperty)
+            {
+                SetJsxAttributeProperty(raw.RawProperties, childrenProperty);
+            }
+        }
+    }
+
     private void RecheckJsxAttributeCallbacks(
         JsxAttributesResult raw,
+        JsxAttributesSyntax attributes,
         TsType? propsForCheck,
         TsType? propsForContext)
     {
+        var checkedContext = propsForCheck is null
+            ? null
+            : DiscriminateJsxContextualProps(attributes, propsForCheck);
+        var fallbackContext = propsForContext is null
+            ? null
+            : DiscriminateJsxContextualProps(attributes, propsForContext);
         for (var i = 0; i < raw.Direct.Count; i++)
         {
             var entry = raw.Direct[i];
@@ -6046,17 +6319,17 @@ public sealed partial class Checker
             }
 
             FunctionType? checkedFunction = null;
-            if (propsForCheck is not null &&
-                !IsJsxUnconstrainedProps(propsForCheck) &&
-                TryFindJsxProperty(propsForCheck, entry.Name, out var checkedProperty))
+            if (checkedContext is not null &&
+                !IsJsxUnconstrainedProps(checkedContext) &&
+                TryFindJsxProperty(checkedContext, entry.Name, out var checkedProperty))
             {
                 checkedFunction = FindContextualFunctionType(checkedProperty.Type);
             }
 
             FunctionType? contextualFunction = null;
-            if (propsForContext is not null &&
-                !IsJsxUnconstrainedProps(propsForContext) &&
-                TryFindJsxProperty(propsForContext, entry.Name, out var contextualProperty))
+            if (fallbackContext is not null &&
+                !IsJsxUnconstrainedProps(fallbackContext) &&
+                TryFindJsxProperty(fallbackContext, entry.Name, out var contextualProperty))
             {
                 contextualFunction = FindContextualFunctionType(contextualProperty.Type);
             }
@@ -6072,6 +6345,32 @@ public sealed partial class Checker
                 : CheckExpression(expression);
             raw.Direct[i] = (entry.Attribute, entry.Name, entry.NameSpan, updatedType);
             SetJsxAttributeProperty(raw.RawProperties, new TsProperty(entry.Name, updatedType, false, false));
+        }
+
+        if (raw.Spreads.Count > 0)
+        {
+            var spreadContext = checkedContext is not null && !IsJsxUnconstrainedProps(checkedContext)
+                ? checkedContext
+                : fallbackContext is not null && !IsJsxUnconstrainedProps(fallbackContext)
+                    ? fallbackContext
+                    : null;
+            var hasSpreadAny = false;
+            foreach (var spread in raw.Spreads)
+            {
+                var spreadType = spreadContext is null
+                    ? TypeRelations.Materialize(CheckExpression(spread.Syntax.Expression))
+                    : TypeRelations.Materialize(CheckExpressionWithContextResult(
+                        spread.Syntax.Expression,
+                        spreadContext,
+                        reportContextualMismatches: false).Type);
+                spread.Properties = spreadType is ObjectType spreadObject
+                    ? spreadObject.Properties.ToList()
+                    : [];
+                hasSpreadAny |= spreadType.IsAny;
+            }
+
+            raw.HasSpreadAny = hasSpreadAny;
+            RebuildJsxRawProperties(raw);
         }
     }
 
