@@ -1141,7 +1141,7 @@ internal static class TypeOperations
                 continue;
             }
 
-            var isOptional = mapped.IsOptional;
+            var isOptional = mapped.IsOptional && !mapped.RemoveOptional;
             var isReadonly = mapped.IsReadonly;
             TsProperty? sourceProperty = null;
             if (projectedSource is not null && TryGetLiteralKey(keyType, out var keyName))
