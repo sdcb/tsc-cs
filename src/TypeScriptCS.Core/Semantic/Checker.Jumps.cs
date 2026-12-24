@@ -53,6 +53,11 @@ public sealed partial class Checker
     {
         var switchType = CheckExpression(statement.Expression);
         var entryState = _flow.Clone();
+        if (IsTrueSwitchExpression(statement.Expression))
+        {
+            return CheckTrueSwitchStatement(statement, switchType, entryState);
+        }
+
         var result = new FlowResult();
         FlowState? fallthrough = null;
         var priorCaseValues = new List<TsType>();
@@ -150,6 +155,139 @@ public sealed partial class Checker
             _jumpContexts.Pop();
             _localScopes.Pop();
         }
+    }
+
+    private static bool IsTrueSwitchExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is LiteralExpressionSyntax { Kind: SyntaxKind.TrueLiteralExpression };
+    }
+
+    private FlowResult CheckTrueSwitchStatement(
+        SwitchStatementSyntax statement,
+        TsType switchType,
+        FlowState entryState)
+    {
+        var result = new FlowResult();
+        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
+        try
+        {
+            var caseEqualStates = new Dictionary<CaseClauseSyntax, FlowState>();
+            var noMatchState = entryState.Clone();
+            var hasDefault = false;
+            foreach (var clause in statement.Clauses)
+            {
+                if (clause is not CaseClauseSyntax caseClause)
+                {
+                    hasDefault = true;
+                    continue;
+                }
+
+                _flow = noMatchState.Clone();
+                var checkedCaseType = CheckExpression(caseClause.Expression);
+                if (!TypeRelations.AreComparable(switchType, checkedCaseType))
+                {
+                    Report(
+                        caseClause.Expression.Span,
+                        2678,
+                        DiagnosticMessages.Format(2678, checkedCaseType.DisplayName, switchType.DisplayName));
+                }
+
+                var afterCaseExpression = _flow.Clone();
+                caseEqualStates[caseClause] = NarrowCheckerStateForCondition(
+                    afterCaseExpression,
+                    caseClause.Expression,
+                    whenTrue: true);
+                noMatchState = NarrowCheckerStateForCondition(
+                    afterCaseExpression,
+                    caseClause.Expression,
+                    whenTrue: false);
+            }
+
+            var defaultEntry = noMatchState.Clone();
+            FlowState? fallthrough = null;
+            foreach (var clause in statement.Clauses)
+            {
+                var directEntry = clause is CaseClauseSyntax caseClause
+                    ? caseEqualStates[caseClause]
+                    : defaultEntry;
+                _flow = fallthrough is null
+                    ? directEntry.Clone()
+                    : MergeStates([directEntry.Clone(), fallthrough]) ?? fallthrough.Clone();
+                var clauseNormals = new List<FlowState> { _flow.Clone() };
+                foreach (var child in clause.Statements)
+                {
+                    _flow = MergeStates(clauseNormals) ?? new FlowState { IsUnreachable = true };
+                    var childResult = CheckStatement(child);
+                    result.Terminating.AddRange(childResult.Terminating);
+                    result.Breaks.AddRange(childResult.Breaks);
+                    result.Continues.AddRange(childResult.Continues);
+                    clauseNormals = childResult.Normals.ToList();
+                    if (clauseNormals.Count == 0)
+                    {
+                        break;
+                    }
+                }
+
+                fallthrough = MergeStates(clauseNormals);
+            }
+
+            if (fallthrough is not null)
+            {
+                result.Normals.Add(fallthrough);
+            }
+
+            foreach (var breakState in result.Breaks)
+            {
+                breakState.JumpKind = FlowJumpKind.None;
+            }
+
+            result.Normals.AddRange(result.Breaks);
+            result.Breaks.Clear();
+            if (!hasDefault && !IsFlowStateImpossible(noMatchState))
+            {
+                result.Normals.Add(noMatchState);
+            }
+
+            _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            return result;
+        }
+        finally
+        {
+            _jumpContexts.Pop();
+            _localScopes.Pop();
+        }
+    }
+
+    private static bool IsFlowStateImpossible(FlowState state)
+    {
+        if (state.IsUnreachable)
+        {
+            return true;
+        }
+
+        foreach (var type in state.Narrowed.Values)
+        {
+            if (TypeRelations.Materialize(type) is PrimitiveType { IsNever: true })
+            {
+                return true;
+            }
+        }
+
+        foreach (var type in state.Paths.Values)
+        {
+            if (TypeRelations.Materialize(type) is PrimitiveType { IsNever: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool IsFlowExpressionUnreachable(FlowState state, ExpressionSyntax expression)

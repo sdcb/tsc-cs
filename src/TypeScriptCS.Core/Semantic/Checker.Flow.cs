@@ -1055,6 +1055,24 @@ public sealed partial class Checker
             return true;
         }
 
+        if (left is UnionType leftUnion && right is UnionType rightUnion)
+        {
+            return leftUnion.Types.Count == rightUnion.Types.Count &&
+                leftUnion.Types.All(leftMember =>
+                    rightUnion.Types.Any(rightMember => FlowTypesMatch(leftMember, rightMember))) &&
+                rightUnion.Types.All(rightMember =>
+                    leftUnion.Types.Any(leftMember => FlowTypesMatch(leftMember, rightMember)));
+        }
+
+        if (left is IntersectionType leftIntersection && right is IntersectionType rightIntersection)
+        {
+            return leftIntersection.Types.Count == rightIntersection.Types.Count &&
+                leftIntersection.Types.All(leftMember =>
+                    rightIntersection.Types.Any(rightMember => FlowTypesMatch(leftMember, rightMember))) &&
+                rightIntersection.Types.All(rightMember =>
+                    leftIntersection.Types.Any(leftMember => FlowTypesMatch(leftMember, rightMember)));
+        }
+
         return left.DisplayName == right.DisplayName;
     }
 

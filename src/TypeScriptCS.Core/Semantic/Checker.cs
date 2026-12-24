@@ -14376,10 +14376,7 @@ public sealed partial class Checker
         if (missingMembers.Count > 0)
         {
             var message = DiagnosticMessages.Format(2339, propertyName, union.DisplayName);
-            foreach (var missing in missingMembers)
-            {
-                message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missing.DisplayName);
-            }
+            message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missingMembers[0].DisplayName);
 
             Report(nameSpan, 2339, message);
             return ErrorType.Instance;
