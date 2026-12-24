@@ -711,7 +711,11 @@ public sealed partial class Checker
             if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
             {
                 var mismatchSpan = symbol.IsConst ? declaration.Initializer!.Span : declaration.Name.Span;
-                ReportRelationFailure(checkedInitializerType, declaredType, mismatchSpan, 2322);
+                var displayedInitializerType = GetFreshLiteralRelationDisplayType(
+                    checkedInitializerType,
+                    declaredType,
+                    declaration.Initializer);
+                ReportRelationFailure(displayedInitializerType, declaredType, mismatchSpan, 2322);
             }
 
             return;
@@ -2563,7 +2567,11 @@ public sealed partial class Checker
                 var patternType = initializerType ?? declaredType ?? PrimitiveType.Any;
                 if (declaredType is not null && initializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(initializerType, declaredType))
                 {
-                    ReportRelationFailure(initializerType, declaredType, declaration.Name.Span, 2322);
+                    var displayedInitializerType = GetFreshLiteralRelationDisplayType(
+                        initializerType,
+                        declaredType,
+                        declaration.Initializer);
+                    ReportRelationFailure(displayedInitializerType, declaredType, declaration.Name.Span, 2322);
                 }
 
                 if (_localScopes.Count > 0)
@@ -2621,7 +2629,11 @@ public sealed partial class Checker
                 : initializerType;
             if (declaredType is not null && checkedInitializerType is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
             {
-                ReportRelationFailure(checkedInitializerType, declaredType, declaration.Name.Span, 2322);
+                var displayedInitializerType = GetFreshLiteralRelationDisplayType(
+                    checkedInitializerType,
+                    declaredType,
+                    declaration.Initializer);
+                ReportRelationFailure(displayedInitializerType, declaredType, declaration.Name.Span, 2322);
             }
 
             if (initializerType is not null)
@@ -3160,7 +3172,9 @@ public sealed partial class Checker
         SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
         SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean),
         SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
-        SyntaxKind.NoSubstitutionTemplateLiteral => PrimitiveType.String,
+        SyntaxKind.NoSubstitutionTemplateLiteral => new LiteralType(
+            new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)),
+            PrimitiveType.String),
         _ => PrimitiveType.Any,
     };
 
@@ -5416,18 +5430,25 @@ public sealed partial class Checker
                 continue;
             }
 
-            var displayedSource = argumentTypes[i] is LiteralType && !ShouldPreserveLiteral(target)
-                ? WidenType(argumentTypes[i])
-                : argumentTypes[i];
-            if (TypeRelations.TryCheckAssignable(displayedSource, target, out var failure))
+            if (TypeRelations.TryCheckAssignable(argumentTypes[i], target, out var failure))
             {
                 continue;
             }
 
-            var inner = DiagnosticMessages.Format(2345, displayedSource.DisplayName, target.DisplayName);
-            if (failure.Chain.Count > 0)
+            var displayedSource = argumentTypes[i] is LiteralType && !ShouldPreserveLiteral(target)
+                ? WidenType(argumentTypes[i])
+                : GetFreshLiteralRelationDisplayType(argumentTypes[i], target, argumentExpressions[i]);
+            var relationFailure = failure;
+            if (!ReferenceEquals(displayedSource, argumentTypes[i]) &&
+                !TypeRelations.TryCheckAssignable(displayedSource, target, out var displayFailure))
             {
-                inner += "\n" + string.Join("\n", failure.Chain);
+                relationFailure = displayFailure;
+            }
+
+            var inner = DiagnosticMessages.Format(2345, displayedSource.DisplayName, target.DisplayName);
+            if (relationFailure.Chain.Count > 0)
+            {
+                inner += "\n" + string.Join("\n", relationFailure.Chain);
             }
 
             var indented = string.Join("\n", inner.Split('\n').Select(static line => "    " + line));
@@ -7981,7 +8002,12 @@ public sealed partial class Checker
                 !AreKnownIdentical(argumentTypes[i], target) &&
                 !IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
             {
-                ReportArgumentFailure(argumentTypes[i], target, argumentExpressions[i].Span, mismatchCode);
+                ReportArgumentFailure(
+                    argumentTypes[i],
+                    target,
+                    argumentExpressions[i].Span,
+                    mismatchCode,
+                    argumentExpressions[i]);
             }
         }
     }
@@ -8022,27 +8048,624 @@ public sealed partial class Checker
         return false;
     }
 
-    private void ReportArgumentFailure(TsType source, TsType target, TextSpan span, int mismatchCode)
+    private void ReportArgumentFailure(
+        TsType source,
+        TsType target,
+        TextSpan span,
+        int mismatchCode,
+        ExpressionSyntax? sourceExpression = null)
     {
-        var displayedSource = source is LiteralType && !ShouldPreserveLiteral(target) ? WidenType(source) : source;
-        if (TypeRelations.TryCheckAssignable(displayedSource, target, out var failure))
+        if (TypeRelations.TryCheckAssignable(source, target, out var failure))
         {
             return;
+        }
+
+        var displayedSource = source is LiteralType && !ShouldPreserveLiteral(target)
+            ? WidenType(source)
+            : GetFreshLiteralRelationDisplayType(source, target, sourceExpression);
+        var relationFailure = failure;
+        if (!ReferenceEquals(displayedSource, source) &&
+            !TypeRelations.TryCheckAssignable(displayedSource, target, out var displayFailure))
+        {
+            relationFailure = displayFailure;
         }
 
         if (mismatchCode == 2345)
         {
             var message = DiagnosticMessages.Format(2345, displayedSource.DisplayName, target.DisplayName);
-            if (failure.Chain.Count > 0)
+            if (relationFailure.Chain.Count > 0)
             {
-                message += "\n" + string.Join("\n", failure.Chain);
+                message += "\n" + string.Join("\n", relationFailure.Chain);
             }
 
             Report(span, 2345, message);
         }
         else
         {
-            Report(span, mismatchCode, failure.Format());
+            Report(span, mismatchCode, relationFailure.Format());
+        }
+    }
+
+    private TsType GetFreshLiteralRelationDisplayType(
+        TsType rawSource,
+        TsType? rawTarget,
+        ExpressionSyntax? sourceExpression)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var canBeFreshCompound =
+            source is ObjectType { Name: null, AliasDisplayName: null } or ArrayType ||
+            source is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is ObjectType { Name: null, AliasDisplayName: null } or ArrayType);
+        if (!canBeFreshCompound || !IsFreshLiteralSourceExpression(sourceExpression))
+        {
+            return source;
+        }
+
+        return WidenFreshLiteralRelationDisplayType(
+            source,
+            rawTarget is null ? null : TypeRelations.Materialize(rawTarget),
+            0,
+            sourceExpression);
+    }
+
+    private bool IsFreshLiteralSourceExpression(
+        ExpressionSyntax? expression,
+        HashSet<ValueSymbol>? active = null,
+        int depth = 0)
+    {
+        if (expression is null || depth > 32)
+        {
+            return false;
+        }
+
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax:
+                return true;
+            case ConditionalExpressionSyntax conditional:
+                return IsFreshLiteralSourceExpression(conditional.WhenTrue, active, depth + 1) &&
+                    IsFreshLiteralSourceExpression(conditional.WhenFalse, active, depth + 1);
+            case IdentifierExpressionSyntax identifier
+                when TryLookupValueIncludingGlobals(identifier.Value, out var symbol):
+                if (!symbol.IsConst ||
+                    symbol.VariableDeclaration is not { Type: null, Initializer: { } initializer } declaration ||
+                    !ReferenceEquals(declaration.Source, identifier.Source) ||
+                    declaration.Span.Start >= identifier.Span.Start)
+                {
+                    return false;
+                }
+
+                active ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(symbol))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    return IsFreshLiteralSourceExpression(initializer, active, depth + 1);
+                }
+                finally
+                {
+                    active.Remove(symbol);
+                }
+        }
+
+        return false;
+    }
+
+    private TsType WidenFreshLiteralRelationDisplayType(
+        TsType rawSource,
+        TsType? rawTarget,
+        int depth,
+        ExpressionSyntax? sourceExpression = null)
+    {
+        if (depth > 32)
+        {
+            return TypeRelations.Materialize(rawSource);
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        var target = rawTarget is null ? null : TypeRelations.Materialize(rawTarget);
+        switch (source)
+        {
+            case LiteralType:
+                return target is not null && ShouldPreserveLiteral(target)
+                    ? source
+                    : WidenType(source);
+            case UnionType union:
+                var members = union.Types
+                    .Select(member => WidenFreshLiteralRelationDisplayType(member, target, depth + 1, sourceExpression))
+                    .ToArray();
+                if (members.Length == union.Types.Count)
+                {
+                    var unchanged = true;
+                    for (var i = 0; i < members.Length; i++)
+                    {
+                        unchanged &= ReferenceEquals(members[i], union.Types[i]);
+                    }
+
+                    if (unchanged)
+                    {
+                        return source;
+                    }
+                }
+
+                var rebuilt = CreateCollapsedUnion(members);
+                if (rebuilt is UnionType rebuiltUnion)
+                {
+                    rebuiltUnion.AliasDisplayName = union.AliasDisplayName;
+                }
+
+                return rebuilt;
+            case ArrayType array:
+                var elementTarget = GetRelationDisplayArrayElementType(target);
+                var elementType = WidenFreshLiteralRelationDisplayType(array.ElementType, elementTarget, depth + 1);
+                return ReferenceEquals(elementType, array.ElementType)
+                    ? source
+                    : new ArrayType(elementType, array.IsReadonly);
+            case ObjectType { Name: null, AliasDisplayName: null } obj:
+                var objectLiteral = TryGetFreshObjectLiteralExpression(sourceExpression, out var resolvedLiteral, null, 0)
+                    ? resolvedLiteral
+                    : null;
+                var targetIndexType = GetRelationDisplayIndexType(target, PrimitiveType.String);
+                var properties = obj.Properties
+                    .Select(property =>
+                    {
+                        var propertyTarget = GetRelationDisplayPropertyType(target, property.Name) ?? targetIndexType;
+                        var shouldWiden = true;
+                        ExpressionSyntax? propertyExpression = null;
+                        if (objectLiteral is not null)
+                        {
+                            (shouldWiden, propertyExpression) = GetFreshMutableObjectProperty(
+                                objectLiteral,
+                                property.Name,
+                                null,
+                                depth + 1);
+                        }
+
+                        var propertyType = shouldWiden
+                            ? WidenFreshLiteralRelationDisplayType(
+                                property.Type,
+                                propertyTarget,
+                                depth + 1,
+                                propertyExpression)
+                            : property.Type;
+                        return ReferenceEquals(propertyType, property.Type)
+                            ? property
+                            : property with { Type = propertyType };
+                    })
+                    .ToArray();
+                var indexValueType = obj.IndexValueType is null
+                    ? null
+                    : WidenFreshLiteralRelationDisplayType(obj.IndexValueType, targetIndexType, depth + 1);
+                var indexSignatures = obj.IndexSignatures
+                    .Select(signature =>
+                    {
+                        var signatureTarget = GetRelationDisplayIndexType(target, signature.KeyType) ?? targetIndexType;
+                        var valueType = WidenFreshLiteralRelationDisplayType(signature.ValueType, signatureTarget, depth + 1);
+                        return ReferenceEquals(valueType, signature.ValueType)
+                            ? signature
+                            : new IndexSignatureType(signature.KeyType, valueType, signature.IsReadonly);
+                    })
+                    .ToArray();
+                return new ObjectType(
+                    null,
+                    () => properties,
+                    indexValueType: indexValueType,
+                    constructSignatures: obj.ConstructSignatures,
+                    callSignatures: obj.CallSignatures,
+                    indexSignatures: indexSignatures);
+            default:
+                return source;
+        }
+    }
+
+    private bool TryGetFreshObjectLiteralExpression(
+        ExpressionSyntax? expression,
+        out ObjectLiteralExpressionSyntax objectLiteral,
+        HashSet<ValueSymbol>? active,
+        int depth)
+    {
+        objectLiteral = null!;
+        if (expression is null || depth > 32)
+        {
+            return false;
+        }
+
+        expression = UnwrapParentheses(expression);
+        if (expression is ObjectLiteralExpressionSyntax literal)
+        {
+            objectLiteral = literal;
+            return true;
+        }
+
+        if (expression is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
+            !symbol.IsConst ||
+            symbol.VariableDeclaration is not { Type: null, Initializer: { } initializer } declaration ||
+            !ReferenceEquals(declaration.Source, identifier.Source) ||
+            declaration.Span.Start >= identifier.Span.Start)
+        {
+            return false;
+        }
+
+        active ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryGetFreshObjectLiteralExpression(initializer, out objectLiteral, active, depth + 1);
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
+    }
+
+    private (bool ShouldWiden, ExpressionSyntax? ValueExpression) GetFreshMutableObjectProperty(
+        ObjectLiteralExpressionSyntax literal,
+        string propertyName,
+        HashSet<ValueSymbol>? active,
+        int depth)
+    {
+        foreach (var element in literal.Properties)
+        {
+            switch (element)
+            {
+                case PropertyAssignmentSyntax property
+                    when string.Equals(GetPropertyName(property.Name), propertyName, StringComparison.Ordinal):
+                    return (IsFreshMutableValueExpression(property.Initializer, active, depth + 1), property.Initializer);
+                case ShorthandPropertyAssignmentSyntax shorthand
+                    when string.Equals(shorthand.Name.Value, propertyName, StringComparison.Ordinal):
+                    if (shorthand.Initializer is { } shorthandInitializer)
+                    {
+                        return (IsFreshMutableValueExpression(shorthandInitializer, active, depth + 1), shorthandInitializer);
+                    }
+
+                    var shorthandExpression = new IdentifierExpressionSyntax(shorthand.Name.Source, shorthand.Name.Span);
+                    return (
+                        IsFreshMutableIdentifierValue(
+                            shorthandExpression.Value,
+                            shorthandExpression.Source,
+                            shorthandExpression.Span,
+                            active,
+                            depth + 1),
+                        shorthandExpression);
+            }
+        }
+
+        foreach (var element in literal.Properties)
+        {
+            if (element is SpreadAssignmentSyntax spread &&
+                IsFreshMutableValueExpression(spread.Expression, active, depth + 1))
+            {
+                return (true, spread.Expression);
+            }
+        }
+
+        return (false, null);
+    }
+
+    private bool IsFreshMutableValueExpression(
+        ExpressionSyntax expression,
+        HashSet<ValueSymbol>? active,
+        int depth)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case LiteralExpressionSyntax or
+                TemplateExpressionSyntax or
+                PrefixUnaryExpressionSyntax or
+                BinaryExpressionSyntax or
+                ObjectLiteralExpressionSyntax or
+                ArrayLiteralExpressionSyntax:
+                return true;
+            case ConditionalExpressionSyntax conditional:
+                return IsFreshMutableValueExpression(conditional.WhenTrue, active, depth + 1) &&
+                    IsFreshMutableValueExpression(conditional.WhenFalse, active, depth + 1);
+            case IdentifierExpressionSyntax identifier:
+                return IsFreshMutableIdentifierValue(
+                    identifier.Value,
+                    identifier.Source,
+                    identifier.Span,
+                    active,
+                    depth + 1);
+            case PropertyAccessExpressionSyntax propertyAccess:
+                return TryGetFreshObjectLiteralExpression(
+                        propertyAccess.Expression,
+                        out var accessLiteral,
+                        active,
+                        depth + 1) &&
+                    GetFreshMutableObjectProperty(accessLiteral, propertyAccess.Name.Value, active, depth + 1).ShouldWiden;
+            case ElementAccessExpressionSyntax elementAccess when
+                UnwrapParentheses(elementAccess.ArgumentExpression) is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } argument:
+                return TryGetFreshObjectLiteralExpression(
+                        elementAccess.Expression,
+                        out var elementLiteral,
+                        active,
+                        depth + 1) &&
+                    GetFreshMutableObjectProperty(elementLiteral, argument.CookedValue, active, depth + 1).ShouldWiden;
+            default:
+                return false;
+        }
+    }
+
+    private bool IsFreshMutableIdentifierValue(
+        string name,
+        SourceText source,
+        TextSpan span,
+        HashSet<ValueSymbol>? active,
+        int depth)
+    {
+        if (!TryLookupValueIncludingGlobals(name, out var symbol) ||
+            !symbol.IsConst ||
+            symbol.VariableDeclaration is not { Type: null, Initializer: { } initializer } declaration ||
+            !ReferenceEquals(declaration.Source, source) ||
+            declaration.Span.Start >= span.Start)
+        {
+            return false;
+        }
+
+        active ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        if (!active.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            return IsFreshMutableValueExpression(initializer, active, depth + 1);
+        }
+        finally
+        {
+            active.Remove(symbol);
+        }
+    }
+
+    private static TsType? GetRelationDisplayPropertyType(TsType? rawTarget, string propertyName)
+    {
+        if (rawTarget is null)
+        {
+            return null;
+        }
+
+        var collected = new List<TsType>();
+        CollectRelationDisplayPropertyTypes(
+            rawTarget,
+            propertyName,
+            collected,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+        return collected.Count switch
+        {
+            0 => null,
+            1 => collected[0],
+            _ => new UnionType(collected),
+        };
+    }
+
+    private static void CollectRelationDisplayPropertyTypes(
+        TsType rawTarget,
+        string propertyName,
+        List<TsType> collected,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (!active.Add(target))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (target)
+            {
+                case ObjectType obj:
+                    var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                    if (property is not null)
+                    {
+                        collected.Add(property.Type);
+                    }
+                    else if ((obj.GetIndexValueType(PrimitiveType.String) ?? obj.IndexValueType) is { } indexed)
+                    {
+                        collected.Add(indexed);
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        CollectRelationDisplayPropertyTypes(member, propertyName, collected, active, depth + 1);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectRelationDisplayPropertyTypes(member, propertyName, collected, active, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: { } constraint }:
+                    CollectRelationDisplayPropertyTypes(constraint, propertyName, collected, active, depth + 1);
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(target);
+        }
+    }
+
+    private static TsType? GetRelationDisplayArrayElementType(TsType? rawTarget)
+    {
+        if (rawTarget is null)
+        {
+            return null;
+        }
+
+        var collected = new List<TsType>();
+        CollectRelationDisplayArrayElementTypes(
+            rawTarget,
+            collected,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+        return collected.Count switch
+        {
+            0 => null,
+            1 => collected[0],
+            _ => new UnionType(collected),
+        };
+    }
+
+    private static void CollectRelationDisplayArrayElementTypes(
+        TsType rawTarget,
+        List<TsType> collected,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (!active.Add(target))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (target)
+            {
+                case ArrayType array:
+                    collected.Add(array.ElementType);
+                    break;
+                case TupleType tuple:
+                    collected.AddRange(tuple.ElementTypes);
+                    break;
+                case ObjectType { IsArrayDerived: true, ArrayElementType: { } arrayElement }:
+                    collected.Add(arrayElement);
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        CollectRelationDisplayArrayElementTypes(member, collected, active, depth + 1);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectRelationDisplayArrayElementTypes(member, collected, active, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: { } constraint }:
+                    CollectRelationDisplayArrayElementTypes(constraint, collected, active, depth + 1);
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(target);
+        }
+    }
+
+    private static TsType? GetRelationDisplayIndexType(TsType? rawTarget, TsType keyType)
+    {
+        if (rawTarget is null)
+        {
+            return null;
+        }
+
+        var collected = new List<TsType>();
+        CollectRelationDisplayIndexTypes(
+            rawTarget,
+            keyType,
+            collected,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            0);
+        return collected.Count switch
+        {
+            0 => null,
+            1 => collected[0],
+            _ => new UnionType(collected),
+        };
+    }
+
+    private static void CollectRelationDisplayIndexTypes(
+        TsType rawTarget,
+        TsType keyType,
+        List<TsType> collected,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (!active.Add(target))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (target)
+            {
+                case ObjectType obj:
+                    if ((obj.GetIndexValueType(keyType) ?? obj.IndexValueType) is { } indexed)
+                    {
+                        collected.Add(indexed);
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        CollectRelationDisplayIndexTypes(member, keyType, collected, active, depth + 1);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectRelationDisplayIndexTypes(member, keyType, collected, active, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: { } constraint }:
+                    CollectRelationDisplayIndexTypes(constraint, keyType, collected, active, depth + 1);
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(target);
         }
     }
 
@@ -8099,7 +8722,11 @@ public sealed partial class Checker
                     }
                     else
                     {
-                        ReportRelationFailure(sourceProperty.Type, targetType!, nameSpan, 2322);
+                        var displayedSourceProperty = GetFreshLiteralRelationDisplayType(
+                            sourceProperty.Type,
+                            targetType,
+                            initializer);
+                        ReportRelationFailure(displayedSourceProperty, targetType!, nameSpan, 2322);
                         hadError = true;
                     }
                 }
@@ -8108,7 +8735,11 @@ public sealed partial class Checker
             {
                 if (!TypeRelations.IsAssignableTo(sourceProperty.Type, targetType))
                 {
-                    ReportRelationFailure(sourceProperty.Type, targetType, nameSpan, 2322);
+                    var displayedSourceProperty = GetFreshLiteralRelationDisplayType(
+                        sourceProperty.Type,
+                        targetType,
+                        initializer);
+                    ReportRelationFailure(displayedSourceProperty, targetType, nameSpan, 2322);
                     hadError = true;
                 }
             }
@@ -9877,7 +10508,11 @@ public sealed partial class Checker
         var checkedRightType = target.Type is not null ? WidenForAssignment(rightType, target.Type) : rightType;
         if (target.Type is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedRightType, target.Type))
         {
-            ReportRelationFailure(checkedRightType, target.Type, assignment.Span, 2322);
+            var displayedRightType = GetFreshLiteralRelationDisplayType(
+                checkedRightType,
+                target.Type,
+                assignment.Right);
+            ReportRelationFailure(displayedRightType, target.Type, assignment.Span, 2322);
         }
 
         if (target.Symbol is { } symbol)
@@ -10130,7 +10765,11 @@ public sealed partial class Checker
                 {
                     if (!TypeRelations.IsAssignableTo(expressionType, bodyReturnType))
                     {
-                        ReportRelationFailure(expressionType, bodyReturnType, bodyExpression.Span, 2322);
+                        var displayedExpressionType = GetFreshLiteralRelationDisplayType(
+                            expressionType,
+                            bodyReturnType,
+                            bodyExpression);
+                        ReportRelationFailure(displayedExpressionType, bodyReturnType, bodyExpression.Span, 2322);
                     }
 
                     returnType = explicitReturnType;
@@ -10835,8 +11474,325 @@ public sealed partial class Checker
             CheckExpression(span.Expression);
         }
 
+        if (TryEvaluateTemplateExpressionConstant(expression, out var evaluated))
+        {
+            return new LiteralType(
+                new ExpressionSyntaxValue(JsStringCodec.Quote(evaluated)),
+                PrimitiveType.String);
+        }
+
         return PrimitiveType.String;
     }
+
+    private bool TryEvaluateTemplateExpressionConstant(TemplateExpressionSyntax expression, out string value) =>
+        TryEvaluateTemplateConstantText(expression, null, 0, out value);
+
+    private bool TryEvaluateTemplateConstantText(
+        TemplateExpressionSyntax template,
+        HashSet<ValueSymbol>? activeVariables,
+        int depth,
+        out string value)
+    {
+        if (depth > 64)
+        {
+            value = string.Empty;
+            return false;
+        }
+
+        var builder = new System.Text.StringBuilder();
+        builder.Append(TemplateLiteralFormatting.DecodeTemplateText(template.Head.RawText));
+        foreach (var span in template.Spans)
+        {
+            if (!TryEvaluateTemplateConstant(span.Expression, activeVariables, depth + 1, out var substitution) ||
+                !substitution.IsKnown)
+            {
+                value = string.Empty;
+                return false;
+            }
+
+            builder.Append(substitution.IsString
+                ? substitution.Text
+                : FormatTemplateConstantNumber(substitution.Number));
+            builder.Append(TemplateLiteralFormatting.DecodeTemplateText(span.Literal.RawText));
+        }
+
+        value = builder.ToString();
+        return true;
+    }
+
+    private bool TryEvaluateTemplateConstant(
+        ExpressionSyntax expression,
+        HashSet<ValueSymbol>? activeVariables,
+        int depth,
+        out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        if (depth > 64)
+        {
+            return false;
+        }
+
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } literal:
+                value = CheckerEnumValue.FromString(literal.CookedValue);
+                return true;
+            case LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal:
+                if (TryParseEnumNumber(literal.Text, out var number))
+                {
+                    value = CheckerEnumValue.FromNumber(number);
+                    return true;
+                }
+
+                return false;
+            case TemplateExpressionSyntax template:
+                if (TryEvaluateTemplateConstantText(template, activeVariables, depth + 1, out var templateText))
+                {
+                    value = CheckerEnumValue.FromString(templateText);
+                    return true;
+                }
+
+                return false;
+            case PrefixUnaryExpressionSyntax prefix:
+                if (TryEvaluateTemplateConstant(prefix.Operand, activeVariables, depth + 1, out var operand) &&
+                    operand.IsNumber)
+                {
+                    switch (prefix.OperatorToken)
+                    {
+                        case SyntaxKind.PlusToken:
+                            value = operand;
+                            return true;
+                        case SyntaxKind.MinusToken:
+                            value = CheckerEnumValue.FromNumber(-operand.Number);
+                            return true;
+                        case SyntaxKind.TildeToken:
+                            value = CheckerEnumValue.FromNumber(~ToEnumInt32(operand.Number));
+                            return true;
+                    }
+                }
+
+                return false;
+            case BinaryExpressionSyntax binary:
+                return TryEvaluateTemplateConstantBinary(binary, activeVariables, depth, out value);
+            case IdentifierExpressionSyntax identifier:
+                if (identifier.Value is "Infinity" or "NaN" &&
+                    IsUnshadowedGlobalNumberConstant(identifier.Value))
+                {
+                    value = CheckerEnumValue.FromNumber(
+                        identifier.Value == "NaN" ? double.NaN : double.PositiveInfinity);
+                    return true;
+                }
+
+                return TryEvaluateTemplateConstantVariable(identifier, activeVariables, depth, out value);
+            case PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax:
+                return TryEvaluateTemplateEnumMember(expression, out value);
+            default:
+                return false;
+        }
+    }
+
+    private bool TryEvaluateTemplateConstantVariable(
+        IdentifierExpressionSyntax identifier,
+        HashSet<ValueSymbol>? activeVariables,
+        int depth,
+        out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        if (!TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
+            !symbol.IsConst ||
+            symbol.VariableDeclaration is not { Type: null, Initializer: { } initializer } declaration ||
+            !ReferenceEquals(declaration.Source, identifier.Source) ||
+            declaration.Span.Start >= identifier.Span.Start)
+        {
+            return false;
+        }
+
+        activeVariables ??= new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        if (!activeVariables.Add(symbol))
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryEvaluateTemplateConstant(initializer, activeVariables, depth + 1, out value);
+        }
+        finally
+        {
+            activeVariables.Remove(symbol);
+        }
+    }
+
+    private bool TryEvaluateTemplateConstantBinary(
+        BinaryExpressionSyntax binary,
+        HashSet<ValueSymbol>? activeVariables,
+        int depth,
+        out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        if (!TryEvaluateTemplateConstant(binary.Left, activeVariables, depth + 1, out var left) ||
+            !TryEvaluateTemplateConstant(binary.Right, activeVariables, depth + 1, out var right) ||
+            !left.IsKnown ||
+            !right.IsKnown)
+        {
+            return false;
+        }
+
+        if (left.IsString || right.IsString)
+        {
+            if (binary.OperatorToken != SyntaxKind.PlusToken)
+            {
+                return false;
+            }
+
+            var leftText = left.IsString ? left.Text : FormatTemplateConstantNumber(left.Number);
+            var rightText = right.IsString ? right.Text : FormatTemplateConstantNumber(right.Number);
+            value = CheckerEnumValue.FromString(leftText + rightText);
+            return true;
+        }
+
+        if (!left.IsNumber || !right.IsNumber)
+        {
+            return false;
+        }
+
+        double result;
+        switch (binary.OperatorToken)
+        {
+            case SyntaxKind.PlusToken:
+                result = left.Number + right.Number;
+                break;
+            case SyntaxKind.MinusToken:
+                result = left.Number - right.Number;
+                break;
+            case SyntaxKind.AsteriskToken:
+                result = left.Number * right.Number;
+                break;
+            case SyntaxKind.AsteriskAsteriskToken:
+                result = Math.Pow(left.Number, right.Number);
+                break;
+            case SyntaxKind.SlashToken:
+                result = left.Number / right.Number;
+                break;
+            case SyntaxKind.PercentToken:
+                result = left.Number % right.Number;
+                break;
+            case SyntaxKind.LessThanLessThanToken:
+                result = ToEnumInt32(left.Number) << (int)(ToEnumUInt32(right.Number) & 31);
+                break;
+            case SyntaxKind.GreaterThanGreaterThanToken:
+                result = ToEnumInt32(left.Number) >> (int)(ToEnumUInt32(right.Number) & 31);
+                break;
+            case SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
+                result = (uint)ToEnumInt32(left.Number) >> (int)(ToEnumUInt32(right.Number) & 31);
+                break;
+            case SyntaxKind.AmpersandToken:
+                result = ToEnumInt32(left.Number) & ToEnumInt32(right.Number);
+                break;
+            case SyntaxKind.BarToken:
+                result = ToEnumInt32(left.Number) | ToEnumInt32(right.Number);
+                break;
+            case SyntaxKind.CaretToken:
+                result = ToEnumInt32(left.Number) ^ ToEnumInt32(right.Number);
+                break;
+            default:
+                return false;
+        }
+
+        value = CheckerEnumValue.FromNumber(result);
+        return true;
+    }
+
+    private bool TryEvaluateTemplateEnumMember(ExpressionSyntax expression, out CheckerEnumValue value)
+    {
+        value = CheckerEnumValue.Unknown;
+        string memberName;
+        ExpressionSyntax receiver;
+        switch (expression)
+        {
+            case PropertyAccessExpressionSyntax property:
+                memberName = property.Name.Value;
+                receiver = UnwrapParentheses(property.Expression);
+                break;
+            case ElementAccessExpressionSyntax element when
+                UnwrapParentheses(element.ArgumentExpression) is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } argument:
+                memberName = argument.CookedValue;
+                receiver = UnwrapParentheses(element.Expression);
+                break;
+            default:
+                return false;
+        }
+
+        if (receiver is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var rootSymbol) ||
+            rootSymbol.DeclarationTypeSymbol is not EnumSymbol enumSymbol ||
+            enumSymbol.Declaration.Span.Start >= expression.Span.Start)
+        {
+            return false;
+        }
+
+        var group = GetOrCreateTemplateEnumEvaluationGroup(enumSymbol);
+        if (group is null ||
+            !group.MembersByName.TryGetValue(memberName, out var declaringDeclaration))
+        {
+            return false;
+        }
+
+        var declaringMember = declaringDeclaration.Members
+            .FirstOrDefault(member => string.Equals(GetEnumMemberName(member.Name), memberName, StringComparison.Ordinal));
+        if (declaringMember is null || declaringMember.Span.Start >= expression.Span.Start)
+        {
+            return false;
+        }
+
+        var values = EnsureEnumDeclarationValues(group, declaringDeclaration);
+        if (values.TryGetValue(memberName, out var memberValue) && memberValue.IsKnown)
+        {
+            value = memberValue;
+            return true;
+        }
+
+        return false;
+    }
+
+    private EnumEvaluationGroup? GetOrCreateTemplateEnumEvaluationGroup(EnumSymbol symbol)
+    {
+        var declarations = symbol.AllDeclarations
+            .Where(declaration => ReferenceEquals(declaration.Source, _sourceFile.Source))
+            .ToArray();
+        if (declarations.Length == 0)
+        {
+            return null;
+        }
+
+        if (_enumEvaluationGroups.TryGetValue(declarations[0], out var existing))
+        {
+            return existing;
+        }
+
+        var group = new EnumEvaluationGroup(declarations);
+        foreach (var declaration in declarations)
+        {
+            _enumEvaluationGroups[declaration] = group;
+            foreach (var member in declaration.Members)
+            {
+                group.MembersByName.TryAdd(GetEnumMemberName(member.Name), declaration);
+            }
+        }
+
+        return group;
+    }
+
+    private static string FormatTemplateConstantNumber(double value) =>
+        TemplateLiteralFormatting.FormatNumberLiteral(
+            value.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
 
     private bool TryLookupValue(string name, out ValueSymbol symbol)
     {
