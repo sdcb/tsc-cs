@@ -48,6 +48,23 @@ jobs:
             echo "Tag $TAG points to a commit on main"
           fi
 
+  test:
+    needs: prepare
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 11.0.101
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+      - run: dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s
+
   build-aot:
     needs: prepare
     name: aot (${{ matrix.rid }})
@@ -258,7 +275,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare, build-aot, packages]
+    needs: [prepare, test, build-aot, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
