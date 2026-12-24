@@ -1774,6 +1774,7 @@ public sealed partial class Checker
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
         CheckClassHeritageExpressions(declaration.HeritageClauses);
+        CheckClassExtendsConstructorTypes(declaration);
         CheckClassMemberComputedPropertyNames(declaration.Members);
         CheckClassMemberImplicitAny(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
@@ -1935,6 +1936,122 @@ public sealed partial class Checker
                 CheckNestedClassExpressions(heritage.Expression);
             }
         }
+    }
+
+    private void CheckClassExtendsConstructorTypes(ClassDeclarationSyntax declaration)
+    {
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : [];
+        foreach (var heritage in declaration.HeritageClauses
+            .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+            .SelectMany(static clause => clause.Types))
+        {
+            if (IsNullHeritageExpression(heritage.Expression) ||
+                !TryResolveHeritageValueType(heritage.Expression, namespacePath, out var valueType) ||
+                IsValidClassExtendsType(valueType))
+            {
+                continue;
+            }
+
+            Report(heritage.Expression.Span, 2507, DiagnosticMessages.Format(2507, valueType.DisplayName));
+        }
+    }
+
+    private bool TryResolveHeritageValueType(
+        ExpressionSyntax expression,
+        IReadOnlyList<string> namespacePath,
+        out TsType valueType)
+    {
+        valueType = null!;
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is not IdentifierExpressionSyntax identifier)
+        {
+            return false;
+        }
+
+        var name = identifier.Value;
+        for (var length = namespacePath.Count; length > 0; length--)
+        {
+            var scopedPath = namespacePath.Take(length).ToArray();
+            var scope = _resolver.FindNamespaceScope(scopedPath);
+            if (scope is not null && scope.Values.TryGetValue(name, out var namespaceValue))
+            {
+                return TryGetHeritageValueType(namespaceValue, currentChecker: true, out valueType);
+            }
+        }
+
+        if (_values.TryGetValue(name, out var topLevelValue))
+        {
+            return TryGetHeritageValueType(topLevelValue, currentChecker: true, out valueType);
+        }
+
+        if (_libraries is not null && _libraries.TryGetValue(name, out var libraryValue))
+        {
+            return TryGetHeritageValueType(libraryValue, currentChecker: false, out valueType);
+        }
+
+        if (TryLookupProgramGlobalValue(name, out var globalValue))
+        {
+            return TryGetHeritageValueType(globalValue, currentChecker: false, out valueType);
+        }
+
+        return false;
+    }
+
+    private bool TryGetHeritageValueType(ValueSymbol value, bool currentChecker, out TsType valueType)
+    {
+        if (currentChecker && value is ImportedValueSymbol imported && _linkContext is not null)
+        {
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Owner is { } owner && resolution.Symbol is { } resolvedValue)
+            {
+                owner.Module.Checker.ResolveValueSymbolType(resolvedValue, topLevel: false);
+                valueType = TypeRelations.Materialize(resolvedValue.Type);
+                return true;
+            }
+
+            valueType = TypeRelations.Materialize(imported.Type);
+            return true;
+        }
+
+        if (currentChecker &&
+            value.DeclarationTypeSymbol is null &&
+            (value.VariableDeclaration is not null || value.FunctionDeclaration is not null) &&
+            value.Type.IsAny)
+        {
+            // Namespace registration seeds local variable/function values with an unresolved
+            // any placeholder. Materialize their declaration type before validating an
+            // extends-clause reference.
+            value.IsTypeResolved = false;
+            ResolveValueSymbolType(value, topLevel: false);
+        }
+        else if (currentChecker && !value.IsTypeResolved)
+        {
+            ResolveValueSymbolType(value, topLevel: false);
+        }
+
+        valueType = TypeRelations.Materialize(value.Type);
+        return true;
+    }
+
+    private static bool IsValidClassExtendsType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ErrorType or PrimitiveType { DisplayName: "any" or "never" } => true,
+            ConstructorType => true,
+            ObjectType objectType => objectType.ConstructSignatures.Count > 0,
+            UnionType union => union.Types.All(IsValidClassExtendsType),
+            IntersectionType intersection => intersection.Types.Any(IsValidClassExtendsType),
+            TypeParameterType parameter => parameter.Constraint is null || IsValidClassExtendsType(parameter.Constraint),
+            _ => false,
+        };
     }
 
     private void CheckClassMemberComputedPropertyNames(IReadOnlyList<ClassElementSyntax> members)
