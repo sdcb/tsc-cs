@@ -17,6 +17,11 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "robustness", StringComparison.OrdinalIgnoreCase))
+        {
+            return await RobustnessRunner.RunAsync(args[1..]);
+        }
+
         if (args.Contains("--help") || args.Contains("-h"))
         {
             PrintHelp();
@@ -491,13 +496,24 @@ internal static class Program
     {
         Console.WriteLine("TypeScriptCS differential performance harness");
         Console.WriteLine();
-        Console.WriteLine("tscs-harness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("Performance:");
+        Console.WriteLine("  tscs-harness --oracle <tsgo> --candidate <tsc-cs> [options]");
         Console.WriteLine("  --samples <n>   Measured paired samples (default 5).");
         Console.WriteLine("  --warmups <n>   Unrecorded warmup pairs (default 3).");
         Console.WriteLine("  --output <dir>  Fixture, raw artifact, and summary directory.");
         Console.WriteLine("  --filter <re>   Workload regex (version, medium, declarations, huge-file).");
         Console.WriteLine("  --server-gc     Request Server GC from .NET executables.");
         Console.WriteLine("  --candidate-dotnet  Run --candidate as a managed DLL with dotnet.");
+        Console.WriteLine();
+        Console.WriteLine("Robustness:");
+        Console.WriteLine("  tscs-harness robustness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("  --profile <sample|full>  Deterministic corpus subset (default full).");
+        Console.WriteLine("  --seed <n>              Corpus seed in decimal or 0x form (default 20261225).");
+        Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 10000).");
+        Console.WriteLine("  --max-runtime-ms <n>    Overall runtime budget; 0 disables (default 60000).");
+        Console.WriteLine("  --filter <re>           Robustness case-ID regex.");
+        Console.WriteLine("  --output <dir>          Generated corpus and robustness.json directory.");
+        Console.WriteLine("  --candidate-dotnet      Run --candidate as a managed DLL with dotnet.");
     }
 }
 
