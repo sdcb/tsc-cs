@@ -16115,6 +16115,11 @@ public sealed partial class Checker
     private TsType CheckClassExpression(ClassExpressionSyntax expression)
     {
         CheckClassHeritageExpressions(expression.HeritageClauses);
+        if (_diagnosticSuppressionDepth == 0)
+        {
+            CheckClassMemberComputedPropertyNames(expression.Members);
+        }
+
         CheckClassDecorators(expression.Decorators, isClassExpression: true);
         CheckLegacyClassMemberDecorators(expression.Members);
         if (_diagnosticSuppressionDepth == 0 && _checkedClassExpressionSuperCalls.Add(expression))

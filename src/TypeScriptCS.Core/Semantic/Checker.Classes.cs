@@ -1774,6 +1774,7 @@ public sealed partial class Checker
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol, bool inAmbientContext)
     {
         CheckClassHeritageExpressions(declaration.HeritageClauses);
+        CheckClassMemberComputedPropertyNames(declaration.Members);
         CheckClassDecoratorUseBeforeDeclaration(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
         CheckLegacyConstructorParameterDecorators(declaration);
@@ -1932,6 +1933,32 @@ public sealed partial class Checker
             foreach (var heritage in clause.Types)
             {
                 CheckNestedClassExpressions(heritage.Expression);
+            }
+        }
+    }
+
+    private void CheckClassMemberComputedPropertyNames(IReadOnlyList<ClassElementSyntax> members)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkPropertyName /
+        // checkExpression on computed class member names. A bare unresolved name such as
+        // `[e]` participates in normal value-context checking even without a type annotation.
+        foreach (var member in members)
+        {
+            var name = member switch
+            {
+                PropertyDeclarationSyntax property => property.Name,
+                MethodDeclarationSyntax method => method.Name,
+                GetAccessorDeclarationSyntax getter => getter.Name,
+                SetAccessorDeclarationSyntax setter => setter.Name,
+                _ => null,
+            };
+            if (name is ComputedPropertyNameSyntax computed)
+            {
+                if (computed.Expression is IdentifierExpressionSyntax identifier &&
+                    !TryLookupValueIncludingGlobals(identifier.Value, out _))
+                {
+                    _ = CheckExpression(identifier);
+                }
             }
         }
     }
