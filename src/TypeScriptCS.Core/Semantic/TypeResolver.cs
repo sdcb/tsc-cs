@@ -1432,11 +1432,12 @@ internal sealed class InferenceConditionalType(
         // internal/checker/checker.go getConditionalType instantiates the extends pattern
         // and selected branch through the inference mapper combined with the enclosing
         // conditional mapper. Unmatched infer placeholders use the upstream backreference
-        // default to unknown, merged ahead of concrete bindings so an already inferred
-        // target is not mapped a second time.
+        // default to the inference constraint (or unknown when unconstrained), merged ahead of
+        // concrete bindings so an already inferred target is not mapped a second time.
         var boundSources = new List<TsType>(InferPlaceholders.Count);
         var boundTargets = new List<TsType>(InferPlaceholders.Count);
         var unboundSources = new List<TsType>();
+        var unboundTargets = new List<TsType>();
         foreach (var placeholder in InferPlaceholders)
         {
             if (bindings.TryGetValue(placeholder.Identity, out var target))
@@ -1446,7 +1447,10 @@ internal sealed class InferenceConditionalType(
             }
             else
             {
+                var fallback = placeholder.Constraint ?? PrimitiveType.Unknown;
                 unboundSources.Add(placeholder);
+                unboundTargets.Add(fallback);
+                bindings.TryAdd(placeholder.Identity, fallback);
             }
         }
 
@@ -1458,12 +1462,12 @@ internal sealed class InferenceConditionalType(
         var boundMapper = boundSources.Count == 0
             ? null
             : TypeMapper.Create(boundSources, boundTargets);
-        var backreferenceMapper = unboundSources.Count == 0
+        var unboundMapper = unboundSources.Count == 0
             ? null
-            : TypeMapper.Backreference(unboundSources);
+            : TypeMapper.Create(unboundSources, unboundTargets);
         var inferenceMapper = boundMapper is null
-            ? backreferenceMapper ?? TypeMapper.Unknown
-            : TypeMapper.Merge(backreferenceMapper, boundMapper);
+            ? unboundMapper ?? TypeMapper.Unknown
+            : TypeMapper.Merge(unboundMapper, boundMapper);
         var substitutedExtends = TypeRelations.Substitute(pattern, inferenceMapper);
         var matches = TypeRelations.IsAssignableTo(check, substitutedExtends);
         var branchSyntax = matches ? TrueTypeSyntax : FalseTypeSyntax;
@@ -1788,6 +1792,57 @@ internal sealed class InferenceConditionalType(
                     visited,
                     requiredIdentities,
                     depth + 1);
+            }
+
+            return;
+        }
+
+        if (pattern is TemplateLiteralType patternTemplate)
+        {
+            var matches = TypeOperations.InferTemplateLiteral(check, patternTemplate);
+            if (matches is null)
+            {
+                // Provenance: pinned typescript-go internal/checker/inference.go
+                // inferToTemplateLiteralType. A placeholder-only pattern that cannot match
+                // infers never so instantiation cannot collapse to string and succeed.
+                if (patternTemplate.Texts.All(static text => text.Length == 0))
+                {
+                    for (var i = 0; i < patternTemplate.Types.Count; i++)
+                    {
+                        BindInferTypes(
+                            PrimitiveType.Never,
+                            patternTemplate.Types[i],
+                            bindings,
+                            visited,
+                            requiredIdentities,
+                            depth + 1);
+                    }
+                }
+
+                return;
+            }
+
+            for (var i = 0; i < Math.Min(matches.Count, patternTemplate.Types.Count); i++)
+            {
+                var match = matches[i];
+                if (patternTemplate.Types[i] is InferTypePlaceholder { Constraint: { } constraint } &&
+                    !TypeRelations.IsAssignableTo(match, constraint) &&
+                    TypeOperations.ConvertTemplateLiteralInference(match, constraint) is { } converted)
+                {
+                    match = converted;
+                }
+
+                BindInferTypes(
+                    match,
+                    patternTemplate.Types[i],
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth + 1);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
             }
 
             return;
@@ -2162,6 +2217,7 @@ internal sealed class InferenceConditionalType(
             {
                 ArrayType array => ContainsInferPlaceholder(array.ElementType, active, depth + 1),
                 TupleType tuple => tuple.ElementTypes.Any(element => ContainsInferPlaceholder(element, active, depth + 1)),
+                TemplateLiteralType template => template.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 UnionType union => union.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => ContainsInferPlaceholder(member, active, depth + 1)),
                 FunctionType function => ContainsInferPlaceholder(function.ReturnType, active, depth + 1) ||
@@ -9234,6 +9290,10 @@ public sealed class TypeResolver
         // their constraints into an intersection.
         var constraints = new Dictionary<string, List<TsType>>(StringComparer.Ordinal);
         var placeholders = new Dictionary<string, InferTypePlaceholder>(StringComparer.Ordinal);
+        var explicitlyConstrained = inferTypes
+            .Where(static infer => infer.Constraint is not null)
+            .Select(static infer => infer.Name.Value)
+            .ToHashSet(StringComparer.Ordinal);
 
         InferTypePlaceholder? GetPlaceholder(string name)
         {
@@ -9270,6 +9330,14 @@ public sealed class TypeResolver
         CollectInferTypeReferenceSites(extendsTypeSyntax, sites);
         foreach (var site in sites)
         {
+            // An explicit `infer T extends C` declaration owns the constraint. The checker's
+            // getConstraintFromTypeParameter only falls back to getInferredTypeParameterConstraint
+            // when no declaration constraint exists.
+            if (explicitlyConstrained.Contains(site.Infer.Name.Value))
+            {
+                continue;
+            }
+
             var placeholder = GetPlaceholder(site.Infer.Name.Value);
             if (placeholder is null)
             {

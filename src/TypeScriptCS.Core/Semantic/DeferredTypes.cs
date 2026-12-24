@@ -2684,6 +2684,260 @@ internal static class TypeOperations
             : TypeMapper.Create(sourceTypes, targets);
     }
 
+    /// <summary>
+    /// Infers the placeholder types for a template literal conditional pattern from a source
+    /// string literal or template literal type. Mirrors the pinned checker's
+    /// inferFromLiteralPartsToTemplateLiteral algorithm.
+    /// </summary>
+    internal static IReadOnlyList<TsType>? InferTemplateLiteral(TsType rawSource, TemplateLiteralType target)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        if (source is LiteralType { BaseType.DisplayName: "string" } stringLiteral)
+        {
+            return InferFromLiteralPartsToTemplateLiteral(
+                [TemplateLiteralFormatting.GetStringLiteralValue(stringLiteral)],
+                null,
+                target);
+        }
+
+        if (source is TemplateLiteralType sourceTemplate)
+        {
+            if (TemplateLiteralTypes.TextsEqual(sourceTemplate.Texts, target.Texts))
+            {
+                var inferred = new TsType[sourceTemplate.Types.Count];
+                for (var i = 0; i < inferred.Length; i++)
+                {
+                    var sourceType = sourceTemplate.Types[i];
+                    var targetType = target.Types[i];
+                    inferred[i] = TypeRelations.IsAssignableTo(
+                        GetBaseConstraintOrType(sourceType),
+                        GetBaseConstraintOrType(targetType))
+                        ? sourceType
+                        : GetStringLikeTypeForType(sourceType);
+                }
+
+                return inferred;
+            }
+
+            return InferFromLiteralPartsToTemplateLiteral(sourceTemplate.Texts, sourceTemplate.Types, target);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Converts a template-literal capture to the literal kind required by an explicit infer
+    /// constraint (for example <c>infer N extends number</c> over <c>"123"</c>).
+    /// </summary>
+    internal static TsType? ConvertTemplateLiteralInference(TsType match, TsType constraint)
+    {
+        if (TypeRelations.IsAssignableTo(match, constraint))
+        {
+            return match;
+        }
+
+        if (match is not LiteralType { BaseType.DisplayName: "string" } stringLiteral)
+        {
+            return null;
+        }
+
+        var value = TemplateLiteralFormatting.GetStringLiteralValue(stringLiteral);
+        if (TemplateLiteralTypes.IsValidNumberString(value))
+        {
+            var numberLiteral = new LiteralType(
+                new ExpressionSyntaxValue(TemplateLiteralFormatting.FormatNumberLiteral(value)),
+                PrimitiveType.Number);
+            if (TypeRelations.IsAssignableTo(numberLiteral, constraint))
+            {
+                return numberLiteral;
+            }
+        }
+
+        if (TemplateLiteralTypes.IsValidBigIntString(value))
+        {
+            var bigintLiteral = TemplateLiteralFormatting.CreateBigIntLiteralType(
+                TemplateLiteralFormatting.FormatBigIntValue(value));
+            if (TypeRelations.IsAssignableTo(bigintLiteral, constraint))
+            {
+                return bigintLiteral;
+            }
+        }
+
+        if (value is "true" or "false")
+        {
+            var booleanLiteral = TemplateLiteralFormatting.CreateBooleanLiteral(value == "true");
+            if (TypeRelations.IsAssignableTo(booleanLiteral, constraint))
+            {
+                return booleanLiteral;
+            }
+        }
+
+        if (value == "null" && TypeRelations.IsAssignableTo(PrimitiveType.Null, constraint))
+        {
+            return PrimitiveType.Null;
+        }
+
+        if (value == "undefined" && TypeRelations.IsAssignableTo(PrimitiveType.Undefined, constraint))
+        {
+            return PrimitiveType.Undefined;
+        }
+
+        return null;
+    }
+
+    private static TsType GetBaseConstraintOrType(TsType rawType, int depth = 0)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (depth < 16)
+        {
+            if (type is TypeParameterType { ActualConstraint: { } typeConstraint })
+            {
+                return GetBaseConstraintOrType(typeConstraint, depth + 1);
+            }
+
+            if (type is InferTypePlaceholder { Constraint: { } inferConstraint })
+            {
+                return GetBaseConstraintOrType(inferConstraint, depth + 1);
+            }
+        }
+
+        return type;
+    }
+
+    private static TsType GetStringLikeTypeForType(TsType type)
+    {
+        var flags = TypeFlagsClassifier.GetFlags(type);
+        if ((flags & (TypeFlags.Any | TypeFlags.StringLike)) != 0)
+        {
+            return type;
+        }
+
+        return TemplateLiteralTypes.Create(["", ""], [type]);
+    }
+
+    private static IReadOnlyList<TsType>? InferFromLiteralPartsToTemplateLiteral(
+        IReadOnlyList<string> sourceTexts,
+        IReadOnlyList<TsType>? sourceTypes,
+        TemplateLiteralType target)
+    {
+        var lastSourceIndex = sourceTexts.Count - 1;
+        if (lastSourceIndex < 0)
+        {
+            return null;
+        }
+
+        var sourceStartText = sourceTexts[0];
+        var sourceEndText = sourceTexts[lastSourceIndex];
+        var targetTexts = target.Texts;
+        var lastTargetIndex = targetTexts.Count - 1;
+        var targetStartText = targetTexts[0];
+        var targetEndText = targetTexts[lastTargetIndex];
+        if ((lastSourceIndex == 0 &&
+             sourceStartText.Length < targetStartText.Length + targetEndText.Length) ||
+            !sourceStartText.StartsWith(targetStartText, StringComparison.Ordinal) ||
+            !sourceEndText.EndsWith(targetEndText, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var remainingEndText = sourceEndText[..(sourceEndText.Length - targetEndText.Length)];
+        var seg = 0;
+        var pos = targetStartText.Length;
+        var matches = new List<TsType>();
+
+        string GetSourceText(int index) => index < lastSourceIndex ? sourceTexts[index] : remainingEndText;
+
+        void AddMatch(int s, int p)
+        {
+            TsType matchType;
+            if (s == seg)
+            {
+                matchType = TemplateLiteralFormatting.CreateStringLiteral(GetSourceText(s)[pos..p]);
+            }
+            else
+            {
+                var matchTexts = new string[s - seg + 1];
+                matchTexts[0] = sourceTexts[seg][pos..];
+                for (var i = seg + 1; i < s; i++)
+                {
+                    matchTexts[i - seg] = sourceTexts[i];
+                }
+
+                matchTexts[^1] = GetSourceText(s)[..p];
+                var placeholderTypes = new TsType[s - seg];
+                if (sourceTypes is not null)
+                {
+                    for (var i = 0; i < placeholderTypes.Length; i++)
+                    {
+                        placeholderTypes[i] = sourceTypes[seg + i];
+                    }
+                }
+
+                matchType = TemplateLiteralTypes.Create(matchTexts, placeholderTypes);
+            }
+
+            matches.Add(matchType);
+            seg = s;
+            pos = p;
+        }
+
+        for (var i = 1; i < lastTargetIndex; i++)
+        {
+            var delimiter = targetTexts[i];
+            if (delimiter.Length > 0)
+            {
+                var s = seg;
+                var p = pos;
+                while (true)
+                {
+                    var source = GetSourceText(s);
+                    var found = source.IndexOf(delimiter, p, StringComparison.Ordinal);
+                    if (found >= 0)
+                    {
+                        p = found;
+                        break;
+                    }
+
+                    s++;
+                    if (s >= sourceTexts.Count)
+                    {
+                        return null;
+                    }
+
+                    p = 0;
+                }
+
+                AddMatch(s, p);
+                pos += delimiter.Length;
+            }
+            else
+            {
+                var source = GetSourceText(seg);
+                if (pos < source.Length)
+                {
+                    var size = char.IsHighSurrogate(source[pos]) &&
+                        pos + 1 < source.Length &&
+                        char.IsLowSurrogate(source[pos + 1])
+                        ? 2
+                        : 1;
+                    AddMatch(seg, pos + size);
+                }
+                else if (seg < lastSourceIndex)
+                {
+                    AddMatch(seg + 1, 0);
+                }
+                else
+                {
+                    return null;
+                }
+            }
+        }
+
+        var finalSourceText = GetSourceText(lastSourceIndex);
+        AddMatch(lastSourceIndex, finalSourceText.Length);
+        return matches;
+    }
+
     private static bool InferFromPattern(
         TsType checkType,
         TsType pattern,
@@ -2752,6 +3006,33 @@ internal static class TypeOperations
 
                 var restValue = new TupleType(remaining, checkTuple.IsReadonly);
                 if (!InferFromPattern(restValue, patternTuple.ElementTypes[restIndex], bindings, sources))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (pattern is TemplateLiteralType patternTemplate)
+        {
+            var matches = InferTemplateLiteral(checkType, patternTemplate);
+            if (matches is null)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < Math.Min(matches.Count, patternTemplate.Types.Count); i++)
+            {
+                var match = matches[i];
+                if (patternTemplate.Types[i] is InferTypePlaceholder { Constraint: { } constraint } &&
+                    !TypeRelations.IsAssignableTo(match, constraint) &&
+                    ConvertTemplateLiteralInference(match, constraint) is { } converted)
+                {
+                    match = converted;
+                }
+
+                if (!InferFromPattern(match, patternTemplate.Types[i], bindings, sources))
                 {
                     return false;
                 }
