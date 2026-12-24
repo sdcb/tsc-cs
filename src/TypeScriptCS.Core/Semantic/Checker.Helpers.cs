@@ -3157,13 +3157,52 @@ public sealed partial class Checker
             var next = TypeRelations.Materialize(constrained.Constraint);
             if (next is not TypeParameterType nextParameter)
             {
-                return next;
+                return GetApparentTypeOfConstraint(next);
             }
 
             current = nextParameter;
         }
 
-        return current;
+        return GetApparentTypeOfConstraint(current);
+    }
+
+    private TsType GetApparentTypeOfConstraint(TsType rawType)
+    {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go getApparentType.
+        // Primitive-like constraints expose their global wrapper interfaces, while `object` and
+        // non-strict `unknown` expose the empty object type.
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" } =>
+                GetGlobalApparentType("String"),
+            PrimitiveType { DisplayName: "number" } or LiteralType { BaseType.DisplayName: "number" } =>
+                GetGlobalApparentType("Number"),
+            PrimitiveType { DisplayName: "boolean" } or LiteralType { BaseType.DisplayName: "boolean" } =>
+                GetGlobalApparentType("Boolean"),
+            PrimitiveType { DisplayName: "bigint" } =>
+                GetGlobalApparentType("BigInt"),
+            PrimitiveType { DisplayName: "symbol" } =>
+                GetGlobalApparentType("Symbol"),
+            PrimitiveType { DisplayName: "object" } => new ObjectType(null),
+            PrimitiveType { DisplayName: "unknown" } when !Strict => new ObjectType(null),
+            _ => type,
+        };
+    }
+
+    private TsType GetGlobalApparentType(string name)
+    {
+        if (_libraries is not null && _libraries.TryGetType(name, out var librarySymbol))
+        {
+            return TypeRelations.Materialize(librarySymbol.Type);
+        }
+
+        if (_types.TryGetValue(name, out var localSymbol))
+        {
+            return TypeRelations.Materialize(localSymbol.Type);
+        }
+
+        return new ObjectType(name);
     }
 
     private static LiteralType NumericLiteralType(int value) =>

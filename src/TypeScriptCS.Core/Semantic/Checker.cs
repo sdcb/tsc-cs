@@ -9092,6 +9092,7 @@ public sealed partial class Checker
         TsType? contextualReturnType = null)
     {
         callee = TypeRelations.Materialize(callee);
+        var originalCallee = callee;
         var isTypeParameterCallee = callee is TypeParameterType;
         if (callee is TypeParameterType typeParameterCallee)
         {
@@ -9154,6 +9155,11 @@ public sealed partial class Checker
 
                 if (isTypeParameterCallee && !isNew)
                 {
+                    if (IsUntypedFunctionCall(originalCallee, objectType))
+                    {
+                        return PrimitiveType.Any;
+                    }
+
                     Report(
                         calleeSpan,
                         2349,
@@ -9173,6 +9179,15 @@ public sealed partial class Checker
                     .ToArray();
                 if (callables.Length == 0)
                 {
+                    if (isTypeParameterCallee && !isNew)
+                    {
+                        Report(
+                            calleeSpan,
+                            2349,
+                            $"This expression is not callable.\n  No constituent of type '{union.DisplayName}' is callable.");
+                        return ErrorType.Instance;
+                    }
+
                     return PrimitiveType.Any;
                 }
 
@@ -9183,8 +9198,80 @@ public sealed partial class Checker
 
                 return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType)));
             default:
+                if (isTypeParameterCallee && !isNew && !HasCallSignatures(callee))
+                {
+                    if (IsUntypedFunctionCall(originalCallee, callee))
+                    {
+                        return PrimitiveType.Any;
+                    }
+
+                    Report(
+                        calleeSpan,
+                        2349,
+                        $"This expression is not callable.\n  Type '{callee.DisplayName}' has no call signatures.");
+                    return ErrorType.Instance;
+                }
+
                 return PrimitiveType.Any;
         }
+    }
+
+    private bool IsUntypedFunctionCall(TsType funcType, TsType apparentFuncType)
+    {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // isUntypedFunctionCall. A type parameter constrained to (or assignable to) the global
+        // Function interface, with no apparent call or construct signatures, is callable through
+        // the untyped Function call rule and yields any.
+        var type = TypeRelations.Materialize(apparentFuncType);
+        if (type is UnionType || type.IsNever || HasCallOrConstructSignatures(type))
+        {
+            return false;
+        }
+
+        if (_libraries is null || !_libraries.TryGetType("Function", out var functionSymbol))
+        {
+            return false;
+        }
+
+        return TypeRelations.IsAssignableTo(
+            TypeRelations.Materialize(funcType),
+            TypeRelations.Materialize(functionSymbol.Type));
+    }
+
+    private static bool HasCallOrConstructSignatures(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            FunctionType or ConstructorType => true,
+            ObjectType obj => obj.CallSignatures.Count > 0 || obj.ConstructSignatures.Count > 0,
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasCallOrConstructSignatures(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool HasCallSignatures(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            FunctionType => true,
+            ObjectType obj => obj.CallSignatures.Count > 0,
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasCallSignatures(member, depth + 1)),
+            _ => false,
+        };
     }
 
     private TsType InvokeFunction(
