@@ -6734,6 +6734,23 @@ public sealed class TypeResolver
         }
     }
 
+    internal InstantiationSpanScope PushInstantiationSpan(TextSpan span) => new(this, span);
+
+    internal readonly struct InstantiationSpanScope : IDisposable
+    {
+        private readonly TypeResolver _resolver;
+        private readonly TextSpan? _previousSpan;
+
+        internal InstantiationSpanScope(TypeResolver resolver, TextSpan span)
+        {
+            _resolver = resolver;
+            _previousSpan = resolver._currentTypeReferenceSpan;
+            resolver._currentTypeReferenceSpan = span;
+        }
+
+        public void Dispose() => _resolver._currentTypeReferenceSpan = _previousSpan;
+    }
+
     internal void ReportExcessiveInstantiation(bool suppressForSpeculativeConditionalBranch = false)
     {
         // CheckConditionalBranchDiagnostics deliberately resolves both branches to visit
@@ -8829,6 +8846,7 @@ public sealed class TypeResolver
         TsType? homomorphicSource = null;
         TsType? homomorphicConstraint = null;
         TypeParameterType? homomorphicSourceParameter = null;
+        TypeParameterType? homomorphicSourceVariable = null;
         if (TryGetKeyOfTypeOperand(mapped.Constraint, out var keyOfOperand) &&
             keyOfOperand is TypeReferenceSyntax { TypeArguments.Count: 0 } keyTarget &&
             environment.TryGetValue(keyTarget.TypeName.Value, out var keyTargetType) &&
@@ -8864,6 +8882,22 @@ public sealed class TypeResolver
                     identity: new object()),
                 _ => null,
             };
+            homomorphicSourceVariable = keyTargetType as TypeParameterType;
+            if (homomorphicSourceVariable is null &&
+                environment is TypeParameterEnvironment { Owner: { } owner })
+            {
+                foreach (var declaredParameter in owner)
+                {
+                    if (declaredParameter.Name.Value == keyTarget.TypeName.Value)
+                    {
+                        homomorphicSourceVariable = new TypeParameterType(
+                            keyTarget.TypeName.Value,
+                            homomorphicConstraint ?? homomorphicSource,
+                            identity: declaredParameter);
+                        break;
+                    }
+                }
+            }
         }
         else if (constraint is KeyOfType { Target: TypeParameterType resolvedTargetParameter })
         {
@@ -8871,6 +8905,7 @@ public sealed class TypeResolver
             // syntax did not spell out the type operator directly.
             homomorphicSource = resolvedTargetParameter;
             homomorphicSourceParameter = resolvedTargetParameter;
+            homomorphicSourceVariable = resolvedTargetParameter;
             homomorphicConstraint = resolvedTargetParameter.Constraint;
         }
 
@@ -8958,7 +8993,9 @@ public sealed class TypeResolver
             mapped.Text,
             rebindableSourceParameter,
             rebindableNameType,
-            rebindableValueType);
+            rebindableValueType,
+            homomorphicSourceVariable,
+            this);
     }
 
     private void CheckMappedTypeKeyConstraint(

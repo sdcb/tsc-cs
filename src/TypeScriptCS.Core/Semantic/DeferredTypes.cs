@@ -293,7 +293,9 @@ internal sealed class MappedType(
     string displayText,
     TypeParameterType? rebindableSourceParameter = null,
     TsType? rebindableNameType = null,
-    TsType? rebindableValueType = null) : DeferredType
+    TsType? rebindableValueType = null,
+    TypeParameterType? homomorphicSourceVariable = null,
+    TypeResolver? diagnosticResolver = null) : DeferredType
 {
     public TypeParameterType Parameter { get; } = parameter;
 
@@ -333,6 +335,15 @@ internal sealed class MappedType(
     public TsType? RebindableNameType { get; } = rebindableNameType;
 
     public TsType? RebindableValueType { get; } = rebindableValueType;
+
+    /// <summary>
+    /// The declared homomorphic source variable before concrete substitution (T in
+    /// <c>{ [P in keyof T]: ... }</c>). Retaining the target variable lets tuple rest mapping
+    /// observe the upstream mapper composition order when the rest element is T itself.
+    /// </summary>
+    public TypeParameterType? HomomorphicSourceVariable { get; } = homomorphicSourceVariable;
+
+    internal TypeResolver? DiagnosticResolver { get; } = diagnosticResolver;
 
     // Provenance: pinned typescript-go internal/checker/checker.go getHomomorphicTypeVariable.
     // Distribution, array/tuple remapping, and primitive preservation apply only when the
@@ -395,6 +406,7 @@ internal sealed class MappedType(
         var homomorphicSource = HomomorphicSource is null ? null : substituter.Apply(HomomorphicSource);
         var homomorphicConstraint = HomomorphicConstraint is null ? null : substituter.Apply(HomomorphicConstraint);
         var homomorphicSourceParameter = HomomorphicSourceParameter;
+        var homomorphicSourceVariable = HomomorphicSourceVariable ?? HomomorphicSourceParameter;
         var rebindableSourceParameter = RebindableSourceParameter;
         var rebindableNameType = RebindableNameType is null ? null : substituter.Apply(RebindableNameType);
         var rebindableValueType = RebindableValueType is null ? null : substituter.Apply(RebindableValueType);
@@ -446,7 +458,8 @@ internal sealed class MappedType(
             ReferenceEquals(homomorphicSourceParameter, HomomorphicSourceParameter) &&
             ReferenceEquals(rebindableSourceParameter, RebindableSourceParameter) &&
             ReferenceEquals(rebindableNameType, RebindableNameType) &&
-            ReferenceEquals(rebindableValueType, RebindableValueType))
+            ReferenceEquals(rebindableValueType, RebindableValueType) &&
+            ReferenceEquals(homomorphicSourceVariable, HomomorphicSourceVariable))
         {
             return this;
         }
@@ -466,7 +479,9 @@ internal sealed class MappedType(
             DisplayText,
             rebindableSourceParameter,
             rebindableNameType,
-            rebindableValueType)
+            rebindableValueType,
+            homomorphicSourceVariable,
+            DiagnosticResolver)
         {
             AliasDisplayName = AliasDisplayName,
         };
@@ -1302,7 +1317,11 @@ internal static class TypeOperations
             UnionType union => union.Types.Any(NeedsDeferredHomomorphicSource),
             IntersectionType intersection => intersection.Types.Any(NeedsDeferredHomomorphicSource),
             ArrayType array => NeedsDeferredHomomorphicSource(array.ElementType),
-            TupleType tuple => tuple.ElementTypes.Any(NeedsDeferredHomomorphicSource),
+            // Upstream instantiateMappedType maps tuple structure eagerly even when fixed or
+            // variadic elements still reference type parameters. In particular, a variadic
+            // element equal to the mapped source variable re-enters tuple mapping and reaches
+            // the instantiation depth limit rather than falling back to a mapped relation.
+            TupleType => false,
             _ => false,
         };
     }
@@ -1718,7 +1737,10 @@ internal static class TypeOperations
                     // Rest and variadic elements are mapped as a whole carrier. For an
                     // array carrier this maps the element type while retaining the rest
                     // position; for a variadic tuple parameter the result remains deferred.
-                    declared = ResolveHomomorphicTupleVariableElement(mapped, tuple.ElementTypes[i]);
+                    var restElement = tuple.ElementTypes[i];
+                    declared = IsRecursiveHomomorphicTupleRest(bound, restElement)
+                        ? ResolveRecursiveHomomorphicTupleElement(bound, source)
+                        : ResolveHomomorphicTupleVariableElement(bound, restElement);
                 }
                 else
                 {
@@ -1731,6 +1753,11 @@ internal static class TypeOperations
                         ? mappedArray.ElementType
                         : mappedCarrier;
                     isOptional = bound.RemoveOptional ? false : bound.IsOptional || tuple.IsOptionalElement(i);
+                }
+
+                if (declared is ErrorType)
+                {
+                    return ErrorType.Instance;
                 }
 
                 elements.Add(isOptional
@@ -1844,6 +1871,40 @@ internal static class TypeOperations
     {
         var boundElement = BindHomomorphicSource(mapped, element, preserveAliasDisplayName: false);
         return ResolveHomomorphic(boundElement, element, isConstituent: true);
+    }
+
+    private const int MaxRecursiveMappedTupleDepth = 100;
+
+    [ThreadStatic]
+    private static int t_recursiveMappedTupleDepth;
+
+    private static bool IsRecursiveHomomorphicTupleRest(MappedType mapped, TsType element) =>
+        element is TypeParameterType parameter &&
+        mapped.HomomorphicSourceVariable is { } sourceVariable &&
+        ReferenceEquals(parameter.Identity, sourceVariable.Identity);
+
+    private static TsType ResolveRecursiveHomomorphicTupleElement(MappedType mapped, TsType source)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // instantiateMappedTupleType and mapper.go prependTypeMapping. Its merged mapper applies
+        // the new typeVariable -> element mapping first and the enclosing mapping second, so a
+        // variadic rest element identical to the mapped source variable maps back to the tuple.
+        // The resulting recursive mapped tuple instantiation stops at the upstream depth limit.
+        if (t_recursiveMappedTupleDepth >= MaxRecursiveMappedTupleDepth)
+        {
+            mapped.DiagnosticResolver?.ReportExcessiveInstantiation();
+            return ErrorType.Instance;
+        }
+
+        t_recursiveMappedTupleDepth++;
+        try
+        {
+            return ResolveHomomorphic(mapped, source, isConstituent: true);
+        }
+        finally
+        {
+            t_recursiveMappedTupleDepth--;
+        }
     }
 
     private static TsType RemoveMappedOptionalUndefined(TsType type)
@@ -2084,7 +2145,9 @@ internal static class TypeOperations
                     source,
                     mapped.HomomorphicConstraint,
                     homomorphicSourceParameter: null,
-                    mapped.DisplayText)
+                    mapped.DisplayText,
+                    homomorphicSourceVariable: mapped.HomomorphicSourceVariable,
+                    diagnosticResolver: mapped.DiagnosticResolver)
                 {
                     AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
                 };
@@ -2112,7 +2175,9 @@ internal static class TypeOperations
             source,
             mapped.HomomorphicConstraint,
             homomorphicSourceParameter: null,
-            mapped.DisplayText)
+            mapped.DisplayText,
+            homomorphicSourceVariable: mapped.HomomorphicSourceVariable,
+            diagnosticResolver: mapped.DiagnosticResolver)
         {
             AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
         };

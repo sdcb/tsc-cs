@@ -18695,6 +18695,7 @@ public sealed partial class Checker
 
                 CompleteGenericMapping(bound, typeParameters);
                 mapping = bound;
+                using var instantiationSpan = _resolver.PushInstantiationSpan(expression.Span);
                 parameters = parameters.Select(parameter => parameter with
                 {
                     Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
