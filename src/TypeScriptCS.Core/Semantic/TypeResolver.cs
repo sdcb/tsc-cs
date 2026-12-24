@@ -8949,20 +8949,27 @@ public sealed class TypeResolver
                             }
                         }
                         var setterName = ResolvePropertyName(method.Name);
-                        var hasSetter = false;
+                        var existingPropertyIndex = -1;
                         if (properties is not null)
                         {
                             for (var i = 0; i < properties.Count; i++)
                             {
                                 if (properties[i].Name == setterName)
                                 {
-                                    hasSetter = true;
+                                    existingPropertyIndex = i;
                                     break;
                                 }
                             }
                         }
 
-                        if (!hasSetter)
+                        if (existingPropertyIndex >= 0)
+                        {
+                            properties![existingPropertyIndex] = properties[existingPropertyIndex] with
+                            {
+                                IsReadonly = false,
+                            };
+                        }
+                        else
                         {
                             properties ??= new List<TsProperty>(members.Count);
                             properties.Add(new TsProperty(
