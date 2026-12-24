@@ -740,6 +740,11 @@ public static partial class ProjectLoader
             .Select(pattern => NormalizeIncludePattern(pattern, projectDirectory))
             .Select(pattern => ToAbsolutePattern(projectDirectory, pattern))
             .ToArray();
+        var includeDeclarations = includePatterns.Any(static pattern =>
+            pattern.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+            pattern.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+            pattern.EndsWith(".cts", StringComparison.OrdinalIgnoreCase) ||
+            pattern.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase));
         var excludePatterns = BuildExcludePatterns(projectDirectory, exclude, options);
         var includeRegexes = includePatterns.Select(static pattern => GlobToRegex(pattern, isExclude: false)).ToArray();
         var excludeRegexes = excludePatterns.Select(static pattern => GlobToRegex(pattern, isExclude: true)).ToArray();
@@ -782,10 +787,12 @@ public static partial class ProjectLoader
                 if ((!file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) &&
                      !file.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) &&
                      !file.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) &&
-                     !file.EndsWith(".cts", StringComparison.OrdinalIgnoreCase)) ||
-                    file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
-                    file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
-                    file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+                     !file.EndsWith(".cts", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (!includeDeclarations && IsDeclarationFilePath(file))
                 {
                     continue;
                 }

@@ -2511,6 +2511,12 @@ public static class TypeRelations
                     return true;
                 }
 
+                if (targetObj.Name == "Object" &&
+                    (sourceObj.CallSignatures.Count > 0 || sourceObj.ConstructSignatures.Count > 0))
+                {
+                    return true;
+                }
+
                 if (sourceObj.IndexSignatures.Count > 0 && targetObj.IndexSignatures.Count > 0)
                 {
                     foreach (var targetSignature in targetObj.IndexSignatures)
@@ -2570,6 +2576,19 @@ public static class TypeRelations
                     out failure);
             }
 
+            if (source is ConstructorType sourceConstructorType &&
+                target is ObjectType targetConstructableObject &&
+                targetConstructableObject.ConstructSignatures.Count > 0)
+            {
+                return AreConstructSignaturesAssignableTo(
+                    [sourceConstructorType],
+                    targetConstructableObject.ConstructSignatures,
+                    source,
+                    targetConstructableObject,
+                    active,
+                    out failure);
+            }
+
             if (source is FunctionType sourceCallableFunction &&
                 target is ObjectType targetCallableObject &&
                 (targetCallableObject.CallSignatures.Count > 0 || targetCallableObject.Name == "Function"))
@@ -2598,7 +2617,8 @@ public static class TypeRelations
             }
 
             if (source is FunctionType or ConstructorType &&
-                (target is PrimitiveType { DisplayName: "object" } || target is ObjectType { Name: "Function" }))
+                (target is PrimitiveType { DisplayName: "object" } ||
+                 target is ObjectType { Name: "Function" or "Object" }))
             {
                 return true;
             }

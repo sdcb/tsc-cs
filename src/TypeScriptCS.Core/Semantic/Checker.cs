@@ -7996,6 +7996,12 @@ public sealed partial class Checker
                 return new TsProperty(propertyName, objectType.ConstructSignatures[0].InstanceType, false, false);
             }
 
+            if ((objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+                TryGetFunctionLikePropertyType(propertyName, out var functionLikeType))
+            {
+                return new TsProperty(propertyName, functionLikeType, false, false);
+            }
+
             if (TryGetObjectPrototypePropertyType(propertyName, out var objectPrototypeType))
             {
                 return new TsProperty(propertyName, objectPrototypeType, false, false);
@@ -8132,6 +8138,12 @@ public sealed partial class Checker
                 if (propertyName == "prototype" && objectType.ConstructSignatures.Count > 0)
                 {
                     propertyType = objectType.ConstructSignatures[0].InstanceType;
+                    return true;
+                }
+
+                if ((objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+                    TryGetFunctionLikePropertyType(propertyName, out propertyType))
+                {
                     return true;
                 }
 
@@ -8522,6 +8534,23 @@ public sealed partial class Checker
 
         propertyType = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryGetFunctionLikePropertyType(string propertyName, out TsType propertyType)
+    {
+        if (propertyName == "length")
+        {
+            propertyType = PrimitiveType.Number;
+            return true;
+        }
+
+        if (propertyName == "name")
+        {
+            propertyType = PrimitiveType.String;
+            return true;
+        }
+
+        return TryGetPrimitiveWrapperPropertyType("Function", PrimitiveType.Object, propertyName, out propertyType);
     }
 
     private bool TryGetArrayLikePropertyType(TsType elementType, bool isReadonly, string propertyName, out TsType propertyType)
