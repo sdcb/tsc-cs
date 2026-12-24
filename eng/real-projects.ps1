@@ -2,6 +2,8 @@
 param(
     [ValidateSet('freeze', 'verify', 'run')]
     [string]$Mode = 'verify',
+    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3')]
+    [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
     [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
     [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
@@ -21,7 +23,7 @@ if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$frozenRoot = Join-Path $repoRoot 'benchmarks\real-projects\20261223'
+$frozenRoot = Join-Path $repoRoot "benchmarks\real-projects\$Batch"
 $manifestPath = Join-Path $frozenRoot 'manifest.json'
 $projectArtifactsRoot = Join-Path $repoRoot 'artifacts\real-projects'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -53,6 +55,86 @@ function Get-TreeDigest([object[]]$Entries) {
 }
 
 function Get-FrozenProjectSpecs {
+    if ($Batch -in @('20261224', '20261224-r2', '20261224-r3')) {
+        $specs = @(
+            [ordered]@{
+                id = 'sonner'
+                repoUrl = 'https://github.com/emilkowalski/sonner.git'
+                tag = 'pinned-main-0d32cb4'
+                commit = '0d32cb4cdab9bba16d373bd2b73450c1ae4a321b'
+                checkoutDirectory = 'sonner'
+                rationale = 'Small modern React component library: TSX, classic JSX emit, hooks, and React/ReactDOM declaration resolution.'
+                externalDependencies = [ordered]@{
+                    react = '18.3.1'
+                    'react-dom' = '18.3.1'
+                    '@types/react' = '18.2.0'
+                    '@types/react-dom' = '18.0.11'
+                    '@types/prop-types' = '15.7.15'
+                    '@types/scheduler' = '0.28.0'
+                    csstype = '3.2.4'
+                    'js-tokens' = '4.0.0'
+                    'loose-envify' = '1.4.0'
+                    scheduler = '0.23.2'
+                }
+                configs = [ordered]@{
+                    check = 'configs/sonner/check.tsconfig.json'
+                    emit = 'configs/sonner/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'tsyringe'
+                repoUrl = 'https://github.com/microsoft/tsyringe.git'
+                tag = 'pinned-main-7822233'
+                commit = '78222334f49265ea2874fac2c73284345c1124d9'
+                checkoutDirectory = 'tsyringe'
+                rationale = 'Microsoft dependency-injection library: NodeNext CommonJS package, legacy decorators, decorator metadata, and import helpers.'
+                externalDependencies = [ordered]@{
+                    'reflect-metadata' = '0.1.13'
+                    tslib = '1.14.1'
+                }
+                configs = [ordered]@{
+                    check = 'configs/tsyringe/check.tsconfig.json'
+                    emit = 'configs/tsyringe/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'class-transformer'
+                repoUrl = 'https://github.com/typestack/class-transformer.git'
+                tag = 'pinned-main-a2734a5'
+                commit = 'a2734a5d154c9b0beb9a10555a04416bc371de06'
+                checkoutDirectory = 'class-transformer'
+                rationale = 'Decorator-heavy serialization/transformation library: CommonJS emit with decorator metadata and inline-source source maps.'
+                configs = [ordered]@{
+                    check = 'configs/class-transformer/check.tsconfig.json'
+                    emit = 'configs/class-transformer/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'tsdoc'
+                repoUrl = 'https://github.com/microsoft/tsdoc.git'
+                tag = 'pinned-main-b314616'
+                commit = 'b314616a1ac607fab11b5197992550d47b49c76e'
+                checkoutDirectory = 'tsdoc'
+                rationale = 'Monorepo package from Microsoft TSDoc: dense JSDoc, classes, enums, static APIs, and cross-module imports.'
+                configs = [ordered]@{
+                    check = 'configs/tsdoc/check.tsconfig.json'
+                    emit = 'configs/tsdoc/emit.tsconfig.json'
+                }
+            }
+        )
+        if ($Batch -in @('20261224-r2', '20261224-r3')) {
+            $specs[0].externalDependencies['@types/node'] = '18.15.0'
+        }
+        if ($Batch -eq '20261224-r3') {
+            $specs[2].externalDependencies = [ordered]@{
+                '@types/node' = '20.8.5'
+                'undici-types' = '5.25.3'
+            }
+        }
+
+        return $specs
+    }
+
     return @(
         [ordered]@{
             id = 'ts-pattern'
@@ -106,7 +188,9 @@ function Get-FrozenProjectSpecs {
 
 function Get-SelectedSourcePaths([string]$CheckoutRoot, [string]$ProjectId) {
     $paths = New-Object System.Collections.Generic.List[string]
-    $paths.Add('package.json')
+    if (Test-Path -LiteralPath (Join-Path $CheckoutRoot 'package.json') -PathType Leaf) {
+        $paths.Add('package.json')
+    }
 
     switch ($ProjectId) {
         'ts-pattern' {
@@ -135,6 +219,68 @@ function Get-SelectedSourcePaths([string]$CheckoutRoot, [string]$ProjectId) {
         'fp-ts' {
             Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -Filter '*.ts' | ForEach-Object {
                 $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+        }
+        'sonner' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -File -Include '*.ts', '*.tsx' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            $sonnerPackages = @(
+                'node_modules\@types\react',
+                'node_modules\@types\react-dom',
+                'node_modules\@types\prop-types',
+                'node_modules\@types\scheduler',
+                'node_modules\csstype',
+                'node_modules\react',
+                'node_modules\react-dom',
+                'node_modules\scheduler',
+                'node_modules\js-tokens',
+                'node_modules\loose-envify')
+            if ($Batch -in @('20261224-r2', '20261224-r3')) {
+                $sonnerPackages += 'node_modules\@types\node'
+            }
+
+            foreach ($packageDirectory in $sonnerPackages) {
+                Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot $packageDirectory) -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'tsyringe' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -Filter '*.ts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '(^|/)__tests__/') {
+                    $paths.Add($relative)
+                }
+            }
+            foreach ($packageDirectory in @('node_modules\reflect-metadata', 'node_modules\tslib')) {
+                Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot $packageDirectory) -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'class-transformer' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -Filter '*.ts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '\.spect\.ts$') {
+                    $paths.Add($relative)
+                }
+            }
+            if ($Batch -eq '20261224-r3') {
+                foreach ($packageDirectory in @('node_modules\@types\node', 'node_modules\undici-types')) {
+                    Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot $packageDirectory) -Recurse -File | ForEach-Object {
+                        $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                    }
+                }
+            }
+        }
+        'tsdoc' {
+            $paths.Add('tsdoc/package.json')
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'tsdoc\src') -Recurse -Filter '*.ts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '(^|/)__tests__/') {
+                    $paths.Add($relative)
+                }
             }
         }
         default {
@@ -216,7 +362,7 @@ function Write-FreezeManifest {
             }
         }
 
-        $projects.Add([ordered]@{
+        $projectEntry = [ordered]@{
             id = $spec.id
             repoUrl = $spec.repoUrl
             tag = $spec.tag
@@ -230,7 +376,12 @@ function Write-FreezeManifest {
             totalBytes = $totalBytes
             treeDigest = $sourceManifest.treeDigest
             configs = $configs
-        })
+        }
+        if ($spec.Contains('externalDependencies')) {
+            $projectEntry.externalDependencies = $spec.externalDependencies
+        }
+
+        $projects.Add($projectEntry)
     }
 
     $typescriptGoCommit = ''
@@ -245,7 +396,7 @@ function Write-FreezeManifest {
 
     $manifest = [ordered]@{
         schemaVersion = 1
-        name = 'ten-hour-real-projects-20261223'
+        name = "ten-hour-real-projects-$Batch"
         frozenAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
         toolchain = [ordered]@{
             dotnetSdk = (& dotnet --version | Select-Object -First 1).Trim()

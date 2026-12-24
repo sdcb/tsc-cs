@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "name": "ten-hour-real-projects-20261224",
+  "frozenAtUtc": "2026-12-24T00:23:03.8432739+00:00",
+  "toolchain": {
+    "dotnetSdk": "11.0.101",
+    "dotnetRuntime": "Microsoft.NETCore.App 11.0.1 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]",
+    "typescriptGoCommit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "typescriptSubmoduleCommit": "5848bc5157b22ff7f4e3369f4645a514a433b15f",
+    "goOracleToolchain": "go1.26.3 (from upstream.lock.json)"
+  },
+  "projects": [
+    {
+      "id": "sonner",
+      "repoUrl": "https://github.com/emilkowalski/sonner.git",
+      "tag": "pinned-main-0d32cb4",
+      "commit": "0d32cb4cdab9bba16d373bd2b73450c1ae4a321b",
+      "checkoutDirectory": "sonner",
+      "rationale": "Small modern React component library: TSX, classic JSX emit, hooks, and React/ReactDOM declaration resolution.",
+      "materializedDirectory": "artifacts/real-projects/sonner",
+      "sourceManifest": "sources/sonner.json",
+      "sourceManifestSha256": "025201199055D499270B771EAB5208FE6786E9B9EFBEE61D40631A70BB8EAD0B",
+      "fileCount": 125,
+      "totalBytes": 6737155,
+      "treeDigest": "F90C6CB18D776EA9B15A0CCC96FB4D0B3FA7BD03EC101D27E67E86F95893C0CB",
+      "configs": {
+        "check": {
+          "path": "configs/sonner/check.tsconfig.json",
+          "sha256": "E9A4D0DE956B43EE29D1F65D9941A529709BFE559122578B93896D6F1599CF86"
+        },
+        "emit": {
+          "path": "configs/sonner/emit.tsconfig.json",
+          "sha256": "278F75031A2193BCE0BF094C84AFC82A243F0C7FC721F25DC7582D0F00D5B70A"
+        }
+      },
+      "externalDependencies": {
+        "react": "18.3.1",
+        "react-dom": "18.3.1",
+        "@types/react": "18.2.0",
+        "@types/react-dom": "18.0.11",
+        "@types/prop-types": "15.7.15",
+        "@types/scheduler": "0.28.0",
+        "csstype": "3.2.4",
+        "js-tokens": "4.0.0",
+        "loose-envify": "1.4.0",
+        "scheduler": "0.23.2"
+      }
+    },
+    {
+      "id": "tsyringe",
+      "repoUrl": "https://github.com/microsoft/tsyringe.git",
+      "tag": "pinned-main-7822233",
+      "commit": "78222334f49265ea2874fac2c73284345c1124d9",
+      "checkoutDirectory": "tsyringe",
+      "rationale": "Microsoft dependency-injection library: NodeNext CommonJS package, legacy decorators, decorator metadata, and import helpers.",
+      "materializedDirectory": "artifacts/real-projects/tsyringe",
+      "sourceManifest": "sources/tsyringe.json",
+      "sourceManifestSha256": "FF9204CD338B3C493D520690623C232EA0AFF5167C715338CD784791E3895D8A",
+      "fileCount": 71,
+      "totalBytes": 375470,
+      "treeDigest": "516B3E7143D6F1C513A974492D2604A783D15515C0E2809815C409F560A22E1D",
+      "configs": {
+        "check": {
+          "path": "configs/tsyringe/check.tsconfig.json",
+          "sha256": "B09BC95A0467E91CFE03830E08A3A36D83F7ED67E2E38FBA09B9E7DD88558FFC"
+        },
+        "emit": {
+          "path": "configs/tsyringe/emit.tsconfig.json",
+          "sha256": "613A4C3A480F4000771BDE9E8A0CDC373611BC02011C03FBD0B4C39642EDCB7F"
+        }
+      },
+      "externalDependencies": {
+        "reflect-metadata": "0.1.13",
+        "tslib": "1.14.1"
+      }
+    },
+    {
+      "id": "class-transformer",
+      "repoUrl": "https://github.com/typestack/class-transformer.git",
+      "tag": "pinned-main-a2734a5",
+      "commit": "a2734a5d154c9b0beb9a10555a04416bc371de06",
+      "checkoutDirectory": "class-transformer",
+      "rationale": "Decorator-heavy serialization/transformation library: CommonJS emit with decorator metadata and inline-source source maps.",
+      "materializedDirectory": "artifacts/real-projects/class-transformer",
+      "sourceManifest": "sources/class-transformer.json",
+      "sourceManifestSha256": "637DD66A2EEAD3229B04728D46A141D2DA5B609053974281F430E1D98705595F",
+      "fileCount": 35,
+      "totalBytes": 69034,
+      "treeDigest": "AC1B0D154C54D09975C059C4249CFA14D897F44BC4C97F15F3B723F58FFC8359",
+      "configs": {
+        "check": {
+          "path": "configs/class-transformer/check.tsconfig.json",
+          "sha256": "03A32429839EE638EE4F0E7315E45EEA70FDD844E6E55FFD39FD9373E6AC9C02"
+        },
+        "emit": {
+          "path": "configs/class-transformer/emit.tsconfig.json",
+          "sha256": "464B60016CA8AF9C6CBB2E5080437CAC0F0AE1BEFB60FFDEDA5BD0FC68A69ED8"
+        }
+      }
+    },
+    {
+      "id": "tsdoc",
+      "repoUrl": "https://github.com/microsoft/tsdoc.git",
+      "tag": "pinned-main-b314616",
+      "commit": "b314616a1ac607fab11b5197992550d47b49c76e",
+      "checkoutDirectory": "tsdoc",
+      "rationale": "Monorepo package from Microsoft TSDoc: dense JSDoc, classes, enums, static APIs, and cross-module imports.",
+      "materializedDirectory": "artifacts/real-projects/tsdoc",
+      "sourceManifest": "sources/tsdoc.json",
+      "sourceManifestSha256": "2A42A7ADE56D2DA7485702D320C6A917A24BBA81B8F00A003D3D47E1E4E9401F",
+      "fileCount": 60,
+      "totalBytes": 412373,
+      "treeDigest": "66815C747A686CE3F95757635E6E89846E12C824627EC4BA5851FD91B35E50D6",
+      "configs": {
+        "check": {
+          "path": "configs/tsdoc/check.tsconfig.json",
+          "sha256": "6397663C54D9B9ED3850DFF91BDF492C98C7AB6B7A9B51063E52FEB02A68EE1A"
+        },
+        "emit": {
+          "path": "configs/tsdoc/emit.tsconfig.json",
+          "sha256": "5E97B34C77BC75D5803A370E4E85089D6B2E85D5780BA275AFD64265001E4E6D"
+        }
+      }
+    }
+  ]
+}

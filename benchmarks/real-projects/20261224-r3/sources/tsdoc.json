@@ -1,0 +1,310 @@
+{
+  "schemaVersion": 1,
+  "projectId": "tsdoc",
+  "commit": "b314616a1ac607fab11b5197992550d47b49c76e",
+  "fileCount": 60,
+  "totalBytes": 412373,
+  "treeDigest": "66815C747A686CE3F95757635E6E89846E12C824627EC4BA5851FD91B35E50D6",
+  "files": [
+    {
+      "path": "tsdoc/package.json",
+      "bytes": 880,
+      "sha256": "3C003949B1F03E7E89E5E5EA595244DC87F663884B683836C66562AA7BD776A4"
+    },
+    {
+      "path": "tsdoc/src/beta/DeclarationReference.ts",
+      "bytes": 43467,
+      "sha256": "89DA28233B78CE542C4BFDE3407AA1DD7E4912D02B548FD84FEC47906FD02435"
+    },
+    {
+      "path": "tsdoc/src/configuration/DocNodeManager.ts",
+      "bytes": 5321,
+      "sha256": "BA6DB1F4DAFC194420C3CDC3EF5D7E6CE0591879746F1767950BA0CD96937606"
+    },
+    {
+      "path": "tsdoc/src/configuration/TSDocConfiguration.ts",
+      "bytes": 9903,
+      "sha256": "BBC6839018547EAE181C356A68A241E736689CDC42A44207C1C5C390CF426B09"
+    },
+    {
+      "path": "tsdoc/src/configuration/TSDocTagDefinition.ts",
+      "bytes": 2808,
+      "sha256": "C807B207FC4EEBACF5B2F6B235A89386B6FFD9CA6511C48DECDBBF2A8EE35337"
+    },
+    {
+      "path": "tsdoc/src/configuration/TSDocValidationConfiguration.ts",
+      "bytes": 1925,
+      "sha256": "2D09D32E74B88612FDA52328139A3F9805C875F885FD3F12F27AB72A077C6152"
+    },
+    {
+      "path": "tsdoc/src/details/ModifierTagSet.ts",
+      "bytes": 3232,
+      "sha256": "5C2ABB67805E2861825A5FF02A3EAB7A7564ADC6ADEA307B81478517CC14FFEB"
+    },
+    {
+      "path": "tsdoc/src/details/Standardization.ts",
+      "bytes": 1621,
+      "sha256": "1022016926399863ABF5DC22D1240C5BC48B7B5991890F3B89D7CFA8E797B248"
+    },
+    {
+      "path": "tsdoc/src/details/StandardModifierTagSet.ts",
+      "bytes": 2346,
+      "sha256": "B4C680A89E8AA8D3BE33B352ABA3E74218C163A15A1E31EDA2F05FEEAAEB4934"
+    },
+    {
+      "path": "tsdoc/src/details/StandardTags.ts",
+      "bytes": 21142,
+      "sha256": "C96896055B13DD1DEA6FFAB54BA19C121C2BB28CBFA8505A8B26BE2D5C5A108A"
+    },
+    {
+      "path": "tsdoc/src/emitters/PlainTextEmitter.ts",
+      "bytes": 4263,
+      "sha256": "F9F1DB85E42207533B933412FC38AAEC51E27CFF5C1EF2FA5CFD20A0F77DB486"
+    },
+    {
+      "path": "tsdoc/src/emitters/StringBuilder.ts",
+      "bytes": 2020,
+      "sha256": "0DD103BC306811C2E3143A57B2F356B48BDF76803B2272D27F40C2E3ABDA6C6E"
+    },
+    {
+      "path": "tsdoc/src/emitters/TSDocEmitter.ts",
+      "bytes": 15989,
+      "sha256": "5241BCBD51B9DB3C9C6004AD8C815FCDE31FE6927406C7C48F4CB74E0E86868F"
+    },
+    {
+      "path": "tsdoc/src/index.ts",
+      "bytes": 1681,
+      "sha256": "31181B9F88CA61A2A0B81DAEE3F23B37C5C571CDECF5306717054A2DD9CD8F50"
+    },
+    {
+      "path": "tsdoc/src/nodes/BuiltInDocNodes.ts",
+      "bytes": 3302,
+      "sha256": "E62F6E7C7773D8FDFDACCF84D5458E6F7717052B7826D4382D53F7B97DCD7673"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocBlock.ts",
+      "bytes": 6641,
+      "sha256": "4E48CF3A71CCC52A80991B7F3CC7524F289A75BC6C0F7759633C8F838ACDEF12"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocBlockTag.ts",
+      "bytes": 2671,
+      "sha256": "75CA5C4010938A6553F9DFF548AF81A6FAF07BFE33717608BDECBDCEB044F817"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocCodeSpan.ts",
+      "bytes": 2808,
+      "sha256": "CF32E9C868BA8DBA688248E0B7F961C755CCC2C87CAEE7DEF573C0AF1980C6B1"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocComment.ts",
+      "bytes": 6839,
+      "sha256": "5F97383D8BDD41A23D579C1D63584E255AE294850DD91E514E39369ACBED407B"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocDeclarationReference.ts",
+      "bytes": 5755,
+      "sha256": "E1D35DFF552CF39918EE6CE7FF30AF0D6DF48D5D87D5BB9030D919654BA63B98"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocErrorText.ts",
+      "bytes": 3149,
+      "sha256": "44BFA10996FA26A409FF79A77CC98121BB627D926B54A90833D804B2F356AEBA"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocEscapedText.ts",
+      "bytes": 2605,
+      "sha256": "CB96A8AA9DBBB6359AB1D78ACE84DD61B9037F65AD16C16568CE69E0AD89441A"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocExcerpt.ts",
+      "bytes": 5902,
+      "sha256": "D365293AB5B4CCDDC125324B6EF2008D64C850A315A7EE4808FC0177B45EAF98"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocFencedCode.ts",
+      "bytes": 6468,
+      "sha256": "9ECD94A90F8A239E4301A42FBBD39586FBA0F7E506F226EF5A773D83EC706069"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocHtmlAttribute.ts",
+      "bytes": 6338,
+      "sha256": "91C4D0FB6A63B15B026EA4B91C9825DAB6980C6738B962F241762F7FA36DD40C"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocHtmlEndTag.ts",
+      "bytes": 3729,
+      "sha256": "8AB6B79DB309416C08A93447408758FCCFCD4815AF89C583CDF7BB56C97C0570"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocHtmlStartTag.ts",
+      "bytes": 5318,
+      "sha256": "0BD958F83CC099F7A5AD61588D055AA29C98904665F8A7913F03329BA3A3367D"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocInheritDocTag.ts",
+      "bytes": 2052,
+      "sha256": "35C4DA6FDD5DBA0C3E8799F9DF37C8C463323E9ED7BF7E1C94E4AB6DDF64D5D0"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocInlineTag.ts",
+      "bytes": 2971,
+      "sha256": "10859141DB685035159FE58C90F8F88E65752798C342967DACB55E932522EFC5"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocInlineTagBase.ts",
+      "bytes": 4016,
+      "sha256": "D7B1D1AD64B796D79C418D4D61B7535560C5A91E949D788BCEDE648A7A5403C1"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocLinkTag.ts",
+      "bytes": 7026,
+      "sha256": "530459E87F519DC18BD2A5807AF9144BB21FCB0B6131F82CE9A55F6EB7F418B5"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocMemberIdentifier.ts",
+      "bytes": 4173,
+      "sha256": "BBB75348236469965360CD80B51018E1DBB8E295E031C971E0372ABCA0C4E81E"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocMemberReference.ts",
+      "bytes": 8304,
+      "sha256": "2AC75E226D17804A0B83A89856FB04E93BC7AD2F888669EE27AB586F51A27F21"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocMemberSelector.ts",
+      "bytes": 5893,
+      "sha256": "06DCCA277D94CF4BC95F59C1E1175BBC7192AE9C222F35F16814F56453003588"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocMemberSymbol.ts",
+      "bytes": 3308,
+      "sha256": "AFF85D4146879224E3106D19DC9CD0564CB766D5C4BA7646FEC05DC163D1C60C"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocNode.ts",
+      "bytes": 5043,
+      "sha256": "A8A9D9ED012E977C318DAC74F047D5799C216BC8C203DF2682D66C1CAD154737"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocNodeContainer.ts",
+      "bytes": 2237,
+      "sha256": "DA37817947FA3505F290C1451CA0DBE98E114011CE06C346405362812F67FDD2"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocParagraph.ts",
+      "bytes": 1051,
+      "sha256": "12B9AB6D9E20C289AFE58A298DB728F5815E1CC54908024BFFFA61AF297E1683"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocParamBlock.ts",
+      "bytes": 6783,
+      "sha256": "E62AEC45914FAFAB5E4BEC4DD793A319E825AEA1A40A965F63809C4A11401502"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocParamCollection.ts",
+      "bytes": 3016,
+      "sha256": "10EB7FDB9EC5217DF7778289B022202E27D8B39B1430BE9CCB68FE0E6DB1CE4C"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocPlainText.ts",
+      "bytes": 2698,
+      "sha256": "8AAA4FFC2C9E0B2FB39025BA6277791BCAD02A9CA763193A579DC652F64ADDA7"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocSection.ts",
+      "bytes": 2093,
+      "sha256": "CCD5A914942A496FD951A1DF684E38B77DACFF28178DA1304D0A3A40944465DB"
+    },
+    {
+      "path": "tsdoc/src/nodes/DocSoftBreak.ts",
+      "bytes": 2512,
+      "sha256": "155CB65CABEA032D5E3C2A008587C044D80F0DCC951423560FE52A40347F77E1"
+    },
+    {
+      "path": "tsdoc/src/nodes/index.ts",
+      "bytes": 1124,
+      "sha256": "23FB56C0DF5A2B9A6DEC1903CAF7D792C80CBE9351190AA5D16C009B23C14AE3"
+    },
+    {
+      "path": "tsdoc/src/parser/LineExtractor.ts",
+      "bytes": 6514,
+      "sha256": "62C8955DD4DB6940493DFD901D2939749180DF343AE689771FAF420AD096ED14"
+    },
+    {
+      "path": "tsdoc/src/parser/NodeParser.ts",
+      "bytes": 92787,
+      "sha256": "5A3307AB81CD42C1A837F8EF50D4FF2C5D901AACE633E2441E7D57AC20AF5D94"
+    },
+    {
+      "path": "tsdoc/src/parser/ParagraphSplitter.ts",
+      "bytes": 4816,
+      "sha256": "B835702E9E1B6B4457071A9DAE81A8A3E739346A3A37BDCA89F6D2CAA01EE398"
+    },
+    {
+      "path": "tsdoc/src/parser/ParserContext.ts",
+      "bytes": 1856,
+      "sha256": "61A3B90EB12D650D365BF2AB8BE72F7E68257E7BCDD5D3550E928398931E83BF"
+    },
+    {
+      "path": "tsdoc/src/parser/ParserMessage.ts",
+      "bytes": 2760,
+      "sha256": "78A7FCBAF78B3345CD78181773157A6B7877561DF25CE716F402EFE5566105A4"
+    },
+    {
+      "path": "tsdoc/src/parser/ParserMessageLog.ts",
+      "bytes": 2609,
+      "sha256": "B907DE06991915ADF41F852555FE6A7513954FE395EF504C3FEA0BA38DDAE5C4"
+    },
+    {
+      "path": "tsdoc/src/parser/StringChecks.ts",
+      "bytes": 7765,
+      "sha256": "4AB39513896EB607BF38D89A5E081CE6054FAC33C6508157FB4D5DFBD13542FE"
+    },
+    {
+      "path": "tsdoc/src/parser/TextRange.ts",
+      "bytes": 5081,
+      "sha256": "8F7C54769488ED1DEAFC74F1F87EC429DE388E91A00BC477EF775D1EF6A12F64"
+    },
+    {
+      "path": "tsdoc/src/parser/Token.ts",
+      "bytes": 5262,
+      "sha256": "6DB49417C568BE73C5DC0288E81F0A1EA5A0754EFB32D8AB22A95962E9DB3350"
+    },
+    {
+      "path": "tsdoc/src/parser/Tokenizer.ts",
+      "bytes": 5739,
+      "sha256": "07B13CD69808898EB780548299D577895B4A21352A2F0897BCEA050ED4488A52"
+    },
+    {
+      "path": "tsdoc/src/parser/TokenReader.ts",
+      "bytes": 7157,
+      "sha256": "9F47B30F60D9C8E5359BB37704F87E29E90CDEFA930BF120AC44DA9A77B14784"
+    },
+    {
+      "path": "tsdoc/src/parser/TokenSequence.ts",
+      "bytes": 3607,
+      "sha256": "84ED9774C8F2062285B9698D39D7731B54B1934F5EEF156812F1B6EB3238F8F8"
+    },
+    {
+      "path": "tsdoc/src/parser/TSDocMessageId.ts",
+      "bytes": 16349,
+      "sha256": "AEB8E588E7B8C7CB8BAC77FC867B61A30B5A93918404A50BBBD40E2B5E66C43A"
+    },
+    {
+      "path": "tsdoc/src/parser/TSDocParser.ts",
+      "bytes": 1544,
+      "sha256": "219EB23F7934A3D691B2482B91EF5FEABC1F0742901E5EF071FE89918B80F900"
+    },
+    {
+      "path": "tsdoc/src/transforms/DocNodeTransforms.ts",
+      "bytes": 1758,
+      "sha256": "D5C1C0DE1BEDD597A85AB7CFE3E5427A31C1E576E00C58E08B7C158C3A5709D5"
+    },
+    {
+      "path": "tsdoc/src/transforms/TrimSpacesTransform.ts",
+      "bytes": 4346,
+      "sha256": "1C2FBE8701DF039DE5EC1A6FCB9DF2BCAB6A1B30C970330F6D0045CDC8C57551"
+    }
+  ]
+}
