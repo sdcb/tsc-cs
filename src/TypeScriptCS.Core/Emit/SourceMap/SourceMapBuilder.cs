@@ -75,7 +75,7 @@ public sealed class SourceMapBuilder
 
     public string EncodeMappings()
     {
-        if (_mappings.Count == 0)
+        if (_mappings.Count == 0 && _deferredMappings.Count == 0)
         {
             return string.Empty;
         }

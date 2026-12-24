@@ -318,7 +318,7 @@ public sealed class ImportHelpersEmitWaveTests
                 "//# sourceMappingURL=a.js.map"),
             result.JavaScript);
         Assert.Equal(
-            "{\"version\":3,\"file\":\"a.js\",\"sourceRoot\":\"\",\"sources\":[\"../../src/a.ts\"],\"names\":[],\"mappings\":\";;;;AAAA,aAAa\"}",
+            "{\"version\":3,\"file\":\"a.js\",\"sourceRoot\":\"\",\"sources\":[\"../../src/a.ts\"],\"names\":[],\"mappings\":\";;;;AAAA,aAAa;AACb,wDAAsB;QACb,CAAC,GADH,aAAC\"}",
             result.SourceMap);
     }
 

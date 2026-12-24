@@ -16,7 +16,10 @@ public sealed partial class JavaScriptEmitter
     private readonly HashSet<string> _emittedNamespaceDeclarations = new(StringComparer.Ordinal);
     private readonly Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan> _enumDeclarationPlans =
         new(ReferenceEqualityComparer.Instance);
+    private readonly List<CommonJsTopLevelSpan> _commonJsTopLevelSpans = [];
     private int _blockScopedStatementDepth;
+
+    private readonly record struct CommonJsTopLevelSpan(StatementSyntax Statement, int StartLine, int EndLine);
 
     private sealed record EnumDeclarationPlan(
         bool EmitVariable,
@@ -191,8 +194,14 @@ public sealed partial class JavaScriptEmitter
                     WriteLeadingLineComments(statement);
                 }
 
+                var mappingStartLine = _sourceMap is not null ? _writer.CurrentLine : 0;
                 EmitCommonJsTopLevelStatement(statement);
                 WriteTrailingLineComment(statement);
+                if (_sourceMap is not null && _writer.CurrentLine > mappingStartLine)
+                {
+                    _commonJsTopLevelSpans.Add(new CommonJsTopLevelSpan(statement, mappingStartLine, _writer.CurrentLine));
+                }
+
                 if (statement is not ModuleDeclarationSyntax ||
                     ShouldEmitNamespaceDeclaration((ModuleDeclarationSyntax)statement))
                 {
@@ -260,9 +269,11 @@ public sealed partial class JavaScriptEmitter
     {
         _sourceMap = new SourceMapBuilder();
         _sourceFile = sourceFile;
+        _commonJsTopLevelSpans.Clear();
         var adjustedSourcePath = AdjustSourcePathForMapRoot(sourceFileNameInMap, _options);
         _sourceIndex = _sourceMap.AddSource(adjustedSourcePath, includeSourcesContent ? sourceContent : null);
         var javaScript = Emit(sourceFile);
+        ApplyCommonJsTopLevelSourceMapFixes(sourceFile, javaScript);
         var sourceMap = _sourceMap.ToJson(generatedFileName, includeSourcesContent, sourceRoot: _options.SourceRoot);
         var generatedBaseName = Path.GetFileName(generatedFileName);
         if (javaScript.Length > 0 && !javaScript.EndsWith('\n'))
@@ -279,6 +290,682 @@ public sealed partial class JavaScriptEmitter
         _sourceMap = null;
         _sourceFile = null;
         return new JavaScriptEmitResult(javaScript, sourceMap, generatedBaseName + ".map");
+    }
+
+    private void ApplyCommonJsTopLevelSourceMapFixes(SourceFileSyntax sourceFile, string javaScript)
+    {
+        // Mirrors the parity between the pinned oracle's CommonJS transform and printer: lowered
+        // top-level require/export statements retain the original import/export/declaration
+        // source-map ranges, and cloned export names keep their original name ranges. The
+        // module lowering writes these wrapper tokens directly, so reconcile their ranges here.
+        if (_sourceMap is null || _sourceFile is null || _cjsPlan?.IsActive != true || _commonJsTopLevelSpans.Count == 0)
+        {
+            return;
+        }
+
+        var lines = javaScript.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        foreach (var span in _commonJsTopLevelSpans)
+        {
+            var start = Math.Clamp(span.StartLine, 0, lines.Length);
+            var end = Math.Clamp(span.EndLine, start, lines.Length);
+            var consumed = new HashSet<int>();
+            switch (span.Statement)
+            {
+                case ImportDeclarationSyntax import:
+                    ApplyCommonJsImportMappings(sourceFile, import, lines, start, end, consumed);
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals:
+                    ApplyCommonJsImportEqualsMappings(importEquals, lines, start, end, consumed);
+                    break;
+                case ExportDeclarationSyntax exportDeclaration:
+                    ApplyCommonJsReexportMappings(exportDeclaration, lines, start, end, consumed);
+                    break;
+                case VariableStatementSyntax variable when _cjsPlan.DirectExportedVariables.ContainsKey(variable):
+                    ApplyCommonJsExportedVariableMappings(variable, lines, start, end, consumed);
+                    break;
+            }
+
+            ApplyCommonJsAttachedExportMappings(sourceFile, span.Statement, lines, start, end, consumed);
+        }
+    }
+
+    private void ApplyCommonJsImportMappings(
+        SourceFileSyntax sourceFile,
+        ImportDeclarationSyntax import,
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed)
+    {
+        var requireLine = -1;
+        for (var lineIndex = start; lineIndex < end; lineIndex++)
+        {
+            var code = GetGeneratedCode(lines[lineIndex], out var codeEnd);
+            if (!code.Contains("require(", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            MapDeferredSourcePositionAt(lineIndex, 0, SourceMapRanges.GetStart(import));
+            MapDeferredSourcePositionAt(lineIndex, codeEnd, SourceMapRanges.GetEnd(import));
+            if (import.NamespaceImport is { } namespaceImport && namespaceImport.Span.Length > 0)
+            {
+                var namespaceColumn = -1;
+                if (code.StartsWith("const " + namespaceImport.Value + " =", StringComparison.Ordinal))
+                {
+                    namespaceColumn = "const ".Length;
+                }
+                else
+                {
+                    var marker = ", " + namespaceImport.Value + " = ";
+                    var markerIndex = code.IndexOf(marker, StringComparison.Ordinal);
+                    if (markerIndex >= 0)
+                    {
+                        namespaceColumn = markerIndex + 2;
+                    }
+                }
+
+                if (namespaceColumn >= 0)
+                {
+                    MapDeferredSourcePositionAt(lineIndex, namespaceColumn, SourceMapRanges.GetStart(namespaceImport));
+                    MapDeferredSourcePositionAt(
+                        lineIndex,
+                        namespaceColumn + namespaceImport.Value.Length,
+                        SourceMapRanges.GetEnd(namespaceImport));
+                }
+            }
+
+            consumed.Add(lineIndex);
+            requireLine = lineIndex;
+            break;
+        }
+
+        if (requireLine < 0 || _cjsPlan is null || !_cjsPlan.Imports.TryGetValue(import, out var importInfo))
+        {
+            return;
+        }
+
+        var cursor = requireLine + 1;
+        if (importInfo.DefaultLocal is not null && importInfo.ModuleTempName is not null)
+        {
+            cursor = ApplyCommonJsImportAliasMappings(
+                sourceFile,
+                import,
+                importInfo,
+                "<default>",
+                importInfo.ModuleTempName + ".default",
+                getter: false,
+                lines,
+                cursor,
+                end,
+                consumed);
+        }
+
+        if (importInfo.NamespaceLocal is not null)
+        {
+            cursor = ApplyCommonJsImportAliasMappings(
+                sourceFile,
+                import,
+                importInfo,
+                "<namespace>",
+                importInfo.NamespaceLocal,
+                getter: false,
+                lines,
+                cursor,
+                end,
+                consumed);
+        }
+
+        foreach (var namedValue in importInfo.NamedValues)
+        {
+            cursor = ApplyCommonJsImportAliasMappings(
+                sourceFile,
+                import,
+                importInfo,
+                namedValue.LocalName,
+                namedValue.Replacement,
+                getter: true,
+                lines,
+                cursor,
+                end,
+                consumed);
+        }
+    }
+
+    private int ApplyCommonJsImportAliasMappings(
+        SourceFileSyntax sourceFile,
+        ImportDeclarationSyntax import,
+        CjsImportInfo importInfo,
+        string bindingKey,
+        string valueExpression,
+        bool getter,
+        string[] lines,
+        int cursor,
+        int end,
+        HashSet<int> consumed)
+    {
+        if (!importInfo.ExportAliasesByBinding.TryGetValue(bindingKey, out var aliases))
+        {
+            return cursor;
+        }
+
+        var bindingNode = FindImportBindingNode(import, bindingKey);
+        foreach (var alias in aliases)
+        {
+            if (alias.IsStringLiteral)
+            {
+                continue;
+            }
+
+            var lineIndex = getter
+                ? FindGeneratedLine(
+                    lines,
+                    cursor,
+                    end,
+                    consumed,
+                    code => code.StartsWith("Object.defineProperty(exports,", StringComparison.Ordinal))
+                : FindGeneratedLine(
+                    lines,
+                    cursor,
+                    end,
+                    consumed,
+                    code => code.StartsWith("exports." + alias.Text + " = " + valueExpression + ";", StringComparison.Ordinal));
+            if (lineIndex < 0)
+            {
+                continue;
+            }
+
+            var code = GetGeneratedCode(lines[lineIndex], out _);
+            if (getter)
+            {
+                var returnIndex = code.LastIndexOf("return ", StringComparison.Ordinal);
+                if (bindingNode is not null && returnIndex >= 0)
+                {
+                    var valueColumn = returnIndex + "return ".Length;
+                    MapDeferredSourcePositionAt(lineIndex, valueColumn, SourceMapRanges.GetStart(bindingNode));
+                    MapDeferredSourcePositionAt(
+                        lineIndex,
+                        valueColumn + valueExpression.Length,
+                        SourceMapRanges.GetEnd(bindingNode));
+                }
+            }
+            else
+            {
+                var specifier = FindLocalExportSpecifier(sourceFile, alias.Text, localName: null);
+                if (specifier is not null)
+                {
+                    MapDeferredSourcePositionAt(lineIndex, "exports.".Length, SourceMapRanges.GetStart(specifier.ExportedName));
+                    MapDeferredSourcePositionAt(
+                        lineIndex,
+                        "exports.".Length + alias.Text.Length,
+                        SourceMapRanges.GetEnd(specifier.ExportedName));
+                }
+
+                if (bindingNode is not null && bindingKey != "<namespace>")
+                {
+                    var valueColumn = "exports.".Length + alias.Text.Length + " = ".Length;
+                    MapDeferredSourcePositionAt(lineIndex, valueColumn, SourceMapRanges.GetStart(bindingNode));
+                    MapDeferredSourcePositionAt(
+                        lineIndex,
+                        valueColumn + valueExpression.Length,
+                        SourceMapRanges.GetEnd(bindingNode));
+                }
+            }
+
+            consumed.Add(lineIndex);
+            cursor = lineIndex + 1;
+        }
+
+        return cursor;
+    }
+
+    private static SyntaxNode? FindImportBindingNode(ImportDeclarationSyntax import, string bindingKey)
+    {
+        return bindingKey switch
+        {
+            "<default>" => import.DefaultImport,
+            "<namespace>" => import.NamespaceImport,
+            _ => import.NamedImports
+                .Where(specifier => !specifier.IsTypeOnly && specifier.LocalName.Value == bindingKey)
+                .Select(static specifier => (SyntaxNode?)specifier.LocalName)
+                .FirstOrDefault(),
+        };
+    }
+
+    private void ApplyCommonJsImportEqualsMappings(
+        ImportEqualsDeclarationSyntax importEquals,
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed)
+    {
+        for (var lineIndex = start; lineIndex < end; lineIndex++)
+        {
+            var code = GetGeneratedCode(lines[lineIndex], out var codeEnd);
+            if (!code.Contains('='))
+            {
+                continue;
+            }
+
+            MapDeferredSourcePositionAt(lineIndex, 0, SourceMapRanges.GetStart(importEquals));
+            MapDeferredSourcePositionAt(lineIndex, codeEnd, SourceMapRanges.GetEnd(importEquals));
+            consumed.Add(lineIndex);
+            return;
+        }
+    }
+
+    private void ApplyCommonJsReexportMappings(
+        ExportDeclarationSyntax exportDeclaration,
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed)
+    {
+        var namedExports = exportDeclaration.NamedExports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
+        if (exportDeclaration.NamespaceExport is { } namespaceExport)
+        {
+            var lineIndex = FindGeneratedLine(lines, start, end, consumed, code => code.StartsWith("exports.", StringComparison.Ordinal));
+            if (lineIndex < 0)
+            {
+                return;
+            }
+
+            var code = GetGeneratedCode(lines[lineIndex], out var codeEnd);
+            MapDeferredSourcePositionAt(lineIndex, 0, SourceMapRanges.GetStart(exportDeclaration));
+            if (code.StartsWith("exports.", StringComparison.Ordinal))
+            {
+                MapDeferredSourcePositionAt(lineIndex, "exports.".Length, SourceMapRanges.GetStart(namespaceExport));
+                MapDeferredSourcePositionAt(
+                    lineIndex,
+                    "exports.".Length + GetModuleExportNameText(namespaceExport).Length,
+                    SourceMapRanges.GetEnd(namespaceExport));
+            }
+
+            MapDeferredSourcePositionAt(lineIndex, codeEnd, SourceMapRanges.GetEnd(exportDeclaration));
+            consumed.Add(lineIndex);
+            return;
+        }
+
+        if (namedExports.Length == 0)
+        {
+            var lineIndex = FindGeneratedLine(
+                lines,
+                start,
+                end,
+                consumed,
+                code => code.StartsWith("__exportStar(", StringComparison.Ordinal));
+            if (lineIndex < 0)
+            {
+                return;
+            }
+
+            GetGeneratedCode(lines[lineIndex], out var codeEnd);
+            MapDeferredSourcePositionAt(lineIndex, 0, SourceMapRanges.GetStart(exportDeclaration));
+            MapDeferredSourcePositionAt(lineIndex, codeEnd, SourceMapRanges.GetEnd(exportDeclaration));
+            consumed.Add(lineIndex);
+            return;
+        }
+
+        var requireLine = FindGeneratedLine(
+            lines,
+            start,
+            end,
+            consumed,
+            code => code.Contains("require(", StringComparison.Ordinal));
+        if (requireLine < 0)
+        {
+            return;
+        }
+
+        GetGeneratedCode(lines[requireLine], out var requireEnd);
+        MapDeferredSourcePositionAt(requireLine, 0, SourceMapRanges.GetStart(exportDeclaration));
+        MapDeferredSourcePositionAt(requireLine, requireEnd, SourceMapRanges.GetEnd(exportDeclaration));
+        consumed.Add(requireLine);
+
+        var getterLine = requireLine + 1;
+        foreach (var specifier in namedExports)
+        {
+            getterLine = FindGeneratedLine(
+                lines,
+                getterLine,
+                end,
+                consumed,
+                code => code.StartsWith("Object.defineProperty(exports,", StringComparison.Ordinal));
+            if (getterLine < 0)
+            {
+                break;
+            }
+
+            var code = GetGeneratedCode(lines[getterLine], out var codeEnd);
+            MapDeferredSourcePositionAt(getterLine, 0, SourceMapRanges.GetStart(specifier));
+            MapDeferredSourcePositionAt(getterLine, codeEnd, SourceMapRanges.GetEnd(specifier));
+            var returnIndex = code.LastIndexOf("return ", StringComparison.Ordinal);
+            if (returnIndex >= 0)
+            {
+                var semicolonIndex = code.IndexOf(';', returnIndex + "return ".Length);
+                if (semicolonIndex > returnIndex)
+                {
+                    var segmentStart = returnIndex + "return ".Length;
+                    var dotIndex = code.LastIndexOf('.', semicolonIndex - 1);
+                    if (dotIndex >= segmentStart)
+                    {
+                        MapDeferredSourcePositionAt(getterLine, dotIndex + 1, SourceMapRanges.GetStart(specifier.LocalName));
+                        MapDeferredSourcePositionAt(getterLine, semicolonIndex, SourceMapRanges.GetEnd(specifier.LocalName));
+                    }
+                }
+            }
+
+            consumed.Add(getterLine);
+            getterLine++;
+        }
+    }
+
+    private void ApplyCommonJsExportedVariableMappings(
+        VariableStatementSyntax variable,
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed)
+    {
+        var declarationKind = variable.DeclarationList.DeclarationKind.GetText();
+        var cursor = start;
+        foreach (var declaration in variable.DeclarationList.Declarations)
+        {
+            if (declaration.Name is not IdentifierNameSyntax identifier || declaration.Initializer is null)
+            {
+                continue;
+            }
+
+            var name = identifier.Value;
+            var isPreservedExpression = declaration.Initializer is ArrowFunctionSyntax or FunctionExpressionSyntax or ClassExpressionSyntax;
+            if (isPreservedExpression)
+            {
+                var declarationLine = FindGeneratedLine(
+                    lines,
+                    cursor,
+                    end,
+                    consumed,
+                    code => code.StartsWith(declarationKind + " " + name + " = ", StringComparison.Ordinal));
+                if (declarationLine < 0)
+                {
+                    continue;
+                }
+
+                GetGeneratedCode(lines[declarationLine], out var declarationCodeEnd);
+                var nameColumn = declarationKind.Length + 1;
+                MapDeferredSourcePositionAt(declarationLine, 0, SourceMapRanges.GetStart(variable.DeclarationList));
+                MapDeferredSourcePositionAt(declarationLine, nameColumn, SourceMapRanges.GetStart(identifier));
+                MapDeferredSourcePositionAt(declarationLine, nameColumn + name.Length, SourceMapRanges.GetEnd(identifier));
+                MapDeferredSourcePositionAt(declarationLine, declarationCodeEnd, SourceMapRanges.GetEnd(variable));
+                consumed.Add(declarationLine);
+
+                var exportLine = FindGeneratedLine(
+                    lines,
+                    declarationLine + 1,
+                    end,
+                    consumed,
+                    code => code.StartsWith("exports." + name + " = " + name + ";", StringComparison.Ordinal));
+                if (exportLine >= 0)
+                {
+                    GetGeneratedCode(lines[exportLine], out var exportCodeEnd);
+                    var importPrefixLength = "exports.".Length;
+                    var valueColumn = importPrefixLength + name.Length + " = ".Length;
+                    MapDeferredSourcePositionAt(exportLine, 0, SourceMapRanges.GetStart(identifier));
+                    MapDeferredSourcePositionAt(exportLine, importPrefixLength, SourceMapRanges.GetStart(identifier));
+                    MapDeferredSourcePositionAt(exportLine, importPrefixLength + name.Length, SourceMapRanges.GetEnd(identifier));
+                    MapDeferredSourcePositionAt(exportLine, valueColumn, SourceMapRanges.GetStart(identifier));
+                    MapDeferredSourcePositionAt(exportLine, valueColumn + name.Length, SourceMapRanges.GetEnd(identifier));
+                    MapDeferredSourcePositionAt(exportLine, exportCodeEnd, SourceMapRanges.GetEnd(variable));
+                    consumed.Add(exportLine);
+                    cursor = exportLine + 1;
+                }
+                else
+                {
+                    cursor = declarationLine + 1;
+                }
+
+                continue;
+            }
+
+            var assignmentLine = FindGeneratedLine(
+                lines,
+                cursor,
+                end,
+                consumed,
+                code => code.StartsWith("exports." + name + " = ", StringComparison.Ordinal));
+            if (assignmentLine < 0)
+            {
+                continue;
+            }
+
+            var prefixLength = "exports.".Length;
+            MapDeferredSourcePositionAt(assignmentLine, 0, SourceMapRanges.GetStart(identifier));
+            MapDeferredSourcePositionAt(assignmentLine, prefixLength, SourceMapRanges.GetStart(identifier));
+            MapDeferredSourcePositionAt(assignmentLine, prefixLength + name.Length, SourceMapRanges.GetEnd(identifier));
+            consumed.Add(assignmentLine);
+
+            var depth = 0;
+            var finalLine = end - 1;
+            for (var lineIndex = assignmentLine; lineIndex < end; lineIndex++)
+            {
+                var code = GetGeneratedCode(lines[lineIndex], out _);
+                UpdateDelimiterDepth(code, ref depth);
+                if (depth == 0 && code.TrimEnd().EndsWith(';'))
+                {
+                    finalLine = lineIndex;
+                    break;
+                }
+            }
+
+            GetGeneratedCode(lines[finalLine], out var finalCodeEnd);
+            MapDeferredSourcePositionAt(finalLine, finalCodeEnd, SourceMapRanges.GetEnd(variable));
+            consumed.Add(finalLine);
+            cursor = finalLine + 1;
+        }
+    }
+
+    private void ApplyCommonJsAttachedExportMappings(
+        SourceFileSyntax sourceFile,
+        StatementSyntax statement,
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed)
+    {
+        if (_cjsPlan?.AttachedExports.TryGetValue(statement, out var attached) != true || attached is null)
+        {
+            return;
+        }
+
+        foreach (var export in attached)
+        {
+            if (export.SimpleExpression is null || export.ExportNameIsStringLiteral)
+            {
+                continue;
+            }
+
+            var lineIndex = FindGeneratedLine(
+                lines,
+                start,
+                end,
+                consumed,
+                code => code.StartsWith("exports." + export.ExportName + " = " + export.SimpleExpression + ";", StringComparison.Ordinal));
+            if (lineIndex < 0)
+            {
+                continue;
+            }
+
+            consumed.Add(lineIndex);
+            var specifier = FindLocalExportSpecifier(sourceFile, export.ExportName, localName: null);
+            if (specifier is null)
+            {
+                continue;
+            }
+
+            MapDeferredSourcePositionAt(lineIndex, "exports.".Length, SourceMapRanges.GetStart(specifier.ExportedName));
+            MapDeferredSourcePositionAt(
+                lineIndex,
+                "exports.".Length + export.ExportName.Length,
+                SourceMapRanges.GetEnd(specifier.ExportedName));
+        }
+    }
+
+    private static ExportSpecifierSyntax? FindLocalExportSpecifier(SourceFileSyntax sourceFile, string exportName, string? localName)
+    {
+        foreach (var statement in sourceFile.Statements)
+        {
+            if (statement is not ExportDeclarationSyntax { ModuleSpecifier: null } declaration)
+            {
+                continue;
+            }
+
+            foreach (var specifier in declaration.NamedExports)
+            {
+                if (specifier.IsTypeOnly || ToExportName(specifier.ExportedName).Text != exportName)
+                {
+                    continue;
+                }
+
+                if (localName is not null && specifier.LocalName.Value != localName)
+                {
+                    continue;
+                }
+
+                return specifier;
+            }
+        }
+
+        return null;
+    }
+
+    private static int FindGeneratedLine(
+        string[] lines,
+        int start,
+        int end,
+        HashSet<int> consumed,
+        Func<string, bool> predicate)
+    {
+        for (var lineIndex = Math.Max(0, start); lineIndex < Math.Min(end, lines.Length); lineIndex++)
+        {
+            if (consumed.Contains(lineIndex))
+            {
+                continue;
+            }
+
+            var code = GetGeneratedCode(lines[lineIndex], out _);
+            if (predicate(code))
+            {
+                return lineIndex;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string GetGeneratedCode(string line, out int codeEnd)
+    {
+        codeEnd = line.Length;
+        var quote = '\0';
+        for (var i = 0; i < line.Length; i++)
+        {
+            var character = line[i];
+            if (quote != '\0')
+            {
+                if (character == '\\')
+                {
+                    i++;
+                }
+                else if (character == quote)
+                {
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            if (character is '"' or '\'' or '`')
+            {
+                quote = character;
+                continue;
+            }
+
+            if (character == '/' && i + 1 < line.Length)
+            {
+                if (line[i + 1] == '/')
+                {
+                    codeEnd = i;
+                    break;
+                }
+
+                if (line[i + 1] == '*')
+                {
+                    var commentEnd = line.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    if (commentEnd < 0)
+                    {
+                        codeEnd = i;
+                        break;
+                    }
+
+                    i = commentEnd + 1;
+                }
+            }
+        }
+
+        while (codeEnd > 0 && char.IsWhiteSpace(line[codeEnd - 1]))
+        {
+            codeEnd--;
+        }
+
+        return line[..codeEnd];
+    }
+
+    private static void UpdateDelimiterDepth(string code, ref int depth)
+    {
+        var quote = '\0';
+        for (var i = 0; i < code.Length; i++)
+        {
+            var character = code[i];
+            if (quote != '\0')
+            {
+                if (character == '\\')
+                {
+                    i++;
+                }
+                else if (character == quote)
+                {
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            if (character is '"' or '\'' or '`')
+            {
+                quote = character;
+                continue;
+            }
+
+            if (character == '/' && i + 1 < code.Length && code[i + 1] == '*')
+            {
+                var commentEnd = code.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (commentEnd < 0)
+                {
+                    break;
+                }
+
+                i = commentEnd + 1;
+                continue;
+            }
+
+            if (character is '{' or '[' or '(')
+            {
+                depth++;
+            }
+            else if (character is '}' or ']' or ')')
+            {
+                depth = Math.Max(0, depth - 1);
+            }
+        }
     }
 
     private static string AdjustSourcePathForMapRoot(string sourcePath, JavaScriptEmitOptions options)
@@ -663,6 +1350,10 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        // Mirrors RuntimeSyntaxTransformer's enum source-map ranges in the pinned oracle: the
+        // var declaration list and IIFE map to the declaration, while synthesized container
+        // references inside each member statement carry no source mapping.
+        EnterNode(declaration);
         _enumDeclarationPlans.TryGetValue(declaration, out var plan);
         if (plan?.EmitVariable != false)
         {
@@ -673,8 +1364,10 @@ public sealed partial class JavaScriptEmitter
 
             _writer.Write(_blockScopedStatementDepth > 0 && _options.IsTargetAtLeast(2015) ? "let " : "var ");
             WriteIdentifier(declaration.Name);
+            MapSourcePosition(SourceMapRanges.GetEnd(declaration));
             _writer.WriteLine(";");
         }
+        MapSourcePosition(SourceMapRanges.GetStart(declaration));
         _writer.Write("(function (");
         WriteIdentifier(declaration.Name);
         _writer.WriteLine(") {");
@@ -698,8 +1391,10 @@ public sealed partial class JavaScriptEmitter
         foreach (var member in declaration.Members)
         {
             WriteLeadingLineComments(member);
+            MapSourcePosition(SourceMapRanges.GetStart(member));
             var memberName = GetEnumMemberName(member.Name);
             var displayName = QuoteJavaScriptString(memberName);
+            var memberEnd = SourceMapRanges.GetEnd(member);
             EnumConstantValue value;
             if (member.Initializer is not null)
             {
@@ -721,7 +1416,7 @@ public sealed partial class JavaScriptEmitter
             var isString = member.Initializer is not null && EnumConstantEvaluator.IsStringExpression(member.Initializer, values);
             if (isString)
             {
-                WriteIdentifier(declaration.Name);
+                WriteRawEnumName(declaration);
                 _writer.Write('[');
                 _writer.Write(displayName);
                 _writer.Write("] = ");
@@ -734,13 +1429,16 @@ public sealed partial class JavaScriptEmitter
                     WriteEnumInitializerExpression(declaration, member.Initializer!, memberNames);
                 }
 
-                _writer.WriteLine(";");
+                MapSourcePosition(memberEnd);
+                _writer.Write(';');
+                MapSourcePosition(memberEnd);
+                _writer.WriteLine();
             }
             else
             {
-                WriteIdentifier(declaration.Name);
+                WriteRawEnumName(declaration);
                 _writer.Write('[');
-                WriteIdentifier(declaration.Name);
+                WriteRawEnumName(declaration);
                 _writer.Write('[');
                 _writer.Write(displayName);
                 _writer.Write("] = ");
@@ -766,7 +1464,10 @@ public sealed partial class JavaScriptEmitter
 
                 _writer.Write("] = ");
                 _writer.Write(displayName);
-                _writer.WriteLine(";");
+                MapSourcePosition(memberEnd);
+                _writer.Write(';');
+                MapSourcePosition(memberEnd);
+                _writer.WriteLine();
             }
 
             WriteTrailingLineComment(member);
@@ -776,7 +1477,22 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Unindent();
-        _writer.Write("})(");
+        var closeBracePosition = SourceMapRanges.FindLastByte(
+            declaration.Source,
+            declaration.Span.Start,
+            declaration.Span.End,
+            (byte)'}');
+        if (closeBracePosition >= 0)
+        {
+            MapSourcePosition(closeBracePosition);
+            _writer.Write('}');
+            MapSourcePosition(closeBracePosition + 1);
+            _writer.Write(")(");
+        }
+        else
+        {
+            _writer.Write("})(");
+        }
         if (namespaceContainer is not null)
         {
             WriteIdentifier(declaration.Name);
@@ -788,7 +1504,9 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(namespaceContainer);
             _writer.Write('.');
             WriteIdentifier(declaration.Name);
-            _writer.WriteLine(" = {}));");
+            _writer.Write(" = {}));");
+            ExitNode(declaration);
+            _writer.WriteLine();
         }
         else
         {
@@ -797,14 +1515,27 @@ public sealed partial class JavaScriptEmitter
             if (commonJsExportName is not null)
             {
                 _writer.Write("exports.");
-                _writer.Write(commonJsExportName);
+                if (commonJsExportName == declaration.Name.Value)
+                {
+                    WriteIdentifier(declaration.Name);
+                }
+                else
+                {
+                    _writer.Write(commonJsExportName);
+                }
+
                 _writer.Write(" = ");
             }
 
             WriteIdentifier(declaration.Name);
-            _writer.WriteLine(" = {}));");
+            _writer.Write(" = {}));");
+            ExitNode(declaration);
+            _writer.WriteLine();
         }
     }
+
+    private void WriteRawEnumName(EnumDeclarationSyntax declaration) =>
+        _writer.WriteUtf8(declaration.Name.Source.Slice(declaration.Name.Span));
 
     private static string GetEnumMemberName(NameSyntax name) =>
         name is LiteralNameSyntax && name.Kind == SyntaxKind.StringLiteral
@@ -900,7 +1631,7 @@ public sealed partial class JavaScriptEmitter
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier when memberNames.Contains(identifier.Value):
-                WriteIdentifier(declaration.Name);
+                WriteRawEnumName(declaration);
                 _writer.Write('.');
                 WriteExpression(identifier);
                 break;
@@ -1342,6 +2073,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitSingleLineStatement(StatementSyntax statement)
     {
+        EnterNode(statement);
         switch (statement)
         {
             case ReturnStatementSyntax returnStatement:
@@ -1353,15 +2085,18 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write(';');
+                ExitNode(returnStatement);
                 break;
             case ExpressionStatementSyntax expression:
                 WriteExpression(expression.Expression, needsValue: false);
                 _writer.Write(';');
+                ExitNode(expression);
                 break;
             case ThrowStatementSyntax throwStatement:
                 _writer.Write("throw ");
                 WriteExpression(throwStatement.Expression);
                 _writer.Write(';');
+                ExitNode(throwStatement);
                 break;
             case BreakStatementSyntax breakStatement:
                 _writer.Write("break");
@@ -1372,6 +2107,7 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write(';');
+                ExitNode(breakStatement);
                 break;
             case ContinueStatementSyntax continueStatement:
                 _writer.Write("continue");
@@ -1382,16 +2118,21 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write(';');
+                ExitNode(continueStatement);
                 break;
             case EmptyStatementSyntax:
                 _writer.Write(';');
+                ExitNode(statement);
                 break;
             case VariableStatementSyntax variable:
                 EmitExportPrefix(variable.Modifiers, variable);
+                EnterNode(variable.DeclarationList);
                 _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
                 _writer.Write(' ');
                 EmitVariableDeclarationsInline(variable.DeclarationList.Declarations);
+                ExitNode(variable.DeclarationList);
                 _writer.Write(';');
+                ExitNode(variable);
                 break;
             default:
                 EmitStatement(statement);
@@ -1926,7 +2667,7 @@ public sealed partial class JavaScriptEmitter
         switch (expression)
         {
             case IdentifierExpressionSyntax identifier:
-                WriteIdentifierExpression(identifier);
+                WriteCjsAwareIdentifierExpression(identifier);
                 break;
             case LiteralExpressionSyntax literal:
                 _writer.WriteUtf8(literal.Source.Slice(literal.Span));
@@ -2193,7 +2934,7 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                if (call.IsOptional || !TryWriteCjsCallCallee(call.Expression))
+                if (call.IsOptional || !TryWriteCjsCallCalleeWithMappings(call.Expression))
                 {
                     WriteExpressionForContext(call.Expression, parenthesizeLoweredConditional: true);
                 }
@@ -2579,10 +3320,7 @@ public sealed partial class JavaScriptEmitter
                 break;
         }
 
-        if (expression is not (AsExpressionSyntax or TypeAssertionExpressionSyntax or NonNullExpressionSyntax))
-        {
-            ExitNode(expression);
-        }
+        ExitNode(expression);
     }
 
     private bool TryWritePureAnnotationBefore(ExpressionSyntax expression)
@@ -2760,8 +3498,10 @@ public sealed partial class JavaScriptEmitter
 
                     break;
                 case SpreadAssignmentSyntax spread:
+                    EnterNode(spread);
                     _writer.Write("...");
                     WriteExpression(spread.Expression);
+                    ExitNode(spread);
                     break;
             }
         }
@@ -2818,8 +3558,10 @@ public sealed partial class JavaScriptEmitter
 
                     break;
                 case SpreadAssignmentSyntax spread:
+                    EnterNode(spread);
                     _writer.Write("...");
                     WriteExpression(spread.Expression);
+                    ExitNode(spread);
                     break;
             }
 
@@ -3385,6 +4127,61 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private void WriteCjsAwareIdentifierExpression(IdentifierExpressionSyntax identifier)
+    {
+        var replacement = string.Empty;
+        if (_cjsPlan?.IsActive == true &&
+            !IsCjsShadowed(identifier.Value) &&
+            !TryGetNamespaceQualifiedReference(identifier.Value, out _) &&
+            _cjsPlan.IdentifierReplacements.TryGetValue(identifier.Value, out var mappedReplacement))
+        {
+            replacement = mappedReplacement;
+        }
+
+        if (replacement != "exports." + identifier.Value)
+        {
+            WriteIdentifierExpression(identifier);
+            return;
+        }
+
+        var generatedLine = _writer.CurrentLine;
+        var generatedColumn = _writer.NextWriteColumn;
+        WriteIdentifierExpression(identifier);
+        MapSourcePositionAt(
+            generatedLine,
+            generatedColumn + "exports.".Length,
+            SourceMapRanges.GetStart(identifier));
+    }
+
+    private bool TryWriteCjsCallCalleeWithMappings(ExpressionSyntax expression)
+    {
+        if (_cjsPlan?.IsActive != true ||
+            expression is not IdentifierExpressionSyntax identifier ||
+            IsCjsShadowed(identifier.Value) ||
+            !_cjsPlan.IdentifierReplacements.TryGetValue(identifier.Value, out var replacement) ||
+            !replacement.Contains('.'))
+        {
+            return false;
+        }
+
+        _writer.Write("(0, ");
+        var generatedLine = _writer.CurrentLine;
+        var generatedColumn = _writer.NextWriteColumn;
+        EnterNode(identifier);
+        _writer.Write(replacement);
+        if (replacement == "exports." + identifier.Value)
+        {
+            MapSourcePositionAt(
+                generatedLine,
+                generatedColumn + "exports.".Length,
+                SourceMapRanges.GetStart(identifier));
+        }
+
+        ExitNode(identifier);
+        _writer.Write(')');
+        return true;
+    }
+
     private void EnterNode(SyntaxNode node) => MapSourcePosition(SourceMapRanges.GetStart(node));
 
     private void ExitNode(SyntaxNode node) => MapSourcePosition(SourceMapRanges.GetEnd(node));
@@ -3400,6 +4197,38 @@ public sealed partial class JavaScriptEmitter
         _sourceMap.AddMapping(
             _writer.CurrentLine,
             _writer.NextWriteColumn,
+            _sourceIndex,
+            linePosition.Line,
+            linePosition.Character);
+    }
+
+    private void MapSourcePositionAt(int generatedLine, int generatedColumn, int position)
+    {
+        if (_sourceMap is null || _sourceFile is null)
+        {
+            return;
+        }
+
+        var linePosition = _sourceFile.Source.GetLinePosition(position);
+        _sourceMap.AddMapping(
+            generatedLine,
+            generatedColumn,
+            _sourceIndex,
+            linePosition.Line,
+            linePosition.Character);
+    }
+
+    private void MapDeferredSourcePositionAt(int generatedLine, int generatedColumn, int position)
+    {
+        if (_sourceMap is null || _sourceFile is null)
+        {
+            return;
+        }
+
+        var linePosition = _sourceFile.Source.GetLinePosition(position);
+        _sourceMap.AddDeferredMapping(
+            generatedLine,
+            generatedColumn,
             _sourceIndex,
             linePosition.Line,
             linePosition.Character);

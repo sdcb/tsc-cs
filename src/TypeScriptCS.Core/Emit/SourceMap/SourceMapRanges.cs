@@ -9,9 +9,18 @@ internal static class SourceMapRanges
 
     public static int GetEnd(SyntaxNode node)
     {
+        // Composite type spans can stop before a nested postfix array suffix because the parser
+        // tracks loop suffixes with Take/NextToken; derive the end through the final constituent.
         return node switch
         {
             ArrayTypeSyntax arrayType => GetArrayTypeEnd(arrayType),
+            UnionTypeSyntax union when union.Types.Count > 0 => Math.Max(union.Span.End, GetEnd(union.Types[^1])),
+            IntersectionTypeSyntax intersection when intersection.Types.Count > 0 =>
+                Math.Max(intersection.Span.End, GetEnd(intersection.Types[^1])),
+            ParenthesizedTypeSyntax parenthesizedType => Math.Max(parenthesizedType.Span.End, GetEnd(parenthesizedType.Type)),
+            KeyOfTypeSyntax keyOfType => Math.Max(keyOfType.Span.End, GetEnd(keyOfType.Type)),
+            TypeOperatorSyntax typeOperator => Math.Max(typeOperator.Span.End, GetEnd(typeOperator.Type)),
+            ConditionalTypeSyntax conditionalType => Math.Max(conditionalType.Span.End, GetEnd(conditionalType.FalseType)),
             PostfixUnaryExpressionSyntax postfix => GetPostfixEnd(postfix),
             SpreadElementSyntax spread => Math.Max(spread.Span.End, GetEnd(spread.Expression)),
             VariableDeclarationListSyntax list => GetVariableDeclarationListEnd(list),
