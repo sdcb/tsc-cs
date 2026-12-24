@@ -370,6 +370,33 @@ public sealed class HeldoutV8NodeNextRootedFixturesTests
         Assert.DoesNotContain("node_modules/pkg/index.d.ts", files);
     }
 
+    [Fact]
+    public void EsmDeclarationWithoutDefaultReports1192InsteadOfSuggestion()
+    {
+        const string config = """
+            {
+              "compilerOptions": {
+                "target": "esnext",
+                "module": "preserve",
+                "moduleResolution": "bundler",
+                "noEmit": true,
+                "skipDefaultLibCheck": true
+              },
+              "files": ["index.ts"]
+            }
+            """;
+        var (diagnostics, exitCode, _) = CompileProject(
+            config,
+            ("node_modules/mdast-util-to-string/package.json", "{\"type\":\"module\"}"),
+            ("node_modules/mdast-util-to-string/index.d.ts", "export function toString(): string;\n"),
+            ("index.ts", "import mdast from 'mdast-util-to-string';\nmdast;\n"));
+
+        Assert.Equal(2, exitCode);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(("index.ts", 1, 8, 1192), (diagnostic.File, diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("has no default export.", diagnostic.Message, StringComparison.Ordinal);
+    }
+
     private static string CreateConfig(string moduleKind, string filesJson) => $$"""
         {
           "compilerOptions": {

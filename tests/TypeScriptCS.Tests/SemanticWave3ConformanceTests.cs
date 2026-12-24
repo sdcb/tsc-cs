@@ -36,9 +36,8 @@ public sealed class SemanticWave3ConformanceTests
             });
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal(2613, diagnostic.Code);
+        Assert.Equal(1192, diagnostic.Code);
         Assert.Contains("has no default export", diagnostic.Message);
-        Assert.Contains("Foo", diagnostic.Message);
     }
 
     [Fact]

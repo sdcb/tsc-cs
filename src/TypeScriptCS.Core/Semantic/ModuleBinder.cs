@@ -2228,7 +2228,14 @@ internal sealed partial class ModuleBinder
                     wrapNodeCjsDefault));
                 if (validateTarget)
                 {
-                    ImportValidations.Add(new ImportValidation(edge, target, "default", defaultImport.Span, IsDefault: true, defaultValueAlias));
+                    ImportValidations.Add(new ImportValidation(
+                        edge,
+                        target,
+                        "default",
+                        defaultImport.Span,
+                        IsDefault: true,
+                        defaultValueAlias,
+                        LocalName: defaultImport.Value));
                 }
             }
 
@@ -3467,14 +3474,16 @@ internal sealed partial class ModuleBinder
                         continue;
                     }
 
-                    var namedExports = targetBinder.GetNamedExportNames();
                     var moduleId = Quote(validation.Target.ModuleId);
-                    if (namedExports.Count == 1)
+                    var suggestedName = validation.LocalName;
+                    if (!string.IsNullOrEmpty(suggestedName) &&
+                        targetBinder.ResolveExportCore(suggestedName, new HashSet<ExportLookupKey>()).Status ==
+                            ExportLookupStatus.Found)
                     {
                         Report(
                             validation.Span,
                             2613,
-                            $"Module '{moduleId}' has no default export. Did you mean to use 'import {{ {namedExports[0]} }} from {moduleId}' instead?");
+                            $"Module '{moduleId}' has no default export. Did you mean to use 'import {{ {suggestedName} }} from {moduleId}' instead?");
                     }
                     else
                     {
@@ -4099,6 +4108,11 @@ internal sealed partial class ModuleBinder
     {
         if (_module.IsDeclarationFile)
         {
+            if (_module.IsEsmFormat)
+            {
+                return false;
+            }
+
             return ResolveExportCore("__esModule", new HashSet<ExportLookupKey>()).Status != ExportLookupStatus.Found;
         }
 
@@ -5272,7 +5286,8 @@ internal sealed partial class ModuleBinder
         string ImportedName,
         TextSpan Span,
         bool IsDefault,
-        ImportedValueSymbol? ValueAlias = null);
+        ImportedValueSymbol? ValueAlias = null,
+        string? LocalName = null);
 
     private sealed record StarExportDirective(ModuleBinder Target, string RawSpecifier, TextSpan StatementSpan, bool IsTypeOnly);
 

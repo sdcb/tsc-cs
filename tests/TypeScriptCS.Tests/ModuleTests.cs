@@ -583,8 +583,8 @@ public sealed class ModuleTests
 
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
-        Assert.Equal([2613, 1192, 2614, 2306], result.Diagnostics.Select(diagnostic => diagnostic.Code).ToArray());
-        Assert.Contains("import { onlyNamed }", result.Diagnostics.ElementAt(0).Message);
+        Assert.Equal([1192, 1192, 2614, 2306], result.Diagnostics.Select(diagnostic => diagnostic.Code).ToArray());
+        Assert.Contains("has no default export", result.Diagnostics.ElementAt(0).Message);
         Assert.Contains("has no default export", result.Diagnostics.ElementAt(1).Message);
         Assert.Contains("import missing from \"./withdefault\"", result.Diagnostics.ElementAt(2).Message);
         Assert.Contains("script.ts' is not a module", result.Diagnostics.ElementAt(3).Message);
