@@ -86,7 +86,11 @@ public sealed class ClassPrivateFieldDiagnosticsWaveTests
         Assert.Equal(
             [
                 (3, 14, 2729, "Property 'y' is used before its initialization."),
+                (4, 5, 7008, "Member 'b' implicitly has an 'any' type."),
+                (5, 12, 7008, "Member 'c' implicitly has an 'any' type."),
                 (10, 14, 2729, "Property 'y' is used before its initialization."),
+                (11, 13, 7008, "Member 'notEmitted' implicitly has an 'any' type."),
+                (14, 12, 7008, "Member 'a' implicitly has an 'any' type."),
                 (18, 14, 2729, "Property 'ka' is used before its initialization."),
                 (22, 15, 2729, "Property 'ka' is used before its initialization."),
             ],

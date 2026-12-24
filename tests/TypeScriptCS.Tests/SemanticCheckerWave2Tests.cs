@@ -330,9 +330,9 @@ public sealed class SemanticCheckerWave2Tests
             rrb = cra;
             """;
         var arrayDiagnostics = CompileCheck(arraySource, strict: false);
-        Assert.Equal([2322, 2322], arrayDiagnostics.Select(static d => d.Code).ToArray());
-        Assert.Contains("Property 'b' is missing in type 'A' but required in type 'B'.", arrayDiagnostics[0].Message);
-        Assert.Contains("The types returned by 'concat(...)' are incompatible between these types.", arrayDiagnostics[1].Message);
+        Assert.Equal([7008, 7008, 7008, 2322, 2322], arrayDiagnostics.Select(static d => d.Code).ToArray());
+        Assert.Contains("Property 'b' is missing in type 'A' but required in type 'B'.", arrayDiagnostics[3].Message);
+        Assert.Contains("The types returned by 'concat(...)' are incompatible between these types.", arrayDiagnostics[4].Message);
     }
 
     [Fact]

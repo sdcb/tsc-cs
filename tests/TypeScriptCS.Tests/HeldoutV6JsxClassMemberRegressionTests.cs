@@ -75,6 +75,30 @@ public sealed class HeldoutV6JsxClassMemberRegressionTests
             diagnostics);
     }
 
+    [Fact]
+    public void ReportsImplicitAnyClassMembersInJsxSpreadIntersection()
+    {
+        var diagnostics = CompileCheck(
+            """
+            const React: any = null;
+            class A { a; }
+            class C { c; }
+            let intersected: A & C;
+            let element = <div { ...intersected } />;
+            """,
+            target: "es2015",
+            jsx: "react");
+
+        Assert.Equal(
+            [
+                (2, 11, 7008, "Member 'a' implicitly has an 'any' type."),
+                (3, 11, 7008, "Member 'c' implicitly has an 'any' type."),
+                (5, 15, 7026, "JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists."),
+                (5, 25, 2454, "Variable 'intersected' is used before being assigned."),
+            ],
+            diagnostics);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         string target,

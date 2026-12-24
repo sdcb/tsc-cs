@@ -1775,6 +1775,7 @@ public sealed partial class Checker
     {
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassMemberComputedPropertyNames(declaration.Members);
+        CheckClassMemberImplicitAny(declaration, inAmbientContext);
         CheckClassDecoratorUseBeforeDeclaration(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
         CheckLegacyConstructorParameterDecorators(declaration);
@@ -1961,6 +1962,102 @@ public sealed partial class Checker
                 }
             }
         }
+    }
+
+    private void CheckClassMemberImplicitAny(ClassDeclarationSyntax declaration, bool inAmbientContext)
+    {
+        if (!Strict ||
+            inAmbientContext ||
+            _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            (declaration.Modifiers & SyntaxModifiers.Declare) != 0)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go checkPropertyDeclaration
+        // reports TS7008 for a non-ambient class field with neither a type annotation nor an
+        // initializer under noImplicitAny.
+        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if (property.Type is not null ||
+                property.Initializer is not null)
+            {
+                continue;
+            }
+
+            var propertyName = Unquote(property.Name.Value);
+            if ((property.Modifiers & SyntaxModifiers.Declare) != 0 &&
+                (property.Modifiers & SyntaxModifiers.Static) == 0 &&
+                HasInheritedInstanceProperty(declaration, propertyName, new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance)))
+            {
+                continue;
+            }
+
+            Report(
+                property.Name.Span,
+                7008,
+                DiagnosticMessages.Format(7008, propertyName, "any"));
+        }
+    }
+
+    private bool HasInheritedInstanceProperty(
+        ClassDeclarationSyntax declaration,
+        string propertyName,
+        HashSet<ClassDeclarationSyntax> visited)
+    {
+        if (!visited.Add(declaration))
+        {
+            return false;
+        }
+
+        foreach (var clause in declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                var expression = heritage.Expression;
+                while (expression is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    expression = parenthesized.Expression;
+                }
+
+                if (expression is not IdentifierExpressionSyntax identifier)
+                {
+                    continue;
+                }
+
+                TypeSymbol? baseType = null;
+                if (_types.TryGetValue(identifier.Value, out var declaredType))
+                {
+                    baseType = declaredType;
+                }
+                else if (TryLookupValueIncludingGlobals(identifier.Value, out var value) &&
+                         value.DeclarationTypeSymbol is { } valueType)
+                {
+                    baseType = valueType;
+                }
+
+                if (baseType is not ClassSymbol baseClass)
+                {
+                    continue;
+                }
+
+                if (baseClass.Declaration.Members.OfType<PropertyDeclarationSyntax>().Any(candidate =>
+                        (candidate.Modifiers & SyntaxModifiers.Static) == 0 &&
+                        Unquote(candidate.Name.Value) == propertyName) ||
+                    HasInheritedInstanceProperty(baseClass.Declaration, propertyName, visited))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private void CheckNestedClassExpressions(ExpressionSyntax expression)
