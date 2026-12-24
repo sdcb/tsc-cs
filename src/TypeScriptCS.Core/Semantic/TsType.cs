@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -2012,12 +2013,19 @@ public static class TypeRelations
             return RelateMappedIndexedAccess(mappedAccess, target, out failure);
         }
 
-        if (source is MappedType sourceMapped && target is MappedType targetMapped &&
-            sourceMapped.Constraint is KeyOfType && targetMapped.Constraint is KeyOfType &&
-            sourceMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess &&
-            targetMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess)
+        if (source is MappedType sourceMapped && target is MappedType targetMapped)
         {
-            return RelateMappedTypes(sourceMapped, targetMapped, active, out failure);
+            if (TryRelateHomomorphicMappedTypes(sourceMapped, targetMapped, active, out var related, out failure))
+            {
+                return related;
+            }
+
+            if (sourceMapped.Constraint is KeyOfType && targetMapped.Constraint is KeyOfType &&
+                sourceMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess &&
+                targetMapped.ValueType is IndexedAccessType or IntersectionAwareIndexedAccess)
+            {
+                return RelateMappedTypes(sourceMapped, targetMapped, active, out failure);
+            }
         }
 
         if (source is IndexedAccessType sourceIndexed && target is IndexedAccessType targetIndexed)
@@ -2037,6 +2045,76 @@ public static class TypeRelations
                 targetIntersectionIndexed.IndexType,
                 active,
                 out failure);
+        }
+
+        if (source is MappedType mappedToParameter && target is TypeParameterType targetParameterForMapped &&
+            IsHomomorphicMappedOver(mappedToParameter, targetParameterForMapped) &&
+            IsMappedTemplateDirectlyBasedOnProjection(mappedToParameter))
+        {
+            return RelateMappedTypeToTypeParameter(
+                mappedToParameter,
+                targetParameterForMapped,
+                active,
+                out failure);
+        }
+
+        if (source is TypeParameterType sourceParameterForMapped && target is MappedType mappedFromParameter &&
+            IsHomomorphicMappedOver(mappedFromParameter, sourceParameterForMapped) &&
+            IsMappedTemplateDirectlyBasedOnProjection(mappedFromParameter))
+        {
+            if (IsSimpleMappedProjectionOf(mappedFromParameter, sourceParameterForMapped))
+            {
+                return true;
+            }
+
+            if (GetCombinedMappedTypeOptionality(mappedFromParameter) < 0)
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+        }
+
+        if (IsEmptyObjectType(source) && target is MappedType targetMappedFromEmpty &&
+            TryGetHomomorphicMappedBase(targetMappedFromEmpty, out var emptyBase) &&
+            emptyBase is TypeParameterType &&
+            IsMappedTemplateDirectlyBasedOnProjection(targetMappedFromEmpty))
+        {
+            var emptyTargetOptionality = GetCombinedMappedTypeOptionality(targetMappedFromEmpty);
+            if (emptyTargetOptionality > 0)
+            {
+                return true;
+            }
+
+            if (emptyTargetOptionality < 0)
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+        }
+
+        if (StrictNullChecks && IsEmptyObjectType(target) &&
+            IsUnconstrainedTypeParameterIndexedAccess(source))
+        {
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        if (IsUnconstrainedTypeParameterIndexedAccess(source) &&
+            target is IntersectionType sourceDeferredTargetIntersection)
+        {
+            foreach (var constituent in sourceDeferredTargetIntersection.Types)
+            {
+                if (!IsAssignableTo(source, constituent, active, out var constituentFailure))
+                {
+                    failure = WrapIntersectionFailure(
+                        source,
+                        target,
+                        constituentFailure ?? Mismatch(source, target));
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         if (target is ObjectType
@@ -2979,6 +3057,395 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    private static bool IsEmptyObjectType(TsType type) =>
+        type is ObjectType
+        {
+            Properties.Count: 0,
+            IndexSignatures.Count: 0,
+            CallSignatures.Count: 0,
+            ConstructSignatures.Count: 0,
+        };
+
+    private static bool TryGetHomomorphicMappedBase(MappedType mapped, out TsType baseTarget)
+    {
+        HashSet<MappedType>? active = null;
+        var current = mapped;
+        while (true)
+        {
+            if (current.NameType is not null || current.Constraint is not KeyOfType keyOf)
+            {
+                baseTarget = null!;
+                return false;
+            }
+
+            var next = keyOf.Target;
+            if (next is MappedType inner && inner.NameType is null && inner.Constraint is KeyOfType)
+            {
+                active ??= new HashSet<MappedType>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(current))
+                {
+                    baseTarget = null!;
+                    return false;
+                }
+
+                current = inner;
+                continue;
+            }
+
+            baseTarget = next;
+            return true;
+        }
+    }
+
+    private static bool IsHomomorphicMappedOver(MappedType mapped, TsType target) =>
+        TryGetHomomorphicMappedBase(mapped, out var baseTarget) &&
+        AreStructurallyEquivalent(baseTarget, target);
+
+    // Provenance: internal/checker/checker.go getCombinedMappedTypeOptionality.
+    // -1 strips optionality (-?), 0 preserves it, and 1 adds it (+?).
+    private static int GetCombinedMappedTypeOptionality(
+        MappedType mapped,
+        HashSet<MappedType>? active = null)
+    {
+        if (mapped.RemoveOptional)
+        {
+            return -1;
+        }
+
+        if (mapped.IsOptional)
+        {
+            return 1;
+        }
+
+        if (mapped.Constraint is KeyOfType { Target: MappedType inner } && inner.NameType is null)
+        {
+            active ??= new HashSet<MappedType>(ReferenceEqualityComparer.Instance);
+            if (active.Add(mapped))
+            {
+                return GetCombinedMappedTypeOptionality(inner, active);
+            }
+        }
+
+        return 0;
+    }
+
+    private static bool TryGetIndexedAccessParts(TsType? type, out TsType objectType, out TsType indexType)
+    {
+        switch (type)
+        {
+            case IndexedAccessType indexed:
+                objectType = indexed.ObjectType;
+                indexType = indexed.IndexType;
+                return true;
+            case IntersectionAwareIndexedAccess indexed:
+                objectType = indexed.ObjectType;
+                indexType = indexed.IndexType;
+                return true;
+            default:
+                objectType = null!;
+                indexType = null!;
+                return false;
+        }
+    }
+
+    private static bool IsMappedParameterOf(TsType type, MappedType mapped) =>
+        type is TypeParameterType parameter &&
+        ReferenceEquals(parameter.Identity, mapped.Parameter.Identity);
+
+    private static TsType ExpandMappedTemplate(MappedType mapped, TsType key) =>
+        ExpandMappedTemplate(mapped, key, 0, []);
+
+    private static TsType ExpandMappedTemplate(
+        MappedType mapped,
+        TsType key,
+        int depth,
+        HashSet<MappedType> active)
+    {
+        if (depth > 16 || !active.Add(mapped))
+        {
+            return mapped.ValueType ?? PrimitiveType.Any;
+        }
+
+        try
+        {
+            return ExpandMappedTemplateCore(
+                mapped,
+                key,
+                mapped.ValueType ?? PrimitiveType.Any,
+                depth,
+                active);
+        }
+        finally
+        {
+            active.Remove(mapped);
+        }
+    }
+
+    private static TsType ExpandMappedTemplateCore(
+        MappedType mapped,
+        TsType key,
+        TsType template,
+        int depth,
+        HashSet<MappedType> active)
+    {
+        if (TryGetIndexedAccessParts(template, out var objectType, out var indexType) &&
+            objectType is MappedType inner &&
+            inner.NameType is null &&
+            IsMappedParameterOf(indexType, mapped) &&
+            TryGetHomomorphicMappedBase(inner, out _))
+        {
+            return ExpandMappedTemplate(inner, key, depth + 1, active);
+        }
+
+        if (template is IntersectionType intersection)
+        {
+            var members = new TsType[intersection.Types.Count];
+            var changed = false;
+            for (var i = 0; i < members.Length; i++)
+            {
+                members[i] = ExpandMappedTemplateCore(mapped, key, intersection.Types[i], depth + 1, active);
+                changed |= !ReferenceEquals(members[i], intersection.Types[i]);
+            }
+
+            return changed ? IntersectionType.CreateNormalized(members) : intersection;
+        }
+
+        if (template is UnionType union)
+        {
+            var members = new TsType[union.Types.Count];
+            var changed = false;
+            for (var i = 0; i < members.Length; i++)
+            {
+                members[i] = ExpandMappedTemplateCore(mapped, key, union.Types[i], depth + 1, active);
+                changed |= !ReferenceEquals(members[i], union.Types[i]);
+            }
+
+            return changed ? new UnionType(members) : union;
+        }
+
+        return Substitute(
+            template,
+            new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+            {
+                [mapped.Parameter.Identity] = key,
+            });
+    }
+
+    private static bool IsSimpleMappedProjectionOf(MappedType mapped, TsType source)
+    {
+        if (mapped.NameType is not null || mapped.RemoveOptional ||
+            !TryGetIndexedAccessParts(mapped.ValueType, out var objectType, out var indexType))
+        {
+            return false;
+        }
+
+        return AreStructurallyEquivalent(objectType, source) &&
+            IsMappedParameterOf(indexType, mapped);
+    }
+
+    private static bool IsMappedTemplateDirectlyBasedOnProjection(MappedType mapped)
+    {
+        if (mapped.NameType is not null ||
+            !TryGetHomomorphicMappedBase(mapped, out var baseTarget))
+        {
+            return false;
+        }
+
+        var template = ExpandMappedTemplate(mapped, mapped.Parameter);
+        if (IsDirectProjectionTemplate(template, mapped, baseTarget))
+        {
+            return true;
+        }
+
+        if (template is IntersectionType { Types.Count: 2 } intersection)
+        {
+            var projectionCount = 0;
+            var emptyObjectCount = 0;
+            foreach (var member in intersection.Types)
+            {
+                if (IsEmptyObjectType(member))
+                {
+                    emptyObjectCount++;
+                }
+                else if (IsDirectProjectionTemplate(member, mapped, baseTarget))
+                {
+                    projectionCount++;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            return projectionCount == 1 && emptyObjectCount == 1;
+        }
+
+        return false;
+    }
+
+    private static bool IsDirectProjectionTemplate(TsType template, MappedType mapped, TsType baseTarget) =>
+        TryGetIndexedAccessParts(template, out var objectType, out var indexType) &&
+        AreStructurallyEquivalent(objectType, baseTarget) &&
+        IsMappedParameterOf(indexType, mapped);
+
+    private static bool IsUnconstrainedTypeParameterIndexedAccess(TsType type) =>
+        type switch
+        {
+            IndexedAccessType { ObjectType: TypeParameterType { Constraint: null }, IndexType: TypeParameterType } => true,
+            IntersectionAwareIndexedAccess { ObjectType: TypeParameterType { Constraint: null }, IndexType: TypeParameterType } => true,
+            _ => false,
+        };
+
+    private static bool TryRelateHomomorphicMappedTypes(
+        MappedType source,
+        MappedType target,
+        HashSet<ComparisonPair> active,
+        out bool related,
+        out RelationFailure? failure)
+    {
+        related = false;
+        failure = null;
+        if (source.NameType is not null || target.NameType is not null ||
+            !TryGetHomomorphicMappedBase(source, out var sourceBase) ||
+            !TryGetHomomorphicMappedBase(target, out var targetBase) ||
+            sourceBase is not TypeParameterType ||
+            !AreStructurallyEquivalent(sourceBase, targetBase) ||
+            !IsMappedTemplateDirectlyBasedOnProjection(source) ||
+            !IsMappedTemplateDirectlyBasedOnProjection(target))
+        {
+            return false;
+        }
+
+        // Provenance: internal/checker/relater.go mappedTypeRelatedTo. The key constraints
+        // are contra-variant and map templates co-variantly; optionality is -1/0/1 for
+        // stripped/preserved/added so a partial mapping cannot satisfy a required mapping.
+        if (GetCombinedMappedTypeOptionality(source) > GetCombinedMappedTypeOptionality(target))
+        {
+            failure = Mismatch(source, target);
+            return true;
+        }
+
+        var sourceTemplate = ExpandMappedTemplate(source, target.Parameter);
+        var targetTemplate = ExpandMappedTemplate(target, target.Parameter);
+        if (!IsAssignableTo(sourceTemplate, targetTemplate, active, out var valueFailure))
+        {
+            failure = TryCreateMappedTemplateFailure(
+                    source,
+                    target,
+                    sourceTemplate,
+                    targetTemplate) ??
+                (valueFailure is null
+                    ? Mismatch(source, target)
+                    : NestFailure(Mismatch(source, target), valueFailure));
+            return true;
+        }
+
+        related = true;
+        return true;
+    }
+
+    private static RelationFailure? TryCreateMappedTemplateFailure(
+        MappedType source,
+        MappedType target,
+        TsType sourceTemplate,
+        TsType targetTemplate)
+    {
+        if (!TryGetIndexedAccessParts(sourceTemplate, out var sourceObject, out var sourceIndex) ||
+            sourceIndex is not TypeParameterType indexParameter ||
+            targetTemplate is not IntersectionType targetIntersection ||
+            !targetIntersection.Types.Any(IsEmptyObjectType))
+        {
+            return null;
+        }
+
+        TsType? targetIndexedAccess = null;
+        foreach (var member in targetIntersection.Types)
+        {
+            if (TryGetIndexedAccessParts(member, out var targetObject, out var targetIndex) &&
+                AreStructurallyEquivalent(sourceObject, targetObject) &&
+                AreStructurallyEquivalent(sourceIndex, targetIndex))
+            {
+                targetIndexedAccess = member;
+                break;
+            }
+        }
+
+        if (targetIndexedAccess is null)
+        {
+            return null;
+        }
+
+        // Provenance: internal/checker/relater.go mappedTypeRelatedTo and the generic
+        // indexed-access relation path. Preserve the pinned checker's error chain when a
+        // required homomorphic template is related to NonNullable<...>.
+        var sourceDisplay = sourceTemplate.DisplayName;
+        var templateMismatch = Mismatch(sourceTemplate, targetTemplate);
+        var targetDisplay = templateMismatch.Message;
+        var objectDisplay = sourceObject.DisplayName;
+        var indexDisplay = indexParameter.DisplayName;
+        var keyOfDisplay = $"keyof {objectDisplay}";
+        var stringAccess = $"{objectDisplay}[string]";
+        var numberAccess = $"{objectDisplay}[number]";
+        var symbolAccess = $"{objectDisplay}[symbol]";
+        var mappedKeysDisplay = $"{stringAccess} | {numberAccess} | {symbolAccess}";
+        var keyConstraint = "string | number | symbol";
+        var indexedTargetDisplay = targetIndexedAccess.DisplayName;
+        string AssignableToP(string value) =>
+            DiagnosticMessages.Format(5075, value, indexDisplay, keyConstraint);
+
+        var mismatch = Mismatch(source, target);
+        var chain = new[]
+        {
+            $"  {targetDisplay}",
+            $"    Type '{objectDisplay}[{keyOfDisplay}]' is not assignable to type '{targetTemplate.DisplayName}'.",
+            $"      Type '{mappedKeysDisplay}' is not assignable to type '{targetTemplate.DisplayName}'.",
+            $"        Type '{stringAccess}' is not assignable to type '{targetTemplate.DisplayName}'.",
+            $"          Type '{stringAccess}' is not assignable to type '{indexedTargetDisplay}'.",
+            $"            Type 'string' is not assignable to type '{indexDisplay}'.",
+            $"              {AssignableToP("string")}",
+            $"                Type '{objectDisplay}[{keyOfDisplay}]' is not assignable to type '{indexedTargetDisplay}'.",
+            $"                  Type '{keyOfDisplay}' is not assignable to type '{indexDisplay}'.",
+            $"                    {AssignableToP(keyOfDisplay)}",
+            $"                      Type '{keyConstraint}' is not assignable to type '{indexDisplay}'.",
+            $"                        {AssignableToP(keyConstraint)}",
+            $"                          Type 'string' is not assignable to type '{indexDisplay}'.",
+            $"                            {AssignableToP("string")}",
+            $"                              Type '{sourceDisplay}' is not assignable to type '{{}}'.",
+            $"                                Type '{objectDisplay}[{keyOfDisplay}]' is not assignable to type '{{}}'.",
+            $"                                  Type '{mappedKeysDisplay}' is not assignable to type '{{}}'.",
+            $"                                    Type '{stringAccess}' is not assignable to type '{{}}'.",
+        };
+        return new RelationFailure(mismatch.Message, chain, mismatch.PreferredCode);
+    }
+
+    private static bool RelateMappedTypeToTypeParameter(
+        MappedType source,
+        TypeParameterType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (GetCombinedMappedTypeOptionality(source) > 0)
+        {
+            failure = new RelationFailure(
+                $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
+            return false;
+        }
+
+        var sourceTemplate = ExpandMappedTemplate(source, source.Parameter);
+        var targetTemplate = new IntersectionAwareIndexedAccess(target, source.Parameter);
+        if (IsAssignableTo(sourceTemplate, targetTemplate, active, out var valueFailure))
+        {
+            return true;
+        }
+
+        failure = valueFailure is null
+            ? Mismatch(source, target)
+            : NestFailure(Mismatch(source, target), valueFailure);
+        return false;
     }
 
     private static bool RelateIndexedAccess(
