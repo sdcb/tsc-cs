@@ -55,6 +55,23 @@ internal static class FunctionReturnMetadataStore
     internal static readonly ConditionalWeakTable<FunctionType, NonNullReturnFunctionMetadata> Table = new();
 }
 
+// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+// internal/checker/checker.go getDefaultConstructSignatures marks a class's construct
+// signature with SignatureFlagsAbstract when the class declaration is abstract.
+// TypeScriptCS's ConstructorType is immutable, so mirror that signature flag in a weak
+// table keyed by the constructor signature instance (as with non-null return metadata).
+internal static class ClassConstructSignatureMetadataStore
+{
+    private static readonly ConditionalWeakTable<ConstructorType, object> AbstractConstructSignatures = new();
+    private static readonly object Marker = new();
+
+    internal static void MarkAbstract(ConstructorType signature) =>
+        AbstractConstructSignatures.GetValue(signature, static _ => Marker);
+
+    internal static bool IsAbstract(ConstructorType signature) =>
+        AbstractConstructSignatures.TryGetValue(signature, out _);
+}
+
 public sealed partial class Checker
 {
     private static readonly IReadOnlyDictionary<string, TsType> EmptyTypeEnvironment = ImmutableDictionary<string, TsType>.Empty;
@@ -1108,6 +1125,11 @@ public sealed partial class Checker
             instanceType,
             symbol.Name,
             TypeResolver.GetTypeParameters(environment, declaration.TypeParameters));
+        if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+        {
+            ClassConstructSignatureMetadataStore.MarkAbstract(constructorSignature);
+        }
+
         IReadOnlyList<FunctionType>? callSignatures = null;
         if (symbol.IsFunction && symbol.FunctionDeclarations.Count > 0)
         {
@@ -2549,17 +2571,24 @@ public sealed partial class Checker
 
                     break;
                 case ClassDeclarationSyntax { Name: { } className } classDeclaration:
+                    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                    // internal/binder/binder.go bindBlockScopedDeclaration (KindClassDeclaration):
+                    // block-scoped class declarations bind both a class value and a class type,
+                    // so `new`, `typeof`, and heritage resolve against the declaration.
+                    var classSymbol = new ClassSymbol(className.Value, classDeclaration, _resolver);
                     var classValue = new ValueSymbol(className.Value, className.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,
                         DeclarationKind = SyntaxKind.ClassKeyword,
                         ClassDeclaration = classDeclaration,
+                        DeclarationTypeSymbol = classSymbol,
                         Type = PrimitiveType.Any,
-                        IsTypeResolved = true,
+                        IsTypeResolved = false,
                     };
                     if (valueScope.TryAdd(className.Value, classValue))
                     {
                         _lexicalDeclarationScopes[classValue] = valueScope;
+                        typeScope.TryAdd(className.Value, classSymbol);
                     }
 
                     break;
@@ -14383,6 +14412,11 @@ public sealed partial class Checker
         if (TryResolveClassSymbol(expression.Expression, out var classSymbol))
         {
             var declaration = classSymbol.Declaration;
+            if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+            {
+                return ReportAbstractNewExpression(expression);
+            }
+
             var classEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
             var parameters = ResolveClassConstructorParameters(declaration, classEnvironment, null);
             var typeParameters = TypeResolver.GetTypeParameters(classEnvironment, declaration.TypeParameters);
@@ -14461,6 +14495,11 @@ public sealed partial class Checker
 
         if (callee is UnionType && TryCollectConstructSignatures(callee, out var unionConstructors))
         {
+            if (ContainsAbstractConstructSignature(unionConstructors))
+            {
+                return ReportAbstractNewExpression(expression);
+            }
+
             TsType[] unionCheckedArgumentTypes;
             if (hasContextualCallbackArgument || hasContextualLiteralArgument)
             {
@@ -14489,6 +14528,18 @@ public sealed partial class Checker
                 null,
                 2345,
                 contextualType);
+        }
+
+        if (callee is ObjectType { ConstructSignatures.Count: > 0 } abstractCheckObject &&
+            ContainsAbstractConstructSignature(abstractCheckObject.ConstructSignatures))
+        {
+            return ReportAbstractNewExpression(expression);
+        }
+
+        if (callee is ConstructorType abstractCheckConstructor &&
+            ClassConstructSignatureMetadataStore.IsAbstract(abstractCheckConstructor))
+        {
+            return ReportAbstractNewExpression(expression);
         }
 
         TsType[] checkedArgumentTypes;
@@ -14561,6 +14612,35 @@ public sealed partial class Checker
         }
 
         return callee is ObjectType namedObject ? new ObjectType(namedObject.Name) : new ObjectType(null);
+    }
+
+    private TsType ReportAbstractNewExpression(NewExpressionSyntax expression)
+    {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go resolveNewExpression: when any apparent construct
+        // signature (including one contributed by a union constituent) is abstract, report
+        // TS2511 on the new expression and resolveErrorCall checks the arguments untyped
+        // before yielding the error type.
+        Report(expression.Span, 2511, DiagnosticMessages.Format(2511));
+        foreach (var argument in expression.Arguments)
+        {
+            _ = CheckExpression(argument);
+        }
+
+        return ErrorType.Instance;
+    }
+
+    private static bool ContainsAbstractConstructSignature(IReadOnlyList<ConstructorType> signatures)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            if (ClassConstructSignatureMetadataStore.IsAbstract(signatures[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryCollectConstructSignatures(
@@ -15978,7 +16058,13 @@ public sealed partial class Checker
     {
         CheckClassDecorators(expression.Decorators, isClassExpression: true);
         CheckLegacyClassMemberDecorators(expression.Members);
-        return _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
+        var constructor = _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
+        if ((expression.Modifiers & SyntaxModifiers.Abstract) != 0)
+        {
+            ClassConstructSignatureMetadataStore.MarkAbstract(constructor);
+        }
+
+        return constructor;
     }
 
     private void CheckLegacyClassMemberDecorators(IReadOnlyList<ClassElementSyntax> members)

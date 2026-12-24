@@ -1472,14 +1472,17 @@ public sealed partial class Checker
         var constructSignatures = valueType?.ConstructSignatures ?? [];
         if (constructSignatures.Count == 0 && classSymbol is not null)
         {
-            constructSignatures =
-            [
-                new ConstructorType(
-                    ResolveClassConstructorParameters(declaration, effectiveEnvironment, null),
-                    classSymbol.Type,
-                    classSymbol.Name,
-                    TypeResolver.GetTypeParameters(effectiveEnvironment, declaration.TypeParameters)),
-            ];
+            var staticConstructor = new ConstructorType(
+                ResolveClassConstructorParameters(declaration, effectiveEnvironment, null),
+                classSymbol.Type,
+                classSymbol.Name,
+                TypeResolver.GetTypeParameters(effectiveEnvironment, declaration.TypeParameters));
+            if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+            {
+                ClassConstructSignatureMetadataStore.MarkAbstract(staticConstructor);
+            }
+
+            constructSignatures = [staticConstructor];
         }
 
         var displayName = classSymbol?.Name ?? declaration.Name?.Value ?? "anonymous";
@@ -1781,7 +1784,12 @@ public sealed partial class Checker
             CheckClassImplementsInterfaces(declaration, classSymbol, implementingInstanceType, implementingEnvironment);
         }
 
-        if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go checkPropertyInitialization: only ambient class
+        // declarations bypass checking. Abstract classes still require definite-assignment
+        // diagnostics for their non-abstract instance properties; abstract properties are
+        // filtered out individually below (isPropertyWithoutInitializer).
+        if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0)
         {
             return;
         }
