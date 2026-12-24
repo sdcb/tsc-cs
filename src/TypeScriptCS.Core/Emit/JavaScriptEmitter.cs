@@ -1348,6 +1348,48 @@ public sealed partial class JavaScriptEmitter
         WriteIdentifier(name);
     }
 
+    private void WriteObjectLiteralPropertyAssignment(PropertyAssignmentSyntax property)
+    {
+        WriteObjectLiteralPropertyName(property.Name);
+        _writer.Write(": ");
+        var colonPosition = SourceMapRanges.FindToken(
+            property.Source,
+            property.Name.Span.End,
+            property.Initializer.Span.Start,
+            ":");
+        if (colonPosition >= 0 && property.Initializer.Span.Start > colonPosition + 1)
+        {
+            var hasComment = false;
+            foreach (var comment in ScanCommentsInRange(
+                         property.Source,
+                         colonPosition + 1,
+                         property.Initializer.Span.Start))
+            {
+                if (!_emittedLeadingComments.Contains(comment.Start))
+                {
+                    hasComment = true;
+                    break;
+                }
+            }
+
+            if (hasComment)
+            {
+                EmitCommentsInRange(
+                    property.Source,
+                    colonPosition + 1,
+                    property.Initializer.Span.Start,
+                    pendingBlockSpace: false,
+                    spaceBeforeInlineComment: false);
+                if (!_writer.IsAtStartOfLine)
+                {
+                    _writer.Write(' ');
+                }
+            }
+        }
+
+        WriteExpression(property.Initializer);
+    }
+
     private void WriteEnumDeclaration(
         EnumDeclarationSyntax declaration,
         bool suppressExport = false,
@@ -2467,6 +2509,16 @@ public sealed partial class JavaScriptEmitter
     private void EmitIfStatement(IfStatementSyntax ifStatement)
     {
         _writer.Write("if (");
+        var openParen = SourceMapRanges.FindLastByte(
+            ifStatement.Source,
+            ifStatement.Span.Start,
+            ifStatement.Condition.Span.Start,
+            (byte)'(');
+        if (openParen >= 0)
+        {
+            EmitCommentsInRange(ifStatement.Source, openParen + 1, ifStatement.Condition.Span.Start);
+        }
+
         WriteExpression(ifStatement.Condition);
         var closeParen = FindLastByteOutsideComments(
             ifStatement.Source,
@@ -2961,14 +3013,27 @@ public sealed partial class JavaScriptEmitter
             case ConditionalExpressionSyntax conditional:
                 WriteExpressionForContext(conditional.Condition, parenthesizeLoweredConditional: true);
                 WriteTrailingLineComment(conditional.Condition);
-                var multilineConditional = HasLineBreakBetween(conditional.Condition, conditional.WhenTrue) ||
-                    HasLineBreakBetween(conditional.WhenTrue, conditional.WhenFalse);
+                var conditionEnd = SourceMapRanges.GetEnd(conditional.Condition);
                 var questionPos = SourceMapRanges.FindToken(
                     conditional.Source,
-                    SourceMapRanges.GetEnd(conditional.Condition),
+                    conditionEnd,
                     conditional.WhenTrue.Span.Start,
                     "?");
-                if (multilineConditional)
+                var colonPos = SourceMapRanges.FindToken(
+                    conditional.Source,
+                    SourceMapRanges.GetEnd(conditional.WhenTrue),
+                    conditional.WhenFalse.Span.Start,
+                    ":");
+                var lineBreakBeforeQuestion = questionPos >= 0 &&
+                    !ConditionEmitsLoweredConditional(conditional.Condition) &&
+                    HasLineBreakBetween(conditional.Source, conditionEnd, questionPos);
+                var lineBreakAfterQuestion = questionPos >= 0 &&
+                    HasLineBreakBetween(conditional.Source, questionPos + 1, conditional.WhenTrue.Span.Start);
+                var lineBreakBeforeColon = colonPos >= 0 &&
+                    HasLineBreakBetween(conditional.Source, SourceMapRanges.GetEnd(conditional.WhenTrue), colonPos);
+                var lineBreakAfterColon = colonPos >= 0 &&
+                    HasLineBreakBetween(conditional.Source, colonPos + 1, conditional.WhenFalse.Span.Start);
+                if (lineBreakBeforeQuestion)
                 {
                     _writer.WriteLine();
                     _writer.Indent();
@@ -2989,17 +3054,32 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write('?');
                 }
 
-                _writer.Write(' ');
-                WriteExpression(conditional.WhenTrue);
-                WriteTrailingLineComment(conditional.WhenTrue);
-                var colonPos = SourceMapRanges.FindToken(
-                    conditional.Source,
-                    SourceMapRanges.GetEnd(conditional.WhenTrue),
-                    conditional.WhenFalse.Span.Start,
-                    ":");
-                if (multilineConditional)
+                if (lineBreakAfterQuestion)
                 {
                     _writer.WriteLine();
+                    _writer.Indent();
+                }
+                else
+                {
+                    _writer.Write(' ');
+                }
+
+                WriteExpression(conditional.WhenTrue);
+                WriteTrailingLineComment(conditional.WhenTrue);
+                if (lineBreakAfterQuestion)
+                {
+                    _writer.Unindent();
+                }
+
+                if (lineBreakBeforeQuestion)
+                {
+                    _writer.Unindent();
+                }
+
+                if (lineBreakBeforeColon)
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
                 }
                 else
                 {
@@ -3017,9 +3097,23 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(':');
                 }
 
-                _writer.Write(' ');
+                if (lineBreakAfterColon)
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
+                }
+                else
+                {
+                    _writer.Write(' ');
+                }
+
                 WriteExpression(conditional.WhenFalse);
-                if (multilineConditional)
+                if (lineBreakAfterColon)
+                {
+                    _writer.Unindent();
+                }
+
+                if (lineBreakBeforeColon)
                 {
                     _writer.Unindent();
                 }
@@ -3497,6 +3591,33 @@ public sealed partial class JavaScriptEmitter
         var upper = Math.Clamp(end, lower, bytes.Length);
         for (var position = lower; position < upper; position++)
         {
+            if (bytes[position] == (byte)'/' && position + 1 < upper)
+            {
+                if (bytes[position + 1] == (byte)'/')
+                {
+                    position += 2;
+                    while (position < upper && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                    {
+                        position++;
+                    }
+
+                    continue;
+                }
+
+                if (bytes[position + 1] == (byte)'*')
+                {
+                    position += 2;
+                    while (position + 1 < upper &&
+                           !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+                    {
+                        position++;
+                    }
+
+                    position++;
+                    continue;
+                }
+            }
+
             if (bytes[position] == (byte)'.')
             {
                 return position;
@@ -3570,9 +3691,7 @@ public sealed partial class JavaScriptEmitter
             switch (literal.Properties[i])
             {
                 case PropertyAssignmentSyntax property:
-                    WriteObjectLiteralPropertyName(property.Name);
-                    _writer.Write(": ");
-                    WriteExpression(property.Initializer);
+                    WriteObjectLiteralPropertyAssignment(property);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     if (_cjsPlan?.IsActive == true && !IsCjsShadowed(shorthand.Name.Value) &&
@@ -3630,9 +3749,7 @@ public sealed partial class JavaScriptEmitter
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
-                    WriteObjectLiteralPropertyName(property.Name);
-                    _writer.Write(": ");
-                    WriteExpression(property.Initializer);
+                    WriteObjectLiteralPropertyAssignment(property);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     if (_cjsPlan?.IsActive == true && !IsCjsShadowed(shorthand.Name.Value) &&
@@ -3714,9 +3831,7 @@ public sealed partial class JavaScriptEmitter
             switch (property)
             {
                 case PropertyAssignmentSyntax assignment:
-                    WriteObjectLiteralPropertyName(assignment.Name);
-                    _writer.Write(": ");
-                    WriteExpression(assignment.Initializer);
+                    WriteObjectLiteralPropertyAssignment(assignment);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     WriteIdentifier(shorthand.Name);

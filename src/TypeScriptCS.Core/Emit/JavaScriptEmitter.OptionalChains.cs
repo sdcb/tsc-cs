@@ -516,6 +516,35 @@ public sealed partial class JavaScriptEmitter
         };
     }
 
+    private bool ConditionEmitsLoweredConditional(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            if (ExpressionEmitsLoweredConditional(expression))
+            {
+                return true;
+            }
+
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    expression = parenthesized.Expression;
+                    continue;
+                case AsExpressionSyntax assertion:
+                    expression = assertion.Expression;
+                    continue;
+                case TypeAssertionExpressionSyntax assertion:
+                    expression = assertion.Expression;
+                    continue;
+                case NonNullExpressionSyntax nonNull:
+                    expression = nonNull.Expression;
+                    continue;
+                default:
+                    return false;
+            }
+        }
+    }
+
     private bool ParenthesizedAssertionEmitsUnwrappedConditional(ParenthesizedExpressionSyntax parenthesized)
     {
         var assertionBase = parenthesized.Expression;

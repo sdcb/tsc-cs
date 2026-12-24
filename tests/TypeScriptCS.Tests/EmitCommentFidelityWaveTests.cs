@@ -88,6 +88,101 @@ public sealed class EmitCommentFidelityWaveTests
         Assert.Contains("style: srOnly", output);
     }
 
+    [Fact]
+    public void PreservesCommentAfterDeclarationEquals()
+    {
+        const string source = """
+            function compute() {
+                const result =
+                    // explanation
+                    1;
+                return result;
+            }
+            """ + "\n";
+        const string expected =
+            "\"use strict\";\n" +
+            "function compute() {\n" +
+            "    const result = \n" +
+            "    // explanation\n" +
+            "    1;\n" +
+            "    return result;\n" +
+            "}\n";
+
+        Assert.Equal(expected, Emit(source));
+    }
+
+    [Fact]
+    public void PreservesCommentAfterObjectPropertyColon()
+    {
+        const string source = """
+            const options = {
+                value:
+                    // reason
+                    42,
+            };
+            """ + "\n";
+        const string expected =
+            "\"use strict\";\n" +
+            "const options = {\n" +
+            "    value: \n" +
+            "    // reason\n" +
+            "    42,\n" +
+            "};\n";
+
+        Assert.Equal(expected, Emit(source));
+    }
+
+    [Fact]
+    public void PreservesCommentAfterIfOpeningParenthesis()
+    {
+        const string source = """
+            function check(x: number) {
+                if (
+                    // check x
+                    x > 0
+                ) {
+                    return 1;
+                }
+                return 0;
+            }
+            """ + "\n";
+        const string expected = """
+            "use strict";
+            function check(x) {
+                if (
+                // check x
+                x > 0) {
+                    return 1;
+                }
+                return 0;
+            }
+            """ + "\n";
+
+        Assert.Equal(expected, Emit(source));
+    }
+
+    [Fact]
+    public void IgnoresDotsInsideCommentsWhenLocatingPropertyAccessOperator()
+    {
+        const string source = """
+            function take(value: any) {
+                return value.items
+                    // trailing period in comment.
+                    .slice(0);
+            }
+            """ + "\n";
+        const string expected = """
+            "use strict";
+            function take(value) {
+                return value.items
+                    // trailing period in comment.
+                    .slice(0);
+            }
+            """ + "\n";
+
+        Assert.Equal(expected, Emit(source));
+    }
+
     private static string Emit(string source, string? jsx = null)
     {
         var diagnostics = new DiagnosticBag();

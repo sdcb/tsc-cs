@@ -955,9 +955,12 @@ public sealed partial class JavaScriptEmitter
             EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
             {
+                var equalsSearchStart = declaration.Type is null
+                    ? declaration.Name.Span.End
+                    : SourceMapRanges.GetEnd(declaration.Type);
                 var equalsPosition = SourceMapRanges.FindToken(
                     declaration.Source,
-                    declaration.Name.Span.End,
+                    equalsSearchStart,
                     declaration.Initializer.Span.Start,
                     "=");
                 var wrotePreEqualsComment = false;
@@ -965,7 +968,7 @@ public sealed partial class JavaScriptEmitter
                 {
                     var comments = ScanCommentsInRange(
                         declaration.Source,
-                        declaration.Name.Span.End,
+                        equalsSearchStart,
                         equalsPosition);
                     foreach (var comment in comments)
                     {
@@ -987,7 +990,7 @@ public sealed partial class JavaScriptEmitter
 
                         EmitCommentsInRange(
                             declaration.Source,
-                            declaration.Name.Span.End,
+                            equalsSearchStart,
                             equalsPosition,
                             pendingBlockSpace: false,
                             spaceBeforeInlineComment: false);
@@ -1004,6 +1007,36 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write("= ");
+                if (equalsPosition >= 0 && declaration.Initializer.Span.Start > equalsPosition + 1)
+                {
+                    var hasPostEqualsComment = false;
+                    foreach (var comment in ScanCommentsInRange(
+                                 declaration.Source,
+                                 equalsPosition + 1,
+                                 declaration.Initializer.Span.Start))
+                    {
+                        if (!_emittedLeadingComments.Contains(comment.Start))
+                        {
+                            hasPostEqualsComment = true;
+                            break;
+                        }
+                    }
+
+                    if (hasPostEqualsComment)
+                    {
+                        EmitCommentsInRange(
+                            declaration.Source,
+                            equalsPosition + 1,
+                            declaration.Initializer.Span.Start,
+                            pendingBlockSpace: false,
+                            spaceBeforeInlineComment: false);
+                        if (!_writer.IsAtStartOfLine)
+                        {
+                            _writer.Write(' ');
+                        }
+                    }
+                }
+
                 WriteAssignmentExpression(declaration.Initializer);
             }
 
