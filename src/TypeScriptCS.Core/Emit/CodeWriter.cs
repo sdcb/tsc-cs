@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text;
+using System.Text.Unicode;
 
 namespace TypeScriptCS.Emit;
 
@@ -62,36 +63,18 @@ public sealed class CodeWriter
             return;
         }
 
-        var isAscii = true;
-        foreach (var value in utf8)
-        {
-            if (value >= 0x80)
-            {
-                isAscii = false;
-                break;
-            }
-        }
-
-        var maxCharacters = isAscii ? utf8.Length : Encoding.UTF8.GetMaxCharCount(utf8.Length);
+        var maxCharacters = Encoding.UTF8.GetMaxCharCount(utf8.Length);
         char[]? rented = null;
         Span<char> characters = maxCharacters <= 256
             ? stackalloc char[maxCharacters]
             : (rented = ArrayPool<char>.Shared.Rent(maxCharacters));
         try
         {
-            var count = 0;
-            if (isAscii)
-            {
-                foreach (var value in utf8)
-                {
-                    characters[count++] = (char)value;
-                }
-            }
-            else
+            int count;
+            if (Utf8.ToUtf16(utf8, characters, out _, out count) != OperationStatus.Done)
             {
                 count = Encoding.UTF8.GetChars(utf8, characters);
             }
-
             Write(characters[..count]);
         }
         finally
