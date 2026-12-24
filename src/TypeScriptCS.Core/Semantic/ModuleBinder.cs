@@ -1857,6 +1857,7 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
+            ValidateImportClause(import);
             ValidateImportAttributes(import.ImportAttributes);
             if (!_module.Edges.TryGetValue(import, out var edge))
             {
@@ -2303,7 +2304,7 @@ internal sealed partial class ModuleBinder
 
     private void ValidateImportAttributes(ImportAttributesSyntax? attributes)
     {
-        if (attributes is null || attributes.Attributes.Count == 0)
+        if (attributes is null)
         {
             return;
         }
@@ -2311,6 +2312,34 @@ internal sealed partial class ModuleBinder
         if (!ModuleFormatHelpers.SupportsImportAttributes(Context.Options.Module))
         {
             Report(attributes.Span, 2823, DiagnosticMessages.Format(2823));
+        }
+    }
+
+    private void ValidateImportClause(ImportDeclarationSyntax import)
+    {
+        if (!import.IsDeferred)
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+        // checkGrammarImportClause reports the first deferred-import restriction.
+        var span = import.ImportClauseSpan ?? import.Span;
+        if (import.DefaultImport is not null)
+        {
+            Report(span, 18058, DiagnosticMessages.Format(18058));
+            return;
+        }
+
+        if (import.HasNamedImportsClause || import.NamedImports.Count > 0)
+        {
+            Report(span, 18059, DiagnosticMessages.Format(18059));
+            return;
+        }
+
+        if (Context.Options.Module != "esnext" && Context.Options.Module != "preserve")
+        {
+            Report(span, 18060, DiagnosticMessages.Format(18060));
         }
     }
 

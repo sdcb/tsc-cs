@@ -119,6 +119,7 @@ public sealed partial class Checker
     private int _nonNullOperandDepth;
     private int _decoratorOuterFlowDepth;
     private int _functionNestingDepth;
+    private int _namespaceBlockDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
     private bool _topLevelBindingPatternValuesRegistered;
@@ -1703,6 +1704,7 @@ public sealed partial class Checker
     {
         _localScopes.Push(CreateNamespaceBlockScope(namespacePath));
         var pushedScopes = _resolver.PushNamespaceScopes(namespacePath);
+        _namespaceBlockDepth++;
         try
         {
             PredeclareNamespaceBlockValues(block);
@@ -1748,6 +1750,7 @@ public sealed partial class Checker
         }
         finally
         {
+            _namespaceBlockDepth--;
             _resolver.PopNamespaceScopes(pushedScopes);
             _localScopes.Pop();
         }
@@ -3554,9 +3557,16 @@ public sealed partial class Checker
 
     private FlowResult CheckForOfStatement(ForOfStatementSyntax forOfStatement)
     {
-        if (forOfStatement.IsAwait && _inStaticBlockControlContext)
+        if (forOfStatement.IsAwait)
         {
-            Report(GetKeywordSpan(forOfStatement.Span, "await"), 18038, DiagnosticMessages.Format(18038));
+            if (_inStaticBlockControlContext)
+            {
+                Report(GetKeywordSpan(forOfStatement.Span, "await"), 18038, DiagnosticMessages.Format(18038));
+            }
+            else
+            {
+                CheckTopLevelAwait(GetKeywordSpan(forOfStatement.Span, "await"), isForAwait: true);
+            }
         }
 
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
@@ -4618,6 +4628,10 @@ public sealed partial class Checker
                 Report(expression.Span, 1308, DiagnosticMessages.Format(1308));
                 invalidAwaitContext = true;
             }
+            else
+            {
+                CheckTopLevelAwait(GetKeywordSpan(expression.Span, "await"), isForAwait: false);
+            }
         }
 
         var operand = CheckExpression(expression.Operand);
@@ -5482,18 +5496,182 @@ public sealed partial class Checker
         return CreateCollapsedUnion([trueType, falseType]);
     }
 
-    private TsType CheckCall(CallExpressionSyntax call, TsType? contextualReturnType = null)
+    private enum DynamicImportCallKind
     {
-        // `import("...")` is parsed as a call whose callee is the contextual `import` keyword
-        // identifier; it must not be resolved as a source-level value (TS2304).
-        if (UnwrapParentheses(call.Expression) is IdentifierExpressionSyntax { Value: "import" })
+        None,
+        Standard,
+        Deferred,
+    }
+
+    private static DynamicImportCallKind GetDynamicImportCallKind(ExpressionSyntax expression) =>
+        UnwrapParentheses(expression) switch
         {
-            foreach (var argument in call.Arguments)
+            IdentifierExpressionSyntax { Value: "import" } => DynamicImportCallKind.Standard,
+            MetaPropertySyntax { IsDeferredImport: true } => DynamicImportCallKind.Deferred,
+            _ => DynamicImportCallKind.None,
+        };
+
+    // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+    // checkGrammarImportCallExpression and internal/checker/checker.go checkImportCallExpression.
+    private void CheckDynamicImportCall(CallExpressionSyntax call, bool isDeferred)
+    {
+        var options = Options;
+        var moduleKind = options?.Module;
+        var grammarReported = false;
+        if (options is not null)
+        {
+            if (options.EffectiveVerbatimModuleSyntax && moduleKind == "commonjs")
             {
-                CheckExpression(argument);
+                var verbatimCode = ModuleFormatHelpers.HasExtension(_sourceFile.Source.FilePath, ".cts") ||
+                    ModuleFormatHelpers.HasExtension(_sourceFile.Source.FilePath, ".cjs")
+                    ? 1286
+                    : 1295;
+                ReportGrammar(call.Span, verbatimCode);
+                grammarReported = true;
+            }
+            else if (isDeferred)
+            {
+                if (moduleKind != "esnext" && moduleKind != "preserve")
+                {
+                    ReportGrammar(call.Span, 18060);
+                    grammarReported = true;
+                }
+            }
+            else if (moduleKind == "es2015")
+            {
+                ReportGrammar(call.Span, 1323);
+                grammarReported = true;
+            }
+        }
+
+        if (!grammarReported)
+        {
+            if (call.TypeArguments.Count > 0)
+            {
+                ReportGrammar(call.Span, 1326);
+                grammarReported = true;
+            }
+            else if (options is not null &&
+                !ModuleFormatHelpers.IsNodeModuleKind(moduleKind!) &&
+                moduleKind != "esnext" &&
+                moduleKind != "preserve")
+            {
+                if (call.TrailingCommaSpan is { } trailingCommaSpan)
+                {
+                    ReportGrammar(trailingCommaSpan, 1009);
+                }
+
+                if (call.Arguments.Count > 1)
+                {
+                    ReportGrammar(call.Arguments[1].Span, 1324);
+                    grammarReported = true;
+                }
             }
 
-            return PrimitiveType.Any;
+            if (!grammarReported)
+            {
+                if (call.Arguments.Count == 0 || call.Arguments.Count > 2)
+                {
+                    ReportGrammar(call.Span, 1450);
+                }
+                else
+                {
+                    for (var i = 0; i < call.Arguments.Count; i++)
+                    {
+                        if (call.Arguments[i] is SpreadElementSyntax spread)
+                        {
+                            ReportGrammar(spread.Span, 1325);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var argument in call.Arguments)
+        {
+            CheckExpression(argument);
+        }
+    }
+
+    private bool IsTopLevelContext =>
+        _functionNestingDepth == 0 &&
+        _namespaceBlockDepth == 0 &&
+        !_inStaticBlockControlContext &&
+        !_inEnumMemberInitializerContext;
+
+    private bool IsEffectiveExternalModule()
+    {
+        if (_sourceFile.IsExternalModule)
+        {
+            return true;
+        }
+
+        return _module is not null &&
+            Options is { } options &&
+            ModuleFormatHelpers.IsNodeModuleKind(options.Module) &&
+            (_module.ImpliedNodeFormat == ModuleFormat.EsModule ||
+             ModuleFormatHelpers.HasExtension(_module.FilePath, ".cts", ".cjs"));
+    }
+
+    // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+    // checkGrammarAwaitOrAwaitUsing and checkGrammarForInOrForOfStatement.
+    private void CheckTopLevelAwait(TextSpan awaitSpan, bool isForAwait)
+    {
+        if (!IsTopLevelContext || Options is not { } options)
+        {
+            return;
+        }
+
+        if (!IsEffectiveExternalModule())
+        {
+            ReportGrammar(awaitSpan, isForAwait ? 1431 : 1375);
+        }
+
+        var moduleKind = options.Module;
+        if (ModuleFormatHelpers.IsNodeModuleKind(moduleKind))
+        {
+            if (_module?.ImpliedNodeFormat == ModuleFormat.CommonJs)
+            {
+                ReportGrammar(awaitSpan, 1309);
+                return;
+            }
+        }
+        else if (moduleKind != "es2022" &&
+                 moduleKind != "esnext" &&
+                 moduleKind != "preserve" &&
+                 moduleKind != "system")
+        {
+            ReportGrammar(awaitSpan, isForAwait ? 1432 : 1378);
+            return;
+        }
+
+        if (!options.IsTargetAtLeast(2017))
+        {
+            ReportGrammar(awaitSpan, isForAwait ? 1432 : 1378);
+        }
+    }
+
+    private void ReportGrammar(TextSpan span, int code)
+    {
+        if (_diagnosticSuppressionDepth > 0)
+        {
+            return;
+        }
+
+        var template = DiagnosticMessages.Get(code);
+        _diagnostics.Report(_sourceFile.Source, span, template.Severity, code, DiagnosticMessages.Format(code));
+    }
+
+    private TsType CheckCall(CallExpressionSyntax call, TsType? contextualReturnType = null)
+    {
+        // `import("...")` and `import.defer("...")` are dynamic import calls whose callee
+        // must not be resolved as a source-level value (TS2304).
+        var dynamicImportKind = GetDynamicImportCallKind(call.Expression);
+        if (dynamicImportKind != DynamicImportCallKind.None)
+        {
+            CheckDynamicImportCall(call, dynamicImportKind == DynamicImportCallKind.Deferred);
+            return WrapPromiseType(PrimitiveType.Any);
         }
 
         if (call.Expression is CallExpressionSyntax)
@@ -6817,12 +6995,22 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
             ContainsAnyInInferenceCandidate(provisional));
+        // A contextual return target such as `T | U | V` infers every naked
+        // type variable to the full source union at InferencePriorityReturnType.
+        // That open union is only a provisional context: argument inference at the
+        // default priority supplies the concrete candidates and must replace it.
+        // Literal or object provisional bindings are still kept because the
+        // argument may have been shaped by that contextual type.
+        var hasOpenTypeParameterUnionProvisional = mapping.Any(pair =>
+            contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+            ReferenceEquals(pair.Value, provisional) &&
+            IsOpenTypeParameterUnion(provisional));
         var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
             TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasDirectParameterProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasDirectParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -6873,10 +7061,11 @@ public sealed partial class Checker
                         new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                         0);
                 var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
+                var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceDirectParameterProvisional)
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceDirectParameterProvisional)
                 {
                     mapping[pair.Key] = pair.Value;
                     contextualReturnMapping.Remove(pair.Key);
@@ -6925,6 +7114,13 @@ public sealed partial class Checker
         }
 
         return type is UnionType union && union.Types.Any(IsFunctionTypedInferenceCandidate);
+    }
+
+    private static bool IsOpenTypeParameterUnion(TsType rawType)
+    {
+        return TypeRelations.Materialize(rawType) is UnionType union &&
+            union.Types.Count > 0 &&
+            union.Types.All(static member => TypeRelations.Materialize(member) is TypeParameterType);
     }
 
     private static bool NeedsContextualParameterInference(
@@ -8960,6 +9156,10 @@ public sealed partial class Checker
 
         private readonly Dictionary<object, InferenceCandidateSet>? _candidateSets;
 
+        private readonly bool _recordBoundPriorities;
+
+        private Dictionary<object, InferencePriority>? _boundPriorities;
+
         public InferenceState(
             Dictionary<object, TsType> mapping,
             IReadOnlyList<TypeParameterType> typeParameters,
@@ -8967,13 +9167,15 @@ public sealed partial class Checker
             bool preserveGenericFunctionParameters = false,
             bool deferWidening = false,
             InferencePriority priority = InferencePriority.None,
-            bool collectCandidates = false)
+            bool collectCandidates = false,
+            bool recordBoundPriorities = false)
         {
             Mapping = mapping;
             _targetParameterList = typeParameters;
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
             DeferWidening = deferWidening;
             Priority = priority;
+            _recordBoundPriorities = recordBoundPriorities;
             if (collectCandidates)
             {
                 _candidateSets = new Dictionary<object, InferenceCandidateSet>(ReferenceEqualityComparer.Instance);
@@ -9011,6 +9213,25 @@ public sealed partial class Checker
         public bool DeferWidening { get; }
 
         public bool CollectsCandidates => _candidateSets is not null;
+
+        /// <summary>
+        /// Lowest (highest precedence) priority observed when inference reached a target type
+        /// parameter on this state, mirroring upstream <c>InferenceState.inferencePriority</c>.
+        /// Used by <see cref="InferToMultipleTypes"/> to decide whether a source constituent
+        /// matched a non-naked target with equal quality to a naked type variable inference.
+        /// </summary>
+        public InferencePriority MinRecordedPriority { get; private set; } = InferencePriority.MaxValue;
+
+        public bool TryGetBoundPriority(object identity, out InferencePriority priority)
+        {
+            if (_boundPriorities is not null && _boundPriorities.TryGetValue(identity, out priority))
+            {
+                return true;
+            }
+
+            priority = Priority;
+            return false;
+        }
 
         /// <summary>
         /// Priority of the current inference traversal, mirroring upstream
@@ -9058,16 +9279,21 @@ public sealed partial class Checker
 
         public bool IsComplete => _remainingTargets == 0;
 
-        public InferenceState CreateBranch(int remainingSteps) =>
+        public InferenceState CreateBranch(int remainingSteps, bool recordBoundPriorities = false) =>
             new(
                 new Dictionary<object, TsType>(Mapping, ReferenceEqualityComparer.Instance),
                 _targetParameterList,
                 Math.Max(1, remainingSteps),
                 PreserveGenericFunctionParameters,
                 deferWidening: true,
-                priority: Priority);
+                priority: Priority,
+                recordBoundPriorities: recordBoundPriorities);
 
-        public void TryBind(object identity, TsType argumentType, bool deferWidening = false)
+        public void TryBind(
+            object identity,
+            TsType argumentType,
+            bool deferWidening = false,
+            InferencePriority? priority = null)
         {
             if (t_inferenceContextPlaceholderDepth > 0 &&
                 ContainsAnyTypeParameterIdentityCore(
@@ -9079,7 +9305,18 @@ public sealed partial class Checker
                 return;
             }
 
-            if (!TargetIdentities.Contains(identity) || Mapping.ContainsKey(identity))
+            if (!TargetIdentities.Contains(identity))
+            {
+                return;
+            }
+
+            var effectivePriority = priority ?? Priority;
+            if (effectivePriority < MinRecordedPriority)
+            {
+                MinRecordedPriority = effectivePriority;
+            }
+
+            if (Mapping.ContainsKey(identity))
             {
                 return;
             }
@@ -9142,11 +9379,16 @@ public sealed partial class Checker
                     _candidateSets[identity] = candidateSet = new InferenceCandidateSet();
                 }
 
-                candidateSet.Add(argumentType, Priority);
+                candidateSet.Add(argumentType, effectivePriority);
                 return;
             }
 
             Mapping[identity] = argumentType;
+            if (_recordBoundPriorities)
+            {
+                _boundPriorities ??= new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+                _boundPriorities[identity] = effectivePriority;
+            }
             _remainingTargets--;
         }
 
@@ -9410,178 +9652,11 @@ public sealed partial class Checker
 
                 return;
             case UnionType parameterUnion:
-                if (argumentType is UnionType argumentUnion)
-                {
-                    var directUnionParameters = parameterUnion.Types
-                        .OfType<TypeParameterType>()
-                        .ToArray();
-                    if (directUnionParameters.Length == parameterUnion.Types.Count &&
-                        directUnionParameters.Length > 0 &&
-                        !state.Mapping.ContainsKey(directUnionParameters[0].Identity))
-                    {
-                        state.TryBind(directUnionParameters[0].Identity, argumentType);
-                        return;
-                    }
-
-                    var structuralParameters = parameterUnion.Types
-                        .Where(static member => member is not TypeParameterType)
-                        .ToArray();
-                    if (directUnionParameters.Length > 0 && structuralParameters.Length > 0)
-                    {
-                        // Provenance: upstream `inferToMultipleTypes`
-                        // (internal/checker/inference.go) explores structural union
-                        // members first and records which source constituents they
-                        // matched.  The naked type variable only receives the union of
-                        // unmatched sources, rather than the entire source union.
-                        var sources = argumentUnion.Types.ToArray();
-                        var matchedSources = new bool[sources.Length];
-                        foreach (var parameterMember in structuralParameters)
-                        {
-                            if (state.IsComplete || state.RemainingSteps <= 0)
-                            {
-                                break;
-                            }
-
-                            for (var sourceIndex = 0; sourceIndex < sources.Length; sourceIndex++)
-                            {
-                                if (state.IsComplete || state.RemainingSteps <= 0)
-                                {
-                                    break;
-                                }
-
-                                var mappingCount = state.Mapping.Count;
-                                InferTypeArgumentsCore(parameterMember, sources[sourceIndex], state, depth + 1);
-                                if (state.Mapping.Count > mappingCount)
-                                {
-                                    matchedSources[sourceIndex] = true;
-                                }
-                            }
-                        }
-
-                        foreach (var nakedMember in directUnionParameters)
-                        {
-                            if (state.IsComplete || state.RemainingSteps <= 0)
-                            {
-                                break;
-                            }
-
-                            if (state.Mapping.ContainsKey(nakedMember.Identity))
-                            {
-                                continue;
-                            }
-
-                            var unmatched = new List<TsType>();
-                            for (var sourceIndex = 0; sourceIndex < sources.Length; sourceIndex++)
-                            {
-                                if (!matchedSources[sourceIndex])
-                                {
-                                    unmatched.Add(sources[sourceIndex]);
-                                }
-                            }
-
-                            if (unmatched.Count == 0)
-                            {
-                                continue;
-                            }
-
-                            var unmatchedSource = unmatched.Count == 1
-                                ? unmatched[0]
-                                : new UnionType(unmatched);
-                            InferTypeArgumentsCore(nakedMember, unmatchedSource, state, depth + 1);
-                        }
-
-                        return;
-                    }
-
-                    var remainingArguments = argumentUnion.Types.ToList();
-                    foreach (var parameterMember in parameterUnion.Types)
-                    {
-                        if (state.IsComplete || state.RemainingSteps <= 0)
-                        {
-                            break;
-                        }
-
-                        if (!TypeRelations.MayContainUnmappedTypeParameter(
-                                parameterMember,
-                                state.TargetIdentities,
-                                state.Mapping,
-                                state.ActiveChecks))
-                        {
-                            continue;
-                        }
-
-                        var matchIndex = remainingArguments.FindIndex(argumentMember =>
-                            UnionMemberIdentity(parameterMember) == UnionMemberIdentity(argumentMember));
-                        if (matchIndex < 0 && remainingArguments.Count > 0)
-                        {
-                            matchIndex = 0;
-                        }
-
-                        if (matchIndex >= 0)
-                        {
-                            var argumentMember = remainingArguments[matchIndex];
-                            remainingArguments.RemoveAt(matchIndex);
-                            InferTypeArgumentsCore(parameterMember, argumentMember, state, depth + 1);
-                        }
-                    }
-                }
-                else
-                {
-                    // Provenance: upstream `inferToMultipleTypes` (internal/checker/inference.go)
-                    // infers to non-naked union members first and only falls back to a naked
-                    // type variable for source types not matched by a structural member.  This
-                    // lets callback return `T[]` infer `T` from `U | readonly U[]` instead of
-                    // binding `U = T[]` and producing `T[][]` (for example Array.flatMap).
-                    var nakedMembers = parameterUnion.Types
-                        .OfType<TypeParameterType>()
-                        .ToArray();
-                    var structuralMembers = parameterUnion.Types
-                        .Where(static member => member is not TypeParameterType)
-                        .ToArray();
-                    if (nakedMembers.Length > 0 && structuralMembers.Length > 0)
-                    {
-                        var matchedStructuralMember = false;
-                        foreach (var parameterMember in structuralMembers)
-                        {
-                            if (state.IsComplete || state.RemainingSteps <= 0)
-                            {
-                                break;
-                            }
-
-                            var mappingCount = state.Mapping.Count;
-                            InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
-                            if (state.Mapping.Count > mappingCount)
-                            {
-                                matchedStructuralMember = true;
-                            }
-                        }
-
-                        if (!matchedStructuralMember && !state.IsComplete && state.RemainingSteps > 0)
-                        {
-                            foreach (var nakedMember in nakedMembers)
-                            {
-                                InferTypeArgumentsCore(nakedMember, argumentType, state, depth + 1);
-                                if (state.IsComplete || state.RemainingSteps <= 0)
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        foreach (var parameterMember in parameterUnion.Types)
-                        {
-                            if (state.IsComplete || state.RemainingSteps <= 0)
-                            {
-                                break;
-                            }
-
-                            InferTypeArgumentsCore(parameterMember, argumentType, state, depth + 1);
-                        }
-                    }
-                }
-
+                // Provenance: upstream inferFromTypes / inferToMultipleTypes
+                // (internal/checker/inference.go). Union constituents are first matched
+                // by identity and close generic match, then the remaining constituents
+                // are inferred across all source/target pairs with candidate merging.
+                InferToUnionTargetType(parameterUnion, argumentType, state, depth);
                 return;
             case IntersectionType parameterIntersection when argumentType is IntersectionType argumentIntersection:
                 var remainingIntersectionArguments = argumentIntersection.Types.ToList();
@@ -9658,7 +9733,8 @@ public sealed partial class Checker
                 }
             case ObjectType parameterObject when
                 parameterObject.Name is { } iterableName &&
-                BaseGenericName(iterableName) == "Iterable":
+                BaseGenericName(iterableName) == "Iterable" &&
+                TryGetIterableElementType(argumentType, out var inferableIterableElement):
                 var iterableBindingParameters = parameterObject.GenericArguments is { Count: > 0 } genericIterableArguments
                     ? genericIterableArguments
                     : parameterObject.TypeArguments?.Values.ToArray();
@@ -9667,11 +9743,7 @@ public sealed partial class Checker
                     return;
                 }
 
-                if (TryGetIterableElementType(argumentType, out var inferableIterableElement))
-                {
-                    InferTypeArgumentsCore(iterableBindingParameters[0], inferableIterableElement, state, depth + 1);
-                }
-
+                InferTypeArgumentsCore(iterableBindingParameters[0], inferableIterableElement, state, depth + 1);
                 return;
             case ObjectType parameterObject when
                 parameterObject.CallSignatures.Count > 0 &&
@@ -9681,6 +9753,9 @@ public sealed partial class Checker
                     inferableArgumentFunction,
                     state,
                     depth);
+                return;
+            case ObjectType parameterObject when argumentType is ArrayType or TupleType:
+                InferFromArrayOrTupleSource(parameterObject, argumentType, state, depth);
                 return;
             case ObjectType parameterObject when argumentType is ObjectType argumentObject:
                 if (parameterObject.GenericSymbol is not null &&
@@ -9976,6 +10051,487 @@ public sealed partial class Checker
             TemplateLiteralType template => template.Types.Any(IsGenericMappedConstraint),
             _ => false,
         };
+    }
+
+    // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes
+    // (target union pre-matching), inferToMultipleTypes, and getCovariantInference.
+    // A union target first removes constituents that identically or closely match
+    // source constituents, then infers across every remaining source/target pair.
+    // Candidates for the same type parameter are accumulated with their traversal
+    // priority and combined only after the union traversal finishes, so a narrower
+    // candidate cannot hide a wider one by binding the eager mapping first.
+    private static void InferToUnionTargetType(
+        UnionType parameterUnion,
+        TsType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        var originalSource = argumentType;
+        var originalSourceUnion = argumentType as UnionType;
+        var sources = originalSourceUnion is not null
+            ? originalSourceUnion.Types.ToList()
+            : [argumentType];
+        var targets = parameterUnion.Types.ToList();
+        var candidates = new InferenceCandidateAccumulator();
+
+        (sources, targets) = InferFromMatchingTypes(
+            sources,
+            targets,
+            state,
+            depth,
+            candidates,
+            IsTypeOrBaseIdenticalForInference,
+            sort: false);
+        (sources, targets) = InferFromMatchingTypes(
+            sources,
+            targets,
+            state,
+            depth,
+            candidates,
+            IsTypeCloselyMatchedForInference,
+            sort: true);
+
+        if (targets.Count == 0)
+        {
+            candidates.BindTo(state);
+            return;
+        }
+
+        if (sources.Count == 0)
+        {
+            using (state.WithPriority(state.Priority | InferencePriority.NakedTypeVariable))
+            {
+                InferPairIntoAccumulator(
+                    targets.Count == 1 ? targets[0] : new UnionType(targets),
+                    originalSource,
+                    state,
+                    candidates,
+                    depth);
+            }
+
+            candidates.BindTo(state);
+            return;
+        }
+
+        var reducedSource = sources.Count == 1
+            ? sources[0]
+            : originalSourceUnion is not null && sources.Count == originalSourceUnion.Types.Count
+                ? originalSourceUnion
+                : new UnionType(sources);
+        if (targets.Count == 1)
+        {
+            InferPairIntoAccumulator(targets[0], reducedSource, state, candidates, depth);
+            candidates.BindTo(state);
+            return;
+        }
+
+        InferToMultipleTypes(reducedSource, targets, state, candidates, depth);
+        candidates.BindTo(state);
+    }
+
+    private static (List<TsType> Sources, List<TsType> Targets) InferFromMatchingTypes(
+        List<TsType> sources,
+        List<TsType> targets,
+        InferenceState state,
+        int depth,
+        InferenceCandidateAccumulator candidates,
+        Func<TsType, TsType, bool> matches,
+        bool sort)
+    {
+        var matchedSources = new List<TsType>();
+        var matchedTargets = new List<TsType>();
+        foreach (var target in targets)
+        {
+            foreach (var source in sources)
+            {
+                if (state.RemainingSteps <= 0)
+                {
+                    break;
+                }
+
+                if (!matches(source, target))
+                {
+                    continue;
+                }
+
+                if (!sort)
+                {
+                    if (!IsInferenceInertTarget(target))
+                    {
+                        InferPairIntoAccumulator(target, source, state, candidates, depth);
+                    }
+                }
+
+                AddReferenceUnique(matchedSources, source);
+                AddReferenceUnique(matchedTargets, target);
+            }
+        }
+
+        if (sort)
+        {
+            var orderedTargets = matchedTargets
+                .Select((target, index) => (
+                    Target: target,
+                    Index: index,
+                    Depth: GetInferenceTypeDepth(target, 3)))
+                .OrderByDescending(static item => item.Depth)
+                .ThenBy(static item => TypeRelations.InferenceTypeKey(item.Target), StringComparer.Ordinal)
+                .ThenBy(static item => item.Target.DisplayName, StringComparer.Ordinal)
+                .ThenBy(static item => item.Index)
+                .Select(static item => item.Target)
+                .ToArray();
+            foreach (var target in orderedTargets)
+            {
+                if (state.RemainingSteps <= 0)
+                {
+                    break;
+                }
+
+                foreach (var source in matchedSources)
+                {
+                    if (matches(source, target))
+                    {
+                        if (!IsInferenceInertTarget(target))
+                        {
+                            InferPairIntoAccumulator(target, source, state, candidates, depth);
+                        }
+                    }
+                }
+            }
+        }
+
+        var remainingSources = matchedSources.Count == 0
+            ? sources
+            : sources.Where(source => !ContainsReference(matchedSources, source)).ToList();
+        var remainingTargets = matchedTargets.Count == 0
+            ? targets
+            : targets.Where(target => !ContainsReference(matchedTargets, target)).ToList();
+        return (remainingSources, remainingTargets);
+    }
+
+    private static void InferToMultipleTypes(
+        TsType source,
+        IReadOnlyList<TsType> targets,
+        InferenceState state,
+        InferenceCandidateAccumulator candidates,
+        int depth)
+    {
+        var sources = source is UnionType sourceUnion
+            ? sourceUnion.Types.ToList()
+            : [source];
+        var nakedTypeVariables = new List<TypeParameterType>();
+        var matched = new bool[sources.Count];
+        foreach (var target in targets)
+        {
+            if (state.RemainingSteps <= 0)
+            {
+                break;
+            }
+
+            if (TryGetTargetTypeParameter(state, target, out var nakedTarget))
+            {
+                nakedTypeVariables.Add(nakedTarget);
+                continue;
+            }
+
+            if (IsInferenceInertTarget(target))
+            {
+                continue;
+            }
+
+            for (var sourceIndex = 0; sourceIndex < sources.Count; sourceIndex++)
+            {
+                if (state.RemainingSteps <= 0)
+                {
+                    break;
+                }
+
+                var recordedPriority = InferPairIntoAccumulator(
+                    target,
+                    sources[sourceIndex],
+                    state,
+                    candidates,
+                    depth);
+                if (recordedPriority == state.Priority)
+                {
+                    matched[sourceIndex] = true;
+                }
+            }
+        }
+
+        if (nakedTypeVariables.Count == 0)
+        {
+            if (GetSingleTypeVariableFromIntersectionTargets(state, targets) is { } intersectionTypeVariable &&
+                state.RemainingSteps > 0)
+            {
+                using (state.WithPriority(state.Priority | InferencePriority.NakedTypeVariable))
+                {
+                    InferPairIntoAccumulator(intersectionTypeVariable, source, state, candidates, depth);
+                }
+            }
+
+            return;
+        }
+
+        if (nakedTypeVariables.Count == 1)
+        {
+            var unmatched = new List<TsType>();
+            for (var sourceIndex = 0; sourceIndex < sources.Count; sourceIndex++)
+            {
+                if (!matched[sourceIndex])
+                {
+                    unmatched.Add(sources[sourceIndex]);
+                }
+            }
+
+            if (unmatched.Count > 0)
+            {
+                var unmatchedSource = unmatched.Count == 1 ? unmatched[0] : new UnionType(unmatched);
+                InferPairIntoAccumulator(
+                    nakedTypeVariables[0],
+                    unmatchedSource,
+                    state,
+                    candidates,
+                    depth);
+                return;
+            }
+        }
+
+        foreach (var nakedTypeVariable in nakedTypeVariables)
+        {
+            if (state.RemainingSteps <= 0)
+            {
+                break;
+            }
+
+            using (state.WithPriority(state.Priority | InferencePriority.NakedTypeVariable))
+            {
+                InferPairIntoAccumulator(nakedTypeVariable, source, state, candidates, depth);
+            }
+        }
+    }
+
+    private static InferencePriority InferPairIntoAccumulator(
+        TsType targetType,
+        TsType sourceType,
+        InferenceState state,
+        InferenceCandidateAccumulator candidates,
+        int depth)
+    {
+        if (state.RemainingSteps <= 0)
+        {
+            return InferencePriority.MaxValue;
+        }
+
+        var branch = state.CreateBranch(state.RemainingSteps, recordBoundPriorities: true);
+        var branchBudget = branch.RemainingSteps;
+        InferTypeArgumentsCore(targetType, sourceType, branch, depth + 1);
+        state.RemainingSteps = Math.Max(
+            0,
+            state.RemainingSteps - Math.Max(1, branchBudget - branch.RemainingSteps));
+        candidates.Merge(branch, state.Mapping);
+        return branch.MinRecordedPriority;
+    }
+
+    private static bool TryGetTargetTypeParameter(
+        InferenceState state,
+        TsType type,
+        out TypeParameterType parameter)
+    {
+        if (type is TypeParameterType direct && state.TargetIdentities.Contains(direct.Identity))
+        {
+            parameter = direct;
+            return true;
+        }
+
+        parameter = null!;
+        return false;
+    }
+
+    private static bool IsInferenceInertTarget(TsType type) =>
+        type is PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType;
+
+    private static TypeParameterType? GetSingleTypeVariableFromIntersectionTargets(
+        InferenceState state,
+        IReadOnlyList<TsType> targets)
+    {
+        TypeParameterType? typeVariable = null;
+        foreach (var target in targets)
+        {
+            if (TypeRelations.Materialize(target) is not IntersectionType intersection)
+            {
+                return null;
+            }
+
+            var variable = intersection.Types
+                .OfType<TypeParameterType>()
+                .FirstOrDefault(parameter => state.TargetIdentities.Contains(parameter.Identity));
+            if (variable is null ||
+                typeVariable is not null && !ReferenceEquals(variable.Identity, typeVariable.Identity))
+            {
+                return null;
+            }
+
+            typeVariable = variable;
+        }
+
+        return typeVariable;
+    }
+
+    private static bool IsTypeOrBaseIdenticalForInference(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (AreKnownIdentical(source, target))
+        {
+            return true;
+        }
+
+        return target switch
+        {
+            PrimitiveType { DisplayName: "string" } => source is LiteralType { BaseType.DisplayName: "string" },
+            PrimitiveType { DisplayName: "number" } => source is LiteralType { BaseType.DisplayName: "number" },
+            _ => false,
+        };
+    }
+
+    private static bool IsTypeCloselyMatchedForInference(TsType rawSource, TsType rawTarget)
+    {
+        if (rawSource is TypeAliasReference sourceAliasReference &&
+            rawTarget is TypeAliasReference targetAliasReference &&
+            ReferenceEquals(sourceAliasReference.Alias, targetAliasReference.Alias) &&
+            (sourceAliasReference.Arguments.Count > 0 || targetAliasReference.Arguments.Count > 0))
+        {
+            return true;
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (source.InstantiationIdentity is { } sourceIdentity &&
+            target.InstantiationIdentity is { } targetIdentity &&
+            ReferenceEquals(sourceIdentity.Symbol, targetIdentity.Symbol) &&
+            (sourceIdentity.Arguments.Count > 0 || targetIdentity.Arguments.Count > 0))
+        {
+            return true;
+        }
+
+        if (source is ObjectType sourceObject &&
+            target is ObjectType targetObject &&
+            sourceObject.GenericSymbol is not null &&
+            ReferenceEquals(sourceObject.GenericSymbol, targetObject.GenericSymbol))
+        {
+            return true;
+        }
+
+        return source is ArrayType sourceArray &&
+            target is ArrayType targetArray &&
+            sourceArray.IsReadonly == targetArray.IsReadonly;
+    }
+
+    private static int GetInferenceTypeDepth(TsType rawType, int maxDepth)
+    {
+        if (maxDepth <= 0)
+        {
+            return 0;
+        }
+
+        if (rawType is TypeAliasReference rawAlias && rawAlias.Arguments.Count > 0)
+        {
+            return 1 + rawAlias.Arguments.Max(argument => GetInferenceTypeDepth(argument, maxDepth - 1));
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type.InstantiationIdentity is { Arguments.Count: > 0 } identity)
+        {
+            return 1 + identity.Arguments.Max(argument => GetInferenceTypeDepth(argument, maxDepth - 1));
+        }
+
+        switch (type)
+        {
+            case ObjectType { GenericArguments.Count: > 0 } obj:
+                return 1 + obj.GenericArguments.Max(argument => GetInferenceTypeDepth(argument, maxDepth - 1));
+            case ArrayType array:
+                return 1 + GetInferenceTypeDepth(array.ElementType, maxDepth - 1);
+            case TupleType tuple when tuple.ElementTypes.Count > 0:
+                return 1 + tuple.ElementTypes.Max(element => GetInferenceTypeDepth(element, maxDepth - 1));
+            case UnionType union when union.Types.Count > 0:
+                return union.Types.Max(member => GetInferenceTypeDepth(member, maxDepth));
+            case IntersectionType intersection when intersection.Types.Count > 0:
+                return intersection.Types.Max(member => GetInferenceTypeDepth(member, maxDepth));
+            default:
+                return 0;
+        }
+    }
+
+    private static void AddReferenceUnique(List<TsType> list, TsType type)
+    {
+        if (!ContainsReference(list, type))
+        {
+            list.Add(type);
+        }
+    }
+
+    private static bool ContainsReference(List<TsType> list, TsType type)
+    {
+        foreach (var existing in list)
+        {
+            if (ReferenceEquals(existing, type))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class InferenceCandidateAccumulator
+    {
+        private readonly Dictionary<object, InferenceCandidateSet> _sets = new(ReferenceEqualityComparer.Instance);
+
+        public void Merge(InferenceState branch, Dictionary<object, TsType> parentMapping)
+        {
+            foreach (var pair in branch.Mapping)
+            {
+                if (parentMapping.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                if (!_sets.TryGetValue(pair.Key, out var set))
+                {
+                    _sets[pair.Key] = set = new InferenceCandidateSet();
+                }
+
+                branch.TryGetBoundPriority(pair.Key, out var priority);
+                if (priority == set.Priority &&
+                    set.Candidates.Any(existing => ReferenceEquals(existing, pair.Value) || AreKnownIdentical(existing, pair.Value)))
+                {
+                    continue;
+                }
+
+                set.Add(pair.Value, priority);
+            }
+        }
+
+        public void BindTo(InferenceState state)
+        {
+            foreach (var pair in _sets)
+            {
+                if (state.RemainingSteps <= 0)
+                {
+                    break;
+                }
+
+                var combined = pair.Value.GetCovariantInference(
+                    CombineInferenceCandidatesAsUnion,
+                    CombineInferenceCandidates,
+                    static candidate => candidate);
+                if (combined is not null)
+                {
+                    state.TryBind(pair.Key, combined, priority: pair.Value.Priority);
+                }
+            }
+        }
     }
 
     // Provenance: upstream inferFromTypes (internal/checker/inference.go) iterates every
@@ -11944,6 +12500,71 @@ public sealed partial class Checker
     {
         var angle = name.IndexOf('<');
         return angle >= 0 ? name[..angle] : name;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/inference.go
+    // inferFromObjectTypes -> inferFromProperties / inferFromIndexTypes. Arrays and
+    // tuples are reference objects there, so a generic structural target such as
+    // ArrayLike<T> infers T through its numeric index signature (and length).
+    private static void InferFromArrayOrTupleSource(
+        ObjectType parameterObject,
+        TsType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        if (state.IsComplete || state.RemainingSteps <= 0)
+        {
+            return;
+        }
+
+        var source = TypeRelations.Materialize(argumentType);
+        TsType indexValueType;
+        switch (source)
+        {
+            case ArrayType array:
+                indexValueType = array.ElementType;
+                break;
+            case TupleType tuple:
+                indexValueType = tuple.ElementTypes.Count == 0
+                    ? PrimitiveType.Never
+                    : tuple.ElementTypes.Count == 1
+                        ? tuple.ElementTypes[0]
+                        : new UnionType(tuple.ElementTypes);
+                break;
+            default:
+                return;
+        }
+
+        foreach (var property in parameterObject.Properties)
+        {
+            if (state.IsComplete || state.RemainingSteps <= 0)
+            {
+                return;
+            }
+
+            if (property.Name == "length")
+            {
+                InferTypeArgumentsCore(property.Type, PrimitiveType.Number, state, depth + 1);
+            }
+        }
+
+        foreach (var indexSignature in parameterObject.IndexSignatures)
+        {
+            if (state.IsComplete || state.RemainingSteps <= 0)
+            {
+                return;
+            }
+
+            var keyName = TypeRelations.Materialize(indexSignature.KeyType) switch
+            {
+                PrimitiveType primitive => primitive.DisplayName,
+                _ => null,
+            };
+            if (keyName is "number" or "string")
+            {
+                InferTypeArgumentsCore(indexSignature.ValueType, indexValueType, state, depth + 1);
+            }
+        }
     }
 
     private static bool TryGetIterableElementType(TsType rawType, out TsType elementType)

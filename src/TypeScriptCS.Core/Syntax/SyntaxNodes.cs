@@ -561,7 +561,10 @@ public sealed class ImportDeclarationSyntax(
     IdentifierNameSyntax? defaultImport,
     IdentifierNameSyntax? namespaceImport,
     string moduleSpecifier,
-    ImportAttributesSyntax? importAttributes = null)
+    ImportAttributesSyntax? importAttributes = null,
+    bool isDeferred = false,
+    TextSpan? importClauseSpan = null,
+    bool hasNamedImportsClause = false)
     : StatementSyntax(SyntaxKind.ImportDeclaration, source, span)
 {
     public bool IsTypeOnly { get; } = isTypeOnly;
@@ -570,6 +573,9 @@ public sealed class ImportDeclarationSyntax(
     public IdentifierNameSyntax? NamespaceImport { get; } = namespaceImport;
     public string ModuleSpecifier { get; } = moduleSpecifier;
     public ImportAttributesSyntax? ImportAttributes { get; } = importAttributes;
+    public bool IsDeferred { get; } = isDeferred;
+    public TextSpan? ImportClauseSpan { get; } = importClauseSpan;
+    public bool HasNamedImportsClause { get; } = hasNamedImportsClause;
 }
 
 public sealed class ExportSpecifierSyntax(SourceText source, TextSpan span, NameSyntax localName, NameSyntax exportedName, bool isTypeOnly = false)
@@ -1272,8 +1278,11 @@ public sealed class ThisExpressionSyntax(SourceText source, TextSpan span)
 public sealed class SuperExpressionSyntax(SourceText source, TextSpan span)
     : ExpressionSyntax(SyntaxKind.SuperKeyword, source, span);
 
-public sealed class MetaPropertySyntax(SourceText source, TextSpan span)
-    : ExpressionSyntax(SyntaxKind.MetaProperty, source, span);
+public sealed class MetaPropertySyntax(SourceText source, TextSpan span, bool isDeferredImport = false)
+    : ExpressionSyntax(SyntaxKind.MetaProperty, source, span)
+{
+    public bool IsDeferredImport { get; } = isDeferredImport;
+}
 
 public sealed class RegularExpressionLiteralSyntax : ExpressionSyntax
 {
@@ -1556,13 +1565,14 @@ public sealed class ConditionalExpressionSyntax(SourceText source, TextSpan span
     public ExpressionSyntax WhenFalse { get; } = whenFalse;
 }
 
-public sealed class CallExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IReadOnlyList<TypeSyntax> typeArguments, IReadOnlyList<ExpressionSyntax> arguments, bool isOptional = false)
+public sealed class CallExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IReadOnlyList<TypeSyntax> typeArguments, IReadOnlyList<ExpressionSyntax> arguments, bool isOptional = false, TextSpan? trailingCommaSpan = null)
     : ExpressionSyntax(SyntaxKind.CallExpression, source, span)
 {
     public ExpressionSyntax Expression { get; } = expression;
     public IReadOnlyList<TypeSyntax> TypeArguments { get; } = typeArguments;
     public IReadOnlyList<ExpressionSyntax> Arguments { get; } = arguments;
     public bool IsOptional { get; } = isOptional;
+    public TextSpan? TrailingCommaSpan { get; } = trailingCommaSpan;
 }
 
 public sealed class PropertyAccessExpressionSyntax(SourceText source, TextSpan span, ExpressionSyntax expression, IdentifierNameSyntax name, bool isOptional = false)

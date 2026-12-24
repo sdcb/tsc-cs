@@ -3084,17 +3084,35 @@ public sealed class Parser
     private StatementSyntax ParseImportDeclarationOrEquals(int start, SyntaxModifiers modifiers)
     {
         Expect(SyntaxKind.ImportKeyword, 1005, "'import' expected.");
+        var clauseStart = _current.Start;
         var isTypeOnly = false;
+        var isDeferred = false;
         var typeIsBinding = At(SyntaxKind.TypeKeyword) && PeekKind(1) is SyntaxKind.FromKeyword or SyntaxKind.CommaToken or SyntaxKind.EqualsToken;
         if (At(SyntaxKind.TypeKeyword) && !typeIsBinding)
         {
             NextToken();
             isTypeOnly = true;
         }
+        else if (At(SyntaxKind.DeferKeyword))
+        {
+            // Provenance: pinned typescript-go internal/parser/parser.go
+            // parseImportDeclarationOrImportEqualsDeclaration treats contextual `defer` as
+            // an import phase modifier unless it is a default import or import-equals name.
+            var nextKind = PeekKind(1);
+            var shouldParseAsDeferModifier = nextKind == SyntaxKind.FromKeyword
+                ? PeekKind(2) != SyntaxKind.StringLiteral
+                : nextKind is not (SyntaxKind.CommaToken or SyntaxKind.EqualsToken);
+            if (shouldParseAsDeferModifier)
+            {
+                NextToken();
+                isDeferred = true;
+            }
+        }
 
         var namedImports = new SyntaxListBuilder<ImportSpecifierSyntax>();
         IdentifierNameSyntax? defaultImport = null;
         IdentifierNameSyntax? namespaceImport = null;
+        var hasNamedImportsClause = false;
 
         if (At(SyntaxKind.StringLiteral))
         {
@@ -3122,6 +3140,7 @@ public sealed class Parser
         }
         else if (Take(SyntaxKind.OpenBraceToken))
         {
+            hasNamedImportsClause = true;
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
                 var before = _current.Start;
@@ -3142,11 +3161,25 @@ public sealed class Parser
             Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
         }
 
+        var importClauseSpan = defaultImport is not null || namespaceImport is not null || hasNamedImportsClause || isTypeOnly || isDeferred
+            ? new TextSpan(clauseStart, _lastEnd - clauseStart)
+            : (TextSpan?)null;
         Expect(SyntaxKind.FromKeyword, 1005, "'from' expected.");
         var moduleSpecifier = ParseCurrentStringLiteralText("Module specifier expected.");
         var importAttributes = TryParseImportAttributes();
         MatchSemicolon();
-        return new ImportDeclarationSyntax(_source, SpanFrom(start), isTypeOnly, namedImports.ToList(), defaultImport, namespaceImport, moduleSpecifier, importAttributes);
+        return new ImportDeclarationSyntax(
+            _source,
+            SpanFrom(start),
+            isTypeOnly,
+            namedImports.ToList(),
+            defaultImport,
+            namespaceImport,
+            moduleSpecifier,
+            importAttributes,
+            isDeferred,
+            importClauseSpan,
+            hasNamedImportsClause);
     }
 
     private ImportEqualsDeclarationSyntax ParseImportEqualsDeclaration(int start, SyntaxModifiers modifiers, bool isTypeOnly, IdentifierNameSyntax name)
@@ -4976,7 +5009,7 @@ public sealed class Parser
         IReadOnlyList<ExpressionSyntax> arguments = [];
         if (At(SyntaxKind.OpenParenToken))
         {
-            arguments = ParseArguments();
+            arguments = ParseArguments(out _);
         }
 
         return new NewExpressionSyntax(_source, SpanFrom(start), expression, typeArguments, arguments);
@@ -5011,8 +5044,8 @@ public sealed class Parser
             if (At(SyntaxKind.QuestionDotToken) && PeekKind(1) == SyntaxKind.OpenParenToken)
             {
                 NextToken();
-                var arguments = ParseArguments();
-                expression = new CallExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, [], arguments, isOptional: true);
+                var arguments = ParseArguments(out var trailingCommaSpan);
+                expression = new CallExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, [], arguments, isOptional: true, trailingCommaSpan: trailingCommaSpan);
                 continue;
             }
 
@@ -5044,8 +5077,8 @@ public sealed class Parser
 
             if (!parsedInstantiation && allowCalls && At(SyntaxKind.OpenParenToken))
             {
-                var arguments = ParseArguments();
-                expression = new CallExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, typeArguments, arguments);
+                var arguments = ParseArguments(out var trailingCommaSpan);
+                expression = new CallExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, typeArguments, arguments, trailingCommaSpan: trailingCommaSpan);
                 continue;
             }
 
@@ -5200,11 +5233,11 @@ public sealed class Parser
             // nextTokenIsDot branch: `import.*` is a metaproperty expression node.
             var metaStart = ConsumeToken().Span.Start;
             NextToken();
-            _ = ParseIdentifierName("identifier");
-            return new MetaPropertySyntax(_source, SpanFrom(metaStart));
+            var metaName = ParseIdentifierName("identifier");
+            return new MetaPropertySyntax(_source, SpanFrom(metaStart), metaName.Value == "defer");
         }
 
-        if (At(SyntaxKind.ImportKeyword) && PeekKind(1) == SyntaxKind.OpenParenToken)
+        if (At(SyntaxKind.ImportKeyword) && PeekKind(1) is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken)
         {
             var token = ConsumeToken();
             return new IdentifierExpressionSyntax(_source, token.Span);
@@ -5506,11 +5539,12 @@ public sealed class Parser
         return new IdentifierExpressionSyntax(_source, new TextSpan(_current.Start, 0));
     }
 
-    private IReadOnlyList<ExpressionSyntax> ParseArguments()
+    private IReadOnlyList<ExpressionSyntax> ParseArguments(out TextSpan? trailingCommaSpan)
     {
         // Mirrors PCArgumentExpressions error recovery in parseDelimitedList:
         // TS1135 at the first non-expression token and resynchronization in the
         // enclosing statement context.
+        trailingCommaSpan = null;
         var result = new SyntaxListBuilder<ExpressionSyntax>();
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         while (!At(SyntaxKind.CloseParenToken) && !At(SyntaxKind.EndOfFileToken))
@@ -5549,7 +5583,7 @@ public sealed class Parser
                 result.Add(ParseAssignmentExpression());
             }
 
-            if (!Take(SyntaxKind.CommaToken))
+            if (!At(SyntaxKind.CommaToken))
             {
                 if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken) || At(SyntaxKind.SemicolonToken))
                 {
@@ -5561,6 +5595,14 @@ public sealed class Parser
                 {
                     NextToken();
                 }
+
+                continue;
+            }
+
+            var comma = ConsumeToken();
+            if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken) || At(SyntaxKind.SemicolonToken))
+            {
+                trailingCommaSpan = comma.Span;
             }
         }
 

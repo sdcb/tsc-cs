@@ -12,7 +12,10 @@ public static class CompilerExitCodes
 
     public static int FromResult(CompilationResult result, CompilerOptions options, bool emitRequested = true)
     {
-        if (!result.HasErrors)
+        // Provenance: pinned typescript-go internal/execute/tsc/emit.go
+        // EmitAndReportStatistics treats any reported diagnostic (including message
+        // category diagnostics such as TS1450) as DiagnosticsPresent.
+        if (!result.Diagnostics.Any())
         {
             return Success;
         }

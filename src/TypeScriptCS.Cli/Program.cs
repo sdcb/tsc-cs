@@ -88,7 +88,12 @@ return CompilerExitCodes.FromResult(result, project.Options);
 
 static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
 {
-    var severity = diagnostic.Severity == DiagnosticSeverity.Error ? "error" : "warning";
+    var severity = diagnostic.Severity switch
+    {
+        DiagnosticSeverity.Error => "error",
+        DiagnosticSeverity.Warning => "warning",
+        _ => "message",
+    };
     if (string.IsNullOrEmpty(diagnostic.FilePath))
     {
         Console.WriteLine($"{severity} TS{diagnostic.Code}: {diagnostic.Message}");
