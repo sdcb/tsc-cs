@@ -1,7 +1,7 @@
 # tscs 11-hour overnight wave - 2026-12-24/25
 
 Window: 2026-12-24 evening to 2026-12-25 09:00 Asia/Shanghai. Final code and
-measurement snapshot: `da5afa7` (`da5afa75b599f3488ed0d505ff9e4dd266160196`),
+measurement snapshot: `e19b8cf` (`e19b8cfbf8c7d8ebedf2d6465ba39523273c17bf`),
 pushed to `origin/main` on `sdcb/tscs`.
 
 ## Opening wave: verification infrastructure and frozen expansion
@@ -56,7 +56,7 @@ changes in user-visible coverage were:
 
 Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
 `d5bee5b`, `f5b21e4`, `bcbc19a`, `b1a7766`, `069e7b8`, `5822074`, `ee255cb`,
-`ed25502`, `3fd8791`, `a2c230e`, `75ebfb9`, and `da5afa7`.
+`ed25502`, `3fd8791`, `a2c230e`, `75ebfb9`, `da5afa7`, and `e19b8cf`.
 
 ## Subagent record for the closing hours
 
@@ -66,7 +66,7 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   reduced component allocations by 63.6-73.7% but showed no end-to-end gain in A/B
   and was rejected. The other delivered fixes were merged after review and testing;
   using parallel implementation here was worthwhile.
-- **07:00-08:00:** 4 subagents completed and all were useful. Harvey fixed Lit
+- **07:00-08:00:** 5 subagents completed and all were useful. Harvey fixed Lit
   conditional-library/globalThis inference and the floating-ui hang path, touching
   checker/resolver/type files and adding
   `LitConditionalLibraryRegressionTests.cs`. Hooke delivered DOM contextual typing,
@@ -74,12 +74,15 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   resolved the duplicate helper, added the final lazy-cache return fix and
   `MethodLazyCacheReturnTypeRegressionTests.cs`, ran the full 2,093-test suite, and
   merged/pushed `da5afa7`. Both tasks were worthwhile and stayed inside disjoint file
-  boundaries. Faraday then implemented a pooled open-addressed `ActivePairSet` in
+  boundaries. Faraday implemented a pooled open-addressed `ActivePairSet` in
   `TsType.cs` (2,096 tests and curated gate passed), and Jason removed a duplicate
-  relation in `Checker.cs` (2,093 tests and curated gate passed). Both performance
-  patches were reviewed and A/B-tested against `da5afa7`; their movement was inside
-  paired noise, so neither was merged. The implementation tasks were still
-  worthwhile because they converted the profile hypotheses into measured rejections.
+  relation in `Checker.cs` (2,093 tests and curated gate passed); both were inside
+  paired noise and not merged. Carson then lazy-allocated object-literal context
+  tracking and added ordinal property indexing in `Checker.Helpers.cs` (2,096 tests
+  and curated gate passed). Its two paired runs showed a repeatable 3.8-5.9%
+  `huge-file` gain with output/work parity, so it was reviewed and merged as
+  `e19b8cf`. All five tasks were worthwhile: four produced concrete implementation
+  evidence and one delivered the wave's final retained optimization.
 - **08:00-09:00:** no new subagent implementation tasks were opened during final
   freeze; main thread completed full gates, quiet benchmarks, artifact audit, and
   history delivery so the verified snapshot stayed fixed.
@@ -88,9 +91,9 @@ No subagent committed, pushed, changed frozen inputs, or touched release/public
 documentation/metadata; all integration and verification were done by the main
 thread.
 
-## Final verification at `da5afa7`
+## Final verification at `e19b8cf`
 
-- xUnit: **2,093 passed / 0 failed / 0 skipped** (15 s).
+- xUnit: **2,096 passed / 0 failed / 0 skipped** (19 s).
 - Conformance runner self-checks: **30/30 PASS**.
 - Curated gate: **PASS**, 179 passed / 27 retained oracle-baseline discrepancies /
   3 skipped; 0 candidate regressions, 0 new skips, 0 missing, 0 integrity failures.
@@ -102,17 +105,20 @@ thread.
 - Robustness full: default seed `20261225` **27/27 PASS**; additional seeds `1`,
   `42`, and `0xDEADBEEF` all **27/27 PASS** (108/108 total, 216/216 normal exits,
   0 timeouts, 0 abnormal exits).
-- Final AOT vs Go (7 warmups + 9 samples): `version 0.914x`, `medium 1.201x`,
-  `declarations 1.208x`, `huge-file 0.654x`; RSS below Go on all four workloads;
-  binary 13.98 MiB versus 28.10 MiB.
-- Direct `ad74a89 -> da5afa7` A/B: 0.993x / 0.997x / 0.997x / 0.990x, showing no
-  measurable regression from the closing correctness work.
+- Final AOT vs Go (7 warmups + 9 samples): `version 0.952x`, `medium 1.203x`,
+  `declarations 1.156x`, `huge-file 0.634x`; RSS below Go on all four workloads;
+  binary 13.99 MiB versus 28.10 MiB.
+- Direct `ad74a89 -> e19b8cf` A/B: 1.020x / 1.013x / 1.004x / 0.953x; check
+  workloads stayed inside paired noise and `huge-file` improved by 4.7%.
+- Direct object-literal A/B (`da5afa7 -> e19b8cf`): 9-sample run measured
+  `huge-file 0.962x`; 15-sample confirmation (medium p95 7.7%) measured `0.941x`.
 - Four-tool bundle: **PASS**, 252 measured samples, 12 capability probes, 3 N/A
   modes, 0 output-gate failures.
-- CoreCLR profile artifacts for final `medium` and `declarations` were captured and
-  analyzed: relation active-pair `HashSet<ComparisonPair>` growth/copy (`Add` plus
-  `BulkMoveWithWriteBarrier`) dominates the check-heavy workloads, giving the next
-  wave a concrete active-set and shared-type-store target before any arena spike.
+- CoreCLR profile artifacts for `medium` and `declarations` were captured and
+  analyzed. They identified eager object-literal collection allocations, which the
+  final retained optimization removed, plus relation active-set/key churn, which
+  remains the next structural target after the active-set and duplicate-relation
+  probes were measured and rejected.
 
 Detailed tables, competitor mode results, failed experiments, and remaining gaps
 are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verification-and-performance.md).
@@ -121,8 +127,8 @@ are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verifica
 
 The wave closed every currently known candidate mismatch in the curated set,
 held-out v1-v8, and all 16 frozen real projects. C# Native AOT is competitive with
-Go: faster on `version` and `huge-file`, about 1.2x slower on `medium` and
+Go: faster on `version` and `huge-file`, about 1.15-1.20x slower on `medium` and
 `declarations`, and much lower memory than Go. Rust default/fast modes still lead
-the check-heavy workloads, so the next performance wave should profile the shared
-checker/type-store path and evaluate a bounded parallel-checker or arena/index-handle
-spike before changing production code.
+the check-heavy workloads by about 1.6-1.7x, so the next performance wave should
+target immutable relation reuse/shared type-store work and evaluate a bounded
+parallel-checker or arena/index-handle spike before changing production code.

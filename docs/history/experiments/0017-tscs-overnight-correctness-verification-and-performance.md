@@ -2,7 +2,7 @@
 
 Date: 2026-12-24 to 2026-12-25
 
-Measurement snapshot: `da5afa7` (`da5afa75b599f3488ed0d505ff9e4dd266160196`),
+Measurement snapshot: `e19b8cf` (`e19b8cfbf8c7d8ebedf2d6465ba39523273c17bf`),
 Native AOT win-x64 unless stated otherwise.
 
 ## Question
@@ -27,7 +27,7 @@ Native AOT and four-tool performance position?
   batches `20261223`, `20261224-r3`, and `20261224-r4` remained unchanged.
 - Integrity audit: no public release document, icon/asset, package metadata,
   `.csproj` packaging setting, workflow, or pre-existing frozen baseline/manifest
-  changed between `52f81d5` and `da5afa7`; the only new frozen inputs are v7, v8,
+  changed between `52f81d5` and `e19b8cf`; the only new frozen inputs are v7, v8,
   and batch r5.
 
 ## Verification and harness upgrades
@@ -52,7 +52,7 @@ Native AOT and four-tool performance position?
   compiler/scenario helpers and table-driven `[Theory]` data, removing about 2,094
   net lines of repeated test setup while retaining unique regression cases
   (`42329be`, `4eb5e5a`, `24ab3e1`, `005d862`). Parser/checker fuzz regression tests
-  were added, and the total suite grew from 1,583 to **2,093** passing tests.
+  were added, and the total suite grew from 1,583 to **2,096** passing tests.
 
 ## Correctness changes landed
 
@@ -78,12 +78,17 @@ Native AOT and four-tool performance position?
 - **Directives and robustness**: `@ts-ignore` and `@ts-expect-error` suppression and
   unused-directive reporting, program syntax-diagnostic suppression before semantic
   checks, diagnostic storms, and malformed UTF-8 recovery.
+- **Object-literal allocation hot path** (`e19b8cf`): `CheckObjectLiteralWithContext`
+  now lazily allocates spread/excess spans, computed-key collections, and symbol
+  name sets only when needed, and promotes property name lookup to an ordinal index
+  after eight properties. Spread overwrite, excess-property diagnostics, duplicate
+  order, and computed index-signature types are preserved by regression tests.
 
-## Verification snapshot at `da5afa7`
+## Verification snapshot at `e19b8cf`
 
 | Gate | Result |
 | --- | --- |
-| xUnit (`dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s`) | **2,093 passed / 0 failed / 0 skipped**, 15 s |
+| xUnit (`dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s`) | **2,096 passed / 0 failed / 0 skipped**, 19 s |
 | Conformance runner self-checks | **30 passed / 0 failed** |
 | Curated gate (159 sources / 209 configurations) | **179 passed / 27 retained oracle-baseline discrepancies / 3 skipped**; candidate regressions 0, new skips 0, missing expected 0, integrity failures 0 |
 | Held-out v1 (64 configurations) | 50 passed / 2 oracle-baseline-only failures / 12 skipped; **52/52 executed candidate-clean** |
@@ -95,7 +100,7 @@ Native AOT and four-tool performance position?
 | Held-out v7 (115 configurations) | 90 passed / 9 oracle-baseline-only failures / 16 skipped; **99/99 executed candidate-clean** |
 | Held-out v8 (95 configurations) | 82 passed / 4 oracle-baseline-only failures / 9 skipped; **86/86 executed candidate-clean** |
 | Held-out total v1-v8 | **635 configurations, 522 executed, 484 passed, 38 oracle-baseline-only failures, 113 visible skips, 0 candidate mismatches** |
-| Robustness full, default seed `20261225` | **27/27 PASS**, 54/54 normal exits, 0 timeouts, 0 abnormal exits; 4.17 s |
+| Robustness full, default seed `20261225` | **27/27 PASS**, 54/54 normal exits, 0 timeouts, 0 abnormal exits; 4.90 s |
 | Robustness full, additional seeds `1`, `42`, `0xDEADBEEF` | **81/81 PASS**, 162/162 normal exits, 0 timeouts, 0 abnormal exits |
 
 All 38 held-out failures and all 27 curated failures are retained
@@ -105,7 +110,7 @@ configurations; v7/v8 add another 185/185.
 
 ### Real projects
 
-All four frozen batches were re-run at `da5afa7` with per-batch check then emit.
+All four frozen batches were re-run at `e19b8cf` with per-batch check then emit.
 
 | Batch | Projects | Check | Emit |
 | --- | --- | --- | --- |
@@ -128,37 +133,45 @@ Gaps closed during the wave:
 
 ## Native AOT paired benchmark versus pinned Go oracle
 
-Final `da5afa7` AOT versus `tsgo`, 7 warmups + 9 samples, byte-identical output
-fingerprints, and work-metric gates. Medium noise-control p95 was 9.9% (median
-2.3%); version p95 was 32.8% (1.3% median) because of sub-25 ms quantization.
+Final `e19b8cf` AOT versus `tsgo`, 7 warmups + 9 samples, byte-identical output
+fingerprints, and work-metric gates. Medium noise-control p95 was 9.3% (median
+2.5%); version p95 was 31.9% (1.9% median) because of sub-25 ms quantization.
 
 | Workload | Go median | C# AOT median | C# / Go | Go CPU | C# CPU | RSS C# / Go | Output/work gate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `version` | 22.42 ms | 20.49 ms | **0.914x** | 15.6 ms | 0.0 ms | **8.1 / 10.8 MiB** | PASS |
-| `medium` | 85.38 ms | 102.51 ms | **1.201x** | 359.4 ms | 125.0 ms | **34.8 / 56.6 MiB** | PASS |
-| `declarations` | 61.83 ms | 74.67 ms | **1.208x** | 234.4 ms | 62.5 ms | **33.9 / 50.8 MiB** | PASS |
-| `huge-file` | 421.41 ms | 275.51 ms | **0.654x** | 593.8 ms | 250.0 ms | **102.7 / 177.9 MiB** | PASS |
+| `version` | 20.20 ms | 19.24 ms | **0.952x** | 15.6 ms | 0.0 ms | **7.9 / 10.8 MiB** | PASS |
+| `medium` | 78.41 ms | 94.36 ms | **1.203x** | 203.1 ms | 125.0 ms | **34.8 / 56.6 MiB** | PASS |
+| `declarations` | 62.37 ms | 72.08 ms | **1.156x** | 125.0 ms | 93.8 ms | **33.7 / 50.6 MiB** | PASS |
+| `huge-file` | 416.06 ms | 263.83 ms | **0.634x** | 453.1 ms | 234.4 ms | **91.9 / 176.6 MiB** | PASS |
 
 Windows CPU sampling is quantized in 15.625 ms ticks, so short-workload CPU values
-are approximate. Binary size is **13.98 MiB** for tscs AOT versus **28.10 MiB** for
-Go (SHA-256 `2986A4D6...4803C3` versus `28FF1FEF...0936E5`).
+are approximate. Binary size is **13.99 MiB** (14,664,704 bytes) for tscs AOT
+versus **28.10 MiB** for Go (SHA-256 `E4E19CDA...8F8A9A6` versus
+`28FF1FEF...0936E5`).
 
 ### Direct baseline-to-final A/B
 
 To separate code effects from cross-run host drift, `ad74a89` baseline AOT was
-paired directly against final `da5afa7` with 7 warmups + 9 samples. Medium noise
-control p95 was 7.1%.
+paired directly against final `e19b8cf` with 7 warmups + 9 samples. Medium noise
+control p95 was 10.0%.
 
-| Workload | `ad74a89` median | `da5afa7` median | Final / baseline | RSS baseline / final |
+| Workload | `ad74a89` median | `e19b8cf` median | Final / baseline | RSS baseline / final |
 | --- | ---: | ---: | ---: | ---: |
-| `version` | 20.29 ms | 20.15 ms | 0.993x | 8.1 / 8.1 MiB |
-| `medium` | 96.68 ms | 96.37 ms | 0.997x | 34.6 / 34.5 MiB |
-| `declarations` | 74.88 ms | 74.68 ms | 0.997x | 33.9 / 33.9 MiB |
-| `huge-file` | 293.28 ms | 290.25 ms | 0.990x | 102.2 / 102.7 MiB |
+| `version` | 19.50 ms | 19.88 ms | 1.020x | 8.1 / 7.9 MiB |
+| `medium` | 94.39 ms | 95.62 ms | 1.013x | 34.8 / 34.8 MiB |
+| `declarations` | 72.22 ms | 72.54 ms | 1.004x | 33.8 / 33.8 MiB |
+| `huge-file` | 275.08 ms | 262.19 ms | **0.953x** | 91.9 / 102.3 MiB |
 
-The correctness work between `ad74a89` and `da5afa7` added 22,528 bytes to the AOT
-binary and showed no measurable throughput regression; all four ratios are within
-one percent and inside paired noise.
+The correctness work between `ad74a89` and `e19b8cf` added 23,552 bytes to the AOT
+binary, left `medium`/`declarations` within about 1.3% (inside paired noise), and
+cut `huge-file` by 4.7%.
+
+The object-literal allocation optimization was also paired directly against the
+preceding `da5afa7` binary. A 9-sample run measured `version 1.0203x`,
+`medium 0.991x`, `declarations 0.998x`, `huge-file 0.962x` (medium p95 16.1%).
+A 15-sample clean confirmation (medium p95 7.7%) measured `version 1.027x`,
+`medium 0.985x`, `declarations 1.011x`, `huge-file 0.941x`. The repeated 3.8-5.9%
+`huge-file` gain and output/work parity justified keeping the change.
 
 ## Four-tool black-box benchmark
 
@@ -169,7 +182,7 @@ output gates passed for every supported row.
 
 | Tool | Reported version | SHA-256 |
 | --- | --- | --- |
-| tscs AOT | `Version 0.2.0` | `2986A4D6486DF95A99492E1E9ABDFB870C7656BFF6568713DAFB0AF30F4803C3` |
+| tscs AOT | `Version 0.2.0` | `E4E19CDA2D453B244628D399C2B1D80133DEEB18CA90925A350BAE0868F8A9A6` |
 | tsgo | `Version 7.1.0-dev` | `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5` |
 | tsc-rs 0.9.0 | `7.2.0-dev.20261208.1` | `DCC39315703F8E607F187ED1962C1A6591F371B5CDCFE5E4650867F7A7012F89` |
 | tsrs 7.1.0 | `7.1.2 (tsrs 7.1.0)` | `2DA0DFDC02DB6F33277F90CFA9C4F0AA642081E26E87B63AB1463BD374E2A3F4` |
@@ -182,72 +195,72 @@ and `--singleThreaded`; tsc-rs and tsrs support all three modes.
 
 | Tool | Mode | Wall ms | CPU ms | RSS MiB | Gate |
 | --- | --- | ---: | ---: | ---: | --- |
-| tscs | default | 20.622 | 15.625 | 8.11 | PASS |
-| tsgo | default | 21.575 | 0.000 | 10.75 | PASS |
-| tsgo | singleThreaded | 21.355 | 15.625 | 10.77 | PASS |
-| tsc-rs | default | 16.956 | 0.000 | 5.20 | PASS |
-| tsc-rs | fast | 16.887 | 0.000 | 5.21 | PASS |
-| tsc-rs | singleThreaded | 16.876 | 0.000 | 5.20 | PASS |
-| tsrs | default | 18.157 | 0.000 | 5.88 | PASS |
-| tsrs | fast | 18.087 | 0.000 | 5.88 | PASS |
-| tsrs | singleThreaded | 19.386 | 15.625 | 5.89 | PASS |
+| tscs | default | 20.311 | 0.000 | 8.09 | PASS |
+| tsgo | default | 21.781 | 15.625 | 10.82 | PASS |
+| tsgo | singleThreaded | 20.902 | 15.625 | 10.74 | PASS |
+| tsc-rs | default | 16.433 | 0.000 | 5.20 | PASS |
+| tsc-rs | fast | 16.246 | 15.625 | 5.21 | PASS |
+| tsc-rs | singleThreaded | 16.532 | 15.625 | 5.20 | PASS |
+| tsrs | default | 17.067 | 0.000 | 5.88 | PASS |
+| tsrs | fast | 18.236 | 0.000 | 5.89 | PASS |
+| tsrs | singleThreaded | 18.165 | 0.000 | 5.88 | PASS |
 
 ### `medium` (wall / CPU / RSS median)
 
 | Tool | Mode | Wall ms | CPU ms | RSS MiB | Gate |
 | --- | --- | ---: | ---: | ---: | --- |
-| tscs | default | 99.540 | 109.375 | 34.58 | PASS |
-| tsgo | default | 85.662 | 234.375 | 56.74 | PASS |
-| tsgo | singleThreaded | 146.041 | 140.625 | 46.58 | PASS |
-| tsc-rs | default | 60.381 | 93.750 | 21.84 | PASS |
-| tsc-rs | fast | 59.482 | 93.750 | 20.40 | PASS |
-| tsc-rs | singleThreaded | 81.302 | 62.500 | 14.89 | PASS |
-| tsrs | default | 62.200 | 109.375 | 26.42 | PASS |
-| tsrs | fast | 63.792 | 109.375 | 27.24 | PASS |
-| tsrs | singleThreaded | 98.033 | 78.125 | 19.16 | PASS |
+| tscs | default | 101.916 | 109.375 | 34.83 | PASS |
+| tsgo | default | 88.587 | 203.125 | 56.73 | PASS |
+| tsgo | singleThreaded | 147.095 | 140.625 | 47.41 | PASS |
+| tsc-rs | default | 63.526 | 140.625 | 21.78 | PASS |
+| tsc-rs | fast | 60.419 | 62.500 | 20.38 | PASS |
+| tsc-rs | singleThreaded | 87.230 | 62.500 | 14.89 | PASS |
+| tsrs | default | 62.328 | 156.250 | 26.41 | PASS |
+| tsrs | fast | 63.593 | 109.375 | 27.18 | PASS |
+| tsrs | singleThreaded | 97.082 | 93.750 | 19.21 | PASS |
 
 ### `declarations` (wall / CPU / RSS median)
 
 | Tool | Mode | Wall ms | CPU ms | RSS MiB | Gate |
 | --- | --- | ---: | ---: | ---: | --- |
-| tscs | default | 80.899 | 78.125 | 33.98 | PASS |
-| tsgo | default | 64.728 | 281.250 | 50.74 | PASS |
-| tsgo | singleThreaded | 110.438 | 93.750 | 43.07 | PASS |
-| tsc-rs | default | 45.164 | 62.500 | 21.28 | PASS |
-| tsc-rs | fast | 42.688 | 62.500 | 20.41 | PASS |
-| tsc-rs | singleThreaded | 56.392 | 46.875 | 15.04 | PASS |
-| tsrs | default | 46.009 | 109.375 | 24.56 | PASS |
-| tsrs | fast | 46.189 | 62.500 | 25.38 | PASS |
-| tsrs | singleThreaded | 66.932 | 46.875 | 19.18 | PASS |
+| tscs | default | 76.703 | 78.125 | 33.93 | PASS |
+| tsgo | default | 65.986 | 281.250 | 51.13 | PASS |
+| tsgo | singleThreaded | 112.887 | 93.750 | 42.90 | PASS |
+| tsc-rs | default | 44.533 | 31.250 | 21.33 | PASS |
+| tsc-rs | fast | 42.595 | 46.875 | 20.36 | PASS |
+| tsc-rs | singleThreaded | 57.809 | 46.875 | 15.04 | PASS |
+| tsrs | default | 46.955 | 109.375 | 24.60 | PASS |
+| tsrs | fast | 46.479 | 62.500 | 25.38 | PASS |
+| tsrs | singleThreaded | 68.037 | 62.500 | 19.18 | PASS |
 
 ### `huge-file` (wall / CPU / RSS median)
 
 | Tool | Mode | Wall ms | CPU ms | RSS MiB | Gate |
 | --- | --- | ---: | ---: | ---: | --- |
-| tscs | default | 278.878 | 250.000 | 102.97 | PASS |
-| tsgo | default | 416.583 | 453.125 | 176.64 | PASS |
-| tsgo | singleThreaded | 425.732 | 656.250 | 184.36 | PASS |
-| tsc-rs | default | 117.834 | 93.750 | 58.33 | PASS |
-| tsc-rs | fast | 116.112 | 109.375 | 58.27 | PASS |
-| tsc-rs | singleThreaded | 116.046 | 109.375 | 57.18 | PASS |
-| tsrs | default | 199.201 | 187.500 | 82.91 | PASS |
-| tsrs | fast | 198.250 | 171.875 | 84.23 | PASS |
-| tsrs | singleThreaded | 194.827 | 187.500 | 79.95 | PASS |
+| tscs | default | 262.523 | 250.000 | 91.88 | PASS |
+| tsgo | default | 413.125 | 437.500 | 158.38 | PASS |
+| tsgo | singleThreaded | 429.725 | 421.875 | 183.89 | PASS |
+| tsc-rs | default | 117.457 | 93.750 | 58.32 | PASS |
+| tsc-rs | fast | 116.509 | 109.375 | 58.39 | PASS |
+| tsc-rs | singleThreaded | 119.421 | 109.375 | 57.28 | PASS |
+| tsrs | default | 197.847 | 187.500 | 82.78 | PASS |
+| tsrs | fast | 201.474 | 187.500 | 84.34 | PASS |
+| tsrs | singleThreaded | 199.274 | 187.500 | 79.93 | PASS |
 
 Honest position:
 
 - tscs beats Go on `version` and `huge-file`, and is slower than Go on `medium`
-  (about 1.16x in the interleaved run, 1.20x in the paired run) and `declarations`
-  (about 1.21-1.25x).
-- tscs is faster than `tsgo --singleThreaded` on `medium` (99.5 vs 146.0 ms) and
-  `declarations` (80.9 vs 110.4 ms), and roughly ties `tsrs --singleThreaded` on
-  `medium` (99.5 vs 98.0 ms).
+  (about 1.15x in the interleaved run, 1.20x in the paired run) and `declarations`
+  (about 1.16x in both runs).
+- tscs is faster than `tsgo --singleThreaded` on `medium` (101.9 vs 147.1 ms) and
+  `declarations` (76.7 vs 112.9 ms), and close to `tsrs --singleThreaded` on
+  `medium` (101.9 vs 97.1 ms).
 - Rust `default`/`fast` modes lead on `medium` and `declarations` by roughly
-  1.6-1.9x against tscs; tsc-rs leads `huge-file` by about 2.4x. tscs RSS is below
-  Go on all four workloads but above both Rust compilers.
-- Competitor-run medium noise-control p95 was 20.5%, declarations 10.2%, and
-  huge-file 1.1%. Even though every quiet gate passed, these numbers are a
-  calibration of current position rather than a claim about sub-percent ordering.
+  1.6-1.7x against tscs; tsc-rs leads `huge-file` by about 2.2x and tsrs by 1.3x.
+  tscs RSS is below Go on all four workloads but above both Rust compilers.
+- Competitor-run medium noise-control p95 was 3.8%, declarations 3.2%, and
+  huge-file 2.9%. These are the tightest quiet-controlled competitor numbers of
+  the wave; the paired benchmark still governs the Go ratios.
 
 ## Rejected or narrowed experiments
 
@@ -286,12 +299,14 @@ Honest position:
 
 ## Profile and next-wave design
 
-`eng/profile.ps1` was run on final code for `medium` and `declarations` using the
+`eng/profile.ps1` was run on `da5afa7` for `medium` and `declarations` using the
 CoreCLR build because `dotnet-trace` cannot attach to the Native AOT executable.
 Each trace is one invocation and is directional; main-thread inclusive shares below
 are fractions of sampled thread time, not CPU utilization. Wall times in these
 profile runs (CoreCLR 349 ms / 345 ms versus Go 84 ms / 62 ms) are not mixed into
-AOT performance claims.
+AOT performance claims. The final `e19b8cf` change subsequently removed eager
+object-literal container allocations and improved `huge-file` by 4.7% versus
+`ad74a89`; the checker profile still identifies the next structural targets.
 
 | Main-thread inclusive frame | `medium` | `declarations` |
 | --- | ---: | ---: |
@@ -315,24 +330,26 @@ roughly a fifth of `declarations` main-thread inclusive time and in the mid-teen
 `medium` (the frames overlap in the call tree, so the shares are not additive). This
 matches the Laplace experiment's allocation counts but explains why shrinking the
 key alone did not improve wall time: growth, probing, copying, and churn matter more
-than payload size.
+than payload size. The later Faraday `ActivePairSet` probe confirmed that replacing
+the pooled `HashSet` alone does not produce an end-to-end check-workload gain.
 
 Recommended order for the next wave:
 
-1. **Relation active-set spike**: replace per-call `HashSet<ComparisonPair>` growth
-   with a small-capacity open-addressed or pooled active set that preserves exact
-   cycle/memo semantics, then gate on Native AOT paired A/B. This is the smallest
-   change with the largest profile signal.
+1. **Relation-key and immutable relation reuse**: after the rejected active-set and
+   duplicate-relation probes, target the remaining `InstantiationComparisonKey` /
+   relation-key allocations and repeatable immutable-pair relations rather than
+   another set-container rewrite. Validate with AOT paired A/B and output gates.
 2. **Shared type-store / contextual relation work**: inspect repeated
-   `ResolveTopLevelValueTypes` and `CheckObjectLiteralWithContext` relation calls;
-   cache only immutable instantiated relations with explicit invalidation. Do not
+   `ResolveTopLevelValueTypes` and object-literal contextual relation calls; cache
+   only immutable instantiated relations with explicit invalidation. Do not
    broadly memoize mutable flow or deferred types.
 3. **Parallel checker feasibility**: `Checker.Check` remains mostly main-thread work
    while `Parallel.For` already covers other phases. Prototype file-local resolution
    with a read-only shared library type store and compare end-to-end AOT wall/CPU
    before committing to architectural churn.
-4. **Arena / index-handle spike**: reserve a bounded 1.5-2 hour isolated branch only
-   after the active-set work, with rollback criteria and the same output/work gates.
+4. **Arena / index-handle spike**: reserve a bounded 1.5-2 hour isolated branch after
+   the relation/type-store experiments, with rollback criteria and the same
+   output/work gates.
 5. **AOT-side sampling**: establish ETW/platform profiling for the AOT binary so
    future changes target AOT layout rather than CoreCLR frames.
 
@@ -352,13 +369,14 @@ pwsh -NoProfile -File eng/competitor-bench.ps1 -Workloads version,medium,declara
 
 Artifacts from the measured run are ignored and local to the workstation:
 
-- `artifacts/conformance/final-da5afa7-*`
-- `artifacts/real-projects/final-da5afa7-*`
-- `artifacts/harness-robustness-final-da5afa7/`
-- `artifacts/benchmarks/final-da5afa7/`
-- `artifacts/benchmarks/final-ab-ad74a89-da5afa7/`
-- `artifacts/benchmarks/ab-active-set/` and `artifacts/benchmarks/ab-checker-hotpath/`
-- `artifacts/competitors/results/competitors-final-da5afa7/`
+- `artifacts/conformance/final-e19b8cf-*`
+- `artifacts/real-projects/final-e19b8cf-*`
+- `artifacts/harness-robustness-final-e19b8cf/` plus the three additional seed directories
+- `artifacts/benchmarks/final-e19b8cf/`
+- `artifacts/benchmarks/final-ab-ad74a89-e19b8cf/`
+- `artifacts/benchmarks/ab-active-set/`, `ab-checker-hotpath/`, and
+  `ab-object-literal-alloc{,-confirm}/`
+- `artifacts/competitors/results/competitors-final-e19b8cf/`
 
 ## Remaining gaps
 
@@ -369,8 +387,8 @@ Artifacts from the measured run are ignored and local to the workstation:
 - Sixty-five retained failures across curated plus held-out (27 + 38) are retained
   oracle-versus-official discrepancies. They remain visible and must not be silently converted
   into candidate passes when official baselines change.
-- `medium` and `declarations` remain about 1.2x Go and roughly 1.6-1.9x slower than
-  Rust default/fast modes. The likely next gains are a parallel checker or shared
+- `medium` and `declarations` remain about 1.15-1.20x Go and roughly 1.6-1.7x slower
+  than Rust default/fast modes. The likely next gains are a parallel checker or shared
   type-store/cache work, followed by an isolated arena/index-handle spike only after
   profiling proves the payoff.
 - Watch mode, incremental/build mode, a language-service/LSP surface, and full
