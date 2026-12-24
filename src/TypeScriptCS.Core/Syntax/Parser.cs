@@ -301,6 +301,11 @@ public sealed class Parser
                 case SyntaxKind.AtToken:
                     return true;
                 case SyntaxKind.ExportKeyword:
+                    if (offset == 0 && StartsWithUnconditionalExportDeclaration())
+                    {
+                        return true;
+                    }
+
                     following = PeekToken(offset + 1);
                     if (following.Kind is SyntaxKind.EqualsToken or SyntaxKind.AsteriskToken or SyntaxKind.OpenBraceToken or SyntaxKind.DefaultKeyword or SyntaxKind.AsKeyword)
                     {
@@ -327,6 +332,59 @@ public sealed class Parser
 
         return false;
     }
+
+    private bool StartsWithUnconditionalExportDeclaration()
+    {
+        // Unambiguous ASCII export prefixes do not need a speculative token scan. Other
+        // spacing, comments, Unicode, and contextual declarations use PeekToken below.
+        var bytes = _source.Bytes;
+        var position = _current.End;
+        while ((uint)position < (uint)bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
+        {
+            position++;
+        }
+
+        if ((uint)position >= (uint)bytes.Length)
+        {
+            return false;
+        }
+
+        return bytes[position] switch
+        {
+            (byte)'c' => MatchesAsciiKeyword(bytes, position, "const"u8) || MatchesAsciiKeyword(bytes, position, "class"u8),
+            (byte)'l' => MatchesAsciiKeyword(bytes, position, "let"u8),
+            (byte)'v' => MatchesAsciiKeyword(bytes, position, "var"u8),
+            (byte)'f' => MatchesAsciiKeyword(bytes, position, "function"u8),
+            (byte)'e' => MatchesAsciiKeyword(bytes, position, "enum"u8),
+            (byte)'d' => MatchesAsciiKeyword(bytes, position, "default"u8),
+            (byte)'a' => MatchesAsciiKeyword(bytes, position, "as"u8),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesAsciiKeyword(ReadOnlySpan<byte> bytes, int position, ReadOnlySpan<byte> keyword)
+    {
+        if (bytes.Length - position < keyword.Length || !bytes.Slice(position, keyword.Length).SequenceEqual(keyword))
+        {
+            return false;
+        }
+
+        var end = position + keyword.Length;
+        if (end == bytes.Length)
+        {
+            return true;
+        }
+
+        var next = bytes[end];
+        return next < 0x80 && !IsAsciiIdentifierPart(next);
+    }
+
+    private static bool IsAsciiIdentifierPart(byte value) => value is
+        >= (byte)'a' and <= (byte)'z' or
+        >= (byte)'A' and <= (byte)'Z' or
+        >= (byte)'0' and <= (byte)'9' or
+        (byte)'_' or
+        (byte)'$';
 
     private StatementSyntax ParseDeclaration()
     {
@@ -1702,6 +1760,19 @@ public sealed class Parser
         if (At(SyntaxKind.SemicolonToken) || At(SyntaxKind.AtToken))
         {
             return true;
+        }
+
+        // Common members end the property name at an immediate delimiter or line break.
+        // Those bytes always scan to a token accepted by the full lookahead below, so
+        // skip the speculative scan and let normal token consumption scan it once.
+        if (IsLiteralPropertyName(_current.Kind))
+        {
+            var position = _current.End;
+            if ((uint)position >= (uint)_source.Length ||
+                _source[position] is (byte)':' or (byte)';' or (byte)',' or (byte)'(' or (byte)'}' or (byte)'\r' or (byte)'\n')
+            {
+                return true;
+            }
         }
 
         var state = CaptureState();

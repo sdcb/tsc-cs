@@ -115,26 +115,39 @@ public sealed class SourceText
             }
 
             var starts = new List<int> { 0 };
-            for (var i = 0; i < _bytes.Length; i++)
+            var bytes = _bytes;
+            var position = 0;
+            while (position < bytes.Length)
             {
-                var current = _bytes[i];
+                var offset = bytes.AsSpan(position).IndexOfAny((byte)'\r', (byte)'\n', (byte)0xE2);
+                if (offset < 0)
+                {
+                    break;
+                }
+
+                position += offset;
+                var current = bytes[position];
                 if (current == '\r')
                 {
-                    if (i + 1 < _bytes.Length && _bytes[i + 1] == '\n')
+                    if (position + 1 < bytes.Length && bytes[position + 1] == '\n')
                     {
-                        i++;
+                        position++;
                     }
 
-                    starts.Add(i + 1);
+                    starts.Add(++position);
                 }
                 else if (current == '\n')
                 {
-                    starts.Add(i + 1);
+                    starts.Add(++position);
                 }
-                else if (current == 0xE2 && i + 2 < _bytes.Length && _bytes[i + 1] == 0x80 && _bytes[i + 2] is 0xA8 or 0xA9)
+                else if (position + 2 < bytes.Length && bytes[position + 1] == 0x80 && bytes[position + 2] is 0xA8 or 0xA9)
                 {
-                    i += 2;
-                    starts.Add(i + 1);
+                    position += 3;
+                    starts.Add(position);
+                }
+                else
+                {
+                    position++;
                 }
             }
 
