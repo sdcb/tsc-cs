@@ -516,6 +516,56 @@ public sealed partial class Checker
         return GetFreshLiteralRelationDisplayType(initializerType, rawTarget: null, initializer);
     }
 
+    private static bool IsEmptyArrayLiteral(ExpressionSyntax? expression) =>
+        expression is ArrayLiteralExpressionSyntax { Elements.Count: 0 };
+
+    private bool IsTopLevelVariableDeclaration(VariableDeclarationSyntax declaration)
+    {
+        foreach (var statement in _sourceFile.Statements)
+        {
+            if (statement is not VariableStatementSyntax variableStatement)
+            {
+                continue;
+            }
+
+            foreach (var candidate in variableStatement.DeclarationList.Declarations)
+            {
+                if (ReferenceEquals(candidate, declaration))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getTypeForVariableLikeDeclaration selects autoArrayType for non-ambient, non-exported,
+    // unannotated identifier bindings initialized by an empty array literal under noImplicitAny.
+    private bool CanUseEvolvingArrayType(
+        ValueSymbol symbol,
+        VariableDeclarationSyntax declaration,
+        SyntaxModifiers modifiers)
+    {
+        if (!Strict ||
+            declaration.Type is not null ||
+            declaration.Name is not IdentifierNameSyntax ||
+            !IsEmptyArrayLiteral(declaration.Initializer))
+        {
+            return false;
+        }
+
+        if (((symbol.Modifiers | modifiers) &
+             (SyntaxModifiers.Export | SyntaxModifiers.Declare)) != 0)
+        {
+            return false;
+        }
+
+        return _module?.IsDeclarationFile != true &&
+            !_sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static TsType WidenObjectPropertyType(TsType type)
     {
         // A union obtained from a declared property type has only regular literal members;

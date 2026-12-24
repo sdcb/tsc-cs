@@ -107,6 +107,10 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, List<VariableDeclarationSyntax>> _secondaryTopLevelVarDeclarations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, TsType>> _functionExpandoProperties = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ValueSymbol> _evolvingArraySymbols = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<VariableDeclarationSyntax> _deferredTopLevelInitializerBodies =
+        new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
+    private ValueSymbol? _evolvingArrayOperationTargetSymbol;
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -1073,6 +1077,16 @@ public sealed partial class Checker
                     initializerType = contextual.Type;
                     hadContextualError = contextual.HadError;
                 }
+                else if ((topLevel || IsTopLevelVariableDeclaration(declaration)) &&
+                    initializer is ArrowFunctionSyntax { ReturnType: not null } arrow)
+                {
+                    // A top-level arrow with an explicit return annotation has a complete
+                    // signature without checking its body. Defer body checking to the normal
+                    // statement pass so calls to earlier function declarations observe their
+                    // checked return types rather than provisional inference.
+                    _deferredTopLevelInitializerBodies.Add(declaration);
+                    initializerType = CheckArrow(arrow, contextualType: null, checkBody: false);
+                }
                 else
                 {
                     initializerType = CheckExpression(initializer);
@@ -1089,6 +1103,10 @@ public sealed partial class Checker
             if (TryCreateUniqueSymbolLiteral(symbol, declaration, declaredType, out var uniqueSymbolType))
             {
                 symbol.Type = uniqueSymbolType;
+            }
+            if (CanUseEvolvingArrayType(symbol, declaration, symbol.Modifiers))
+            {
+                _evolvingArraySymbols.Add(symbol);
             }
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (declaration.Initializer is null || nullishInitializedEvolvingAny))
@@ -1124,7 +1142,13 @@ public sealed partial class Checker
                 declaration.Name is IdentifierNameSyntax)
             {
                 TsType flowType;
-                if (declaredType is null)
+                if (declaredType is null &&
+                    _evolvingArraySymbols.Contains(symbol) &&
+                    IsEmptyArrayLiteral(declaration.Initializer))
+                {
+                    flowType = CreateEvolvingArrayFlowType(PrimitiveType.Never);
+                }
+                else if (declaredType is null)
                 {
                     flowType = WidenFlowInitializerType(initializerType, symbol.Type, preserveInitializer: false);
                     if (TypeRelations.Materialize(initializerType).IsAny ||
@@ -1728,14 +1752,36 @@ public sealed partial class Checker
                     }
                     else
                     {
-                        initializerType = declaredType is null
-                            ? CheckExpression(initializer)
-                            : CheckExpressionWithContextPropagated(initializer, declaredType).Type;
+                        var emitDeferredInitializerDiagnostics =
+                            _deferredTopLevelInitializerBodies.Contains(declaration);
+                        if (emitDeferredInitializerDiagnostics)
+                        {
+                            _topLevelInitializerFlowDepth--;
+                        }
+
+                        try
+                        {
+                            initializerType = declaredType is null
+                                ? CheckExpression(initializer)
+                                : CheckExpressionWithContextPropagated(initializer, declaredType).Type;
+                        }
+                        finally
+                        {
+                            if (emitDeferredInitializerDiagnostics)
+                            {
+                                _topLevelInitializerFlowDepth++;
+                            }
+                        }
                     }
                 }
 
                 if (symbol is not null)
                 {
+                    if (CanUseEvolvingArrayType(symbol, declaration, statement.Modifiers))
+                    {
+                        _evolvingArraySymbols.Add(symbol);
+                    }
+
                     var assigned = declaration.Initializer is not null ||
                         declaration.HasExclamation ||
                         (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
@@ -1751,7 +1797,12 @@ public sealed partial class Checker
                     {
                         var targetType = symbol.Type;
                         TsType flowType;
-                        if (hasPrecheckedInitializer && precheckedFlowType is not null)
+                        if (_evolvingArraySymbols.Contains(symbol) &&
+                            IsEmptyArrayLiteral(declaration.Initializer))
+                        {
+                            flowType = CreateEvolvingArrayFlowType(PrimitiveType.Never);
+                        }
+                        else if (hasPrecheckedInitializer && precheckedFlowType is not null)
                         {
                             flowType = precheckedFlowType;
                         }
@@ -3536,9 +3587,48 @@ public sealed partial class Checker
                 types.Add(GetFlowTypeForState(backState, symbol));
             }
 
-            TsType union = types.Any(static type => type.IsAny)
-                ? PrimitiveType.Any
-                : new UnionType(types);
+            if (types.All(static type => type is EvolvingArrayFlowType))
+            {
+                TsType combinedElementType = PrimitiveType.Never;
+                foreach (var evolving in types.Cast<EvolvingArrayFlowType>())
+                {
+                    combinedElementType = CombineEvolvingArrayElements(
+                        combinedElementType,
+                        evolving.ElementType);
+                }
+
+                var combined = CreateEvolvingArrayFlowType(combinedElementType);
+                if (FlowTypesMatch(combined, symbol.Type))
+                {
+                    joined.Narrowed.Remove(symbol);
+                }
+                else
+                {
+                    joined.Narrowed[symbol] = combined;
+                }
+
+                continue;
+            }
+
+            var materializedTypes = types
+                .Select(static type => type is EvolvingArrayFlowType
+                    ? TypeRelations.Materialize(type)
+                    : type)
+                .ToArray();
+            TsType union;
+            if (materializedTypes.Any(static type => type.IsAny))
+            {
+                union = PrimitiveType.Any;
+            }
+            else if (materializedTypes.Any(type => FlowTypesMatch(type, symbol.Type)))
+            {
+                union = symbol.Type;
+            }
+            else
+            {
+                union = new UnionType(materializedTypes);
+            }
+
             if (FlowTypesMatch(union, symbol.Type))
             {
                 joined.Narrowed.Remove(symbol);
@@ -3985,6 +4075,10 @@ public sealed partial class Checker
                 ? PrimitiveType.Any
                 : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
             RecordNarrowingConditionAlias(symbol, declaration.Initializer, symbol.IsConst);
+            if (CanUseEvolvingArrayType(symbol, declaration, modifiers))
+            {
+                _evolvingArraySymbols.Add(symbol);
+            }
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (initializerType is null || nullishInitializedEvolvingAny))
             {
@@ -4007,10 +4101,13 @@ public sealed partial class Checker
             if (initializerType is not null)
             {
                 _flow.Assigned[symbol] = true;
-                var flowInitializerType = WidenFlowInitializerType(
-                    initializerType,
-                    symbol.Type,
-                    nullishInitializedEvolvingAny);
+                var flowInitializerType = _evolvingArraySymbols.Contains(symbol) &&
+                    IsEmptyArrayLiteral(declaration.Initializer)
+                    ? CreateEvolvingArrayFlowType(PrimitiveType.Never)
+                    : WidenFlowInitializerType(
+                        initializerType,
+                        symbol.Type,
+                        nullishInitializedEvolvingAny);
                 if (declaredType is not null &&
                     (TypeRelations.Materialize(initializerType).IsAny ||
                      checkedInitializerType is not null &&
@@ -4489,6 +4586,15 @@ public sealed partial class Checker
                 !IsBenignUnassigned(symbol))
             {
                 Report(identifier.Span, 2454, DiagnosticMessages.Format(2454, identifier.Value));
+            }
+
+            if (ReferenceEquals(_evolvingArrayOperationTargetSymbol, symbol) &&
+                _flow.Narrowed.TryGetValue(symbol, out var evolvingFlowType) &&
+                evolvingFlowType is EvolvingArrayFlowType)
+            {
+                // Operations on an evolving array see the provisional any[] receiver so
+                // pushes/unshifts and numeric element writes can add new element types.
+                return new ArrayType(PrimitiveType.Any);
             }
 
             return ResolveValueUse(symbol, identifier.Value, identifier.Span, applyFlow: true);
@@ -6288,7 +6394,7 @@ public sealed partial class Checker
         TsType callee;
         try
         {
-            callee = CheckExpression(call.Expression);
+            callee = CheckCallCallee(call.Expression);
         }
         finally
         {
@@ -6400,7 +6506,9 @@ public sealed partial class Checker
             argumentTypes,
             explicitTypeArguments,
             inferredTypeArguments);
-        return NarrowTruthinessFilterResult(call, invocationType);
+        var resultType = NarrowTruthinessFilterResult(call, invocationType);
+        RecordEvolvingArrayCallMutation(call, argumentTypes);
+        return resultType;
     }
 
     private TsType NarrowTruthinessFilterResult(CallExpressionSyntax call, TsType rawResultType)
@@ -14467,7 +14575,11 @@ public sealed partial class Checker
             return chainedType;
         }
 
-        var expressionType = CheckExpression(access.Expression);
+        var expressionType = access.Name.Value == "length" &&
+            TryGetIdentifierSymbol(access.Expression, out var evolvingSymbol) &&
+            IsCurrentEvolvingArraySymbol(evolvingSymbol)
+            ? CheckExpressionWithEvolvingArrayOperationTarget(access.Expression, evolvingSymbol)
+            : CheckExpression(access.Expression);
         return CheckPropertyAccessWithBase(access, expressionType);
     }
 
@@ -17034,9 +17146,34 @@ public sealed partial class Checker
         if (target.Symbol is { } symbol)
         {
             _flow.Assigned[symbol] = true;
-            // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
-            // assignment keeps the declared type instead of narrowing to the right-hand side.
-            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignmentPreservingUniqueSymbols(rightType, symbol.Type, reduceToDeclared: true));
+            if (_evolvingArraySymbols.Contains(symbol))
+            {
+                if (IsEmptyArrayLiteral(assignment.Right))
+                {
+                    SetFlowType(_flow, symbol, CreateEvolvingArrayFlowType(PrimitiveType.Never));
+                }
+                else if (!relationFailed)
+                {
+                    var assignedType = WidenType(TypeRelations.Materialize(rightType));
+                    SetFlowType(
+                        _flow,
+                        symbol,
+                        TypeRelations.IsAssignableTo(assignedType, symbol.Type)
+                            ? assignedType
+                            : symbol.Type);
+                }
+                else
+                {
+                    SetFlowType(_flow, symbol, symbol.Type);
+                }
+            }
+            else
+            {
+                // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
+                // assignment keeps the declared type instead of narrowing to the right-hand side.
+                SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignmentPreservingUniqueSymbols(rightType, symbol.Type, reduceToDeclared: true));
+            }
+
             ClearFlowPathsForSymbol(_flow, symbol);
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
@@ -17047,6 +17184,7 @@ public sealed partial class Checker
             }
             else
             {
+                AddEvolvingArrayElementFromAssignment(leftExpression, rightType);
                 _flow.Paths[path] = WidenForAssignmentPreservingUniqueSymbols(rightType, target.Type, reduceToDeclared: true);
             }
         }
@@ -17128,7 +17266,11 @@ public sealed partial class Checker
 
         if (expression is ElementAccessExpressionSyntax element)
         {
-            var baseType = CheckExpression(element.Expression);
+            var baseType = IsNumericLikeEvolvingArrayIndexExpression(element.ArgumentExpression) &&
+                TryGetIdentifierSymbol(element.Expression, out var evolvingSymbol) &&
+                IsCurrentEvolvingArraySymbol(evolvingSymbol)
+                ? CheckExpressionWithEvolvingArrayOperationTarget(element.Expression, evolvingSymbol)
+                : CheckExpression(element.Expression);
             var indexType = CheckExpression(element.ArgumentExpression);
             var targetType = CheckElementAccessType(baseType, indexType, element.Span, isAssignmentTarget: true);
             if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
@@ -17333,7 +17475,10 @@ public sealed partial class Checker
         }
     }
 
-    private FunctionType CheckArrow(ArrowFunctionSyntax arrow, FunctionType? contextualType = null)
+    private FunctionType CheckArrow(
+        ArrowFunctionSyntax arrow,
+        FunctionType? contextualType = null,
+        bool checkBody = true)
     {
         var isAsync = (arrow.Modifiers & SyntaxModifiers.Async) != 0;
         // Arrow type parameters are lexically nested inside any enclosing generic function,
@@ -17435,16 +17580,6 @@ public sealed partial class Checker
                 contextualParameter,
                 inheritContextualModifiersWhenAnnotated: true);
         }
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
-        var arrowScope = _localScopes.Peek();
-        _functionBodyValueScopes.Add(arrowScope);
-        var arrowFlow = new FlowState();
-        CopyCapturedArrowFlow(arrowFlow);
-        for (var i = 0; i < arrow.Parameters.Count; i++)
-        {
-            BindParameterPattern(arrow.Parameters[i].Name, parameters[i].Type, arrowScope, arrowFlow);
-        }
-
         var explicitReturnType = arrow.ReturnType is null
             ? null
             : _resolver.ResolveTypeWithTypeQueryBindings(arrow.ReturnType, environment, arrowValueBindings);
@@ -17460,6 +17595,29 @@ public sealed partial class Checker
                 predicate.Type is null
                     ? null
                     : _resolver.ResolveTypeWithTypeQueryBindings(predicate.Type, environment, arrowValueBindings));
+        }
+
+        if (!checkBody)
+        {
+            var declaredArrowTypeParameters = TypeResolver.GetTypeParameters(environment, arrow.TypeParameters);
+            var declaredArrowType = new FunctionType(
+                parameters,
+                explicitReturnType ?? PrimitiveType.Any,
+                typeParameters: declaredArrowTypeParameters,
+                typePredicate: typePredicate);
+            AttachNonNullReturnMetadata(declaredArrowType, arrow.ReturnType, declaredArrowTypeParameters);
+            AttachNestedNonNullReturnMetadata(explicitReturnType ?? PrimitiveType.Any, arrow.ReturnType);
+            return declaredArrowType;
+        }
+
+        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        var arrowScope = _localScopes.Peek();
+        _functionBodyValueScopes.Add(arrowScope);
+        var arrowFlow = new FlowState();
+        CopyCapturedArrowFlow(arrowFlow);
+        for (var i = 0; i < arrow.Parameters.Count; i++)
+        {
+            BindParameterPattern(arrow.Parameters[i].Name, parameters[i].Type, arrowScope, arrowFlow);
         }
 
         var previousReturn = _currentReturnType;

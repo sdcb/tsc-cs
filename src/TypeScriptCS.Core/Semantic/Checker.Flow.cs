@@ -178,6 +178,247 @@ public sealed partial class Checker
         internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) => this;
     }
 
+    /// <summary>
+    /// Tracks the element types accumulated by an empty-array binding before they escape
+    /// flow analysis. Mirrors evolving array types in pinned typescript-go
+    /// internal/checker/flow.go getEvolvingArrayType / finalizeEvolvingArrayType:
+    /// an untouched array finalizes to the existing <c>any[]</c> fallback, while pushed
+    /// elements form a manifest array type once the binding is read normally.
+    /// </summary>
+    private sealed class EvolvingArrayFlowType(TsType elementType) : DeferredType
+    {
+        public TsType ElementType { get; } = elementType;
+
+        private TsType? _finalArrayType;
+
+        public override string DisplayName => Materialize().DisplayName;
+
+        internal override TsType Materialize() =>
+            _finalArrayType ??= CreateFinalEvolvingArrayType(ElementType);
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+        {
+            var elementType = substituter.Apply(ElementType);
+            return ReferenceEquals(elementType, ElementType)
+                ? this
+                : new EvolvingArrayFlowType(elementType);
+        }
+    }
+
+    private static EvolvingArrayFlowType CreateEvolvingArrayFlowType(TsType elementType) =>
+        new(elementType);
+
+    private static TsType CreateFinalEvolvingArrayType(TsType rawElementType)
+    {
+        var elementType = TypeRelations.Materialize(rawElementType);
+        if (elementType is PrimitiveType { IsNever: true })
+        {
+            return new ArrayType(PrimitiveType.Any);
+        }
+
+        if (elementType is UnionType union)
+        {
+            elementType = new UnionType((IEnumerable<TsType>)union.Types);
+        }
+
+        return new ArrayType(elementType);
+    }
+
+    private static TsType CombineEvolvingArrayElements(TsType rawLeft, TsType rawRight)
+    {
+        var left = TypeRelations.Materialize(rawLeft);
+        var right = TypeRelations.Materialize(rawRight);
+        if (left is PrimitiveType { IsNever: true })
+        {
+            return right;
+        }
+
+        if (right is PrimitiveType { IsNever: true } || FlowTypesMatch(left, right))
+        {
+            return left;
+        }
+
+        var union = UnionType.CreateFromResolvedTypes([left, right]);
+        return union.Types.Count == 1 ? union.Types[0] : union;
+    }
+
+    private void AddEvolvingArrayElement(
+        FlowState state,
+        ValueSymbol symbol,
+        TsType rawNewElementType)
+    {
+        if (!state.Narrowed.TryGetValue(symbol, out var existingFlowType) ||
+            existingFlowType is not EvolvingArrayFlowType evolving)
+        {
+            return;
+        }
+
+        var newElementType = TypeRelations.Materialize(rawNewElementType);
+        if (newElementType is ErrorType or PrimitiveType { IsNever: true })
+        {
+            return;
+        }
+
+        // Evolving arrays record widened, context-free element types. Subtype reduction
+        // is deferred until the array is finalized into a manifest array type.
+        newElementType = WidenType(newElementType);
+        var combinedElementType = CombineEvolvingArrayElements(evolving.ElementType, newElementType);
+        if (FlowTypesMatch(combinedElementType, evolving.ElementType))
+        {
+            return;
+        }
+
+        SetFlowType(state, symbol, CreateEvolvingArrayFlowType(combinedElementType));
+    }
+
+    private bool TryGetIdentifierSymbol(ExpressionSyntax expression, out ValueSymbol symbol)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out symbol))
+        {
+            return true;
+        }
+
+        symbol = null!;
+        return false;
+    }
+
+    private bool IsCurrentEvolvingArraySymbol(ValueSymbol symbol) =>
+        _flow.Narrowed.TryGetValue(symbol, out var flowType) && flowType is EvolvingArrayFlowType;
+
+    private TsType CheckExpressionWithEvolvingArrayOperationTarget(
+        ExpressionSyntax expression,
+        ValueSymbol symbol)
+    {
+        var previous = _evolvingArrayOperationTargetSymbol;
+        _evolvingArrayOperationTargetSymbol = symbol;
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _evolvingArrayOperationTargetSymbol = previous;
+        }
+    }
+
+    private TsType CheckCallCallee(ExpressionSyntax expression)
+    {
+        if (expression is PropertyAccessExpressionSyntax access &&
+            access.Name.Value is "push" or "unshift" &&
+            TryGetIdentifierSymbol(access.Expression, out var symbol) &&
+            IsCurrentEvolvingArraySymbol(symbol))
+        {
+            return CheckExpressionWithEvolvingArrayOperationTarget(expression, symbol);
+        }
+
+        return CheckExpression(expression);
+    }
+
+    private void RecordEvolvingArrayCallMutation(CallExpressionSyntax call, TsType[] argumentTypes)
+    {
+        if (call.Expression is not PropertyAccessExpressionSyntax access ||
+            access.Name.Value is not ("push" or "unshift") ||
+            !TryGetIdentifierSymbol(access.Expression, out var symbol) ||
+            !_flow.Narrowed.TryGetValue(symbol, out var flowType) ||
+            flowType is not EvolvingArrayFlowType)
+        {
+            return;
+        }
+
+        foreach (var argumentType in argumentTypes)
+        {
+            AddEvolvingArrayElement(_flow, symbol, argumentType);
+        }
+    }
+
+    private void AddEvolvingArrayElementFromAssignment(ExpressionSyntax left, TsType rightType)
+    {
+        while (left is ParenthesizedExpressionSyntax parenthesized)
+        {
+            left = parenthesized.Expression;
+        }
+
+        if (left is not ElementAccessExpressionSyntax element ||
+            !IsNumericLikeEvolvingArrayIndexExpression(element.ArgumentExpression) ||
+            !TryGetIdentifierSymbol(element.Expression, out var symbol) ||
+            !_flow.Narrowed.TryGetValue(symbol, out var flowType) ||
+            flowType is not EvolvingArrayFlowType)
+        {
+            return;
+        }
+
+        AddEvolvingArrayElement(_flow, symbol, rightType);
+    }
+
+    private bool IsNumericLikeEvolvingArrayIndexExpression(ExpressionSyntax expression, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                return literal.Kind == SyntaxKind.NumericLiteralExpression;
+            case PrefixUnaryExpressionSyntax prefix when
+                prefix.OperatorToken is SyntaxKind.PlusToken or SyntaxKind.MinusToken:
+                return IsNumericLikeEvolvingArrayIndexExpression(prefix.Operand, depth + 1);
+            case PropertyAccessExpressionSyntax { Name.Value: "length" }:
+                return true;
+            case IdentifierExpressionSyntax identifier:
+                if (identifier.Value == "undefined")
+                {
+                    return true;
+                }
+
+                if (!TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+                {
+                    return false;
+                }
+
+                return IsNumberLikeEvolvingArrayIndexType(GetFlowType(symbol));
+            case BinaryExpressionSyntax binary when IsArithmeticBinaryOperator(binary.OperatorToken):
+                return true;
+            case BinaryExpressionSyntax { OperatorToken: SyntaxKind.PlusToken } binary:
+                return IsNumericLikeEvolvingArrayIndexExpression(binary.Left, depth + 1) &&
+                    IsNumericLikeEvolvingArrayIndexExpression(binary.Right, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsNumberLikeEvolvingArrayIndexType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            PrimitiveType { DisplayName: "number" or "undefined" } => true,
+            LiteralType { BaseType.DisplayName: "number" } => true,
+            EnumType { IsNumeric: true } => true,
+            UnionType union => union.Types.Any(IsNumberLikeEvolvingArrayIndexType),
+            TypeParameterType { Constraint: { } constraint } =>
+                IsNumberLikeEvolvingArrayIndexType(constraint),
+            _ => false,
+        };
+    }
+
     private enum FlowStateListKind
     {
         Normals,
@@ -762,6 +1003,59 @@ public sealed partial class Checker
         {
             var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
             var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
+            if (hasLeft && hasRight &&
+                (leftType is EvolvingArrayFlowType || rightType is EvolvingArrayFlowType))
+            {
+                if (leftType is EvolvingArrayFlowType leftEvolving &&
+                    rightType is EvolvingArrayFlowType rightEvolving)
+                {
+                    if (FlowTypesMatch(leftEvolving, rightEvolving))
+                    {
+                        merged.Narrowed[symbol] = leftEvolving;
+                        continue;
+                    }
+
+                    var combinedElementType = CombineEvolvingArrayElements(
+                        leftEvolving.ElementType,
+                        rightEvolving.ElementType);
+                    var combined = CreateEvolvingArrayFlowType(combinedElementType);
+                    if (FlowTypesMatch(combined, symbol.Type))
+                    {
+                        merged.Narrowed.Remove(symbol);
+                    }
+                    else
+                    {
+                        merged.Narrowed[symbol] = combined;
+                    }
+                }
+                else
+                {
+                    var leftFinal = TypeRelations.Materialize(leftType!);
+                    var rightFinal = TypeRelations.Materialize(rightType!);
+                    if (FlowTypesMatch(leftFinal, symbol.Type) ||
+                        FlowTypesMatch(rightFinal, symbol.Type))
+                    {
+                        merged.Narrowed.Remove(symbol);
+                    }
+                    else
+                    {
+                        var combined = FlowTypesMatch(leftFinal, rightFinal)
+                            ? leftFinal
+                            : new UnionType((IEnumerable<TsType>)new[] { leftFinal, rightFinal });
+                        if (FlowTypesMatch(combined, symbol.Type))
+                        {
+                            merged.Narrowed.Remove(symbol);
+                        }
+                        else
+                        {
+                            merged.Narrowed[symbol] = combined;
+                        }
+                    }
+                }
+
+                continue;
+            }
+
             if (hasLeft && hasRight && FlowTypesMatch(leftType!, rightType!))
             {
                 merged.Narrowed[symbol] = leftType!;
@@ -911,7 +1205,8 @@ public sealed partial class Checker
 
     private TsType GetFlowType(ValueSymbol symbol)
     {
-        return GetFlowType(_flow, symbol);
+        var type = GetFlowType(_flow, symbol);
+        return type is EvolvingArrayFlowType ? TypeRelations.Materialize(type) : type;
     }
 
     private TsType GetFlowType(FlowState state, ValueSymbol symbol)
@@ -987,6 +1282,12 @@ public sealed partial class Checker
             // Evolving-any bindings adopt the assigned type; explicit any targets and
             // property paths keep their previous any behavior.
             type = symbol.IsEvolvingAny ? anyTargetAssignment.Source : symbol.Type;
+        }
+
+        if (type is EvolvingArrayFlowType)
+        {
+            state.Narrowed[symbol] = type;
+            return;
         }
 
         if (type is DeferredType)
@@ -3008,12 +3309,21 @@ public sealed partial class Checker
             if (StrictNullChecks &&
                 state.Assigned.TryGetValue(path.Root, out var assigned) &&
                 !assigned &&
-                !ContainsUndefined(narrow(AddOptionalUndefined(current))))
+                !ContainsUndefined(narrow(AddOptionalUndefined(
+                    current is EvolvingArrayFlowType ? TypeRelations.Materialize(current) : current))))
             {
                 state.Assigned[path.Root] = true;
             }
 
             var narrowed = narrow(current);
+            if (current is EvolvingArrayFlowType && FlowTypesMatch(narrowed, current))
+            {
+                // Preserve the evolving-array marker when a condition leaves its
+                // finalized manifest type unchanged; later pushes can still evolve it.
+                PropagateDestructuredBindingAliasNarrowing(state, path.Root, narrowed);
+                return;
+            }
+
             SetFlowType(state, path.Root, narrowed);
             PropagateDestructuredBindingAliasNarrowing(state, path.Root, narrowed);
             return;
