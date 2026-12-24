@@ -150,9 +150,11 @@ public sealed partial class JavaScriptEmitter
             _cjsBindings[pair.Key] = pair.Value;
         }
 
-        var usedImportNames = _options.ExperimentalDecorators && _options.EmitDecoratorMetadata
-            ? GetAllIdentifierNamesOutsideImports(sourceFile)
-            : GetValueIdentifierNamesOutsideImports(sourceFile);
+        var usedImportNames = GetValueIdentifierNamesOutsideImports(sourceFile);
+        if (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata)
+        {
+            AddDecoratorMetadataImportReferences(sourceFile, usedImportNames);
+        }
         var allowUnusedImportElision = !_jsxTransformEnabled && !HasConfiguredJsxValueReferences();
         foreach (var statement in sourceFile.Statements)
         {
@@ -1192,6 +1194,115 @@ public sealed partial class JavaScriptEmitter
 
         AddQualifiedImportEqualsValueDependencies(sourceFile, names);
         return names;
+    }
+
+    private static void AddDecoratorMetadataImportReferences(SourceFileSyntax sourceFile, HashSet<string> names)
+    {
+        foreach (var statement in sourceFile.Statements)
+        {
+            CollectDecoratorMetadataFromStatement(statement, names);
+        }
+    }
+
+    private static void CollectDecoratorMetadataFromStatement(StatementSyntax statement, HashSet<string> names)
+    {
+        switch (statement)
+        {
+            case ClassDeclarationSyntax declaration:
+                CollectDecoratorMetadataFromClass(declaration, names);
+                break;
+            case ModuleDeclarationSyntax { ModuleBlock: { } block }:
+                foreach (var child in block.Statements)
+                {
+                    CollectDecoratorMetadataFromStatement(child, names);
+                }
+
+                break;
+        }
+    }
+
+    private static void CollectDecoratorMetadataFromClass(ClassDeclarationSyntax declaration, HashSet<string> names)
+    {
+        if (declaration.HasDecorators)
+        {
+            foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+            {
+                foreach (var parameter in constructor.Parameters)
+                {
+                    CollectDecoratorMetadataTypeReference(parameter.Type, names);
+                }
+            }
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            var emitsMetadata = member.HasDecorators ||
+                member switch
+                {
+                    MethodDeclarationSyntax method => method.Parameters.Any(static parameter => parameter.HasDecorators),
+                    _ => false,
+                };
+            if (!emitsMetadata)
+            {
+                continue;
+            }
+
+            switch (member)
+            {
+                case MethodDeclarationSyntax method:
+                    foreach (var parameter in method.Parameters)
+                    {
+                        CollectDecoratorMetadataTypeReference(parameter.Type, names);
+                    }
+
+                    CollectDecoratorMetadataTypeReference(method.ReturnType, names);
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    CollectDecoratorMetadataTypeReference(getter.ReturnType, names);
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    CollectDecoratorMetadataTypeReference(
+                        setter.Parameters.Count > 0 ? setter.Parameters[0].Type : null,
+                        names);
+                    break;
+                case PropertyDeclarationSyntax property:
+                    CollectDecoratorMetadataTypeReference(property.Type, names);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectDecoratorMetadataTypeReference(TypeSyntax? type, HashSet<string> names)
+    {
+        switch (type)
+        {
+            case TypeReferenceSyntax reference:
+                var name = reference.TypeName;
+                while (name is QualifiedNameSyntax qualified)
+                {
+                    name = qualified.Left;
+                }
+
+                if (name is IdentifierNameSyntax identifier)
+                {
+                    names.Add(identifier.Value);
+                }
+
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectDecoratorMetadataTypeReference(parenthesized.Type, names);
+                break;
+            case UnionTypeSyntax union:
+                var nonNullish = union.Types
+                    .Where(static member => member is not KeywordTypeSyntax { Keyword: SyntaxKind.NullKeyword or SyntaxKind.UndefinedKeyword })
+                    .ToArray();
+                if (nonNullish.Length == 1)
+                {
+                    CollectDecoratorMetadataTypeReference(nonNullish[0], names);
+                }
+
+                break;
+        }
     }
 
     private static bool IsUnusedImport(ImportDeclarationSyntax import, HashSet<string> usedNames)
