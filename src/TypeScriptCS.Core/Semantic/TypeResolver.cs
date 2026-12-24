@@ -3788,7 +3788,10 @@ public sealed class TypeResolver
             return new ArrayType(arguments[0], isReadonly: name == "ReadonlyArray");
         }
 
-        if (name == "Readonly" && arguments.Length == 1)
+        // `Readonly<number[]>` and `Readonly<[number]>` are the readonly array/tuple
+        // shorthands. Every other `Readonly<T>` is the homomorphic mapped alias from the
+        // standard library and must keep its alias display name and readonly modifiers.
+        if (name == "Readonly" && arguments.Length == 1 && (arguments[0] is ArrayType or TupleType))
         {
             return arguments[0] switch
             {

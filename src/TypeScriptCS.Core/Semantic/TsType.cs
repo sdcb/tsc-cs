@@ -3105,7 +3105,7 @@ public static class TypeRelations
 
     // Provenance: internal/checker/checker.go getCombinedMappedTypeOptionality.
     // -1 strips optionality (-?), 0 preserves it, and 1 adds it (+?).
-    private static int GetCombinedMappedTypeOptionality(
+    internal static int GetCombinedMappedTypeOptionality(
         MappedType mapped,
         HashSet<MappedType>? active = null)
     {
@@ -5924,6 +5924,57 @@ public static class TypeRelations
             return;
         }
 
+        // Provenance: internal/checker/inference.go inferToMappedType. A homomorphic mapped
+        // type with a direct projection template (Readonly<T>, Required<T>, ...) infers
+        // through to its underlying object type, so Readonly<Record<K, V>> against
+        // Record<string, V> still produces candidates for K.
+        if (sourceType is MappedType sourceMapped &&
+            TryGetHomomorphicMappedBase(sourceMapped, out var mappedBase) &&
+            IsMappedTemplateDirectlyBasedOnProjection(sourceMapped) &&
+            !ReferenceEquals(mappedBase, sourceMapped) &&
+            CanInferHomomorphicMappedBase(contextualType))
+        {
+            InferFromType(contextualType, mappedBase, mapping, targetIdentities, continuation, depth + 1);
+            return;
+        }
+
+        // Homomorphic mapped aliases (Readonly<T>, Required<T>, ...) may already be
+        // materialized into alias-tagged object types. Relate their base type argument so
+        // Readonly<Record<K, V>> against Record<string, V> infers K from the base object.
+        if (sourceType is ObjectType
+            {
+                GenericSymbol: TypeAliasSymbol sourceAliasSymbol,
+                GenericArguments: { Count: 1 } sourceAliasArguments,
+            } &&
+            IsHomomorphicMappedAlias(sourceAliasSymbol))
+        {
+            if (contextualType is ObjectType contextualAliasObject &&
+                ReferenceEquals(contextualAliasObject.GenericSymbol, sourceAliasSymbol) &&
+                contextualAliasObject.GenericArguments is { Count: 1 } contextualAliasArguments)
+            {
+                InferFromType(
+                    contextualAliasArguments[0],
+                    sourceAliasArguments[0],
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth + 1);
+                return;
+            }
+
+            if (CanInferHomomorphicMappedBase(contextualType))
+            {
+                InferFromType(
+                    contextualType,
+                    sourceAliasArguments[0],
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth + 1);
+                return;
+            }
+        }
+
         if (sourceType is ArrayType sourceArray && contextualType is ArrayType contextualArray)
         {
             InferFromType(contextualArray.ElementType, sourceArray.ElementType, mapping, targetIdentities, continuation, depth + 1);
@@ -6187,6 +6238,55 @@ public static class TypeRelations
 
     private static bool IsBudgetExhausted(InferenceContinuation continuation) =>
         continuation.RemainingSteps <= 0;
+
+    private static bool IsHomomorphicMappedAlias(TypeAliasSymbol alias)
+    {
+        if (alias.Declaration.TypeParameters.Count != 1)
+        {
+            return false;
+        }
+
+        var parameterName = alias.Declaration.TypeParameters[0].Name.Value;
+        var declarationType = alias.Declaration.Type;
+        while (declarationType is ParenthesizedTypeSyntax parenthesized)
+        {
+            declarationType = parenthesized.Type;
+        }
+
+        if (declarationType is not MappedTypeSyntax { NameType: null } mapped)
+        {
+            return false;
+        }
+
+        var constraint = mapped.Constraint;
+        while (constraint is ParenthesizedTypeSyntax parenthesizedConstraint)
+        {
+            constraint = parenthesizedConstraint.Type;
+        }
+
+        return constraint is KeyOfTypeSyntax
+            {
+                Type: TypeReferenceSyntax { TypeArguments.Count: 0 } keyReference,
+            } &&
+            keyReference.TypeName.Value == parameterName;
+    }
+
+    private static bool CanInferHomomorphicMappedBase(TsType rawContextualType)
+    {
+        var contextualType = Materialize(rawContextualType);
+        return contextualType switch
+        {
+            ArrayType or TupleType => true,
+            ObjectType obj => obj.Properties.Count > 0 ||
+                obj.IndexSignatures.Count > 0 ||
+                obj.IndexValueType is not null ||
+                obj.CallSignatures.Count > 0 ||
+                obj.ConstructSignatures.Count > 0,
+            UnionType union => union.Types.Any(CanInferHomomorphicMappedBase),
+            IntersectionType intersection => intersection.Types.Any(CanInferHomomorphicMappedBase),
+            _ => false,
+        };
+    }
 
     private static bool SignatureMayContainUnmappedTypeParameter(
         FunctionType signature,

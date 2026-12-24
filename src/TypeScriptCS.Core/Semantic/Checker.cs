@@ -85,6 +85,9 @@ public sealed partial class Checker
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
     private FlowState _flow = new();
     private TsType? _currentThisType;
+    // Readonly instance properties declared directly on the class whose constructor body is
+    // being checked; assigning to them through `this` is allowed only there.
+    private HashSet<string>? _constructorWritablePropertyNames;
     private ClassDeclarationSyntax? _currentStaticBlockClass;
     private bool _inStaticBlockControlContext;
     private bool _inEnumMemberInitializerContext;
@@ -1443,6 +1446,7 @@ public sealed partial class Checker
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousThis = _currentThisType;
+        var previousConstructorWritablePropertyNames = _constructorWritablePropertyNames;
         var previousStaticBlockClass = _currentStaticBlockClass;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
         var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
@@ -1463,6 +1467,9 @@ public sealed partial class Checker
         _inGeneratorFunction = declaration.IsGenerator;
         _currentGeneratorHasReturnType = declaration.IsGenerator && declaration.ReturnType is not null;
         _currentThisType = thisType ?? previousThis;
+        _constructorWritablePropertyNames = isConstructor
+            ? CollectConstructorWritablePropertyNames(thisType)
+            : null;
         _currentStaticBlockClass = null;
         _inStaticBlockControlContext = false;
         _inEnumMemberInitializerContext = false;
@@ -1526,6 +1533,7 @@ public sealed partial class Checker
             }
             _hasReturnValue = previousHasReturn;
             _currentThisType = previousThis;
+            _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
             _currentStaticBlockClass = previousStaticBlockClass;
             _inStaticBlockControlContext = previousStaticBlockControlContext;
             _inEnumMemberInitializerContext = previousEnumMemberInitializerContext;
@@ -4449,7 +4457,14 @@ public sealed partial class Checker
                 static _ => true,
                 new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                 0));
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional)
+        // An any-like contextual return binding carries no useful inference information; an
+        // argument-derived candidate (or the constraint fallback when it is rejected) takes
+        // precedence, mirroring InferencePriorityReturnType losing to argument inference.
+        var hasAnyTypedProvisional = mapping.Any(pair =>
+            contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+            ReferenceEquals(pair.Value, provisional) &&
+            ContainsAnyInInferenceCandidate(provisional));
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -4465,7 +4480,8 @@ public sealed partial class Checker
             }
         }
 
-        InferTypeArguments(parameterType, argumentType, argumentMapping, typeParameters);
+        var constraintRejected = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        InferTypeArguments(parameterType, argumentType, argumentMapping, typeParameters, constraintRejected: constraintRejected);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -4498,13 +4514,45 @@ public sealed partial class Checker
                         static _ => true,
                         new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                         0);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional)
+                var replaceAnyProvisional = ContainsAnyInInferenceCandidate(provisional);
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional)
                 {
                     mapping[pair.Key] = pair.Value;
                     contextualReturnMapping.Remove(pair.Key);
                 }
             }
         }
+
+        if (constraintRejected.Count > 0)
+        {
+            foreach (var identity in constraintRejected)
+            {
+                if (mapping.TryGetValue(identity, out var bound) &&
+                    contextualReturnMapping.TryGetValue(identity, out var provisional) &&
+                    ReferenceEquals(bound, provisional))
+                {
+                    mapping.Remove(identity);
+                    contextualReturnMapping.Remove(identity);
+                }
+            }
+        }
+    }
+
+    // An any-like contextual-return provisional (any, any[], tuples/unions containing any)
+    // carries no useful inference information; argument inference takes precedence.
+    private static bool ContainsAnyInInferenceCandidate(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type.IsAny ||
+            type is ArrayType array && ContainsAnyInInferenceCandidate(array.ElementType, depth + 1) ||
+            type is TupleType tuple && tuple.ElementTypes.Any(element => ContainsAnyInInferenceCandidate(element, depth + 1)) ||
+            type is UnionType union && union.Types.Any(member => ContainsAnyInInferenceCandidate(member, depth + 1)) ||
+            type is IntersectionType intersection && intersection.Types.Any(member => ContainsAnyInInferenceCandidate(member, depth + 1));
     }
 
     private static bool IsFunctionTypedInferenceCandidate(TsType type)
@@ -5562,7 +5610,7 @@ public sealed partial class Checker
             instanceType = TypeRelations.Materialize(TypeRelations.Substitute(instanceType, mapping));
         }
 
-        CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode);
+        CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode, elaborateArrayLiterals: false);
         return instanceType;
     }
 
@@ -6348,7 +6396,8 @@ public sealed partial class Checker
         Dictionary<object, TsType> mapping,
         IReadOnlyList<TypeParameterType> typeParameters,
         bool preserveGenericFunctionParameters = false,
-        InferencePriority priority = InferencePriority.None)
+        InferencePriority priority = InferencePriority.None,
+        HashSet<object>? constraintRejected = null)
     {
         if (typeParameters.Count == 0)
         {
@@ -6360,7 +6409,10 @@ public sealed partial class Checker
             typeParameters,
             1024,
             preserveGenericFunctionParameters,
-            priority: priority);
+            priority: priority)
+        {
+            ConstraintRejected = constraintRejected,
+        };
         if (state.IsComplete)
         {
             return;
@@ -6409,6 +6461,14 @@ public sealed partial class Checker
         }
 
         public Dictionary<object, TsType> Mapping { get; }
+
+        /// <summary>
+        /// Identities for which an argument-derived candidate was discarded because it failed
+        /// the type parameter's declared constraint. The contextual-return provisional for
+        /// such a parameter must not survive as the inferred type (getInferredType falls back
+        /// to the constraint instead).
+        /// </summary>
+        public HashSet<object>? ConstraintRejected { get; set; }
 
         public bool PreserveGenericFunctionParameters { get; }
 
@@ -6524,6 +6584,7 @@ public sealed partial class Checker
                     !TypeRelations.IsAssignableTo(argumentType, constraint) &&
                     !AreKnownIdentical(argumentType, constraint))
                 {
+                    ConstraintRejected?.Add(identity);
                     return;
                 }
             }
@@ -6622,6 +6683,16 @@ public sealed partial class Checker
         }
 
         argumentType = TypeRelations.Materialize(argumentType);
+        // Provenance: internal/checker/inference.go inferFromTypes simplifies the target with
+        // getSimplifiedType before matching, so generic mapped indexed accesses such as
+        // `{ [K in U]: T }[U]` infer from their substituted template `T`.
+        if (TrySimplifyIndexedAccessForInference(parameterType, 0) is { } simplifiedParameter &&
+            !ReferenceEquals(simplifiedParameter, parameterType))
+        {
+            InferTypeArgumentsCore(simplifiedParameter, argumentType, state, depth + 1);
+            return;
+        }
+
         if (argumentType is IntersectionType intersectionArgument && parameterType is not IntersectionType)
         {
             InferFromIntersectionArgument(parameterType, intersectionArgument, state, depth);
@@ -7177,6 +7248,116 @@ public sealed partial class Checker
                 InferFunctionTypeArguments(parameterFunction, argumentFunction, state, depth);
                 return;
         }
+    }
+
+    // Provenance: internal/checker/checker.go getSimplifiedIndexedAccessTypeWorker. Only the
+    // inference-relevant subset is mirrored here: index union distribution, object union and
+    // intersection distribution for non-instantiable indexes, and substitution of a generic
+    // mapped type template. Returns null when the access does not simplify.
+    private static TsType? TrySimplifyIndexedAccessForInference(TsType rawType, int depth)
+    {
+        if (depth > 16)
+        {
+            return null;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        TsType accessObject;
+        TsType accessIndex;
+        switch (type)
+        {
+            case IndexedAccessType indexed:
+                accessObject = indexed.ObjectType;
+                accessIndex = indexed.IndexType;
+                break;
+            case IntersectionAwareIndexedAccess intersectionIndexed:
+                accessObject = intersectionIndexed.ObjectType;
+                accessIndex = intersectionIndexed.IndexType;
+                break;
+            default:
+                return null;
+        }
+
+        var objectType = TrySimplifyIndexedAccessForInference(accessObject, depth + 1) ?? accessObject;
+        var indexType = TrySimplifyIndexedAccessForInference(accessIndex, depth + 1) ?? accessIndex;
+
+        // T[A | B] -> T[A] | T[B] (reading positions).
+        if (TypeRelations.Materialize(indexType) is UnionType indexUnion)
+        {
+            var members = new List<TsType>(indexUnion.Types.Count);
+            foreach (var member in indexUnion.Types)
+            {
+                members.Add(TrySimplifyIndexedAccessForInference(new IndexedAccessType(objectType, member), depth + 1)
+                    ?? new IndexedAccessType(objectType, member));
+            }
+
+            return members.Count == 1 ? members[0] : new UnionType(members);
+        }
+
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (materializedIndex is not DeferredType && !TypeOperations.ContainsUnresolved(materializedIndex))
+        {
+            var materializedObject = TypeRelations.Materialize(objectType);
+            if (materializedObject is UnionType objectUnion)
+            {
+                var members = new List<TsType>(objectUnion.Types.Count);
+                foreach (var member in objectUnion.Types)
+                {
+                    members.Add(TrySimplifyIndexedAccessForInference(new IndexedAccessType(member, indexType), depth + 1)
+                        ?? new IndexedAccessType(member, indexType));
+                }
+
+                return members.Count == 1 ? members[0] : new UnionType(members);
+            }
+
+            if (materializedObject is IntersectionType objectIntersection)
+            {
+                var members = new List<TsType>(objectIntersection.Types.Count);
+                foreach (var member in objectIntersection.Types)
+                {
+                    members.Add(TrySimplifyIndexedAccessForInference(new IndexedAccessType(member, indexType), depth + 1)
+                        ?? new IndexedAccessType(member, indexType));
+                }
+
+                return new IntersectionType(members);
+            }
+        }
+
+        // { [P in K]: E }[X] -> E[P := X] when K is still a generic index type. Keep the
+        // mapped type itself: materializing a mapped type with a generic constraint would
+        // replace it with an unresolved proxy object type.
+        var mappedObject = objectType is MappedType directMapped ? directMapped : TypeRelations.Materialize(objectType);
+        if (mappedObject is MappedType mapped &&
+            mapped.NameType is null &&
+            IsGenericMappedConstraint(mapped.Constraint))
+        {
+            var template = mapped.ValueType ?? PrimitiveType.Any;
+            var instantiated = TypeRelations.Materialize(
+                TypeRelations.Substitute(template, TypeMapper.Simple(mapped.Parameter, accessIndex)));
+            if (TypeRelations.GetCombinedMappedTypeOptionality(mapped) > 0 &&
+                (instantiated is not UnionType instantiatedUnion ||
+                 !instantiatedUnion.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" })))
+            {
+                instantiated = new UnionType([instantiated, PrimitiveType.Undefined]);
+            }
+
+            return TrySimplifyIndexedAccessForInference(instantiated, depth + 1) ?? instantiated;
+        }
+
+        return null;
+    }
+
+    private static bool IsGenericMappedConstraint(TsType rawConstraint)
+    {
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        return constraint switch
+        {
+            TypeParameterType or InferTypePlaceholder or KeyOfType => true,
+            UnionType union => union.Types.Any(IsGenericMappedConstraint),
+            IntersectionType intersection => intersection.Types.Any(IsGenericMappedConstraint),
+            TemplateLiteralType template => template.Types.Any(IsGenericMappedConstraint),
+            _ => false,
+        };
     }
 
     // Provenance: upstream inferFromTypes (internal/checker/inference.go) iterates every
@@ -8138,7 +8319,8 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
         TextSpan callSpan,
         TextSpan calleeSpan,
-        int mismatchCode)
+        int mismatchCode,
+        bool elaborateArrayLiterals = true)
     {
         var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
@@ -8203,12 +8385,18 @@ public sealed partial class Checker
                 !AreKnownIdentical(argumentTypes[i], target) &&
                 !IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
             {
-                ReportArgumentFailure(
-                    argumentTypes[i],
-                    target,
-                    argumentExpressions[i].Span,
-                    mismatchCode,
-                    argumentExpressions[i]);
+                // Provenance: internal/checker/relater.go elaborateArrayLiteral. Fresh array
+                // literal arguments are reported at their mismatching elements instead of as
+                // a top-level TS2345 when the target is an array or tuple type.
+                if (!elaborateArrayLiterals || !TryElaborateArrayLiteralArgument(argumentExpressions[i], target))
+                {
+                    ReportArgumentFailure(
+                        argumentTypes[i],
+                        target,
+                        argumentExpressions[i].Span,
+                        mismatchCode,
+                        argumentExpressions[i]);
+                }
             }
         }
     }
@@ -8247,6 +8435,89 @@ public sealed partial class Checker
         }
 
         return false;
+    }
+
+    private bool TryElaborateArrayLiteralArgument(ExpressionSyntax expression, TsType rawTarget)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is not ArrayLiteralExpressionSyntax literal || literal.Elements.Count == 0)
+        {
+            return false;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is not (ArrayType or TupleType))
+        {
+            return false;
+        }
+
+        var reported = false;
+        for (var i = 0; i < literal.Elements.Count; i++)
+        {
+            var elementExpression = literal.Elements[i];
+            if (elementExpression is SpreadElementSyntax)
+            {
+                continue;
+            }
+
+            TsType? elementTarget = target switch
+            {
+                ArrayType array => array.ElementType,
+                TupleType tuple when i < tuple.ElementTypes.Count && tuple.ElementTypes[i] is ArrayType restElement && i == tuple.ElementTypes.Count - 1 => restElement.ElementType,
+                TupleType tuple when i < tuple.ElementTypes.Count => GetContextualTupleElementType(tuple, i),
+                TupleType tuple when tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType tupleRest => tupleRest.ElementType,
+                _ => null,
+            };
+            if (elementTarget is null)
+            {
+                continue;
+            }
+
+            TsType elementType;
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                elementType = CheckExpression(elementExpression);
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+            }
+
+            var mutableElementType = elementType is LiteralType && !ShouldPreserveLiteral(elementTarget)
+                ? WidenType(elementType)
+                : elementType;
+            if (TypeRelations.IsAssignableTo(elementType, elementTarget) ||
+                TypeRelations.IsAssignableTo(mutableElementType, elementTarget))
+            {
+                continue;
+            }
+
+            if (mutableElementType is ArrayType &&
+                TryElaborateArrayLiteralArgument(elementExpression, elementTarget))
+            {
+                reported = true;
+                continue;
+            }
+
+            if (elementExpression is ObjectLiteralExpressionSyntax elementLiteral &&
+                TypeRelations.Materialize(elementType) is ObjectType sourceElementObject &&
+                elementTarget is ObjectType targetElementObject &&
+                ValidateObjectLiteralArgument(elementLiteral, sourceElementObject, targetElementObject))
+            {
+                reported = true;
+                continue;
+            }
+
+            ReportRelationFailure(mutableElementType, elementTarget, elementExpression.Span, 2322);
+            reported = true;
+        }
+
+        return reported;
     }
 
     private void ReportArgumentFailure(
@@ -10798,7 +11069,7 @@ public sealed partial class Checker
                 }).ToArray();
             }
 
-            CheckArguments(parameters, argumentTypes, expression.Arguments, expression.Span, expression.Expression.Span, 2345);
+            CheckArguments(parameters, argumentTypes, expression.Arguments, expression.Span, expression.Expression.Span, 2345, elaborateArrayLiterals: false);
             var instantiatedArguments = typeParameters.Count == 0
                 ? Array.Empty<TsType>()
                 : typeParameters.Select(typeParameter =>
@@ -11027,6 +11298,12 @@ public sealed partial class Checker
                 var logicalRightType = rightContext is null
                     ? CheckExpression(assignment.Right)
                     : CheckExpressionWithContextPropagated(assignment.Right, rightContext).Type;
+                if (logicalTarget.IsReadonlyProperty)
+                {
+                    Report(logicalTarget.ReadonlyNameSpan, 2540, DiagnosticMessages.Format(2540, logicalTarget.ReadonlyName!));
+                    return logicalRightType;
+                }
+
                 if (logicalTarget.Symbol is { } logicalSymbol)
                 {
                     _flow.Assigned[logicalSymbol] = true;
@@ -11038,6 +11315,19 @@ public sealed partial class Checker
                 }
 
                 return logicalRightType;
+            }
+
+            if (UnwrapParentheses(assignment.Left) is PropertyAccessExpressionSyntax compoundAccess)
+            {
+                var compoundTarget = ResolveAssignmentTarget(compoundAccess);
+                if (compoundTarget.IsReadonlyProperty)
+                {
+                    Report(compoundTarget.ReadonlyNameSpan, 2540, DiagnosticMessages.Format(2540, compoundTarget.ReadonlyName!));
+                }
+
+                return contextualType is null
+                    ? CheckExpression(assignment.Right)
+                    : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
             }
 
             CheckExpression(assignment.Left);
@@ -11103,30 +11393,51 @@ public sealed partial class Checker
             _currentThisType = previousThisType;
         }
 
+        if (target.IsReadonlyProperty)
+        {
+            Report(target.ReadonlyNameSpan, 2540, DiagnosticMessages.Format(2540, target.ReadonlyName!));
+            if (target.Path is { Root: not null } readonlyPath)
+            {
+                _flow.Paths.Remove(readonlyPath);
+            }
+
+            return rightType;
+        }
+
         var checkedRightType = target.Type is not null ? WidenForAssignment(rightType, target.Type) : rightType;
-        if (target.Type is not null && !hadContextualError && !TypeRelations.IsAssignableTo(checkedRightType, target.Type))
+        var relationFailed = target.Type is not null && !TypeRelations.IsAssignableTo(checkedRightType, target.Type);
+        if (relationFailed && !hadContextualError)
         {
             var displayedRightType = GetFreshLiteralRelationDisplayType(
                 checkedRightType,
-                target.Type,
+                target.Type!,
                 assignment.Right);
-            ReportRelationFailure(displayedRightType, target.Type, assignment.Span, 2322);
+            ReportRelationFailure(displayedRightType, target.Type!, assignment.Span, 2322);
         }
 
         if (target.Symbol is { } symbol)
         {
             _flow.Assigned[symbol] = true;
-            SetFlowType(_flow, symbol, WidenForAssignment(rightType, symbol.Type));
+            // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
+            // assignment keeps the declared type instead of narrowing to the right-hand side.
+            SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignment(rightType, symbol.Type));
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
         {
-            _flow.Paths[path] = WidenForAssignment(rightType, target.Type);
+            if (relationFailed)
+            {
+                _flow.Paths.Remove(path);
+            }
+            else
+            {
+                _flow.Paths[path] = WidenForAssignment(rightType, target.Type);
+            }
         }
 
         return rightType;
     }
 
-    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path) ResolveAssignmentTarget(ExpressionSyntax expression)
+    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName) ResolveAssignmentTarget(ExpressionSyntax expression)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -11149,11 +11460,11 @@ public sealed partial class Checker
                     ResolveValueSymbolType(symbol, topLevel: false);
                 }
 
-                return (symbol.Type, symbol, new FlowPath(symbol, null));
+                return (symbol.Type, symbol, new FlowPath(symbol, null), false, default, null);
             }
 
             Report(identifier.Span, 2304, DiagnosticMessages.Format(2304, identifier.Value));
-            return (ErrorType.Instance, null, null);
+            return (ErrorType.Instance, null, null, false, default, null);
         }
 
         if (expression is PropertyAccessExpressionSyntax access)
@@ -11165,8 +11476,9 @@ public sealed partial class Checker
                 access.Name.Span,
                 access.Expression.Span,
                 GetExpressionDisplayName(access.Expression));
+            var isReadonlyProperty = IsReadonlyPropertyWriteTarget(access, baseType, access.Name.Value);
             FlowPath? path = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null ? flowPath : null;
-            return (targetType, null, path);
+            return (targetType, null, path, isReadonlyProperty, isReadonlyProperty ? access.Name.Span : default, isReadonlyProperty ? access.Name.Value : null);
         }
 
         if (expression is ElementAccessExpressionSyntax element)
@@ -11175,11 +11487,159 @@ public sealed partial class Checker
             var indexType = CheckExpression(element.ArgumentExpression);
             var targetType = ResolveElementAccessType(baseType, indexType);
             FlowPath? path = TryGetFlowPath(element, out var flowPath) && flowPath.Root is not null ? flowPath : null;
-            return (targetType, null, path);
+            return (targetType, null, path, false, default, null);
         }
 
         var fallbackType = CheckExpression(expression);
-        return (fallbackType, null, null);
+        return (fallbackType, null, null, false, default, null);
+    }
+
+    // Provenance: internal/checker/checker.go isAssignmentToReadonlyEntity. Property writes
+    // through `this` inside the declaring class constructor remain writable.
+    private bool IsReadonlyPropertyWriteTarget(PropertyAccessExpressionSyntax access, TsType baseType, string propertyName)
+    {
+        if (!TryGetPropertyMetadataForWrite(baseType, propertyName, out var property) || !property.IsReadonly)
+        {
+            return false;
+        }
+
+        if (_constructorWritablePropertyNames is not null &&
+            _constructorWritablePropertyNames.Contains(propertyName) &&
+            UnwrapParentheses(access.Expression) is ThisExpressionSyntax)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool TryGetPropertyMetadataForWrite(TsType rawType, string propertyName, out TsProperty property)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case PrimitiveType { IsAny: true }:
+            case PrimitiveType { DisplayName: "unknown" }:
+            case ErrorType:
+                property = null!;
+                return false;
+            case ObjectType objectType:
+                var matches = objectType.Properties.Where(item => item.Name == propertyName).ToArray();
+                if (matches.Length > 0)
+                {
+                    // An accessor pair contributes a getter (read-only) entry followed by a
+                    // setter entry for interface declarations; prefer the writable entry.
+                    property = matches.FirstOrDefault(static item => !item.IsReadonly) ?? matches[0];
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            case MappedType mappedType
+                when TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty):
+                property = mappedProperty;
+                return true;
+            case UnionType union:
+                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(union, propertyName) is { } resolvedUnion)
+                {
+                    property = resolvedUnion.Property;
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            case IntersectionType intersection:
+                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(intersection, propertyName) is { } resolvedIntersection)
+                {
+                    property = resolvedIntersection.Property;
+                    return true;
+                }
+
+                property = null!;
+                return false;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetPropertyMetadataForWrite(constraint, propertyName, out property);
+            case LiteralType literal:
+                return TryGetPropertyMetadataForWrite(literal.BaseType, propertyName, out property);
+            case ArrayType { IsReadonly: true } when propertyName == "length":
+            case TupleType { IsReadonly: true } when propertyName == "length":
+                property = new TsProperty(propertyName, PrimitiveType.Number, false, true);
+                return true;
+            default:
+                property = null!;
+                return false;
+        }
+    }
+
+    private HashSet<string>? CollectConstructorWritablePropertyNames(TsType? thisType)
+    {
+        if (thisType is not ObjectType { Name: { Length: > 0 } className })
+        {
+            return null;
+        }
+
+        var declarations = new List<ClassDeclarationSyntax>();
+        if (_types.TryGetValue(className, out var typeSymbol) && typeSymbol is ClassSymbol classSymbol)
+        {
+            declarations.Add(classSymbol.Declaration);
+        }
+
+        if (declarations.Count == 0)
+        {
+            CollectClassDeclarationsByName(_sourceFile.Statements, className, declarations);
+        }
+
+        if (declarations.Count == 0)
+        {
+            return null;
+        }
+
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var declaration in declarations)
+        {
+            foreach (var member in declaration.Members)
+            {
+                switch (member)
+                {
+                    case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
+                        names.Add(GetPropertyName(property.Name));
+                        break;
+                    case ConstructorDeclarationSyntax constructor:
+                        foreach (var parameter in constructor.Parameters)
+                        {
+                            if (parameter.Name is IdentifierNameSyntax parameterName &&
+                                (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0)
+                            {
+                                names.Add(parameterName.Value);
+                            }
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        return names;
+    }
+
+    private static void CollectClassDeclarationsByName(
+        IReadOnlyList<StatementSyntax> statements,
+        string className,
+        List<ClassDeclarationSyntax> declarations)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case ClassDeclarationSyntax classDeclaration when classDeclaration.Name?.Value == className:
+                    declarations.Add(classDeclaration);
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } moduleBlock:
+                    CollectClassDeclarationsByName(moduleBlock.Statements, className, declarations);
+                    break;
+            }
+        }
     }
 
     private FunctionType CheckArrow(ArrowFunctionSyntax arrow, FunctionType? contextualType = null)
@@ -11311,12 +11771,14 @@ public sealed partial class Checker
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
         var previousFlow = _flow;
+        var previousConstructorWritablePropertyNames = _constructorWritablePropertyNames;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
         var previousEnumMemberInitializerContext = _inEnumMemberInitializerContext;
         var previousInGenerator = _inGeneratorFunction;
         var previousGeneratorHasReturnType = _currentGeneratorHasReturnType;
         _typeEnvironments.Push(environment);
         _flow = arrowFlow;
+        _constructorWritablePropertyNames = null;
         SeedCapturedParameterNarrowings(previousFlow, arrowFlow, arrowScope);
         var declaredReturnType = explicitReturnType ?? contextualType?.ReturnType;
         var bodyReturnType = isAsync && declaredReturnType is not null
@@ -11446,6 +11908,7 @@ public sealed partial class Checker
             }
 
             _flow = previousFlow;
+            _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
             _currentReturnType = previousReturn;
             _currentAsyncReturnType = previousAsyncReturn;
             _currentReturnTypeIsContextual = previousContextualReturn;

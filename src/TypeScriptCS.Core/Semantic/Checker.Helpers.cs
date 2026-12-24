@@ -594,14 +594,17 @@ public sealed partial class Checker
                         element,
                         arrayContext.ElementType,
                         reportContextualMismatches);
-                    elementTypes.Add(elementResult.Type is LiteralType && !ShouldPreserveLiteral(arrayContext.ElementType)
+                    // Elaborated element diagnostics use the mutable-location type (a fresh
+                    // literal widens to its base primitive) as in the pinned checker.
+                    var contextualElementType = elementResult.Type is LiteralType && !ShouldPreserveLiteral(arrayContext.ElementType)
                         ? WidenType(elementResult.Type)
-                        : elementResult.Type);
+                        : elementResult.Type;
+                    elementTypes.Add(contextualElementType);
                     if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, arrayContext.ElementType))
                     {
                         if (reportContextualMismatches)
                         {
-                            ReportRelationFailure(elementResult.Type, arrayContext.ElementType, element.Span, 2322);
+                            ReportRelationFailure(contextualElementType, arrayContext.ElementType, element.Span, 2322);
                             hadError = true;
                         }
                     }
