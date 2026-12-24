@@ -7573,7 +7573,7 @@ public sealed partial class Checker
                     }
 
                     InferArgument(
-                        deferredParameter.Type,
+                        GetInferenceParameterType(deferredParameter),
                         deferredType,
                         argumentIsContextIndependent: true,
                         argumentIsNestedCall: UnwrapParentheses(arguments[deferredIndex]) is CallExpressionSyntax);
@@ -7690,7 +7690,7 @@ public sealed partial class Checker
                     argumentTypes[i] = new TupleType(tupleElements);
                     if (parameter is not null && typeParameters.Count > 0)
                     {
-                        InferArgument(parameter.Type, argumentTypes[i]);
+                        InferArgument(GetInferenceParameterType(parameter), argumentTypes[i]);
                     }
 
                     continue;
@@ -7875,7 +7875,7 @@ public sealed partial class Checker
                                 {
                                     var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                                         ? restArray.ElementType
-                                        : parameter.Type;
+                                        : GetInferenceParameterType(parameter);
                                     InferArgument(inferenceTarget, argumentTypes[i], replaceReturnIntersectionProvisional);
                                 }
 
@@ -7956,7 +7956,7 @@ public sealed partial class Checker
             {
                 var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                     ? restArray.ElementType
-                    : parameter.Type;
+                    : GetInferenceParameterType(parameter);
                 if (UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
                     inferenceTarget is TypeParameterType emptyArrayTarget &&
                     contextualReturnMapping.ContainsKey(emptyArrayTarget.Identity))
@@ -8233,7 +8233,7 @@ public sealed partial class Checker
 
             state.Visited.Clear();
             state.ActiveChecks.Clear();
-            InferTypeArgumentsCore(parameter.Type, argumentType, state, 0);
+            InferTypeArgumentsCore(GetInferenceParameterType(parameter), argumentType, state, 0);
             includedArgumentTypes[i] = argumentType;
         }
 
@@ -8336,7 +8336,7 @@ public sealed partial class Checker
 
             state.Visited.Clear();
             state.ActiveChecks.Clear();
-            InferTypeArgumentsCore(parameter.Type, argumentType, state, 0);
+            InferTypeArgumentsCore(GetInferenceParameterType(parameter), argumentType, state, 0);
         }
 
         if (!foundSkippedArgument)
@@ -8869,7 +8869,7 @@ public sealed partial class Checker
 
                     var inferenceTarget = parameter.IsRest
                         ? ((ArrayType)parameterType).ElementType
-                        : parameter.Type;
+                        : GetInferenceParameterType(parameter);
                     inferenceState.Visited.Clear();
                     inferenceState.ActiveChecks.Clear();
                     InferTypeArgumentsCore(inferenceTarget, pair.Value, inferenceState, 0);
@@ -10421,7 +10421,12 @@ public sealed partial class Checker
                 ContainsDefinitelyNonObjectType(inferredType);
             var validateConstraint = recordLikeConstraint ||
                 definiteObjectConstraintMismatch ||
-                !recordLikeOnly && IsLiteralLikeConstraint(constraint);
+                IsLiteralLikeConstraint(constraint) &&
+                (!recordLikeOnly || !ContainsAnyTypeParameterIdentityCore(
+                    inferredType,
+                    static _ => true,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0));
             if (ContainsAnyTypeParameterIdentityCore(
                     constraint,
                     static _ => true,
@@ -10702,7 +10707,7 @@ public sealed partial class Checker
                 break;
             }
 
-            InferTypeArguments(parameter.Type, argumentTypes[i], inferenceMapping, typeParameters);
+            InferTypeArguments(GetInferenceParameterType(parameter), argumentTypes[i], inferenceMapping, typeParameters);
         }
 
         if (inferredTypeArguments is not null)
@@ -10764,6 +10769,36 @@ public sealed partial class Checker
 
         return result;
     }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getTypeOfParameter
+    // applies addOptionalityEx to optional parameters before inference. Keep that projection
+    // at inference call sites so ParameterType.Type can still preserve the declared type for
+    // control-flow narrowing and call diagnostics.
+    private static TsType GetInferenceParameterType(ParameterType parameter)
+    {
+        if (!parameter.IsOptional || parameter.IsRest || !TypeRelations.StrictNullChecks)
+        {
+            return parameter.Type;
+        }
+
+        var type = parameter.Type;
+        if (type.IsAny || type is PrimitiveType { DisplayName: "unknown" or "undefined" } ||
+            ContainsUndefinedInUnion(type))
+        {
+            return type;
+        }
+
+        return new UnionType(new[] { type, PrimitiveType.Undefined }.AsEnumerable());
+    }
+
+    private static bool ContainsUndefinedInUnion(TsType type, int depth = 0) =>
+        depth <= 16 &&
+        type switch
+        {
+            PrimitiveType { DisplayName: "undefined" } => true,
+            UnionType union => union.Types.Any(member => ContainsUndefinedInUnion(member, depth + 1)),
+            _ => false,
+        };
 
     private TsType? GetTupleConstraintElementContext(TupleType tuple, int elementIndex)
     {
@@ -10855,8 +10890,9 @@ public sealed partial class Checker
 
     private static bool IsLiteralLikeConstraint(TsType type)
     {
-        // Constraint validation is limited to concrete literal/primitive constraints and
-        // mutable array constraints where a definite mismatch should reject or fall back.
+        // Constraint validation is limited to concrete literal/primitive constraints,
+        // mutable array constraints, and unions mixing those with non-generic named objects
+        // where a definite mismatch should reject or fall back.
         // Readonly arrays and tuple constraints remain open because tuple/rest inference can
         // leave candidates pending for contextual return inference (for example ZodTuple).
         type = TypeRelations.Materialize(type);
@@ -10871,7 +10907,8 @@ public sealed partial class Checker
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } ||
                 member is ArrayType { IsReadonly: false } ||
                 member is ObjectType { Name: { } memberName } &&
-                    BaseGenericName(memberName) == "Array"),
+                    (BaseGenericName(memberName) == "Array" ||
+                     member is ObjectType { TypeArguments: null or { Count: 0 } })),
             IntersectionType intersection => intersection.Types.Any(static member =>
                 member is LiteralType ||
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
@@ -12304,10 +12341,17 @@ public sealed partial class Checker
     {
         var originalSource = argumentType;
         var originalSourceUnion = argumentType as UnionType;
+        // Union targets can retain an aliased union as a nested display member (or be an
+        // alias union themselves). Flatten both sides for that case so the wrapper does not
+        // hide bare type variables; keep existing source grouping for other target unions.
+        var hasAliasedTargetUnion = parameterUnion.AliasDisplayName is not null ||
+            parameterUnion.Types.Any(static member => member is UnionType);
         var sources = originalSourceUnion is not null
-            ? originalSourceUnion.Types.ToList()
+            ? hasAliasedTargetUnion
+                ? GetInferenceUnionTypes(originalSourceUnion)
+                : originalSourceUnion.Types.ToList()
             : [argumentType];
-        var targets = parameterUnion.Types.ToList();
+        var targets = GetInferenceUnionTypes(parameterUnion);
         var candidates = new InferenceCandidateAccumulator();
 
         (sources, targets) = InferFromMatchingTypes(
@@ -12351,7 +12395,9 @@ public sealed partial class Checker
 
         var reducedSource = sources.Count == 1
             ? sources[0]
-            : originalSourceUnion is not null && sources.Count == originalSourceUnion.Types.Count
+            : originalSourceUnion is not null &&
+              !hasAliasedTargetUnion &&
+              sources.Count == originalSourceUnion.Types.Count
                 ? originalSourceUnion
                 : new UnionType(sources);
         if (targets.Count == 1)
@@ -12840,6 +12886,39 @@ public sealed partial class Checker
             if (combined is not null)
             {
                 state.TryBind(pair.Key, combined);
+            }
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes exposes
+    // every constituent of a target union. Union aliases are retained as nested display
+    // members here, so flatten target constituents for inference-only traversal; otherwise
+    // a nested alias wrapper can hide its bare type variable and other target members.
+    private static List<TsType> GetInferenceUnionTypes(UnionType union)
+    {
+        var types = new List<TsType>();
+        foreach (var member in union.Types)
+        {
+            AddInferenceUnionMember(member, types, 0);
+        }
+
+        return types;
+
+        static void AddInferenceUnionMember(TsType type, List<TsType> result, int depth)
+        {
+            if (type is UnionType nested && depth < 32)
+            {
+                foreach (var member in nested.Types)
+                {
+                    AddInferenceUnionMember(member, result, depth + 1);
+                }
+
+                return;
+            }
+
+            if (!result.Any(existing => ReferenceEquals(existing, type)))
+            {
+                result.Add(type);
             }
         }
     }
