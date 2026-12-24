@@ -594,7 +594,9 @@ public sealed partial class Checker
                         element,
                         arrayContext.ElementType,
                         reportContextualMismatches);
-                    elementTypes.Add(elementResult.Type);
+                    elementTypes.Add(elementResult.Type is LiteralType && !ShouldPreserveLiteral(arrayContext.ElementType)
+                        ? WidenType(elementResult.Type)
+                        : elementResult.Type);
                     if (!elementResult.HadError && !TypeRelations.IsAssignableTo(elementResult.Type, arrayContext.ElementType))
                     {
                         if (reportContextualMismatches)

@@ -102,6 +102,22 @@ public sealed class HeldoutDiagnosticWideningWaveTests
         Assert.Equal("Type 'string' is not assignable to type '\"atrue\"'.", diagnostics[3].Message);
     }
 
+    [Fact]
+    public void ContextuallyTypedTemplateArrayWidensFreshElement()
+    {
+        Assert.Empty(CompileCheck("""
+            class Doc {
+              content: string[] = [];
+              compile() {
+                const content = this?.content ?? [``];
+                return content.map((value) => value.length);
+              }
+            }
+            declare function literalTarget(values: "a"[]): void;
+            literalTarget([`a`]);
+            """));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
