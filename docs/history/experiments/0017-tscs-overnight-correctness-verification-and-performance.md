@@ -102,6 +102,7 @@ Native AOT and four-tool performance position?
 | Held-out total v1-v8 | **635 configurations, 522 executed, 484 passed, 38 oracle-baseline-only failures, 113 visible skips, 0 candidate mismatches** |
 | Robustness full, default seed `20261225` | **27/27 PASS**, 54/54 normal exits, 0 timeouts, 0 abnormal exits; 4.90 s |
 | Robustness full, additional seeds `1`, `42`, `0xDEADBEEF` | **81/81 PASS**, 162/162 normal exits, 0 timeouts, 0 abnormal exits |
+| Robustness exploratory seeds (`3`, `7`, `99`, `123`, `777`, `1024`, `2024`, `31337`, `65535`, `123456`, `987654321`, `4294967295`) | **324/324 PASS**, 648/648 normal exits, 0 timeouts, 0 abnormal exits |
 
 All 38 held-out failures and all 27 curated failures are retained
 oracle-versus-official-baseline discrepancies. None is a candidate-versus-pinned-
@@ -110,6 +111,8 @@ configurations; v7/v8 add another 185/185.
 
 Clean-checkout reproducibility: a fresh detached worktree at `e19b8cf` restored
 all projects from scratch, built, and passed the same **2,096 tests** (15 s).
+Across all 16 tested robustness seeds, the deterministic corpus completed **432/432
+cases and 864/864 normal exits** with zero timeouts or abnormal exits.
 
 ### Real projects
 

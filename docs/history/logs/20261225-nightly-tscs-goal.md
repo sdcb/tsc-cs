@@ -109,8 +109,9 @@ thread.
   `20261224-r4`, and `20261225-r5`; **1,242 emitted files byte-identical** across
   15 applicable projects (type-fest emit is declaration-only/N/A).
 - Robustness full: default seed `20261225` **27/27 PASS**; additional seeds `1`,
-  `42`, and `0xDEADBEEF` all **27/27 PASS** (108/108 total, 216/216 normal exits,
-  0 timeouts, 0 abnormal exits).
+  `42`, and `0xDEADBEEF` all **27/27 PASS**; 12 more exploratory seeds also passed
+  **324/324** (16 seeds total: 432/432 cases, 864/864 normal exits, 0 timeouts,
+  0 abnormal exits).
 - Final AOT vs Go (7 warmups + 9 samples): `version 0.952x`, `medium 1.203x`,
   `declarations 1.156x`, `huge-file 0.634x`; RSS below Go on all four workloads;
   binary 13.99 MiB versus 28.10 MiB.
