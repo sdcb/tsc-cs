@@ -176,18 +176,30 @@ public sealed class Compiler
         var bindModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
         phaseStarted = Stopwatch.GetTimestamp();
+        var hasMissingCoreGlobals = false;
         if (!hasOptionErrors && options.NoLib)
         {
             var declaredGlobalTypes = graph.Modules
                 .Where(static module => !module.Syntax.IsExternalModule)
                 .SelectMany(static module => module.Types.Keys)
                 .ToHashSet(StringComparer.Ordinal);
-            var requiredGlobalTypes = new List<string>(3);
-            if (options.EffectiveStrict)
+            var requiredGlobalTypes = new List<string>(10)
             {
                 // Provenance: pinned typescript-go internal/checker/checker.go
-                // initializeGlobalTypes only resolves the strict function types when
-                // strictBindCallApply is enabled (the default under strict mode).
+                // initializeGlobalTypes unconditionally resolves these core globals when
+                // checking without a default library. Missing core globals abort semantic
+                // checking, leaving only syntax/module-loading phase diagnostics.
+                "Array",
+                "Boolean",
+                "Function",
+                "IArguments",
+                "Number",
+                "Object",
+                "RegExp",
+                "String",
+            };
+            if (options.EffectiveStrict)
+            {
                 requiredGlobalTypes.Add("CallableFunction");
                 requiredGlobalTypes.Add("NewableFunction");
             }
@@ -201,10 +213,16 @@ public sealed class Compiler
                 requiredGlobalTypes.Add("TypedPropertyDescriptor");
             }
 
+            requiredGlobalTypes.Sort(StringComparer.Ordinal);
             foreach (var globalType in requiredGlobalTypes)
             {
                 if (!declaredGlobalTypes.Contains(globalType))
                 {
+                    if (!string.Equals(globalType, "TypedPropertyDescriptor", StringComparison.Ordinal))
+                    {
+                        hasMissingCoreGlobals = true;
+                    }
+
                     allProjectDiagnostics.Add(new Diagnostic(
                         string.Empty,
                         default,
@@ -256,6 +274,13 @@ public sealed class Compiler
             {
                 // Declaration symbols and their lazy resolvers remain available to consumers,
                 // while eager checking of large ambient declarations is skipped.
+                semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
+            }
+            else if (hasMissingCoreGlobals)
+            {
+                // Provenance: tsgo stops semantic checking when a required core global type
+                // cannot be resolved; preserve parser diagnostics only.
+                module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
                 semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
             }
             else
