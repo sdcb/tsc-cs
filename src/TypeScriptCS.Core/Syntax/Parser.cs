@@ -424,7 +424,7 @@ public sealed class Parser
 
     private static bool IsDeclarationKeywordAfterModifiers(SyntaxKind kind) => kind is
         SyntaxKind.ClassKeyword or SyntaxKind.FunctionKeyword or SyntaxKind.InterfaceKeyword or SyntaxKind.EnumKeyword or
-        SyntaxKind.AbstractKeyword or SyntaxKind.AsyncKeyword;
+        SyntaxKind.AbstractKeyword;
 
     // Mirrors the pinned checker's module-element context and first-illegal-modifier rules,
     // using the parser's current statement-list context instead of AST parent pointers.
@@ -1018,6 +1018,16 @@ public sealed class Parser
             }
 
             var modifierKind = _current.Kind;
+            if (modifierKind == SyntaxKind.AsyncKeyword &&
+                (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) ==
+                    (SyntaxModifiers.Export | SyntaxModifiers.Default) &&
+                PeekKind(1) != SyntaxKind.FunctionKeyword)
+            {
+                // In a default-exported async generic arrow or parenthesized arrow,
+                // async starts the exported expression rather than modifying a declaration.
+                break;
+            }
+
             var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
             modifierNodes.Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
