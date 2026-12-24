@@ -4960,6 +4960,12 @@ public sealed partial class Checker
         var declaredType = tuple.DeclaredElementTypes is { } declared && index < declared.Count
             ? declared[index]
             : tuple.ElementTypes[index];
+        if (tuple.IsRestElement(index) &&
+            TypeRelations.Materialize(tuple.ElementTypes[index]) is ArrayType restArray)
+        {
+            return restArray.ElementType;
+        }
+
         if (!tuple.IsOptionalElement(index))
         {
             return tuple.ElementTypes[index];

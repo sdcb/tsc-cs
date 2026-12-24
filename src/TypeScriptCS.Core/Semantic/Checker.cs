@@ -200,6 +200,7 @@ public sealed partial class Checker
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         _resolver = new TypeResolver(sourceFile.Source, diagnostics, _types, _values, resolveValueType: null, libraries);
+        _resolver.IncludeLocalValuesInGlobalThis = true;
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.ProgramGlobalValueLookup = name => TryLookupProgramGlobalValue(name, out var symbol) ? symbol : null;
         _resolver.LocalTypeLookup = LookupLocalType;
@@ -16998,7 +16999,7 @@ public sealed partial class Checker
 
         if (type is ObjectType objectType)
         {
-            var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+            var property = objectType.GetProperty(propertyName);
             if (property is not null)
             {
                 var boundType = WithResolvedDeclaredDefaults(
@@ -17145,7 +17146,7 @@ public sealed partial class Checker
             return false;
         }
 
-        var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+        var property = objectType.GetProperty(propertyName);
         return property is not null &&
             property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected);
     }
@@ -17159,7 +17160,7 @@ public sealed partial class Checker
                 propertyType = PrimitiveType.Any;
                 return true;
             case ObjectType objectType:
-                var property = objectType.Properties.FirstOrDefault(item => item.Name == propertyName);
+                var property = objectType.GetProperty(propertyName);
                 if (property is not null)
                 {
                     propertyType = property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
@@ -20403,7 +20404,7 @@ public sealed partial class Checker
             {
                 if (TryGetExplicitObjectBindingProperty(member, propertyName, out var part))
                 {
-                    explicitParts.Add(part);
+                    explicitParts.Add(TypeRelations.Materialize(part));
                 }
             }
 
@@ -20430,12 +20431,13 @@ public sealed partial class Checker
 
         if (type is ObjectType objectType)
         {
-            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            var property = objectType.GetProperty(propertyName);
             if (property is not null)
             {
+                var propertyType = TypeRelations.Materialize(property.Type);
                 return property.IsOptional && StrictNullChecks
-                    ? new UnionType([property.Type, PrimitiveType.Undefined])
-                    : property.Type;
+                    ? new UnionType([propertyType, PrimitiveType.Undefined])
+                    : propertyType;
             }
 
             if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
@@ -20458,12 +20460,13 @@ public sealed partial class Checker
         switch (type)
         {
             case ObjectType objectType:
-                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                var property = objectType.GetProperty(propertyName);
                 if (property is not null)
                 {
+                    var explicitPropertyType = TypeRelations.Materialize(property.Type);
                     propertyType = property.IsOptional && StrictNullChecks
-                        ? new UnionType([property.Type, PrimitiveType.Undefined])
-                        : property.Type;
+                        ? new UnionType([explicitPropertyType, PrimitiveType.Undefined])
+                        : explicitPropertyType;
                     return true;
                 }
 
@@ -20472,9 +20475,10 @@ public sealed partial class Checker
                 mappedType,
                 propertyName,
                 out var mappedProperty):
+                var mappedPropertyType = TypeRelations.Materialize(mappedProperty.Type);
                 propertyType = mappedProperty.IsOptional && StrictNullChecks
-                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
-                    : mappedProperty.Type;
+                    ? new UnionType([mappedPropertyType, PrimitiveType.Undefined])
+                    : mappedPropertyType;
                 return true;
             case TypeParameterType { Constraint: not null } parameter:
                 return TryGetExplicitObjectBindingProperty(parameter.Constraint, propertyName, out propertyType);
@@ -21575,7 +21579,7 @@ public sealed partial class Checker
             case ClassDeclarationSyntax classDeclaration when classDeclaration.Name is not null:
                 var classSymbol = new ClassSymbol(classDeclaration.Name.Value, classDeclaration, resolver);
                 AddProgramGlobalType(scope, classSymbol);
-                scope.Values.TryAdd(classDeclaration.Name.Value, new ValueSymbol(classDeclaration.Name.Value, classDeclaration.Name.Span)
+                AddProgramGlobalValue(scope, new ValueSymbol(classDeclaration.Name.Value, classDeclaration.Name.Span)
                 {
                     Modifiers = classDeclaration.Modifiers,
                     ClassDeclaration = classDeclaration,
@@ -21585,7 +21589,7 @@ public sealed partial class Checker
             case EnumDeclarationSyntax enumDeclaration:
                 var enumSymbol = new EnumSymbol(enumDeclaration);
                 AddProgramGlobalType(scope, enumSymbol);
-                scope.Values.TryAdd(enumDeclaration.Name.Value, new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
+                AddProgramGlobalValue(scope, new ValueSymbol(enumDeclaration.Name.Value, enumDeclaration.Name.Span)
                 {
                     Modifiers = enumDeclaration.Modifiers,
                     EnumDeclaration = enumDeclaration,
@@ -21639,6 +21643,7 @@ public sealed partial class Checker
                     module.Checker.ResolveValueSymbolType(functionSymbol, topLevel: false);
                 }
 
+                _libraries?.AddProgramValue(functionSymbol);
                 break;
             case VariableStatementSyntax variableStatement:
                 var isConst = variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword;
@@ -21656,7 +21661,7 @@ public sealed partial class Checker
                             continue;
                         }
 
-                        scope.Values[name] = new ValueSymbol(name, span)
+                        var variableSymbol = new ValueSymbol(name, span)
                         {
                             Modifiers = variableStatement.Modifiers,
                             IsConst = isConst,
@@ -21664,12 +21669,14 @@ public sealed partial class Checker
                             Type = ResolveProgramBindingType(declaredType, declaration.Name, name),
                             IsTypeResolved = true,
                         };
+                        scope.Values[name] = variableSymbol;
+                        _libraries?.AddProgramValue(variableSymbol);
                     }
                 }
 
                 break;
             case ImportEqualsDeclarationSyntax importEquals:
-                scope.Values.TryAdd(importEquals.Name.Value, new ValueSymbol(importEquals.Name.Value, importEquals.Name.Span)
+                AddProgramGlobalValue(scope, new ValueSymbol(importEquals.Name.Value, importEquals.Name.Span)
                 {
                     Modifiers = importEquals.Modifiers,
                     Type = PrimitiveType.Any,

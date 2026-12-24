@@ -1194,6 +1194,9 @@ public sealed record IndexSignatureType(TsType KeyType, TsType ValueType, bool I
 public sealed class ObjectType : TsType
 {
     private readonly Func<IReadOnlyList<TsProperty>>? _propertyResolver;
+    private readonly Func<string, TsProperty?>? _propertyLookup;
+    private readonly object? _dynamicPropertiesLock;
+    private List<TsProperty>? _dynamicProperties;
     private IReadOnlyList<TsProperty>? _properties;
     private readonly IReadOnlyDictionary<string, TsType>? _typeArguments;
     private IReadOnlyList<ConstructorType>? _constructSignatures;
@@ -1237,10 +1240,13 @@ public sealed class ObjectType : TsType
         IReadOnlyList<IndexSignatureType>? indexSignatures = null,
         Func<IReadOnlyList<IndexSignatureType>>? indexSignatureResolver = null,
         Func<IReadOnlyList<FunctionType>>? callSignatureResolver = null,
-        Func<IReadOnlyList<ConstructorType>>? constructSignatureResolver = null)
+        Func<IReadOnlyList<ConstructorType>>? constructSignatureResolver = null,
+        Func<string, TsProperty?>? propertyLookup = null)
     {
         Name = name;
         _propertyResolver = propertyResolver;
+        _propertyLookup = propertyLookup;
+        _dynamicPropertiesLock = propertyLookup is null ? null : new object();
         _typeArguments = typeArguments;
         IndexValueType = indexValueType;
         _constructSignatures = constructSignatures;
@@ -1394,6 +1400,58 @@ public sealed class ObjectType : TsType
             return _properties = IsArrayDerived && ArrayElementType is { } elementType
                 ? AddArrayDerivedMembers(resolved, elementType)
                 : resolved;
+        }
+    }
+
+    internal TsProperty? GetProperty(string name)
+    {
+        var properties = Properties;
+        if (!ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            for (var i = 0; i < properties.Count; i++)
+            {
+                if (properties[i].Name == name)
+                {
+                    return properties[i];
+                }
+            }
+        }
+
+        if (_propertyLookup is null)
+        {
+            return null;
+        }
+
+        var property = _propertyLookup(name);
+        if (property is not null && !ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            AddDynamicProperty(property);
+        }
+
+        return property;
+    }
+
+    private void AddDynamicProperty(TsProperty property)
+    {
+        lock (_dynamicPropertiesLock!)
+        {
+            var current = _properties ?? [];
+            if (ReferenceEquals(current, ProvisionalTypeList<TsProperty>.Instance))
+            {
+                return;
+            }
+
+            for (var i = 0; i < current.Count; i++)
+            {
+                if (current[i].Name == property.Name)
+                {
+                    return;
+                }
+            }
+
+            _dynamicProperties ??= new List<TsProperty>(current);
+            _dynamicProperties.Add(property);
+            _properties = _dynamicProperties.ToArray();
         }
     }
 
@@ -3591,7 +3649,11 @@ public static class TypeRelations
 
                         for (var i = 0; i < literalElements.Count; i++)
                         {
-                            if (!IsAssignableTo(literalElements[i], targetTuple.ElementTypes[i], active, out var literalElementFailure))
+                            var targetElement = targetTuple.IsRestElement(i) &&
+                                targetTuple.ElementTypes[i] is ArrayType targetRestElement
+                                    ? targetRestElement.ElementType
+                                    : targetTuple.ElementTypes[i];
+                            if (!IsAssignableTo(literalElements[i], targetElement, active, out var literalElementFailure))
                             {
                                 failure = literalElementFailure is null
                                     ? Mismatch(source, target)
@@ -4177,9 +4239,21 @@ public static class TypeRelations
             foreach (var member in sources)
             {
                 if (member is ObjectType obj &&
-                    obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name) is { } property)
+                    FindPropertyByName(obj.Properties, targetProperty.Name) is { } property)
                 {
                     matchingProperties.Add((obj, property));
+                }
+            }
+
+            if (matchingProperties.Count == 0)
+            {
+                foreach (var member in sources)
+                {
+                    if (member is ObjectType obj &&
+                        obj.GetProperty(targetProperty.Name) is { } property)
+                    {
+                        matchingProperties.Add((obj, property));
+                    }
                 }
             }
 
@@ -5830,7 +5904,7 @@ public static class TypeRelations
             return false;
         }
 
-        var hasProperty = sourceObject.Properties.Any(property => property.Name == keyName);
+        var hasProperty = sourceObject.GetProperty(keyName) is not null;
         if (!hasProperty && sourceObject.GetIndexValueType(PrimitiveType.String) is null)
         {
             return false;
@@ -6566,7 +6640,7 @@ public static class TypeRelations
             }
 
             sourceProperties ??= source.Properties;
-            if (!HasPropertyNamed(sourceProperties, targetProperty.Name) &&
+            if (FindPropertyByName(source, sourceProperties, targetProperty.Name) is null &&
                 !TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
             {
                 missingCount++;
@@ -6581,7 +6655,7 @@ public static class TypeRelations
             {
                 var targetProperty = targetProperties[i];
                 if (targetProperty.IsOptional ||
-                    HasPropertyNamed(sourceProperties!, targetProperty.Name) ||
+                    FindPropertyByName(source, sourceProperties!, targetProperty.Name) is not null ||
                     TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
                 {
                     continue;
@@ -6684,7 +6758,7 @@ public static class TypeRelations
         for (var targetPropertyIndex = 0; targetPropertyIndex < targetProperties.Count; targetPropertyIndex++)
         {
             var targetProperty = targetProperties[targetPropertyIndex];
-            var sourceProperty = FindPropertyByName(sourceProperties!, targetProperty.Name);
+            var sourceProperty = FindPropertyByName(source, sourceProperties!, targetProperty.Name);
             TsType sourcePropertyTypeBound;
             if (sourceProperty is null)
             {
@@ -7295,6 +7369,15 @@ public static class TypeRelations
                 propertyType = PrimitiveType.Any;
                 return false;
         }
+    }
+
+    private static TsProperty? FindPropertyByName(
+        ObjectType owner,
+        IReadOnlyList<TsProperty> properties,
+        string name)
+    {
+        var property = FindPropertyByName(properties, name);
+        return property ?? owner.GetProperty(name);
     }
 
     private static TsProperty? FindPropertyByName(IReadOnlyList<TsProperty> properties, string name)
@@ -12290,8 +12373,7 @@ public static class TypeRelations
             {
                 foreach (var targetProperty in targetObject.Properties)
                 {
-                    var sourceProperty = sourceObject.Properties.FirstOrDefault(
-                        property => property.Name == targetProperty.Name);
+                    var sourceProperty = sourceObject.GetProperty(targetProperty.Name);
                     if (sourceProperty is null)
                     {
                         if (!targetProperty.IsOptional)

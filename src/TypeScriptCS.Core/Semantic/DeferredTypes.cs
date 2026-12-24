@@ -817,7 +817,7 @@ internal static class TypeOperations
         // needs to remain lazy until A is substituted.
         if (obj is not DeferredType && obj is ObjectType knownObject && TryGetLiteralKey(index, out var knownKeyName))
         {
-            var knownProperty = knownObject.Properties.FirstOrDefault(item => item.Name == knownKeyName);
+            var knownProperty = knownObject.GetProperty(knownKeyName);
             if (knownProperty is not null)
             {
                 return knownProperty.IsOptional
@@ -941,7 +941,7 @@ internal static class TypeOperations
         {
             if (TryGetLiteralKey(index, out var keyName))
             {
-                var property = objType.Properties.FirstOrDefault(item => item.Name == keyName);
+                var property = objType.GetProperty(keyName);
                 if (property is not null)
                 {
                     return property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type;
@@ -1030,7 +1030,7 @@ internal static class TypeOperations
         switch (target)
         {
             case ObjectType obj:
-                return obj.Properties.Any(property => property.Name == keyName) ||
+                return obj.GetProperty(keyName) is not null ||
                     obj.GetIndexValueType(PrimitiveType.String) is not null ||
                     int.TryParse(keyName, out _) && obj.GetIndexValueType(PrimitiveType.Number) is not null;
             case UnionType union:
@@ -1044,6 +1044,50 @@ internal static class TypeOperations
                     int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count;
             default:
                 return true;
+        }
+    }
+
+    internal static TsType MaterializeInferenceOperand(TsType rawType)
+    {
+        if (rawType is not IntersectionType intersection)
+        {
+            return TypeRelations.MaterializeFresh(rawType);
+        }
+
+        return MaterializeInferenceIntersection(intersection, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+    }
+
+    private static TsType MaterializeInferenceIntersection(
+        TsType rawType,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return rawType;
+        }
+
+        var type = TypeRelations.MaterializeFresh(rawType);
+        if (type is not IntersectionType intersection || !active.Add(intersection))
+        {
+            return type;
+        }
+
+        try
+        {
+            var members = new TsType[intersection.Types.Count];
+            var changed = false;
+            for (var i = 0; i < members.Length; i++)
+            {
+                members[i] = MaterializeInferenceIntersection(intersection.Types[i], active, depth + 1);
+                changed |= !ReferenceEquals(members[i], intersection.Types[i]);
+            }
+
+            return changed ? IntersectionType.CreateNormalized(members) : intersection;
+        }
+        finally
+        {
+            active.Remove(intersection);
         }
     }
 
@@ -1540,7 +1584,7 @@ internal static class TypeOperations
         source = TypeRelations.Materialize(source);
         if (source is ObjectType obj)
         {
-            return obj.Properties.FirstOrDefault(property => property.Name == name);
+            return obj.GetProperty(name);
         }
 
         if (source is IntersectionType intersection)
@@ -2324,7 +2368,7 @@ internal static class TypeOperations
                 return false;
             }
 
-            sourceProperty = sourceObject.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            sourceProperty = sourceObject.GetProperty(propertyName);
             accepted = sourceProperty is not null ||
                 mapped.NameType is null && sourceObject.GetIndexValueType(PrimitiveType.String) is not null;
         }
@@ -2561,7 +2605,7 @@ internal static class TypeOperations
     {
         if (TryGetLiteralKey(keyType, out var keyName))
         {
-            var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
+            var property = obj.GetProperty(keyName);
             if (property is not null)
             {
                 propertyType = property.IsOptional && TypeRelations.StrictNullChecks
@@ -3197,7 +3241,7 @@ internal static class TypeOperations
         {
             foreach (var patternProperty in patternObject.Properties)
             {
-                var checkProperty = checkObject.Properties.FirstOrDefault(property => property.Name == patternProperty.Name);
+                var checkProperty = checkObject.GetProperty(patternProperty.Name);
                 if (checkProperty is not null && !InferFromPattern(checkProperty.Type, patternProperty.Type, bindings, sources))
                 {
                     return false;

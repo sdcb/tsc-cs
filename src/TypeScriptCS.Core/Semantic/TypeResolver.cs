@@ -1367,7 +1367,7 @@ internal sealed class InferenceConditionalType(
             return _materialized;
         }
 
-        var check = TypeRelations.MaterializeFresh(CheckType);
+        var check = TypeOperations.MaterializeInferenceOperand(CheckType);
         if (check is UnionType union && DistributiveParameterName is not null)
         {
             var distributivePattern = TypeRelations.MaterializeFresh(ExtendsType);
@@ -1846,7 +1846,7 @@ internal sealed class InferenceConditionalType(
             return;
         }
 
-        var check = TypeRelations.Materialize(rawCheck);
+        var check = TypeOperations.MaterializeInferenceOperand(TypeRelations.Materialize(rawCheck));
         if (pattern is InferTypePlaceholder infer)
         {
             if (infer.Constraint is not null && !TypeRelations.IsAssignableTo(check, infer.Constraint))
@@ -1915,7 +1915,7 @@ internal sealed class InferenceConditionalType(
                     return;
                 }
 
-                var checkProperty = checkObject.Properties.FirstOrDefault(property => property.Name == patternProperty.Name);
+                var checkProperty = checkObject.GetProperty(patternProperty.Name);
                 if (checkProperty is not null)
                 {
                     BindInferTypes(checkProperty.Type, patternProperty.Type, bindings, visited, requiredIdentities, depth + 1);
@@ -2079,19 +2079,27 @@ internal sealed class InferenceConditionalType(
                 return;
             }
 
-            var sourceFunction = EraseSourceSignatureTypeParameters(sourceSignatures[^1]);
             var targetFunction = EraseTargetSignatureTypeParameters(patternFunction);
-            BindInferFromSignature(
-                sourceFunction.Parameters,
-                sourceFunction.ReturnType,
-                sourceFunction.TypePredicate,
-                targetFunction.Parameters,
-                targetFunction.ReturnType,
-                targetFunction.TypePredicate,
-                bindings,
-                visited,
-                requiredIdentities,
-                depth);
+            foreach (var sourceSignature in sourceSignatures)
+            {
+                var sourceFunction = EraseSourceSignatureTypeParameters(sourceSignature);
+                BindInferFromSignature(
+                    sourceFunction.Parameters,
+                    sourceFunction.ReturnType,
+                    sourceFunction.TypePredicate,
+                    targetFunction.Parameters,
+                    targetFunction.ReturnType,
+                    targetFunction.TypePredicate,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+            }
+
             return;
         }
 
@@ -2103,43 +2111,167 @@ internal sealed class InferenceConditionalType(
                 return;
             }
 
-            var sourceConstructor = EraseSourceSignatureTypeParameters(sourceSignatures[^1]);
             var targetConstructor = EraseTargetSignatureTypeParameters(patternConstructor);
-            BindInferFromSignature(
-                sourceConstructor.Parameters,
-                sourceConstructor.InstanceType,
-                null,
-                targetConstructor.Parameters,
-                targetConstructor.InstanceType,
-                null,
-                bindings,
-                visited,
-                requiredIdentities,
-                depth);
+            foreach (var sourceSignature in sourceSignatures)
+            {
+                var sourceConstructor = EraseSourceSignatureTypeParameters(sourceSignature);
+                BindInferFromSignature(
+                    sourceConstructor.Parameters,
+                    sourceConstructor.InstanceType,
+                    null,
+                    targetConstructor.Parameters,
+                    targetConstructor.InstanceType,
+                    null,
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+            }
+
             return;
         }
     }
 
     private static IReadOnlyList<FunctionType> GetSourceCallSignatures(TsType rawCheck)
     {
-        var check = TypeRelations.Materialize(rawCheck);
-        return check switch
+        var signatures = new List<FunctionType>();
+        Collect(rawCheck, signatures, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+        return signatures;
+
+        static void Collect(TsType rawType, List<FunctionType> result, HashSet<TsType> active, int depth)
         {
-            FunctionType function => [function],
-            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
-            _ => [],
-        };
+            if (depth > 16)
+            {
+                return;
+            }
+
+            var type = rawType;
+            if (type is NamedObjectReference named)
+            {
+                type = named.Target;
+            }
+            else if (type is DeferredTypeReference deferredReference)
+            {
+                type = deferredReference.Target;
+            }
+
+            if (type is DeferredType deferred)
+            {
+                type = TypeRelations.Materialize(deferred);
+            }
+
+            if (type is not FunctionType and not ObjectType and not IntersectionType)
+            {
+                return;
+            }
+
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case FunctionType function:
+                        result.Add(function);
+                        break;
+                    case ObjectType obj:
+                        var callSignatures = obj.CallSignatures;
+                        if (!ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance))
+                        {
+                            result.AddRange(callSignatures);
+                        }
+
+                        break;
+                    case IntersectionType intersection:
+                        foreach (var member in intersection.Types)
+                        {
+                            Collect(member, result, active, depth + 1);
+                        }
+
+                        break;
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
     }
 
     private static IReadOnlyList<ConstructorType> GetSourceConstructSignatures(TsType rawCheck)
     {
-        var check = TypeRelations.Materialize(rawCheck);
-        return check switch
+        var signatures = new List<ConstructorType>();
+        Collect(rawCheck, signatures, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0);
+        return signatures;
+
+        static void Collect(TsType rawType, List<ConstructorType> result, HashSet<TsType> active, int depth)
         {
-            ConstructorType constructor => [constructor],
-            ObjectType { ConstructSignatures.Count: > 0 } constructable => constructable.ConstructSignatures,
-            _ => [],
-        };
+            if (depth > 16)
+            {
+                return;
+            }
+
+            var type = rawType;
+            if (type is NamedObjectReference named)
+            {
+                type = named.Target;
+            }
+            else if (type is DeferredTypeReference deferredReference)
+            {
+                type = deferredReference.Target;
+            }
+
+            if (type is DeferredType deferred)
+            {
+                type = TypeRelations.Materialize(deferred);
+            }
+
+            if (type is not ConstructorType and not ObjectType and not IntersectionType)
+            {
+                return;
+            }
+
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case ConstructorType constructor:
+                        result.Add(constructor);
+                        break;
+                    case ObjectType obj:
+                        var constructSignatures = obj.ConstructSignatures;
+                        if (!ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+                        {
+                            result.AddRange(constructSignatures);
+                        }
+
+                        break;
+                    case IntersectionType intersection:
+                        foreach (var member in intersection.Types)
+                        {
+                            Collect(member, result, active, depth + 1);
+                        }
+
+                        break;
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
     }
 
     private static void BindInferFromSignature(
@@ -2225,7 +2357,7 @@ internal sealed class InferenceConditionalType(
             return new TupleType([]);
         }
 
-        if (startIndex == 0 && parameters[^1].IsRest)
+        if (startIndex == parameters.Count - 1 && parameters[^1].IsRest)
         {
             var onlyRest = TypeRelations.Materialize(parameters[^1].Type);
             return onlyRest is ArrayType or TupleType
@@ -2235,7 +2367,9 @@ internal sealed class InferenceConditionalType(
 
         var elementTypes = new List<TsType>();
         var optionalElements = new List<bool>();
+        var restElements = new List<bool>();
         var hasOptional = false;
+        var hasRest = false;
         for (var i = startIndex; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
@@ -2244,17 +2378,21 @@ internal sealed class InferenceConditionalType(
                 var restType = TypeRelations.Materialize(parameter.Type);
                 if (restType is TupleType tuple)
                 {
-                    elementTypes.AddRange(tuple.ElementTypes);
                     for (var j = 0; j < tuple.ElementTypes.Count; j++)
                     {
+                        elementTypes.Add(tuple.ElementTypes[j]);
                         optionalElements.Add(tuple.IsOptionalElement(j));
+                        restElements.Add(tuple.IsRestElement(j));
                         hasOptional |= tuple.IsOptionalElement(j);
+                        hasRest |= tuple.IsRestElement(j);
                     }
                 }
                 else
                 {
                     elementTypes.Add(restType is ArrayType ? restType : new ArrayType(restType));
                     optionalElements.Add(false);
+                    restElements.Add(true);
+                    hasRest = true;
                 }
 
                 break;
@@ -2262,12 +2400,14 @@ internal sealed class InferenceConditionalType(
 
             elementTypes.Add(parameter.Type);
             optionalElements.Add(parameter.IsOptional);
+            restElements.Add(false);
             hasOptional |= parameter.IsOptional;
         }
 
         return new TupleType(
             elementTypes,
-            optionalElements: hasOptional ? optionalElements : null);
+            optionalElements: hasOptional ? optionalElements : null,
+            restElements: hasRest ? restElements : null);
     }
 
     private static void BindInferFromUnion(
@@ -2658,6 +2798,13 @@ public sealed class TypeResolver
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
 
     public Func<string, ValueSymbol?>? ProgramGlobalValueLookup { get; set; }
+
+    internal bool IncludeLocalValuesInGlobalThis { get; set; }
+
+    private ObjectType? _globalThisType;
+
+    [ThreadStatic]
+    private static int t_globalThisLibraryLookupDepth;
 
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
@@ -3183,9 +3330,10 @@ public sealed class TypeResolver
         if (type is MappedType mappedType &&
             TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty))
         {
+            var mappedTypeValue = TypeRelations.Materialize(mappedProperty.Type);
             return mappedProperty.IsOptional && TypeRelations.StrictNullChecks
-                ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
-                : mappedProperty.Type;
+                ? new UnionType([mappedTypeValue, PrimitiveType.Undefined])
+                : mappedTypeValue;
         }
 
         if (type is IntersectionType intersection)
@@ -3195,13 +3343,13 @@ public sealed class TypeResolver
             {
                 if (TryGetExplicitBindingPatternProperty(member, propertyName, out var part))
                 {
-                    explicitParts.Add(part);
+                    explicitParts.Add(TypeRelations.Materialize(part));
                 }
             }
 
             if (explicitParts.Count > 0)
             {
-                return explicitParts.Count == 1 ? explicitParts[0] : new IntersectionType(explicitParts);
+                return explicitParts.Count == 1 ? explicitParts[0] : IntersectionType.CreateNormalized(explicitParts);
             }
 
             var indexParts = new List<TsType>();
@@ -3210,7 +3358,7 @@ public sealed class TypeResolver
                 if (TypeRelations.Materialize(member) is ObjectType memberObject &&
                     memberObject.GetIndexValueType(PrimitiveType.String) is { } memberIndex)
                 {
-                    indexParts.Add(memberIndex);
+                    indexParts.Add(TypeRelations.Materialize(memberIndex));
                 }
             }
 
@@ -3222,12 +3370,13 @@ public sealed class TypeResolver
 
         if (type is ObjectType objectType)
         {
-            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            var property = objectType.GetProperty(propertyName);
             if (property is not null)
             {
+                var propertyType = TypeRelations.Materialize(property.Type);
                 return property.IsOptional && TypeRelations.StrictNullChecks
-                    ? new UnionType([property.Type, PrimitiveType.Undefined])
-                    : property.Type;
+                    ? new UnionType([propertyType, PrimitiveType.Undefined])
+                    : propertyType;
             }
 
             if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
@@ -3250,12 +3399,13 @@ public sealed class TypeResolver
         switch (type)
         {
             case ObjectType objectType:
-                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                var property = objectType.GetProperty(propertyName);
                 if (property is not null)
                 {
+                    var explicitPropertyType = TypeRelations.Materialize(property.Type);
                     propertyType = property.IsOptional && TypeRelations.StrictNullChecks
-                        ? new UnionType([property.Type, PrimitiveType.Undefined])
-                        : property.Type;
+                        ? new UnionType([explicitPropertyType, PrimitiveType.Undefined])
+                        : explicitPropertyType;
                     return true;
                 }
 
@@ -3282,7 +3432,7 @@ public sealed class TypeResolver
 
                 if (parts.Count > 0)
                 {
-                    propertyType = parts.Count == 1 ? parts[0] : new IntersectionType(parts);
+                    propertyType = parts.Count == 1 ? parts[0] : IntersectionType.CreateNormalized(parts);
                     return true;
                 }
 
@@ -6824,6 +6974,10 @@ public sealed class TypeResolver
                             : PrimitiveType.Any;
                 }
             }
+            else if (statement is IfStatementSyntax ifStatement)
+            {
+                TryApplySimpleNullishGuardAssignment(ifStatement, inferenceEnvironment);
+            }
             else if (statement is ReturnStatementSyntax { Expression: { } expression })
             {
                 var returnType = InferSimpleReturnExpressionType(expression, inferenceEnvironment);
@@ -6847,6 +7001,138 @@ public sealed class TypeResolver
 
         return sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
     }
+
+    private bool TryApplySimpleNullishGuardAssignment(
+        IfStatementSyntax ifStatement,
+        Dictionary<string, TsType> environment)
+    {
+        var conditionExpression = ifStatement.Condition;
+        while (conditionExpression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            conditionExpression = parenthesized.Expression;
+        }
+
+        if (conditionExpression is not BinaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken,
+            } condition)
+        {
+            return false;
+        }
+
+        IdentifierExpressionSyntax? variable = condition.Left as IdentifierExpressionSyntax;
+        var nullish = condition.Right;
+        if (variable is null || !IsSimpleNullishExpression(nullish))
+        {
+            variable = condition.Right as IdentifierExpressionSyntax;
+            nullish = condition.Left;
+        }
+
+        if (variable is null || !IsSimpleNullishExpression(nullish) ||
+            !TryFindSimpleAssignmentType(ifStatement.ThenStatement, variable.Value, environment, out var assigned) ||
+            assigned.IsAny)
+        {
+            return false;
+        }
+
+        if (environment.TryGetValue(variable.Value, out var current))
+        {
+            var nonNullish = RemoveSimpleNullish(current);
+            environment[variable.Value] = nonNullish is PrimitiveType { IsNever: true }
+                ? assigned
+                : CombineSimpleUnionTypes(nonNullish, assigned);
+        }
+        else
+        {
+            environment[variable.Value] = assigned;
+        }
+
+        return true;
+    }
+
+    private bool TryFindSimpleAssignmentType(
+        StatementSyntax statement,
+        string variableName,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType assigned)
+    {
+        if (statement is BlockSyntax block)
+        {
+            foreach (var nested in block.Statements)
+            {
+                if (TryFindSimpleAssignmentType(nested, variableName, environment, out assigned))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (statement is ExpressionStatementSyntax expressionStatement)
+        {
+            return TryFindSimpleAssignmentType(expressionStatement.Expression, variableName, environment, out assigned);
+        }
+
+        assigned = null!;
+        return false;
+    }
+
+    private bool TryFindSimpleAssignmentType(
+        ExpressionSyntax expression,
+        string variableName,
+        IReadOnlyDictionary<string, TsType> environment,
+        out TsType assigned)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is AssignmentExpressionSyntax
+            {
+                Left: IdentifierExpressionSyntax identifier,
+                OperatorToken: SyntaxKind.EqualsToken,
+            } assignment &&
+            identifier.Value == variableName)
+        {
+            assigned = InferSimpleReturnExpressionType(assignment.Right, environment);
+            return true;
+        }
+
+        if (expression is CallExpressionSyntax call)
+        {
+            foreach (var argument in call.Arguments)
+            {
+                if (TryFindSimpleAssignmentType(argument, variableName, environment, out assigned))
+                {
+                    return true;
+                }
+            }
+
+            return TryFindSimpleAssignmentType(call.Expression, variableName, environment, out assigned);
+        }
+
+        if (expression is BinaryExpressionSyntax binary)
+        {
+            return TryFindSimpleAssignmentType(binary.Left, variableName, environment, out assigned) ||
+                TryFindSimpleAssignmentType(binary.Right, variableName, environment, out assigned);
+        }
+
+        if (expression is AsExpressionSyntax assertion)
+        {
+            return TryFindSimpleAssignmentType(assertion.Expression, variableName, environment, out assigned);
+        }
+
+        if (expression is NonNullExpressionSyntax nonNull)
+        {
+            return TryFindSimpleAssignmentType(nonNull.Expression, variableName, environment, out assigned);
+        }
+
+        assigned = null!;
+        return false;
+    }
+
+    private static bool IsSimpleNullishExpression(ExpressionSyntax expression) =>
+        expression is LiteralExpressionSyntax { Kind: SyntaxKind.NullLiteralExpression } ||
+        expression is IdentifierExpressionSyntax { Value: "undefined" };
 
     private static TsType InferSimpleExpressionType(ExpressionSyntax expression) => expression switch
     {
@@ -11372,7 +11658,7 @@ public sealed class TypeResolver
         var name = query.ExpressionName.Value;
         if (name == "globalThis")
         {
-            return PrimitiveType.Any;
+            return GetGlobalThisType();
         }
 
         if (TryGetTypeQueryBinding(name, out var typeQueryBinding))
@@ -11428,6 +11714,53 @@ public sealed class TypeResolver
         }
 
         return ErrorType.Instance;
+    }
+
+    private ObjectType GetGlobalThisType() =>
+        _globalThisType ??= new ObjectType(
+            "typeof globalThis",
+            propertyResolver: static () => [],
+            propertyLookup: FindGlobalThisProperty);
+
+    private TsProperty? FindGlobalThisProperty(string name)
+    {
+        if (name == "globalThis")
+        {
+            return new TsProperty(name, GetGlobalThisType(), false, true);
+        }
+
+        ValueSymbol? value = null;
+        if (ProgramGlobalValueLookup?.Invoke(name) is { } programGlobal)
+        {
+            value = programGlobal;
+        }
+        else if (_libraries is not null && t_globalThisLibraryLookupDepth == 0)
+        {
+            t_globalThisLibraryLookupDepth++;
+            try
+            {
+                if (_libraries.TryGetValue(name, out var libraryValue))
+                {
+                    value = libraryValue;
+                }
+            }
+            finally
+            {
+                t_globalThisLibraryLookupDepth--;
+            }
+        }
+        else if (IncludeLocalValuesInGlobalThis && _values.TryGetValue(name, out var localValue))
+        {
+            value = localValue;
+        }
+
+        if (value is null)
+        {
+            return null;
+        }
+
+        var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
+        return new TsProperty(name, type, false, true);
     }
 
     private TsType ResolveQualifiedTypeQuery(TypeQuerySyntax query, QualifiedNameSyntax qualifiedName)
