@@ -1,6 +1,6 @@
 # Experiment 0016: v0.1.0 post-release correctness wave and performance probes
 
-Date: 2026-12-24. Compiler snapshot: `d4a2084` (Native AOT win-x64 unless marked
+Date: 2026-12-24. Compiler snapshot: `2829e0c` (Native AOT win-x64 unless marked
 CoreCLR).
 
 ## Question
@@ -41,6 +41,9 @@ profile-guided changes improve the remaining medium/declarations AOT gap?
   class/member/parameter decorators and enum member property initialization,
   preserves non-IIFE deferral, and anchors decorated-parameter `TS7006` at the
   parameter node span.
+- **Literal widening**: unresolved `Set`/`Map` constructor type parameters
+  widen fresh array/tuple literals from provisional `unknown` contexts to their
+  base primitive types, aligning mutable container inference.
 - **Generic indexed relations**: generic `T[K]`, `keyof T`, and homomorphic
   mapped element accesses retain deferred indexed types, validate generic keys
   at the element-access span, report readonly mapped writes, and apply
@@ -48,9 +51,9 @@ profile-guided changes improve the remaining medium/declarations AOT gap?
 
 ## Verification snapshot
 
-| Gate | Result at `d4a2084` |
+| Gate | Result at `2829e0c` |
 | --- | --- |
-| xUnit (`dotnet test TypeScriptCS.slnx -c Release`) | **1,582 passed / 0 failed / 0 skipped** |
+| xUnit (`dotnet test TypeScriptCS.slnx -c Release`) | **1,583 passed / 0 failed / 0 skipped** |
 | Curated gate (209 configurations) | **179 passed / 27 retained oracle-baseline failures / 3 skipped**; candidate regressions 0, new skips 0, integrity failures 0 |
 | Held-out v1 (64 configurations) | 50 passed / 2 oracle-baseline-only failures / 12 skipped; **52/52 candidate-clean** |
 | Held-out v2 (81 configurations) | 49 passed / 5 oracle-baseline-only failures / 27 skipped; **54/54 candidate-clean** |
@@ -84,11 +87,11 @@ Frozen real-project batch `20261224-r4`:
   `dd2250ed608443e8f32bafc5fa2d1d07a3746aa3` (593 files, 6,639,618 bytes),
   floating-ui `799dfa3c01a50f6e777ea5bf543e5d9865f4cc9c` (401 files,
   11,595,538 bytes).
-- Check: valtio, is, cmdk PASS; floating-ui remains 67 extra candidate
+- Check: valtio, is, cmdk PASS; floating-ui remains 65 extra candidate
   diagnostics versus oracle exit 0.
 - Emit: valtio 14/14, is 3/3, cmdk 2/2 PASS; floating-ui emits 97/97
   byte-identical artifacts but its combined check remains failed on the same
-  67 diagnostics.
+  65 diagnostics.
 
 Reproduction:
 
@@ -175,7 +178,7 @@ evidence.
 - Held-out v5 now has **zero candidate mismatches** across all 55 executed
   configurations. Its seven retained failures are frozen oracle-vs-official
   baseline discrepancies and remain visible in reports.
-- Floating-UI emits 97/97 byte-identical files but still produces 67 extra
+- Floating-UI emits 97/97 byte-identical files but still produces 65 extra
   check diagnostics, mainly recursive `Prettify` contextual inference,
   unknown-array assignability, and narrowing/implicit-any edges.
 - The full 12,444-case official corpus has not been exhaustively executed;
