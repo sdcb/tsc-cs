@@ -867,45 +867,9 @@ internal sealed partial class ModuleBinder
         CollectExportedNamespacePaths();
         CreateNestedNamespaceBinders();
 
-        Dictionary<string, List<FunctionDeclarationSyntax>>? defaultFunctionsByName = null;
         HashSet<int>? reportedDuplicateFunctionStarts = null;
         var statements = _module.Syntax.Statements;
-        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
-        {
-            var statement = statements[statementIndex];
-            if (statement is FunctionDeclarationSyntax { Name: { Value: var functionName } } functionDeclaration &&
-                (functionDeclaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) ==
-                    (SyntaxModifiers.Export | SyntaxModifiers.Default))
-            {
-                defaultFunctionsByName ??= new Dictionary<string, List<FunctionDeclarationSyntax>>(StringComparer.Ordinal);
-                if (!defaultFunctionsByName.TryGetValue(functionName, out var declarations))
-                {
-                    declarations = [];
-                    defaultFunctionsByName[functionName] = declarations;
-                }
-
-                declarations.Add(functionDeclaration);
-            }
-        }
-
-        if (defaultFunctionsByName is not null)
-        {
-            foreach (var declarations in defaultFunctionsByName.Values)
-            {
-                if (declarations.Count <= 1)
-                {
-                    continue;
-                }
-
-                reportedDuplicateFunctionStarts ??= [];
-                foreach (var declaration in declarations)
-                {
-                    reportedDuplicateFunctionStarts.Add(declaration.Name.Span.Start);
-                    Report(declaration.Name.Span, 2323, DiagnosticMessages.Format(2323, "default"));
-                    Report(declaration.Name.Span, 2393, DiagnosticMessages.Format(2393));
-                }
-            }
-        }
+        ReportMultipleDefaultExports(ref reportedDuplicateFunctionStarts);
 
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
@@ -2703,6 +2667,8 @@ internal sealed partial class ModuleBinder
 
     public void ValidateBindings()
     {
+        ValidateNamespaceAliasConflicts();
+
         if (_entityImportValidations is not null)
         {
             foreach (var validation in _entityImportValidations)
@@ -3834,12 +3800,20 @@ internal sealed partial class ModuleBinder
         var implicitlyExports = isAmbientNamespace &&
             !SourceModule.HasTopLevelExportDeclarations(block.Statements);
         var statements = block.Statements;
+        Dictionary<string, SymbolFlags>? blockDeclarations = null;
+        void RecordBlockDeclaration(string name, SymbolFlags flags)
+        {
+            blockDeclarations ??= new Dictionary<string, SymbolFlags>(StringComparer.Ordinal);
+            blockDeclarations[name] = blockDeclarations.GetValueOrDefault(name) | flags;
+        }
+
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
+                    RecordBlockDeclaration(interfaceDeclaration.Name.Value, SymbolFlags.Interface);
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         new InterfaceSymbol(interfaceDeclaration, _resolver),
@@ -3847,6 +3821,7 @@ internal sealed partial class ModuleBinder
                         !localVisibilityOnly && (implicitlyExports || IsExported(interfaceDeclaration.Modifiers)));
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
+                    RecordBlockDeclaration(typeAlias.Name.Value, SymbolFlags.TypeAlias);
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         new TypeAliasSymbol(typeAlias, _resolver),
@@ -3855,6 +3830,7 @@ internal sealed partial class ModuleBinder
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
+                    RecordBlockDeclaration(className, SymbolFlags.Class);
                     var classSymbol = new ClassSymbol(className, classDeclaration, _resolver);
                     var classValue = new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
@@ -3875,6 +3851,7 @@ internal sealed partial class ModuleBinder
                     break;
                 case EnumDeclarationSyntax enumDeclaration:
                     var enumSymbol = new EnumSymbol(enumDeclaration);
+                    RecordBlockDeclaration(enumDeclaration.Name.Value, SymbolFlagsAdapter.GetFlags(enumSymbol));
                     _resolver.RegisterNamespaceMember(
                         namespacePath,
                         enumSymbol,
@@ -3894,6 +3871,13 @@ internal sealed partial class ModuleBinder
                         var declaration = declarations[declarationIndex];
                         if (declaration.Name is IdentifierNameSyntax variableName)
                         {
+                            var variableFlags = variableStatement.DeclarationList.DeclarationKind switch
+                            {
+                                SyntaxKind.VarKeyword => SymbolFlags.FunctionScopedVariable,
+                                SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword => SymbolFlags.BlockScopedVariable,
+                                _ => SymbolFlags.None,
+                            };
+                            RecordBlockDeclaration(variableName.Value, variableFlags);
                             if (NamespaceValueExists(namespacePath, variableName.Value))
                             {
                                 NamespaceValuesOverriddenByValue.Add(
@@ -3919,6 +3903,7 @@ internal sealed partial class ModuleBinder
                     break;
                 case FunctionDeclarationSyntax functionDeclaration:
                     var functionName = functionDeclaration.Name.Value;
+                    RecordBlockDeclaration(functionName, SymbolFlags.Function);
                     var functionValue = new ValueSymbol(functionName, functionDeclaration.Name.Span)
                     {
                         Modifiers = functionDeclaration.Modifiers,
@@ -3944,6 +3929,7 @@ internal sealed partial class ModuleBinder
                     CollectEntityNameParts(entityName, entityParts);
                     if (entityParts.Count > 0)
                     {
+                        RecordBlockDeclaration(importEquals.Name.Value, SymbolFlags.Alias);
                         var aliasExported = !localVisibilityOnly &&
                             (implicitlyExports || IsExported(importEquals.Modifiers));
                         var entityNames = new string[entityParts.Count];
@@ -3957,6 +3943,13 @@ internal sealed partial class ModuleBinder
                             importEquals.Name.Value,
                             entityNames,
                             aliasExported);
+                        AddNamespaceAliasValidation(
+                            namespacePath,
+                            importEquals.Name.Value,
+                            entityNames,
+                            IsExported(importEquals.Modifiers),
+                            importEquals.Span,
+                            blockDeclarations!);
                     }
 
                     break;
@@ -3976,6 +3969,9 @@ internal sealed partial class ModuleBinder
                                                     _exportedNamespacePaths?.Contains(GetNamespacePathKey(nestedPath)) == true;
                     var nestedAmbient = isAmbientNamespace || (nestedDeclaration.Modifiers & SyntaxModifiers.Declare) != 0;
                     var nestedInstantiated = SymbolFlagsAdapter.IsInstantiatedNamespace(nestedBlock.Statements);
+                    RecordBlockDeclaration(
+                        nestedName.Value,
+                        nestedInstantiated ? SymbolFlags.ValueModule : SymbolFlags.NamespaceModule);
                     _resolver.RegisterNestedNamespace(nestedPath, nestedExported);
                     TrackNamespaceOrderingForNamespace(
                         GetNamespaceValueKey(namespacePath, nestedName.Value),
