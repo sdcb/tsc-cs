@@ -340,18 +340,41 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             }
         }
 
-        var firstDeclaration = allMatches[0].Symbol.Declaration;
-        var extends = allMatches.SelectMany(static match => match.Symbol.Declaration.Extends).ToArray();
-        var members = allMatches.SelectMany(static match => match.Symbol.Declaration.Members).ToArray();
-        var mergedDeclaration = new InterfaceDeclarationSyntax(
-            firstDeclaration.Source,
-            firstDeclaration.Span,
-            firstDeclaration.Modifiers,
-            firstDeclaration.Name,
-            parameterDeclaration.TypeParameters,
-            extends,
-            members);
-        return new InterfaceSymbol(mergedDeclaration, allMatches[0].Resolver);
+        // Keep each merged declaration paired with its original resolver. Global DOM/node
+        // augmentations frequently reference module-local aliases (for example @types/node's
+        // EventTarget extends __EventTarget); flattening them into one resolver loses that
+        // lexical module scope.
+        var declarations = new List<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)>();
+        foreach (var match in allMatches)
+        {
+            foreach (var merged in match.Symbol.AllDeclarations)
+            {
+                if (!declarations.Any(existing => ReferenceEquals(existing.Declaration, merged.Declaration)))
+                {
+                    declarations.Add(merged);
+                }
+            }
+        }
+
+        var baseIndex = declarations.FindIndex(item => ReferenceEquals(item.Declaration, parameterDeclaration));
+        if (baseIndex < 0)
+        {
+            baseIndex = 0;
+        }
+
+        var baseMatch = declarations[baseIndex];
+        var mergedSymbol = new InterfaceSymbol(baseMatch.Declaration, baseMatch.Resolver);
+        for (var i = 0; i < declarations.Count; i++)
+        {
+            if (i == baseIndex)
+            {
+                continue;
+            }
+
+            mergedSymbol.AddMergedDeclaration(declarations[i].Declaration, declarations[i].Resolver);
+        }
+
+        return mergedSymbol;
     }
 
     private static int GetMinTypeArgumentCount(IReadOnlyList<TypeParameterSyntax> typeParameters)

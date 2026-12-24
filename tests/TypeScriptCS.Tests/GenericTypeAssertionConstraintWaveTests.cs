@@ -49,6 +49,28 @@ public sealed class GenericTypeAssertionConstraintWaveTests
             CompileCheck(source));
     }
 
+    [Fact]
+    public void AllowsAssertionsWhenSourceMatchesPrimitiveOrUnionConstraintConstituents()
+    {
+        const string source = """
+            class A { foo = ""; }
+            class B extends A { bar = 1; }
+            class C extends A { baz = 1; }
+            function primitiveUnion<K extends PropertyKey>(x: string | symbol) { return x as K; }
+            function primitiveConstraint<K extends string>(x: string | symbol) { return x as K; }
+            function unionAllowed<T extends A | B>(x: B) { return x as T; }
+            function unionRejected<T extends A | B>(x: C) { return x as T; }
+            function intersectionAllowed<T extends A & B>(x: A) { return x as T; }
+            """;
+
+        Assert.Equal(
+            [
+                (2352, "Conversion of type 'C' to type 'T' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n" +
+                       "  'C' is assignable to the constraint of type 'T', but 'T' could be instantiated with a different subtype of constraint 'A | B'."),
+            ],
+            CompileCheck(source));
+    }
+
     private static IReadOnlyList<(int Code, string Message)> CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

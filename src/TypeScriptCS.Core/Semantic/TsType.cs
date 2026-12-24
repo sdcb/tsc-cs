@@ -6774,6 +6774,88 @@ public static class TypeRelations
                     continuation,
                     depth + 1);
             }
+
+            if (!AllTargetsMapped(targetIdentities, mapping))
+            {
+                InferFromObjectIndexTypes(
+                    contextualObject,
+                    sourceObject,
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth + 1);
+            }
+        }
+    }
+
+    private static void InferFromObjectIndexTypes(
+        ObjectType contextualObject,
+        ObjectType sourceObject,
+        Dictionary<object, TsType> mapping,
+        HashSet<object> targetIdentities,
+        InferenceContinuation continuation,
+        int depth)
+    {
+        if (contextualObject.IndexSignatures.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var targetSignature in contextualObject.IndexSignatures)
+        {
+            if (AllTargetsMapped(targetIdentities, mapping))
+            {
+                return;
+            }
+
+            if (!MayContainUnmappedTypeParameter(
+                    targetSignature.ValueType,
+                    targetIdentities,
+                    mapping,
+                    continuation.ActiveChecks))
+            {
+                continue;
+            }
+
+            var isNumericTarget = targetSignature.KeyType.DisplayName == "number";
+            List<TsType>? candidates = null;
+            foreach (var property in sourceObject.Properties)
+            {
+                if ((isNumericTarget && !IsNumericPropertyName(property.Name)) ||
+                    property.Type is DeferredType)
+                {
+                    continue;
+                }
+
+                (candidates ??= []).Add(property.Type);
+            }
+
+            foreach (var sourceSignature in sourceObject.IndexSignatures)
+            {
+                var sourceKeyName = sourceSignature.KeyType.DisplayName;
+                if (isNumericTarget
+                        ? sourceKeyName != "number"
+                        : sourceKeyName is not ("string" or "number"))
+                {
+                    continue;
+                }
+
+                (candidates ??= []).Add(sourceSignature.ValueType);
+            }
+
+            if (candidates is { Count: > 0 })
+            {
+                var candidateType = candidates.Count == 1
+                    ? candidates[0]
+                    : new UnionType(candidates);
+                InferFromType(
+                    targetSignature.ValueType,
+                    candidateType,
+                    mapping,
+                    targetIdentities,
+                    continuation,
+                    depth);
+            }
         }
     }
 

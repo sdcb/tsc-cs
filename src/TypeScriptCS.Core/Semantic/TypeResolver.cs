@@ -1731,7 +1731,7 @@ public sealed class TypeResolver
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private TextSpan? _currentTypeReferenceSpan;
 
-    private bool PreferLibraryTypes =>
+    internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
     public Func<string, ValueSymbol?>? LocalValueLookup { get; set; }
@@ -6122,7 +6122,7 @@ public sealed class TypeResolver
         return new ResolvedObjectMembers(mergedProperties, indexSignatures, callSignatures, constructSignatures);
     }
 
-    private static bool ShouldPreserveOverloadSet(
+    internal static bool ShouldPreserveOverloadSet(
         IReadOnlyList<FunctionType> existing,
         IReadOnlyList<FunctionType> incoming)
     {
@@ -6151,7 +6151,7 @@ public sealed class TypeResolver
         return all.All(signature => signature.Parameters.Count == all[0].Parameters.Count);
     }
 
-    private static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
+    internal static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
     {
         // The checker's contextual callback inference recognizes Iterable<T> directly, while
         // ArrayLike<T> is matched through its index signature. When declaration merging supplies
@@ -6175,14 +6175,14 @@ public sealed class TypeResolver
             .ToArray();
     }
 
-    private static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch
+    internal static IReadOnlyList<FunctionType>? GetMethodOverloads(TsType type) => type switch
     {
         FunctionType function => [function],
         ObjectType { Name: not null, CallSignatures.Count: > 0, Properties.Count: 0, ConstructSignatures.Count: 0 } overloads => overloads.CallSignatures,
         _ => null,
     };
 
-    private static bool HasTypePredicateSignature(FunctionType signature) =>
+    internal static bool HasTypePredicateSignature(FunctionType signature) =>
         signature.TypePredicate is not null ||
         signature.Parameters.Any(static parameter =>
             parameter.Type is FunctionType { TypePredicate: not null });

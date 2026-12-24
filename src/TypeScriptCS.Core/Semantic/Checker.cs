@@ -11671,6 +11671,14 @@ public sealed partial class Checker
             }
 
             owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            if (IsOpaqueExportEqualsNamespaceProperty(valueSymbol) &&
+                TryResolveExportEqualsNamespaceMember(namespaceType.Target, access.Name.Value) is { } recovered)
+            {
+                owner = recovered.Owner;
+                valueSymbol = recovered.Symbol;
+                owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            }
+
             if (valueSymbol is ImportedValueSymbol imported && imported.Issue != ImportedValueIssue.None)
             {
                 if (imported.Issue == ImportedValueIssue.OnlyType)
@@ -11729,6 +11737,14 @@ public sealed partial class Checker
             }
 
             owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            if (IsOpaqueExportEqualsNamespaceProperty(valueSymbol) &&
+                TryResolveExportEqualsNamespaceMember(namespaceType.Target, memberName) is { } recovered)
+            {
+                owner = recovered.Owner;
+                valueSymbol = recovered.Symbol;
+                owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            }
+
             if (valueSymbol is ImportedValueSymbol { Issue: not ImportedValueIssue.None })
             {
                 memberType = ErrorType.Instance;
@@ -13483,18 +13499,33 @@ public sealed partial class Checker
         if (target is TypeParameterType { ActualConstraint: { } targetConstraint })
         {
             targetConstraint = TypeRelations.Materialize(targetConstraint);
-            return TypeRelations.IsAssignableTo(source, targetConstraint) &&
-                   TypeRelations.IsAssignableTo(targetConstraint, source);
+            return AssertionComparableToConstraint(source, targetConstraint);
         }
 
         if (source is TypeParameterType { ActualConstraint: { } sourceConstraint })
         {
             sourceConstraint = TypeRelations.Materialize(sourceConstraint);
-            return TypeRelations.IsAssignableTo(target, sourceConstraint) &&
-                   TypeRelations.IsAssignableTo(sourceConstraint, target);
+            return AssertionComparableToConstraint(target, sourceConstraint);
         }
 
         return TypeRelations.AreComparable(source, target);
+    }
+
+    private static bool AssertionComparableToConstraint(TsType source, TsType rawConstraint)
+    {
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        if (constraint is UnionType union)
+        {
+            return union.Types.Any(member => AssertionComparableToConstraint(source, member));
+        }
+
+        if (constraint is IntersectionType intersection)
+        {
+            return intersection.Types.Any(member => AssertionComparableToConstraint(source, member));
+        }
+
+        return TypeRelations.IsAssignableTo(source, constraint) &&
+               (constraint is PrimitiveType || TypeRelations.IsAssignableTo(constraint, source));
     }
 
     private TsType CheckClassExpression(ClassExpressionSyntax expression)

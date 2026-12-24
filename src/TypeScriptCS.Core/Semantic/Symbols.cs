@@ -438,7 +438,7 @@ public sealed class InterfaceSymbol : TypeSymbol
                     return additional;
                 }
 
-                members = MergeObjectMembers(members, additional);
+                members = MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
             }
 
             return resolved = members;
@@ -455,14 +455,41 @@ public sealed class InterfaceSymbol : TypeSymbol
             constructSignatureResolver: () => GetMembers().ConstructSignatures);
     }
 
-    internal static ResolvedObjectMembers MergeObjectMembers(ResolvedObjectMembers primary, ResolvedObjectMembers additional)
+    internal static ResolvedObjectMembers MergeObjectMembers(
+        ResolvedObjectMembers primary,
+        ResolvedObjectMembers additional,
+        bool preferLibraryTypes)
     {
         var properties = new List<TsProperty>(primary.Properties);
         foreach (var property in additional.Properties)
         {
-            if (!properties.Any(existing => existing.Name == property.Name))
+            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            if (existingIndex < 0)
             {
                 properties.Add(property);
+                continue;
+            }
+
+            var existingProperty = properties[existingIndex];
+            var existingOverloads = TypeResolver.GetMethodOverloads(existingProperty.Type);
+            var incomingOverloads = TypeResolver.GetMethodOverloads(property.Type);
+            if (existingOverloads is not null &&
+                incomingOverloads is not null &&
+                (existingOverloads.Any(TypeResolver.HasTypePredicateSignature) ||
+                 incomingOverloads.Any(TypeResolver.HasTypePredicateSignature) ||
+                 preferLibraryTypes && TypeResolver.ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
+            {
+                properties[existingIndex] = property with
+                {
+                    Type = new ObjectType(
+                        property.Name,
+                        callSignatures: TypeResolver.OrderMergedOverloads(
+                            [.. existingOverloads, .. incomingOverloads])),
+                };
+            }
+            else
+            {
+                properties[existingIndex] = property;
             }
         }
 
@@ -849,7 +876,7 @@ public sealed class ClassSymbol : TypeSymbol
                     return additional;
                 }
 
-                members = InterfaceSymbol.MergeObjectMembers(members, additional);
+                members = InterfaceSymbol.MergeObjectMembers(members, additional, merged.Resolver.PreferLibraryTypes);
             }
 
             return resolved = members;
