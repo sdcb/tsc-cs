@@ -1163,6 +1163,8 @@ internal sealed partial class ModuleBinder
     private List<StarExportDirective>? _starExports;
     private List<ImportValidation>? _importValidations;
     private List<ImportBindingInfo>? _importBindings;
+    private List<ImportEqualsBindingInfo>? _importEqualsBindings;
+    private Dictionary<string, ModuleBinder>? _typeOnlyImportEqualsTargets;
     private Dictionary<string, SourceModule>? _cjsDefaultWrapperLocals;
     private Dictionary<string, SourceModule>? _namespaceImports;
     private Dictionary<string, ExportBinding>? _unknownExportBindings;
@@ -1204,6 +1206,7 @@ internal sealed partial class ModuleBinder
     private List<StarExportDirective> StarExports => _starExports ??= [];
     private List<ImportValidation> ImportValidations => _importValidations ??= [];
     private List<ImportBindingInfo> ImportBindings => _importBindings ??= [];
+    private List<ImportEqualsBindingInfo> ImportEqualsBindings => _importEqualsBindings ??= [];
     private Dictionary<string, SourceModule> CjsDefaultWrapperLocals =>
         _cjsDefaultWrapperLocals ??= new Dictionary<string, SourceModule>(StringComparer.Ordinal);
     private Dictionary<string, SourceModule> NamespaceImports =>
@@ -2437,10 +2440,95 @@ internal sealed partial class ModuleBinder
             Report(edge.SpecifierSpan, 1471, DiagnosticMessages.Format(1471, edge.Specifier));
         }
 
+        if (isExternalModule)
+        {
+            ImportEqualsBindings.Add(new ImportEqualsBindingInfo(
+                target.Binder,
+                importEquals.Name.Value,
+                importEquals.Span,
+                importEquals.IsTypeOnly));
+        }
+
         var symbol = new NamespaceValueSymbol(isExternalModule ? target.Binder : null, importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
         symbol.Type = symbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
         symbol.IsTypeResolved = true;
+
+        if (CanMergeTypeOnlyImportEqualsWithLocalValue(importEquals, target))
+        {
+            // A type-only import-equals contributes only type meaning. When the required
+            // module exports a pure type, a local value of the same name remains legal.
+            (_typeOnlyImportEqualsTargets ??= new Dictionary<string, ModuleBinder>(StringComparer.Ordinal))
+                [importEquals.Name.Value] = target.Binder;
+            return;
+        }
+
         RegisterImportedValue(symbol);
+    }
+
+    private bool CanMergeTypeOnlyImportEqualsWithLocalValue(
+        ImportEqualsDeclarationSyntax importEquals,
+        SourceModule target)
+    {
+        if (!importEquals.IsTypeOnly ||
+            !_module.Values.TryGetValue(importEquals.Name.Value, out var existingValue) ||
+            existingValue is NamespaceValueSymbol or ImportedValueSymbol ||
+            _typeOnlyImportEqualsTargets?.ContainsKey(importEquals.Name.Value) == true)
+        {
+            return false;
+        }
+
+        var localFlags = SymbolFlagsAdapter.GetFlags(existingValue);
+        if (_module.Types.TryGetValue(importEquals.Name.Value, out var localType))
+        {
+            localFlags |= SymbolFlagsAdapter.GetFlags(localType);
+        }
+
+        var excludedMeanings = GetExcludedAliasMeanings(localFlags);
+        if (excludedMeanings == SymbolFlags.None)
+        {
+            return false;
+        }
+
+        var targetFlags = GetDirectExportEqualsTargetFlags(target.Binder);
+        return targetFlags != SymbolFlags.None &&
+               !targetFlags.IsValue() &&
+               (targetFlags & excludedMeanings) == SymbolFlags.None;
+    }
+
+    private static SymbolFlags GetDirectExportEqualsTargetFlags(ModuleBinder target)
+    {
+        var statements = target.Module.Syntax.Statements;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            if (statements[i] is not ExportAssignmentSyntax
+                {
+                    IsExportEquals: true,
+                    Expression: IdentifierExpressionSyntax identifier,
+                })
+            {
+                continue;
+            }
+
+            var flags = SymbolFlags.None;
+            if (target.Module.Types.TryGetValue(identifier.Value, out var typeSymbol))
+            {
+                flags |= SymbolFlagsAdapter.GetFlags(typeSymbol);
+            }
+
+            if (target.Module.Values.TryGetValue(identifier.Value, out var valueSymbol))
+            {
+                if (valueSymbol is NamespaceValueSymbol or ImportedValueSymbol)
+                {
+                    return SymbolFlags.None;
+                }
+
+                flags |= SymbolFlagsAdapter.GetFlags(valueSymbol);
+            }
+
+            return flags;
+        }
+
+        return SymbolFlags.None;
     }
 
     private void BindEntityImportEquals(ImportEqualsDeclarationSyntax importEquals, NameSyntax entityName)
@@ -3037,6 +3125,28 @@ internal sealed partial class ModuleBinder
                 }
             }
         }
+
+        if (verbatim && !_module.IsAmbientContext && _importEqualsBindings is not null)
+        {
+            foreach (var binding in _importEqualsBindings)
+            {
+                if (binding.IsTypeOnly)
+                {
+                    continue;
+                }
+
+                var targetResolution = ResolveModuleExportValueClassification(
+                    binding.Target,
+                    new HashSet<ModuleBinder>());
+                if (!targetResolution.HasValueMeaning)
+                {
+                    Report(
+                        binding.NodeSpan,
+                        1484,
+                        DiagnosticMessages.Format(1484, binding.LocalName));
+                }
+            }
+        }
     }
 
     private bool LooksLikeGlobalValueUse(string name)
@@ -3471,6 +3581,8 @@ internal sealed partial class ModuleBinder
 
     private void BindExportEquals(ExportAssignmentSyntax assignment)
     {
+        ValidateVerbatimExportEquals(assignment);
+
         if (assignment.Expression is IdentifierExpressionSyntax identifier &&
             _module.Values.TryGetValue(identifier.Value, out var existing))
         {
@@ -3551,6 +3663,203 @@ internal sealed partial class ModuleBinder
         // export = globalThis.console and similar ambient expressions cannot be resolved
         // syntactically here; behave as an ambient module whose unknown members are any.
         _exportEqualsUnknown = true;
+    }
+
+    private void ValidateVerbatimExportEquals(ExportAssignmentSyntax assignment)
+    {
+        if (!Context.Options.EffectiveVerbatimModuleSyntax ||
+            _module.IsAmbientContext ||
+            _parentNamespaceBinder is not null ||
+            assignment.Expression is not IdentifierExpressionSyntax identifier)
+        {
+            return;
+        }
+
+        var resolution = ClassifyExportEqualsIdentifier(
+            identifier.Value,
+            new HashSet<ModuleBinder>());
+        if (!resolution.HasSymbol)
+        {
+            return;
+        }
+
+        if (!resolution.HasValueMeaning)
+        {
+            Report(identifier.Span, 1282, DiagnosticMessages.Format(1282, identifier.Value));
+        }
+        else if (resolution.HasTypeOnlyValueAlias)
+        {
+            Report(identifier.Span, 1283, DiagnosticMessages.Format(1283, identifier.Value));
+        }
+    }
+
+    private ExportEqualsClassification ClassifyExportEqualsIdentifier(
+        string name,
+        HashSet<ModuleBinder> activeModules)
+    {
+        var hasValue = _module.Values.TryGetValue(name, out var valueSymbol);
+        var hasType = _module.Types.ContainsKey(name);
+        ModuleBinder? pendingTarget = null;
+        var hasPendingAlias = _typeOnlyImportEqualsTargets is not null &&
+                              _typeOnlyImportEqualsTargets.TryGetValue(name, out pendingTarget);
+        if (!hasValue && !hasType && !hasPendingAlias)
+        {
+            return default;
+        }
+
+        var hasValueMeaning = false;
+        var hasTypeOnlyValueAlias = false;
+        if (hasValue && valueSymbol is not null)
+        {
+            var valueResolution = ClassifyLocalValueSymbol(valueSymbol, activeModules);
+            hasValueMeaning |= valueResolution.HasValueMeaning;
+            hasTypeOnlyValueAlias |= valueResolution.HasTypeOnlyValueAlias;
+        }
+
+        if (hasPendingAlias && pendingTarget is not null)
+        {
+            var aliasResolution = ResolveModuleExportValueClassification(pendingTarget, activeModules);
+            hasValueMeaning |= aliasResolution.HasValueMeaning;
+            hasTypeOnlyValueAlias |= aliasResolution.HasValueMeaning;
+        }
+
+        return new ExportEqualsClassification(
+            HasSymbol: true,
+            hasValueMeaning,
+            hasTypeOnlyValueAlias);
+    }
+
+    private AliasValueClassification ClassifyLocalValueSymbol(
+        ValueSymbol symbol,
+        HashSet<ModuleBinder> activeModules)
+    {
+        switch (symbol)
+        {
+            case ImportedValueSymbol imported:
+                return ClassifyImportedValueSymbol(
+                    imported,
+                    activeModules,
+                    new HashSet<ImportedValueSymbol>(ReferenceEqualityComparer.Instance));
+            case NamespaceValueSymbol namespaceValue:
+                return ClassifyNamespaceValueSymbol(namespaceValue, activeModules);
+            default:
+                var flags = SymbolFlagsAdapter.GetFlags(symbol);
+                return new AliasValueClassification(
+                    HasValueMeaning: flags.IsNone() || flags.IsValue(),
+                    HasTypeOnlyValueAlias: false);
+        }
+    }
+
+    private AliasValueClassification ClassifyImportedValueSymbol(
+        ImportedValueSymbol imported,
+        HashSet<ModuleBinder> activeModules,
+        HashSet<ImportedValueSymbol> activeAliases)
+    {
+        if (imported.Target is null)
+        {
+            return UnknownAliasValue;
+        }
+
+        var current = imported;
+        var sawTypeOnly = imported.IsTypeOnlyImport;
+        while (true)
+        {
+            if (!activeAliases.Add(current) || current.Target is null)
+            {
+                return UnknownAliasValue;
+            }
+
+            var result = Context.LookupExport(current.Target, current.ExportName);
+            if (result.Status != ExportLookupStatus.Found || result.Binding is not { } binding)
+            {
+                return UnknownAliasValue;
+            }
+
+            sawTypeOnly |= binding.IsTypeOnly;
+            switch (binding.ValueSymbol)
+            {
+                case ImportedValueSymbol nested:
+                    sawTypeOnly |= nested.IsTypeOnlyImport;
+                    current = nested;
+                    continue;
+                case NamespaceValueSymbol namespaceValue:
+                    sawTypeOnly |= namespaceValue.IsTypeOnlyImport;
+                    var namespaceResolution = ClassifyNamespaceValueSymbol(namespaceValue, activeModules);
+                    return new AliasValueClassification(
+                        namespaceResolution.HasValueMeaning,
+                        namespaceResolution.HasValueMeaning &&
+                        (sawTypeOnly || namespaceResolution.HasTypeOnlyValueAlias));
+                case ValueSymbol valueSymbol:
+                    var valueResolution = ClassifyLocalValueSymbol(valueSymbol, activeModules);
+                    return new AliasValueClassification(
+                        valueResolution.HasValueMeaning,
+                        valueResolution.HasValueMeaning &&
+                        (sawTypeOnly || valueResolution.HasTypeOnlyValueAlias));
+                default:
+                    return new AliasValueClassification(
+                        HasValueMeaning: false,
+                        HasTypeOnlyValueAlias: false);
+            }
+        }
+    }
+
+    private AliasValueClassification ClassifyNamespaceValueSymbol(
+        NamespaceValueSymbol symbol,
+        HashSet<ModuleBinder> activeModules)
+    {
+        if (symbol.Target is null)
+        {
+            return UnknownAliasValue;
+        }
+
+        var target = ResolveModuleExportValueClassification(symbol.Target, activeModules);
+        return new AliasValueClassification(
+            target.HasValueMeaning,
+            target.HasValueMeaning && (symbol.IsTypeOnlyImport || target.HasTypeOnlyValueAlias));
+    }
+
+    private AliasValueClassification ResolveModuleExportValueClassification(
+        ModuleBinder target,
+        HashSet<ModuleBinder> activeModules)
+    {
+        if (!activeModules.Add(target))
+        {
+            return UnknownAliasValue;
+        }
+
+        try
+        {
+            var statements = target.Module.Syntax.Statements;
+            for (var i = 0; i < statements.Count; i++)
+            {
+                if (statements[i] is not ExportAssignmentSyntax { IsExportEquals: true } assignment)
+                {
+                    continue;
+                }
+
+                if (assignment.Expression is not IdentifierExpressionSyntax identifier)
+                {
+                    return UnknownAliasValue;
+                }
+
+                var resolution = target.ClassifyExportEqualsIdentifier(identifier.Value, activeModules);
+                return resolution.HasSymbol
+                    ? new AliasValueClassification(
+                        resolution.HasValueMeaning,
+                        resolution.HasTypeOnlyValueAlias)
+                    : UnknownAliasValue;
+            }
+
+            // With no `export =`, an import-equals alias resolves to the external module
+            // symbol, which has value meaning even when the module has only type exports.
+            return new AliasValueClassification(
+                HasValueMeaning: true,
+                HasTypeOnlyValueAlias: false);
+        }
+        finally
+        {
+            activeModules.Remove(target);
+        }
     }
 
     private List<TsProperty> CollectMergedNamespaceProperties(string name)
@@ -5437,6 +5746,24 @@ internal sealed partial class ModuleBinder
         bool IsDefault,
         bool IsNamespace,
         bool UseNodeCjsDefaultWrapper);
+
+    private sealed record ImportEqualsBindingInfo(
+        ModuleBinder Target,
+        string LocalName,
+        TextSpan NodeSpan,
+        bool IsTypeOnly);
+
+    private readonly record struct AliasValueClassification(
+        bool HasValueMeaning,
+        bool HasTypeOnlyValueAlias);
+
+    private readonly record struct ExportEqualsClassification(
+        bool HasSymbol,
+        bool HasValueMeaning,
+        bool HasTypeOnlyValueAlias);
+
+    private static readonly AliasValueClassification UnknownAliasValue =
+        new(HasValueMeaning: true, HasTypeOnlyValueAlias: false);
 
     private sealed record EntityImportValidation(
         ModuleBinder Target,
