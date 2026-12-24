@@ -365,3 +365,38 @@ with 0 regressions, 0 new skips, 0 missing expected cases, and 0 runner
 integrity failures. Final Native AOT, binary/resource measurements, repeated
 full-chain performance sampling, and final report remain in the 08:00–09:00
 acceptance window.
+
+### New-goal alignment and performance notes (08:55)
+
+- `425f0fd` — Added full-chain phase timing (`--phaseTimings` on the CLI and
+  `CompilationPhaseTimings` in Core), removed LINQ allocation/ordering hot
+  paths in `UnionType`, declaration variable emission, contextual expression
+  registration, and reference-directive scans. Also closed root causes found
+  by four newly frozen projects: default type-alias exports, `export =`
+  namespace type faces, numeric enum member comparability, object spread
+  TS2783 spans, skipLibCheck suppression, `declare global` namespaces,
+  static-method `this` typing, cross-module global namespace merging, and
+  explicit `types`/`typeRoots` resolution.
+- `0719667` — Froze `sonner` (TSX/React), `tsyringe` (NodeNext/CJS plus
+  decorators), `class-transformer` (CJS decorators and source maps), and
+  `microsoft/tsdoc` (monorepo publication package), with verified source and
+  config hashes. Oracle diagnostics are 0 for all four; candidate diagnostics
+  at this checkpoint are approximately 3 / 14 / 24 / 21 after the first
+  alignment pass (all are real source or inference gaps, not relaxed checks).
+- `3dfcf33` — Declaration files matched by explicit-extension include globs
+  are now root files (restoring ambient `reflect-metadata` globals), and
+  callable/constructable object types gain Function/Object members and
+  constructor-to-object assignability. Full xUnit suite: 1,027 passed.
+- AOT phase timings (warm process, native binary): medium 114 ms total
+  (graph 8.4, bind 8.1, check 29.0, emit 68.3); declarations 83 ms total
+  (graph 8.7, bind 8.6, check 28.4, emit 37.2); huge-file 313 ms total
+  (graph 29.8, bind 6.5, check 169.7, emit 106.9). Two full benchmark runs
+  after `425f0fd` measured huge-file ~311–313 ms (vs ~360–363 ms before),
+  medium ~142–144 ms, declarations ~106–109 ms, version ~19 ms, and native
+  binary 11.76 MiB versus Go's 28.10 MiB.
+- Remaining architecture gaps in this window: Checker.Flow is still the
+  `FlowState` approximation rather than a FlowNode CFG; RelationCache is not
+  wired into hot relations; project references/incremental reuse/checker pool
+  are absent; declaration emit is not the upstream transform pipeline; and
+  the four new projects still expose flow narrowing, type-predicate, generic
+  inference, decorator/type-relation, and intrinsic-member gaps.
