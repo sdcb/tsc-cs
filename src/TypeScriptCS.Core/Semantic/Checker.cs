@@ -14876,6 +14876,7 @@ public sealed partial class Checker
                 {
                     _flow.Assigned[logicalSymbol] = true;
                     SetFlowType(_flow, logicalSymbol, WidenForAssignment(logicalRightType, logicalSymbol.Type, reduceToDeclared: true));
+                    ClearFlowPathsForSymbol(_flow, logicalSymbol);
                 }
                 else if (logicalTarget.Path is { Root: not null } logicalPath && logicalTarget.Type is not null)
                 {
@@ -15010,6 +15011,7 @@ public sealed partial class Checker
             // Provenance: internal/checker/flow.go getAssignmentReducedType. A failed
             // assignment keeps the declared type instead of narrowing to the right-hand side.
             SetFlowType(_flow, symbol, relationFailed ? symbol.Type : WidenForAssignment(rightType, symbol.Type, reduceToDeclared: true));
+            ClearFlowPathsForSymbol(_flow, symbol);
         }
         else if (target.Path is { Root: not null } path && target.Type is not null)
         {

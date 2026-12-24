@@ -289,7 +289,8 @@ public sealed partial class Checker
             null => false,
             LiteralType => true,
             UnionType union => ShouldPreserveLiteralInUnion(union),
-            TypeParameterType or DeferredType => true,
+            TypeParameterType or DeferredType or KeyOfType or IndexedAccessType => true,
+            PrimitiveType { DisplayName: "unknown" } => true,
             _ => false,
         };
     }
@@ -301,6 +302,14 @@ public sealed partial class Checker
         {
             if (member is PrimitiveType { DisplayName: "null" or "undefined" })
             {
+                continue;
+            }
+
+            if (member is ObjectType or IntersectionType or FunctionType or ConstructorType or ArrayType or TupleType)
+            {
+                // A union such as StringValidation = "email" | ... | { includes: string }
+                // still gives a contextual literal slot to a string literal; structural
+                // object constituents do not force that fresh literal to widen.
                 continue;
             }
 
@@ -2810,7 +2819,7 @@ public sealed partial class Checker
         return property.Type;
     }
 
-    private static bool TryGetContextualObjectType(
+    private bool TryGetContextualObjectType(
         TsType rawContext,
         out ObjectType objectContext,
         ObjectLiteralExpressionSyntax? literal = null)
@@ -2830,7 +2839,7 @@ public sealed partial class Checker
 
         if (context is TypeParameterType { Constraint: { } constraint })
         {
-            return TryGetContextualObjectType(constraint, out objectContext);
+            return TryGetContextualObjectType(constraint, out objectContext, literal);
         }
 
         if (context is not UnionType union)
@@ -2839,42 +2848,159 @@ public sealed partial class Checker
             return false;
         }
 
-        var objectTypes = new List<ObjectType>();
+        var candidates = new List<TsType>();
         var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
-        CollectObjectTypes(union);
-        var objects = objectTypes.ToArray();
-        if (objects.Length == 0)
+        CollectContextObjectCandidates(union, candidates, active, 0);
+        if (candidates.Count == 0)
         {
             objectContext = null!;
             return false;
         }
 
-        if (objects.Length == 1)
+        if (candidates.Count == 1)
         {
-            objectContext = objects[0];
-            return true;
+            return TryBuildContextObjectFromCandidate(candidates[0], candidates[0].DisplayName, out objectContext);
         }
 
-        if (literal is not null &&
-            TrySelectDiscriminatedContextualObject(literal, objects, out objectContext))
+        var reduced = literal is null
+            ? candidates
+            : ReduceContextCandidatesByDiscriminants(literal, candidates);
+        var wasReduced = reduced.Count < candidates.Count;
+        if (reduced.Count == 1)
         {
-            return true;
+            return TryBuildContextObjectFromCandidate(reduced[0], reduced[0].DisplayName, out objectContext);
         }
 
-        var propertyNames = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var obj in objects)
+        var displayName = wasReduced ? GetReducedContextUnionDisplayName(reduced) : union.AliasDisplayName;
+        objectContext = CreateCollapsedContextObject(reduced, displayName);
+        return true;
+
+        void CollectContextObjectCandidates(TsType rawType, List<TsType> result, HashSet<TsType> seen, int depth)
         {
-            foreach (var property in obj.Properties)
+            var type = TypeRelations.Materialize(rawType);
+            if (depth > 32 || !seen.Add(type))
             {
-                propertyNames.Add(property.Name);
+                return;
+            }
+
+            try
+            {
+                if (type is ObjectType)
+                {
+                    result.Add(type);
+                    return;
+                }
+
+                if (type is IntersectionType intersection)
+                {
+                    if (IsExcessPropertyCheckTargetType(intersection))
+                    {
+                        result.Add(intersection);
+                    }
+
+                    return;
+                }
+
+                if (type is TypeParameterType { Constraint: { } constraint })
+                {
+                    CollectContextObjectCandidates(constraint, result, seen, depth + 1);
+                    return;
+                }
+
+                if (type is UnionType nested)
+                {
+                    foreach (var member in nested.Types)
+                    {
+                        CollectContextObjectCandidates(member, result, seen, depth + 1);
+                    }
+                }
+            }
+            finally
+            {
+                seen.Remove(type);
+            }
+        }
+    }
+
+    private static bool IsExcessPropertyCheckTargetType(TsType rawType, int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType => true,
+            IntersectionType intersection => intersection.Types.All(member =>
+                IsExcessPropertyCheckTargetType(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } =>
+                IsExcessPropertyCheckTargetType(constraint, depth + 1),
+            _ => false,
+        };
+    }
+
+    private static bool TryBuildContextObjectFromCandidate(
+        TsType candidate,
+        string? displayName,
+        out ObjectType objectContext)
+    {
+        if (TypeRelations.Materialize(candidate) is ObjectType directObject)
+        {
+            objectContext = directObject;
+            return true;
+        }
+
+        if (!TryCollectContextFields(candidate, out var properties, out var indexTypes))
+        {
+            objectContext = null!;
+            return false;
+        }
+
+        objectContext = new ObjectType(
+            null,
+            () => properties,
+            indexValueType: indexTypes.Count == 0 ? null : CreateCollapsedUnion(indexTypes))
+        {
+            AliasDisplayName = displayName,
+        };
+        return true;
+    }
+
+    private static ObjectType CreateCollapsedContextObject(
+        IReadOnlyList<TsType> candidates,
+        string? displayName)
+    {
+        var candidateProperties = new List<IReadOnlyList<TsProperty>>(candidates.Count);
+        var indexTypes = new List<TsType>();
+        foreach (var candidate in candidates)
+        {
+            if (TryCollectContextFields(candidate, out var properties, out var candidateIndexTypes))
+            {
+                candidateProperties.Add(properties);
+                indexTypes.AddRange(candidateIndexTypes);
             }
         }
 
-        var properties = new List<TsProperty>(propertyNames.Count);
+        var propertyNames = new List<string>();
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var properties in candidateProperties)
+        {
+            foreach (var property in properties)
+            {
+                if (seenNames.Add(property.Name))
+                {
+                    propertyNames.Add(property.Name);
+                }
+            }
+        }
+
+        var mergedProperties = new List<TsProperty>(propertyNames.Count);
         foreach (var name in propertyNames)
         {
-            var contributions = objects
-                .Select(obj => obj.Properties.FirstOrDefault(property => property.Name == name))
+            var contributions = candidateProperties
+                .Select(properties => properties.FirstOrDefault(property => property.Name == name))
                 .Where(static property => property is not null)
                 .Select(static property => property!)
                 .ToArray();
@@ -2883,63 +3009,363 @@ public sealed partial class Checker
                 continue;
             }
 
-            properties.Add(new TsProperty(
+            mergedProperties.Add(new TsProperty(
                 name,
                 CreateCollapsedUnion(contributions.Select(static property => property.Type)),
-                contributions.Length < objects.Length || contributions.Any(static property => property.IsOptional),
+                contributions.Length < candidateProperties.Count || contributions.Any(static property => property.IsOptional),
                 contributions.All(static property => property.IsReadonly)));
         }
 
-        var indexTypes = objects
-            .Select(static obj => obj.GetIndexValueType(PrimitiveType.String) ?? obj.IndexValueType)
-            .Where(static type => type is not null)
-            .Select(static type => type!)
-            .ToArray();
-        objectContext = new ObjectType(
-            union.AliasDisplayName,
-            () => properties,
-            indexValueType: indexTypes.Length == 0 ? null : CreateCollapsedUnion(indexTypes))
+        return new ObjectType(
+            null,
+            () => mergedProperties,
+            indexValueType: indexTypes.Count == 0 ? null : CreateCollapsedUnion(indexTypes))
         {
-            AliasDisplayName = union.AliasDisplayName,
+            AliasDisplayName = displayName,
         };
-        return true;
+    }
 
-        void CollectObjectTypes(TsType rawType)
+    private static bool TryCollectContextFields(
+        TsType rawType,
+        out List<TsProperty> properties,
+        out List<TsType> indexTypes,
+        int depth = 0)
+    {
+        properties = [];
+        indexTypes = [];
+        if (depth > 32)
         {
-            var type = TypeRelations.Materialize(rawType);
-            if (!active.Add(type))
-            {
-                return;
-            }
+            return false;
+        }
 
-            try
-            {
-                if (type is ObjectType obj)
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType obj:
+                properties.AddRange(obj.Properties);
+                if ((obj.GetIndexValueType(PrimitiveType.String) ?? obj.IndexValueType) is { } indexValueType)
                 {
-                    objectTypes.Add(obj);
-                    return;
+                    indexTypes.Add(indexValueType);
                 }
 
-                if (type is TypeParameterType { Constraint: { } constraint })
+                return true;
+            case IntersectionType intersection:
+                var byName = new Dictionary<string, TsProperty>(StringComparer.Ordinal);
+                var nameOrder = new List<string>();
+                foreach (var member in intersection.Types)
                 {
-                    CollectObjectTypes(constraint);
-                    return;
-                }
-
-                if (type is UnionType nested)
-                {
-                    foreach (var member in nested.Types)
+                    if (!TryCollectContextFields(member, out var memberProperties, out var memberIndexTypes, depth + 1))
                     {
-                        CollectObjectTypes(member);
+                        return false;
+                    }
+
+                    indexTypes.AddRange(memberIndexTypes);
+                    foreach (var property in memberProperties)
+                    {
+                        if (byName.TryGetValue(property.Name, out var existing))
+                        {
+                            byName[property.Name] = existing with
+                            {
+                                Type = IntersectionType.CreateNormalized([existing.Type, property.Type]),
+                                IsOptional = existing.IsOptional && property.IsOptional,
+                                IsReadonly = existing.IsReadonly && property.IsReadonly,
+                            };
+                        }
+                        else
+                        {
+                            byName[property.Name] = property;
+                            nameOrder.Add(property.Name);
+                        }
                     }
                 }
-            }
-            finally
-            {
-                active.Remove(type);
-            }
+
+                foreach (var name in nameOrder)
+                {
+                    properties.Add(byName[name]);
+                }
+
+                return true;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryCollectContextFields(constraint, out properties, out indexTypes, depth + 1);
+            default:
+                return false;
         }
     }
+
+    private List<TsType> ReduceContextCandidatesByDiscriminants(
+        ObjectLiteralExpressionSyntax literal,
+        IReadOnlyList<TsType> candidates)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // discriminateContextualTypeByObjectMembers / discriminateTypeByDiscriminableItems
+        // and internal/checker/relater.go findMatchingDiscriminantType. Object literal
+        // discriminant properties progressively eliminate non-matching union constituents,
+        // while retaining all remaining constituents when a discriminant has no match.
+        var discriminators = new List<(string Name, TsType SourceType)>();
+        foreach (var element in literal.Properties)
+        {
+            if (element is not PropertyAssignmentSyntax property ||
+                property.Name is ComputedPropertyNameSyntax ||
+                !TryGetLiteralDiscriminantType(property.Initializer, out var sourceType))
+            {
+                continue;
+            }
+
+            var name = GetPropertyName(property.Name);
+            if (IsUnionDiscriminantProperty(candidates, name))
+            {
+                discriminators.Add((name, sourceType));
+            }
+        }
+
+        if (discriminators.Count == 0)
+        {
+            return candidates.ToList();
+        }
+
+        const byte includeTrue = 2;
+        const byte includeMaybe = 1;
+        const byte includeFalse = 0;
+        var include = new byte[candidates.Count];
+        Array.Fill(include, includeTrue);
+        foreach (var (name, sourceType) in discriminators)
+        {
+            var matched = false;
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                if (include[i] == includeFalse)
+                {
+                    continue;
+                }
+
+                var targetType = GetPropertyTypeForNarrowing(candidates[i], name, out var hasTargetProperty);
+                if (!hasTargetProperty)
+                {
+                    continue;
+                }
+
+                if (SourceDiscriminantMatchesTarget(sourceType, targetType))
+                {
+                    matched = true;
+                }
+                else
+                {
+                    include[i] = includeMaybe;
+                }
+            }
+
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                if (include[i] == includeMaybe)
+                {
+                    include[i] = matched ? includeFalse : includeTrue;
+                }
+            }
+        }
+
+        if (!include.Contains(includeFalse))
+        {
+            return candidates.ToList();
+        }
+
+        var kept = new List<TsType>(candidates.Count);
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            if (include[i] == includeTrue)
+            {
+                kept.Add(candidates[i]);
+            }
+        }
+
+        return kept.Count == 0 ? candidates.ToList() : kept;
+    }
+
+    private static bool TryGetLiteralDiscriminantType(ExpressionSyntax expression, out TsType type)
+    {
+        var current = UnwrapParentheses(expression);
+        if (current is LiteralExpressionSyntax literal)
+        {
+            type = ResolveLiteral(literal);
+            return literal.Kind is
+                SyntaxKind.StringLiteralExpression or
+                SyntaxKind.NumericLiteralExpression or
+                SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.TrueLiteralExpression or
+                SyntaxKind.FalseLiteralExpression or
+                SyntaxKind.NullLiteralExpression or
+                SyntaxKind.NoSubstitutionTemplateLiteral;
+        }
+
+        if (current is IdentifierExpressionSyntax { Value: "undefined" })
+        {
+            type = PrimitiveType.Undefined;
+            return true;
+        }
+
+        type = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool SourceDiscriminantMatchesTarget(TsType rawSource, TsType rawTarget)
+    {
+        foreach (var sourceMember in FlattenUnionMembers(rawSource))
+        {
+            if (TypeRelations.IsAssignableTo(sourceMember, rawTarget))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsUnionDiscriminantProperty(IReadOnlyList<TsType> candidates, string name)
+    {
+        var propertyTypes = new List<TsType>();
+        foreach (var candidate in candidates)
+        {
+            if (TryGetDeclaredPropertyTypeForDiscriminant(candidate, name, out var propertyType))
+            {
+                propertyTypes.Add(propertyType);
+            }
+        }
+
+        if (propertyTypes.Count < 2)
+        {
+            return false;
+        }
+
+        var first = propertyTypes[0];
+        var nonUniform = false;
+        var hasLiteral = IsDiscriminantLiteralType(first);
+        for (var i = 1; i < propertyTypes.Count; i++)
+        {
+            var current = propertyTypes[i];
+            if (!AreSameDiscriminantType(first, current))
+            {
+                nonUniform = true;
+            }
+
+            hasLiteral |= IsDiscriminantLiteralType(current);
+        }
+
+        return nonUniform &&
+            hasLiteral &&
+            !propertyTypes.Any(ContainsUnresolvedTypeParameter);
+    }
+
+    private static bool TryGetDeclaredPropertyTypeForDiscriminant(
+        TsType rawType,
+        string name,
+        out TsType propertyType,
+        int depth = 0)
+    {
+        if (depth > 32)
+        {
+            propertyType = PrimitiveType.Undefined;
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType obj:
+                var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                if (property is not null)
+                {
+                    propertyType = property.Type;
+                    return true;
+                }
+
+                break;
+            case IntersectionType intersection:
+                var parts = new List<TsType>();
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetDeclaredPropertyTypeForDiscriminant(member, name, out var memberType, depth + 1))
+                    {
+                        parts.Add(memberType);
+                    }
+                }
+
+                if (parts.Count > 0)
+                {
+                    propertyType = parts.Count == 1
+                        ? parts[0]
+                        : IntersectionType.CreateNormalized(parts);
+                    return true;
+                }
+
+                break;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetDeclaredPropertyTypeForDiscriminant(constraint, name, out propertyType, depth + 1);
+        }
+
+        propertyType = PrimitiveType.Undefined;
+        return false;
+    }
+
+    private static bool AreSameDiscriminantType(TsType left, TsType right) =>
+        ReferenceEquals(left, right) ||
+        left is not DeferredType && right is not DeferredType && TypeRelations.AreIdentical(left, right);
+
+    private static bool IsDiscriminantLiteralType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var flags = TypeFlagsClassifier.GetFlags(type);
+        if ((flags & TypeFlags.Boolean) != 0)
+        {
+            return true;
+        }
+
+        if (type is UnionType union)
+        {
+            return (flags & TypeFlags.EnumLiteral) != 0 ||
+                union.Types.Count > 0 && union.Types.All(static member => TypeFlagsClassifier.IsUnit(member));
+        }
+
+        return TypeFlagsClassifier.IsUnit(type);
+    }
+
+    private static string GetReducedContextUnionDisplayName(IReadOnlyList<TsType> reduced)
+    {
+        if (reduced.Count == 1)
+        {
+            return reduced[0].DisplayName;
+        }
+
+        // Pinned CompareTypes orders named types (including aliased intersections) by name
+        // ahead of anonymous objects and unaliased intersections.
+        var ordered = reduced
+            .Select(static (type, index) => (Type: type, Index: index))
+            .OrderBy(static item => GetContextUnionGroup(item.Type))
+            .ThenBy(static item => GetContextUnionTypeName(item.Type) ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(static item => item.Index)
+            .Select(static item => item.Type)
+            .ToArray();
+        return string.Join(" | ", ordered.Select(static member =>
+            member is IntersectionType { AliasDisplayName: null }
+                ? $"({member.DisplayName})"
+                : member.DisplayName));
+    }
+
+    private static int GetContextUnionGroup(TsType type) => type switch
+    {
+        ObjectType { Name: not null } => 0,
+        ObjectType { AliasDisplayName: not null } => 0,
+        IntersectionType { AliasDisplayName: not null } => 0,
+        ObjectType => 1,
+        IntersectionType => 2,
+        _ => 3,
+    };
+
+    private static string? GetContextUnionTypeName(TsType type) => type switch
+    {
+        ObjectType { Name: not null } obj => obj.Name,
+        ObjectType { AliasDisplayName: not null } obj => obj.AliasDisplayName,
+        IntersectionType { AliasDisplayName: not null } intersection => intersection.AliasDisplayName,
+        _ => null,
+    };
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
     // internal/checker/checker.go getTypeOfPropertyOfContextualTypeEx and
@@ -3754,7 +4180,7 @@ public sealed partial class Checker
                         (context is null
                             ? HasSharedRequiredLiteralDiscriminant(spreadUnion)
                             : spreadUnion.Types.All(static member =>
-                                TypeRelations.Materialize(member) is ObjectType)))
+                                TypeRelations.Materialize(member) is ObjectType or IntersectionType)))
                     {
                         spreadUnionMembers ??= [];
                         spreadUnionMembers.AddRange(spreadUnion.Types);
@@ -6720,137 +7146,6 @@ public sealed partial class Checker
         {
             PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
             LiteralType or EnumType or ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
-            _ => false,
-        };
-    }
-
-    private static bool TrySelectDiscriminatedContextualObject(
-        ObjectLiteralExpressionSyntax literal,
-        IReadOnlyList<ObjectType> objects,
-        out ObjectType selected)
-    {
-        selected = null!;
-        var literalProperties = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var element in literal.Properties)
-        {
-            if (element is not PropertyAssignmentSyntax property ||
-                property.Name is ComputedPropertyNameSyntax)
-            {
-                continue;
-            }
-
-            var initializer = UnwrapParentheses(property.Initializer);
-            if (initializer is not LiteralExpressionSyntax literalValue)
-            {
-                continue;
-            }
-
-            string? value = literalValue.Kind switch
-            {
-                SyntaxKind.StringLiteralExpression =>
-                    JsStringCodec.Quote(literalValue.CookedValue),
-                SyntaxKind.NumericLiteralExpression => literalValue.Text ?? string.Empty,
-                SyntaxKind.TrueLiteralExpression => "true",
-                SyntaxKind.FalseLiteralExpression => "false",
-                _ => null,
-            };
-            if (value is not null)
-            {
-                literalProperties[GetPropertyName(property.Name)] = value;
-            }
-        }
-
-        if (literalProperties.Count == 0)
-        {
-            return false;
-        }
-
-        var candidates = objects.ToList();
-        var usedDiscriminant = false;
-        foreach (var literalProperty in literalProperties)
-        {
-            var propertyTypes = new TsType?[objects.Count];
-            var allLiteral = true;
-            var distinctValues = new HashSet<string>(StringComparer.Ordinal);
-            for (var i = 0; i < objects.Count; i++)
-            {
-                var property = objects[i].Properties.FirstOrDefault(candidate => candidate.Name == literalProperty.Key);
-                if (property is null)
-                {
-                    allLiteral = false;
-                    break;
-                }
-
-                propertyTypes[i] = TypeRelations.Materialize(property.Type);
-                if (!CollectLiteralTypeValues(propertyTypes[i]!, distinctValues))
-                {
-                    allLiteral = false;
-                    break;
-                }
-            }
-
-            if (!allLiteral || distinctValues.Count < 2)
-            {
-                continue;
-            }
-
-            usedDiscriminant = true;
-            candidates = candidates
-                .Where(candidate =>
-                {
-                    var property = candidate.Properties.FirstOrDefault(candidateProperty =>
-                        candidateProperty.Name == literalProperty.Key);
-                    return property is not null &&
-                        LiteralTypeContains(
-                            TypeRelations.Materialize(property.Type),
-                            literalProperty.Value);
-                })
-                .ToList();
-            if (candidates.Count == 0)
-            {
-                return false;
-            }
-        }
-
-        if (usedDiscriminant && candidates.Count == 1)
-        {
-            selected = candidates[0];
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool CollectLiteralTypeValues(TsType type, HashSet<string> values)
-    {
-        type = TypeRelations.Materialize(type);
-        switch (type)
-        {
-            case LiteralType literal:
-                values.Add(literal.Value);
-                return true;
-            case UnionType union when union.Types.Count > 0:
-                foreach (var member in union.Types)
-                {
-                    if (!CollectLiteralTypeValues(member, values))
-                    {
-                        return false;
-                    }
-                }
-
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private static bool LiteralTypeContains(TsType rawType, string value)
-    {
-        var type = TypeRelations.Materialize(rawType);
-        return type switch
-        {
-            LiteralType literal => literal.Value == value,
-            UnionType union => union.Types.Any(member => LiteralTypeContains(member, value)),
             _ => false,
         };
     }

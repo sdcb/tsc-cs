@@ -1713,6 +1713,32 @@ public sealed partial class Checker
         {
             state.Assigned[path.Root] = true;
             state.Narrowed.Remove(path.Root);
+            ClearFlowPathsForSymbol(state, path.Root);
+        }
+    }
+
+    private static void ClearFlowPathsForSymbol(FlowState state, ValueSymbol symbol)
+    {
+        if (state.Paths.Count == 0)
+        {
+            return;
+        }
+
+        List<FlowPath>? stalePaths = null;
+        foreach (var path in state.Paths.Keys)
+        {
+            if (ReferenceEquals(path.Root, symbol))
+            {
+                (stalePaths ??= []).Add(path);
+            }
+        }
+
+        if (stalePaths is not null)
+        {
+            foreach (var path in stalePaths)
+            {
+                state.Paths.Remove(path);
+            }
         }
     }
 
@@ -2863,6 +2889,7 @@ public sealed partial class Checker
         {
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
+            var hasPreviousPathType = state.Paths.TryGetValue(path, out var previousPathType);
             foreach (var constituent in FlattenUnionMembers(rootUnion))
             {
                 var propertyType = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var hasProperty);
@@ -2873,7 +2900,10 @@ public sealed partial class Checker
                         return;
                     }
 
-                    var missingNarrowed = narrow(PrimitiveType.Undefined);
+                    var currentMissingType = hasPreviousPathType
+                        ? IntersectNarrowedPathTypes(PrimitiveType.Undefined, previousPathType!)
+                        : PrimitiveType.Undefined;
+                    var missingNarrowed = narrow(currentMissingType);
                     if (missingNarrowed is not PrimitiveType { IsNever: true })
                     {
                         kept.Add(constituent);
@@ -2883,7 +2913,15 @@ public sealed partial class Checker
                     continue;
                 }
 
-                var narrowedProperty = narrow(propertyType);
+                // Earlier narrowings of the same property path (for example a preceding
+                // `!== undefined` guard followed by switch-case exclusions) have already
+                // removed values from the current path type. Restrict each constituent's raw
+                // property type to that accumulated narrowing instead of recomputing from the
+                // untouched declared property type, which would resurrect excluded values.
+                var currentPropertyType = hasPreviousPathType
+                    ? IntersectNarrowedPathTypes(propertyType, previousPathType!)
+                    : propertyType;
+                var narrowedProperty = narrow(currentPropertyType);
                 if (narrowedProperty is not PrimitiveType { IsNever: true })
                 {
                     kept.Add(constituent);
@@ -2966,6 +3004,31 @@ public sealed partial class Checker
         }
 
         state.Paths[path] = nextPathType;
+    }
+
+    private TsType IntersectNarrowedPathTypes(TsType rawSourceType, TsType rawFilterType)
+    {
+        var sourceMembers = FlattenUnionMembers(rawSourceType).ToArray();
+        var kept = new List<TsType>();
+        foreach (var filterMember in FlattenUnionMembers(rawFilterType))
+        {
+            if (filterMember is PrimitiveType { IsNever: true })
+            {
+                continue;
+            }
+
+            if (sourceMembers.Any(sourceMember => FlowTypesOverlap(filterMember, sourceMember)))
+            {
+                kept.Add(filterMember);
+            }
+        }
+
+        return kept.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => kept[0],
+            _ => new UnionType(kept),
+        };
     }
 
     private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
@@ -3086,7 +3149,7 @@ public sealed partial class Checker
         }
     }
 
-    private static bool FlowTypesOverlap(TsType rawLeft, TsType rawRight)
+    private bool FlowTypesOverlap(TsType rawLeft, TsType rawRight)
     {
         var left = TypeRelations.Materialize(rawLeft);
         var right = TypeRelations.Materialize(rawRight);
@@ -3105,6 +3168,11 @@ public sealed partial class Checker
         if (right is UnionType rightUnion)
         {
             return rightUnion.Types.Any(member => FlowTypesOverlap(left, member));
+        }
+
+        if (left is LiteralType leftLiteral && right is LiteralType rightLiteral)
+        {
+            return LiteralTypesMatchForNarrowing(leftLiteral, rightLiteral);
         }
 
         return TypeRelations.IsAssignableTo(left, right) || TypeRelations.IsAssignableTo(right, left);
@@ -4472,8 +4540,7 @@ public sealed partial class Checker
         if (type is LiteralType typeLiteral)
         {
             var matches = literal is LiteralType other &&
-                typeLiteral.BaseType.DisplayName == other.BaseType.DisplayName &&
-                typeLiteral.Value == other.Value;
+                LiteralTypesMatchForNarrowing(typeLiteral, other);
             return matches == equal ? type : PrimitiveType.Never;
         }
 
@@ -4552,10 +4619,35 @@ public sealed partial class Checker
             return false;
         }
 
+        return TryResolveEnumMemberNumericValueByName(enumName, memberName, out value);
+    }
+
+    private bool TryResolveEnumMemberNumericValue(string qualifiedName, out double value)
+    {
+        var separator = qualifiedName.LastIndexOf('.');
+        if (separator <= 0 || separator == qualifiedName.Length - 1)
+        {
+            value = 0;
+            return false;
+        }
+
+        var enumName = qualifiedName[..separator];
+        var memberName = qualifiedName[(separator + 1)..];
+        var namespaceSeparator = enumName.LastIndexOf('.');
+        if (namespaceSeparator >= 0)
+        {
+            enumName = enumName[(namespaceSeparator + 1)..];
+        }
+
+        return TryResolveEnumMemberNumericValueByName(enumName, memberName, out value);
+    }
+
+    private bool TryResolveEnumMemberNumericValueByName(string enumName, string memberName, out double value)
+    {
         EnumSymbol? symbol = null;
         foreach (var scope in _localTypeScopes)
         {
-            if (scope.TryGetValue(enumType.Name, out var localType) && localType is EnumSymbol localEnum)
+            if (scope.TryGetValue(enumName, out var localType) && localType is EnumSymbol localEnum)
             {
                 symbol = localEnum;
                 break;
@@ -4563,7 +4655,7 @@ public sealed partial class Checker
         }
 
         if (symbol is null &&
-            _types.TryGetValue(enumType.Name, out var topLevelType) &&
+            _types.TryGetValue(enumName, out var topLevelType) &&
             topLevelType is EnumSymbol topLevelEnum)
         {
             symbol = topLevelEnum;
@@ -4599,10 +4691,60 @@ public sealed partial class Checker
         return false;
     }
 
+    private bool LiteralTypesMatchForNarrowing(LiteralType left, LiteralType right)
+    {
+        if (left.BaseType.DisplayName != right.BaseType.DisplayName)
+        {
+            return false;
+        }
+
+        if (left.Value == right.Value)
+        {
+            return true;
+        }
+
+        if (left.BaseType.DisplayName != "number")
+        {
+            return false;
+        }
+
+        // Numeric enum members and plain numeric literals overlap in narrowing positions.
+        // Keep two distinct nominal enum members separate (E.A does not eliminate F.X even
+        // when both have the same numeric value), matching the pinned checker's comparability.
+        var leftIsPlainNumber = TryParseNumericLiteralValue(left.Value, out var leftNumber);
+        var rightIsPlainNumber = TryParseNumericLiteralValue(right.Value, out var rightNumber);
+        if (leftIsPlainNumber && rightIsPlainNumber)
+        {
+            return Math.Abs(leftNumber - rightNumber) < double.Epsilon;
+        }
+
+        if (leftIsPlainNumber)
+        {
+            return TryResolveEnumMemberNumericValue(right.Value, out var rightEnumNumber) &&
+                Math.Abs(leftNumber - rightEnumNumber) < double.Epsilon;
+        }
+
+        if (rightIsPlainNumber)
+        {
+            return TryResolveEnumMemberNumericValue(left.Value, out var leftEnumNumber) &&
+                Math.Abs(leftEnumNumber - rightNumber) < double.Epsilon;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseNumericLiteralValue(string rawValue, out double value) =>
+        double.TryParse(
+            rawValue,
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out value) &&
+        !double.IsNaN(value);
+
     private static bool IsNullishType(TsType type) =>
         TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "null" or "undefined" };
 
-    private static bool IsComparableForNarrowing(TsType type, TsType literal)
+    private bool IsComparableForNarrowing(TsType type, TsType literal)
     {
         type = TypeRelations.Materialize(type);
         literal = TypeRelations.Materialize(literal);
@@ -4624,7 +4766,7 @@ public sealed partial class Checker
 
         if (type is LiteralType leftLiteral && literal is LiteralType rightLiteral)
         {
-            return leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName && leftLiteral.Value == rightLiteral.Value;
+            return LiteralTypesMatchForNarrowing(leftLiteral, rightLiteral);
         }
 
         if (literal is LiteralType literalType && type is PrimitiveType primitive)
