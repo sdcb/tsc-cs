@@ -3813,6 +3813,9 @@ public sealed partial class Checker
         }
 
         var hasReliableReturnType = !CurrentReturnTypeContainsForeignTypeParameter() && !_currentReturnTypeIsContextual;
+        var returnTargetType = _inGeneratorFunction
+            ? GetGeneratorValueReturnType(_currentReturnType)
+            : _currentReturnType;
         if (statement.Expression is null)
         {
             if (_currentReturnTypeWasInferred)
@@ -3827,10 +3830,10 @@ public sealed partial class Checker
             }
 
             if (hasReliableReturnType &&
-                !TypeRelations.IsAssignableTo(PrimitiveType.Undefined, _currentReturnType) &&
-                _currentReturnType != PrimitiveType.Void)
+                !TypeRelations.IsAssignableTo(PrimitiveType.Undefined, returnTargetType) &&
+                returnTargetType != PrimitiveType.Void)
             {
-                Report(statement.Span, 2322, DiagnosticMessages.Format(2322, "undefined", _currentReturnType.DisplayName));
+                Report(statement.Span, 2322, DiagnosticMessages.Format(2322, "undefined", returnTargetType.DisplayName));
                 return;
             }
 
@@ -3845,7 +3848,7 @@ public sealed partial class Checker
             returnExpression = parenthesized.Expression;
         }
 
-        var checkExpressionDirectly = _currentReturnType.IsAny ||
+        var checkExpressionDirectly = returnTargetType.IsAny ||
             _currentReturnTypeWasInferred && !_currentReturnTypeIsContextual;
         var returnCheckHadError = false;
         TsType expressionType;
@@ -3857,7 +3860,7 @@ public sealed partial class Checker
                  _currentAsyncReturnType is null &&
                  returnExpression is ConditionalExpressionSyntax)
         {
-            var conditionalResult = CheckReturnExpressionAgainstType(returnExpression, _currentReturnType);
+            var conditionalResult = CheckReturnExpressionAgainstType(returnExpression, returnTargetType);
             expressionType = conditionalResult.Type;
             returnCheckHadError = conditionalResult.HadError;
         }
@@ -3865,7 +3868,7 @@ public sealed partial class Checker
         {
             var contextualResult = CheckExpressionWithContextPropagated(
                 statement.Expression,
-                _currentReturnType,
+                returnTargetType,
                 reportContextualMismatches: !_currentReturnTypeIsContextual);
             expressionType = contextualResult.Type;
             returnCheckHadError = contextualResult.HadError;
@@ -3875,7 +3878,7 @@ public sealed partial class Checker
             _returnTypeCollectors.Peek().Add(expressionType is LiteralType ? WidenType(expressionType) : expressionType);
         }
 
-        var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentReturnType);
+        var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, returnTargetType);
         var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
             IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentAsyncReturnType);
         if (hasReliableReturnType && !_currentReturnTypeWasInferred && !returnCheckHadError && !matchesDeclaredReturn && !matchesAsyncPromiseReturn)
@@ -3883,7 +3886,7 @@ public sealed partial class Checker
             var failureType = _currentAsyncReturnType is not null && IsPromiseReturnType(expressionType)
                 ? UnwrapAwaitType(expressionType)
                 : expressionType;
-            ReportRelationFailure(WidenType(failureType), _currentReturnType, statement.Span, 2322);
+            ReportRelationFailure(WidenType(failureType), returnTargetType, statement.Span, 2322);
         }
     }
 
@@ -4688,6 +4691,21 @@ public sealed partial class Checker
             if (arguments.Length >= 3)
             {
                 return arguments[2];
+            }
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private static TsType GetGeneratorValueReturnType(TsType rawReturnType)
+    {
+        var returnType = TypeRelations.Materialize(rawReturnType);
+        if (returnType is ObjectType { TypeArguments: { } typeArguments })
+        {
+            var arguments = typeArguments.Values.ToArray();
+            if (arguments.Length >= 2)
+            {
+                return arguments[1];
             }
         }
 

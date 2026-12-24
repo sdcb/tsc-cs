@@ -22,6 +22,18 @@ public sealed class HeldoutV6YieldDelegationRegressionTests
             diagnostic.Message);
     }
 
+    [Fact]
+    public void ChecksGeneratorReturnExpressionAgainstReturnTypeParameter()
+    {
+        var diagnostics = CompileCheck("""
+            function* g() {
+                return "";
+            }
+            """);
+
+        Assert.Empty(diagnostics);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
