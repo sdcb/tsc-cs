@@ -13,13 +13,13 @@ public sealed partial class JavaScriptEmitter
         _ => false,
     };
 
-    private void WriteOptionalChainOperand(ExpressionSyntax expression)
+    private void WriteOptionalChainOperand(ExpressionSyntax expression, bool needsValue = true)
     {
         var wrap = !_options.IsTargetAtLeast(2020) &&
                    expression is not ParenthesizedExpressionSyntax &&
                    IsOptionalChainParticipant(expression);
         if (wrap) _writer.Write('(');
-        WriteExpression(expression);
+        WriteExpression(expression, needsValue);
         if (wrap) _writer.Write(')');
     }
 

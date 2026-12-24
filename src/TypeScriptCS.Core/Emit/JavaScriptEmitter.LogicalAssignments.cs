@@ -107,7 +107,9 @@ public sealed partial class JavaScriptEmitter
             // User identifiers and class-feature temporaries are file-level reservations.
             // Logical-assignment temporaries are local to their function scope and may reuse
             // the same short names in sibling/nested scopes, matching the oracle name generator.
-            if (_reservedIdentifiers.Contains(name) || !state.GeneratedNames.Add(name))
+            if (_reservedIdentifiers.Contains(name) ||
+                (scope is null && _objectRestFileHoistedTempNames.Contains(name)) ||
+                !state.GeneratedNames.Add(name))
             {
                 continue;
             }

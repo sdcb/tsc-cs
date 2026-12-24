@@ -1814,6 +1814,19 @@ public sealed partial class JavaScriptEmitter
         WriteParameterListPreservingDecorators(constructor.Parameters);
         _writer.WriteLine(" {");
         _writer.Indent();
+        var objectRestScope = PushObjectRestScopeForBlock(body);
+        if (_objectRestTransformActive)
+        {
+            PrepareObjectRestAssignmentsForBlock(body);
+            EmitObjectRestHoistedTempDeclaration(GetObjectRestHoistedTemps(body));
+        }
+
+        var objectRestPlan = GetObjectRestParameterPlanForBlock(body);
+        if (objectRestPlan is not null)
+        {
+            EmitObjectRestParameterPrologues(objectRestPlan);
+        }
+
         EmitDeferredClassScopeTempDeclarations(body.Statements);
         PushCjsShadowScope(constructor.Parameters);
         var firstStatement = firstBodyStatement;
@@ -1880,6 +1893,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         PopCjsShadowScope();
+        PopObjectRestScope(objectRestScope);
         _writer.Unindent();
         var closeBracePosition = SourceMapRanges.FindLastByte(
             body.Source,

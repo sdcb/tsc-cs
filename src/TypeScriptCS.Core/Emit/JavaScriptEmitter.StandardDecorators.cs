@@ -500,6 +500,14 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitStandardFunctionBody(BlockSyntax block, bool allowCompact = false)
     {
+        ObjectRestTempScope? objectRestScope = null;
+        if (_objectRestTransformActive)
+        {
+            _objectRestScopesByBlock.TryGetValue(block, out var mappedScope);
+            objectRestScope = PushObjectRestScope(mappedScope);
+            PrepareObjectRestAssignmentsForBlock(block);
+        }
+
         EnterNamespaceFunctionBody();
         try
         {
@@ -508,12 +516,19 @@ public sealed partial class JavaScriptEmitter
         finally
         {
             ExitNamespaceFunctionBody();
+            PopObjectRestScope(objectRestScope);
         }
     }
 
     private void EmitStandardFunctionBodyCore(BlockSyntax block, bool allowCompact)
     {
-        if (block.Statements.Count == 0 && !HasBlockComments(block))
+        var objectRestPlan = GetObjectRestParameterPlanForBlock(block);
+        var objectRestHoistedTemps = _objectRestTransformActive ? GetObjectRestHoistedTemps(block) : null;
+        var hasObjectRestHoistedTemps = objectRestHoistedTemps is { Count: > 0 };
+        if (block.Statements.Count == 0 &&
+            !HasBlockComments(block) &&
+            objectRestPlan is null &&
+            !hasObjectRestHoistedTemps)
         {
             _writer.Write("{ ");
             WriteCloseBraceToken(block);
@@ -524,6 +539,16 @@ public sealed partial class JavaScriptEmitter
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
+            if (hasObjectRestHoistedTemps)
+            {
+                EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps, singleLine: true);
+            }
+
+            if (objectRestPlan is not null)
+            {
+                EmitObjectRestParameterPrologues(objectRestPlan, singleLine: true);
+            }
+
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (i > 0)
@@ -534,13 +559,27 @@ public sealed partial class JavaScriptEmitter
                 EmitStandardSingleLineStatement(block.Statements[i]);
             }
 
-            _writer.Write(' ');
+            if (block.Statements.Count > 0)
+            {
+                _writer.Write(' ');
+            }
+
             WriteCloseBraceToken(block);
             return;
         }
 
         _writer.WriteLine("{");
         _writer.Indent();
+        if (hasObjectRestHoistedTemps)
+        {
+            EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
+        }
+
+        if (objectRestPlan is not null)
+        {
+            EmitObjectRestParameterPrologues(objectRestPlan);
+        }
+
         EmitStatementList(block.Statements, isTopLevel: false);
         if (block.Statements.Count == 0)
         {
@@ -567,7 +606,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(';');
                 break;
             case ExpressionStatementSyntax expression:
-                WriteExpression(expression.Expression);
+                WriteExpression(expression.Expression, needsValue: false);
                 _writer.Write(';');
                 break;
             case ThrowStatementSyntax throwStatement:
@@ -4236,6 +4275,19 @@ public sealed partial class JavaScriptEmitter
         var hasSuperCall = isDerived && body.Statements.FirstOrDefault() is ExpressionStatementSyntax { Expression: CallExpressionSyntax { Expression: SuperExpressionSyntax } };
         _writer.WriteLine(" {");
         _writer.Indent();
+        var objectRestScope = PushObjectRestScopeForBlock(body);
+        if (_objectRestTransformActive)
+        {
+            PrepareObjectRestAssignmentsForBlock(body);
+            EmitObjectRestHoistedTempDeclaration(GetObjectRestHoistedTemps(body));
+        }
+
+        var objectRestPlan = GetObjectRestParameterPlanForBlock(body);
+        if (objectRestPlan is not null)
+        {
+            EmitObjectRestParameterPrologues(objectRestPlan);
+        }
+
         var start = 0;
         if (hasSuperCall)
         {
@@ -4289,6 +4341,7 @@ public sealed partial class JavaScriptEmitter
             WriteTrailingLineComment(body.Statements[i]);
         }
 
+        PopObjectRestScope(objectRestScope);
         _writer.Unindent();
         _writer.Write('}');
         MapSourcePosition(SourceMapRanges.GetEnd(constructor));

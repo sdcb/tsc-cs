@@ -83,6 +83,11 @@ public sealed partial class JavaScriptEmitter
         WriteArrowToken(arrow);
         _writer.Write(' ');
 
+        if (_objectRestTransformActive && arrow.Body is ExpressionSyntax asyncArrowExpression)
+        {
+            PrepareObjectRestAssignmentsForArrow(arrow, asyncArrowExpression);
+        }
+
         PushCjsShadowScope(arrow.Parameters);
         try
         {
@@ -103,7 +108,7 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    WriteAsyncAwaiterExpression(thisArg, (ExpressionSyntax)arrow.Body, argumentsCapture);
+                    WriteAsyncAwaiterArrowExpression(thisArg, arrow, (ExpressionSyntax)arrow.Body, argumentsCapture);
                 }
 
                 return;
@@ -121,7 +126,7 @@ public sealed partial class JavaScriptEmitter
             else
             {
                 _writer.Write("return ");
-                WriteAsyncAwaiterExpression("void 0", (ExpressionSyntax)arrow.Body, argumentsCapture);
+                WriteAsyncAwaiterArrowExpression("void 0", arrow, (ExpressionSyntax)arrow.Body, argumentsCapture);
                 _writer.WriteLine(";");
             }
 
@@ -265,6 +270,69 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write("; })");
+    }
+
+    private void WriteAsyncAwaiterArrowExpression(
+        string thisArg,
+        ArrowFunctionSyntax arrow,
+        ExpressionSyntax body,
+        string? argumentsCapture)
+    {
+        ObjectRestParameterPlan? objectRestPlan = null;
+        var hasObjectRestPrologues = _objectRestTransformActive &&
+            _objectRestParameterPlansByArrow.TryGetValue(arrow, out objectRestPlan) &&
+            objectRestPlan.Actions.Count > 0;
+        var objectRestHoistedTemps = _objectRestTransformActive &&
+            _objectRestHoistedTempsByArrow.TryGetValue(arrow, out var hoisted) &&
+            hoisted.Count > 0
+                ? hoisted
+                : null;
+        if (!hasObjectRestPrologues && objectRestHoistedTemps is null)
+        {
+            WriteAsyncAwaiterExpression(thisArg, body, argumentsCapture);
+            return;
+        }
+
+        WriteHelperReference(EmitHelperKind.Awaiter);
+        _writer.Write('(');
+        _writer.Write(thisArg);
+        _writer.WriteLine(", void 0, void 0, function* () {");
+        _writer.Indent();
+        ObjectRestTempScope? arrowScope = null;
+        if (_objectRestTransformActive)
+        {
+            _objectRestScopesByArrow.TryGetValue(arrow, out var mappedScope);
+            arrowScope = PushObjectRestScope(mappedScope);
+        }
+
+        var previousCapture = _asyncArgumentsCaptureName;
+        _asyncArgumentsCaptureName = argumentsCapture;
+        _asyncAwaitDownlevelDepth++;
+        try
+        {
+            if (objectRestHoistedTemps is not null)
+            {
+                EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
+            }
+
+            if (hasObjectRestPrologues)
+            {
+                EmitObjectRestParameterPrologues(objectRestPlan);
+            }
+
+            _writer.Write("return ");
+            WriteExpression(body);
+            _writer.WriteLine(";");
+        }
+        finally
+        {
+            _asyncAwaitDownlevelDepth--;
+            _asyncArgumentsCaptureName = previousCapture;
+            PopObjectRestScope(arrowScope);
+        }
+
+        _writer.Unindent();
+        _writer.Write("})");
     }
 
     private void WriteArrowToken(ArrowFunctionSyntax arrow)

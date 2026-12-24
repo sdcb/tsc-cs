@@ -52,16 +52,6 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void EmitAwaiterHelperIfNeeded()
-    {
-        if (!_needsAwaiterHelper || _options.NoEmitHelpers || _usesExternalHelpers)
-        {
-            return;
-        }
-
-        _writer.WriteLine(AwaiterHelperText);
-    }
-
     private string AllocateAsyncArgumentsName()
     {
         while (true)

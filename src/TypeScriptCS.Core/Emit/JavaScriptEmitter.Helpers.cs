@@ -23,6 +23,7 @@ internal enum EmitHelperKind
     AddDisposableResource,
     DisposeResources,
     Awaiter,
+    Rest,
 }
 
 public sealed partial class JavaScriptEmitter
@@ -330,6 +331,7 @@ public sealed partial class JavaScriptEmitter
         _sourceFile = sourceFile;
 
         var features = ScanPreAnalyzeFeatures(sourceFile);
+        features = PrepareObjectRestFeatures(sourceFile, features);
         if (features.HasNamespaceDeclaration)
         {
             PrepareNamespaceFeatures(sourceFile);
@@ -365,6 +367,11 @@ public sealed partial class JavaScriptEmitter
         else
         {
             ResetUsingFeatures();
+        }
+
+        if (_objectRestTransformActive)
+        {
+            PrepareObjectRestExportedVariables(sourceFile);
         }
 
         PrepareCommonJsModule(sourceFile);
@@ -603,20 +610,31 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitRequestedHelpers()
     {
-        if (_usesExternalHelpers || _options.NoEmitHelpers || _requestedHelpers.Count == 0)
+        if (_usesExternalHelpers ||
+            _options.NoEmitHelpers ||
+            (_requestedHelpers.Count == 0 && !_needsAwaiterHelper))
         {
             return;
         }
 
         EmitDetachedLeadingFileComments();
 
-        var ordered = _requestedHelpers
+        var entries = _requestedHelpers
             .Select((helper, index) => (helper, index, priority: GetHelperPriority(helper)))
+            .ToList();
+        if (_needsAwaiterHelper)
+        {
+            entries.Add((EmitHelperKind.Awaiter, _requestedHelpers.Count, GetHelperPriority(EmitHelperKind.Awaiter)));
+        }
+
+        var ordered = entries
             .OrderBy(static item => item.priority)
             .ThenBy(static item => item.index);
         foreach (var (helper, _, _) in ordered)
         {
-            _writer.WriteLine(EmitHelperTexts.Get(helper));
+            _writer.WriteLine(helper == EmitHelperKind.Awaiter
+                ? AwaiterHelperText
+                : EmitHelperTexts.Get(helper));
         }
     }
 
@@ -725,6 +743,7 @@ public sealed partial class JavaScriptEmitter
         EmitHelperKind.Decorate => 2,
         EmitHelperKind.Metadata => 3,
         EmitHelperKind.Param => 4,
+        EmitHelperKind.Awaiter => 5,
         _ => 100,
     };
 }
@@ -752,6 +771,7 @@ internal static class EmitHelperTexts
         EmitHelperKind.ImportDefault => "__importDefault",
         EmitHelperKind.ExportStar => "__exportStar",
         EmitHelperKind.Awaiter => "__awaiter",
+        EmitHelperKind.Rest => "__rest",
         _ => string.Empty,
     };
 
@@ -773,6 +793,7 @@ internal static class EmitHelperTexts
         EmitHelperKind.ImportStar => ImportStar,
         EmitHelperKind.ImportDefault => ImportDefault,
         EmitHelperKind.ExportStar => ExportStar,
+        EmitHelperKind.Rest => Rest,
         _ => string.Empty,
     };
 
@@ -946,5 +967,17 @@ internal static class EmitHelperTexts
 
     private const string ExportStar = "var __exportStar = (this && this.__exportStar) || function(m, exports) {\n" +
         "    for (var p in m) if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);\n" +
+        "};";
+
+    private const string Rest = "var __rest = (this && this.__rest) || function (s, e) {\n" +
+        "    var t = {};\n" +
+        "    for (var p in s) if (Object.prototype.hasOwnProperty.call(s, p) && e.indexOf(p) < 0)\n" +
+        "        t[p] = s[p];\n" +
+        "    if (s != null && typeof Object.getOwnPropertySymbols === \"function\")\n" +
+        "        for (var i = 0, p = Object.getOwnPropertySymbols(s); i < p.length; i++) {\n" +
+        "            if (e.indexOf(p[i]) < 0 && Object.prototype.propertyIsEnumerable.call(s, p[i]))\n" +
+        "                t[p[i]] = s[p[i]];\n" +
+        "        }\n" +
+        "    return t;\n" +
         "};";
 }

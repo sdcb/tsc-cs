@@ -357,6 +357,19 @@ public sealed partial class JavaScriptEmitter
                             AddExportedName(plan, new CjsExportName(identifier.Value, false));
                             plan.IdentifierReplacements[identifier.Value] = "exports." + identifier.Value;
                         }
+                        else if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax &&
+                                 NameContainsObjectRest(declaration.Name))
+                        {
+                            var bindingNames = _objectRestExportedVariablePlans.TryGetValue(declaration, out var flattened)
+                                ? EnumerateObjectRestExportedPlanNames(flattened)
+                                : EnumerateBindingNames(declaration.Name);
+                            foreach (var bindingName in bindingNames)
+                            {
+                                directNames.Add(bindingName);
+                                AddExportedName(plan, new CjsExportName(bindingName, false));
+                                plan.IdentifierReplacements[bindingName] = "exports." + bindingName;
+                            }
+                        }
                     }
 
                     break;
@@ -940,10 +953,28 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitCommonJsExportedVariableStatement(VariableStatementSyntax variable, CjsModulePlan plan)
     {
+        if (variable.DeclarationList.Declarations.Any(declaration =>
+                _objectRestExportedVariablePlans.ContainsKey(declaration)) &&
+            variable.DeclarationList.Declarations.All(declaration =>
+                _objectRestExportedVariablePlans.ContainsKey(declaration) ||
+                (declaration.Name is IdentifierNameSyntax &&
+                 declaration.Initializer is not null &&
+                 declaration.Initializer is not (ArrowFunctionSyntax or FunctionExpressionSyntax or ClassExpressionSyntax))))
+        {
+            EmitCommonJsExportedObjectRestStatement(variable.DeclarationList.Declarations);
+            EmitAttachedExports(plan, variable);
+            return;
+        }
+
         foreach (var declaration in variable.DeclarationList.Declarations)
         {
             if (declaration.Name is not IdentifierNameSyntax identifier)
             {
+                if (_objectRestExportedVariablePlans.TryGetValue(declaration, out var flattened))
+                {
+                    EmitCommonJsExportedObjectRestDeclaration(flattened);
+                }
+
                 continue;
             }
 

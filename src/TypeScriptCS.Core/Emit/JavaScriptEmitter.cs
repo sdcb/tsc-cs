@@ -40,6 +40,7 @@ public sealed partial class JavaScriptEmitter
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         PreAnalyzeSourceFile(sourceFile);
         PrepareEnumDeclarationFeatures(sourceFile.Statements);
+        PrepareObjectRestAssignmentsForSourceFile(sourceFile);
         var emittedRuntimeStatement = false;
         var startIndex = 0;
         HashSet<string>? unusedImportIdentifiers = null;
@@ -85,7 +86,7 @@ public sealed partial class JavaScriptEmitter
             }
 
             EmitRequestedHelpers();
-            EmitAwaiterHelperIfNeeded();
+            EmitObjectRestFileHoistedTemps();
             EmitCommonJsPrologue();
             EmitExternalHelpersRequireIfNeeded();
             EmitJsxRuntimeRequireIfNeeded();
@@ -115,7 +116,7 @@ public sealed partial class JavaScriptEmitter
 
             EmitDetachedLeadingFileComments();
             EmitRequestedHelpers();
-            EmitAwaiterHelperIfNeeded();
+            EmitObjectRestFileHoistedTemps();
             EmitHoistedTempDeclarations();
             emittedRuntimeStatement = true;
         }
@@ -125,6 +126,7 @@ public sealed partial class JavaScriptEmitter
             if (_usesExternalHelpers)
             {
                 EmitHoistedTempDeclarations();
+                EmitObjectRestFileHoistedTemps();
                 EmitExternalHelpersImportIfNeeded();
                 if (deferJsxRuntimeImport)
                 {
@@ -134,7 +136,7 @@ public sealed partial class JavaScriptEmitter
             else
             {
                 EmitRequestedHelpers();
-                EmitAwaiterHelperIfNeeded();
+                EmitObjectRestFileHoistedTemps();
                 EmitHoistedTempDeclarations();
             }
         }
@@ -324,7 +326,7 @@ public sealed partial class JavaScriptEmitter
                 break;
             case ExpressionStatementSyntax expression:
                 _writer.Write(string.Empty);
-                WriteExpression(expression.Expression);
+                WriteExpression(expression.Expression, needsValue: false);
                 _writer.Write(';');
                 ExitNode(expression);
                 _writer.WriteLine();
@@ -357,6 +359,11 @@ public sealed partial class JavaScriptEmitter
                 EmitForInOrOfStatement("in", forInStatement.InitializerDeclaration, forInStatement.InitializerExpression, forInStatement.Expression, forInStatement.Statement);
                 break;
             case ForOfStatementSyntax forOfStatement:
+                if (TryEmitObjectRestForOf(forOfStatement))
+                {
+                    break;
+                }
+
                 if (_hasUsingTransform && forOfStatement.InitializerDeclaration?.IsUsing == true && !_options.IsTargetEsNext)
                 {
                     EmitForOfUsing(forOfStatement);
@@ -483,24 +490,7 @@ public sealed partial class JavaScriptEmitter
         EnterNode(variable.DeclarationList);
         _writer.Write(variable.DeclarationList.DeclarationKind.GetText());
         _writer.Write(" ");
-        for (var i = 0; i < variable.DeclarationList.Declarations.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            var declaration = variable.DeclarationList.Declarations[i];
-            EnterNode(declaration);
-            EmitBindingName(declaration.Name);
-            if (declaration.Initializer is not null)
-            {
-                _writer.Write(" = ");
-                WriteAssignmentExpression(declaration.Initializer);
-            }
-
-            ExitNode(declaration);
-        }
+        EmitVariableDeclarationEntries(variable.DeclarationList.Declarations);
 
         ExitNode(variable.DeclarationList);
         _writer.Write(';');
@@ -1189,6 +1179,14 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
     {
+        ObjectRestTempScope? objectRestScope = null;
+        if (_objectRestTransformActive)
+        {
+            _objectRestScopesByBlock.TryGetValue(block, out var mappedScope);
+            objectRestScope = PushObjectRestScope(mappedScope);
+            PrepareObjectRestAssignmentsForBlock(block);
+        }
+
         EnterNamespaceFunctionBody();
         _blockScopedStatementDepth++;
         PushNamespaceShadowScope(GetFunctionScopedNames(block.Statements));
@@ -1203,15 +1201,26 @@ public sealed partial class JavaScriptEmitter
             PopNamespaceShadowScope();
             _blockScopedStatementDepth--;
             ExitNamespaceFunctionBody();
+            PopObjectRestScope(objectRestScope);
         }
     }
 
     private void EmitFunctionBodyCore(BlockSyntax block, bool allowCompact)
     {
+        ObjectRestParameterPlan? objectRestParameterPlan = null;
+        var hasObjectRestPrologues = _objectRestTransformActive &&
+            _objectRestParameterPlansByBlock.TryGetValue(block, out objectRestParameterPlan) &&
+            objectRestParameterPlan.Actions.Count > 0;
+        var objectRestHoistedTemps = _objectRestTransformActive ? GetObjectRestHoistedTemps(block) : null;
+        var hasObjectRestHoistedTemps = objectRestHoistedTemps is { Count: > 0 };
+
         // Mirrors internal/printer/printer.go emitFunctionBody in the pinned oracle: even an
         // same-line empty block is printed compactly as `{ }`; a source block spanning lines
         // keeps its braces on separate lines, matching the pinned printer.
-        if (block.Statements.Count == 0 && !HasBlockComments(block))
+        if (block.Statements.Count == 0 &&
+            !HasBlockComments(block) &&
+            !hasObjectRestPrologues &&
+            !hasObjectRestHoistedTemps)
         {
             var endOffset = block.Span.Length > 0 ? block.Span.End - 1 : block.Span.Start;
             if (block.Source.GetLinePosition(block.Span.Start).Line == block.Source.GetLinePosition(endOffset).Line)
@@ -1237,6 +1246,16 @@ public sealed partial class JavaScriptEmitter
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
+            if (hasObjectRestHoistedTemps)
+            {
+                EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps, singleLine: true);
+            }
+
+            if (hasObjectRestPrologues)
+            {
+                EmitObjectRestParameterPrologues(objectRestParameterPlan, singleLine: true);
+            }
+
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (i > 0)
@@ -1247,7 +1266,11 @@ public sealed partial class JavaScriptEmitter
                 EmitSingleLineStatement(block.Statements[i]);
             }
 
-            _writer.Write(' ');
+            if (block.Statements.Count > 0)
+            {
+                _writer.Write(' ');
+            }
+
             WriteCloseBraceToken(block);
             return;
         }
@@ -1257,6 +1280,16 @@ public sealed partial class JavaScriptEmitter
         // is emitted as a token and therefore carries start/end mappings.
         _writer.WriteLine("{");
         _writer.Indent();
+        if (hasObjectRestHoistedTemps)
+        {
+            EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
+        }
+
+        if (hasObjectRestPrologues)
+        {
+            EmitObjectRestParameterPrologues(objectRestParameterPlan);
+        }
+
         EmitScopedLogicalTempDeclarations(block);
         EmitDeferredClassScopeTempDeclarations(block.Statements);
         EmitStatementList(block.Statements, isTopLevel: false);
@@ -1312,7 +1345,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(';');
                 break;
             case ExpressionStatementSyntax expression:
-                WriteExpression(expression.Expression);
+                WriteExpression(expression.Expression, needsValue: false);
                 _writer.Write(';');
                 break;
             case ThrowStatementSyntax throwStatement:
@@ -1488,17 +1521,20 @@ public sealed partial class JavaScriptEmitter
         EmitBlock(statement.TryBlock);
         if (statement.CatchClause is not null)
         {
-            EnterNode(statement.CatchClause);
-            _writer.Write("catch");
-            if (statement.CatchClause.VariableDeclaration is not null)
+            if (!TryEmitObjectRestCatchClause(statement.CatchClause))
             {
-                _writer.Write(" (");
-                EmitBindingName(statement.CatchClause.VariableDeclaration.Name);
-                _writer.Write(')');
-            }
+                EnterNode(statement.CatchClause);
+                _writer.Write("catch");
+                if (statement.CatchClause.VariableDeclaration is not null)
+                {
+                    _writer.Write(" (");
+                    EmitBindingName(statement.CatchClause.VariableDeclaration.Name);
+                    _writer.Write(')');
+                }
 
-            _writer.Write(' ');
-            EmitBlock(statement.CatchClause.Block);
+                _writer.Write(' ');
+                EmitBlock(statement.CatchClause.Block);
+            }
         }
 
         if (statement.FinallyBlock is not null)
@@ -1698,28 +1734,39 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitVariableDeclarationsInline(IReadOnlyList<VariableDeclarationSyntax> declarations)
     {
-        for (var i = 0; i < declarations.Count; i++)
-        {
-            if (i > 0)
-            {
-                _writer.Write(", ");
-            }
-
-            EnterNode(declarations[i]);
-            EmitBindingName(declarations[i].Name);
-            if (declarations[i].Initializer is not null)
-            {
-                _writer.Write(" = ");
-                WriteAssignmentExpression(declarations[i].Initializer!);
-            }
-
-            ExitNode(declarations[i]);
-        }
+        EmitVariableDeclarationEntries(declarations);
     }
 
     private void EmitParameter(ParameterSyntax parameter)
     {
         EnterNode(parameter);
+        if (_objectRestTransformActive &&
+            _objectRestParameterRewrites.TryGetValue(parameter, out var rewrite))
+        {
+            if (parameter.IsRest)
+            {
+                _writer.Write("...");
+            }
+
+            if (rewrite.ReplaceWithTemp)
+            {
+                _writer.Write(GetObjectRestParameterTemp(parameter));
+            }
+            else
+            {
+                EmitBindingName(parameter.Name);
+            }
+
+            if (!rewrite.DropInitializer && parameter.Initializer is not null)
+            {
+                _writer.Write(" = ");
+                WriteExpression(parameter.Initializer);
+            }
+
+            ExitNode(parameter);
+            return;
+        }
+
         if (parameter.IsRest)
         {
             _writer.Write("...");
@@ -1792,7 +1839,7 @@ public sealed partial class JavaScriptEmitter
         ParenthesizedExpressionSyntax or ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax or
         PrefixUnaryExpressionSyntax;
 
-    private void WriteExpression(ExpressionSyntax expression)
+    private void WriteExpression(ExpressionSyntax expression, bool needsValue = true)
     {
         TryWritePureAnnotationBefore(expression);
         EnterNode(expression);
@@ -1921,12 +1968,12 @@ public sealed partial class JavaScriptEmitter
                 if (!ReferenceEquals(assertionBase, parenthesized.Expression) &&
                     HasHighPrecedenceForAssertionParentheses(assertionBase))
                 {
-                    WriteExpression(assertionBase);
+                    WriteExpression(assertionBase, needsValue);
                 }
                 else
                 {
                     _writer.Write('(');
-                    WriteExpression(parenthesized.Expression);
+                    WriteExpression(parenthesized.Expression, needsValue);
                     _writer.Write(')');
                 }
 
@@ -1947,7 +1994,9 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(postfix.OperatorToken.GetText());
                 break;
             case BinaryExpressionSyntax binary:
-                WriteOptionalChainOperand(binary.Left);
+                WriteOptionalChainOperand(
+                    binary.Left,
+                    binary.OperatorToken == SyntaxKind.CommaToken ? false : true);
                 if (binary.OperatorToken == SyntaxKind.CommaToken)
                 {
                     if (HasLineBreakBetween(binary.Left, binary.Right))
@@ -1957,7 +2006,7 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(',');
                         _writer.WriteLine();
                         _writer.Indent();
-                        WriteOptionalChainOperand(binary.Right);
+                        WriteOptionalChainOperand(binary.Right, needsValue);
                         _writer.Unindent();
                         _writer.Unindent();
                         break;
@@ -1982,7 +2031,9 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(' ');
                 }
 
-                WriteOptionalChainOperand(binary.Right);
+                WriteOptionalChainOperand(
+                    binary.Right,
+                    binary.OperatorToken == SyntaxKind.CommaToken ? needsValue : true);
                 break;
             case ConditionalExpressionSyntax conditional:
                 WriteExpression(conditional.Condition);
@@ -2139,7 +2190,11 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case AssignmentExpressionSyntax assignment:
-                if (!TryWritePrivateFieldAssignment(assignment) &&
+                if (_objectRestTransformActive && IsObjectRestDestructuringAssignment(assignment))
+                {
+                    WriteObjectRestAssignment(assignment, needsValue);
+                }
+                else if (!TryWritePrivateFieldAssignment(assignment) &&
                     !TryWriteLoweredLogicalAssignment(assignment))
                 {
                     var operatorText = assignment.OperatorToken.GetText();
@@ -2243,7 +2298,74 @@ public sealed partial class JavaScriptEmitter
                     }
                     else
                     {
-                        WriteArrowExpressionBody((ExpressionSyntax)arrow.Body);
+                        var arrowExpression = (ExpressionSyntax)arrow.Body;
+                        ObjectRestParameterPlan? objectRestPlan = null;
+                        var hasObjectRestPrologues = _objectRestTransformActive &&
+                            _objectRestParameterPlansByArrow.TryGetValue(arrow, out objectRestPlan) &&
+                            objectRestPlan.Actions.Count > 0;
+                        if (_objectRestTransformActive)
+                        {
+                            PrepareObjectRestAssignmentsForArrow(arrow, arrowExpression);
+                        }
+
+                        var objectRestHoistedTemps = _objectRestTransformActive &&
+                            _objectRestHoistedTempsByArrow.TryGetValue(arrow, out var arrowHoisted)
+                                ? arrowHoisted
+                                : null;
+                        var hasObjectRestHoistedTemps = objectRestHoistedTemps is { Count: > 0 };
+                        if (hasObjectRestPrologues || hasObjectRestHoistedTemps)
+                        {
+                            _writer.WriteLine("{");
+                            _writer.Indent();
+                            ObjectRestTempScope? arrowScope = null;
+                            if (_objectRestTransformActive)
+                            {
+                                _objectRestScopesByArrow.TryGetValue(arrow, out var mappedScope);
+                                arrowScope = PushObjectRestScope(mappedScope);
+                            }
+
+                            try
+                            {
+                                if (hasObjectRestHoistedTemps)
+                                {
+                                    EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
+                                }
+
+                                if (hasObjectRestPrologues)
+                                {
+                                    EmitObjectRestParameterPrologues(objectRestPlan);
+                                }
+
+                                _writer.Write("return ");
+                                WriteArrowExpressionBody(arrowExpression);
+                                _writer.WriteLine(";");
+                            }
+                            finally
+                            {
+                                PopObjectRestScope(arrowScope);
+                            }
+
+                            _writer.Unindent();
+                            _writer.Write('}');
+                        }
+                        else
+                        {
+                            ObjectRestTempScope? arrowScope = null;
+                            if (_objectRestTransformActive)
+                            {
+                                _objectRestScopesByArrow.TryGetValue(arrow, out var mappedScope);
+                                arrowScope = PushObjectRestScope(mappedScope);
+                            }
+
+                            try
+                            {
+                                WriteArrowExpressionBody(arrowExpression);
+                            }
+                            finally
+                            {
+                                PopObjectRestScope(arrowScope);
+                            }
+                        }
                     }
                 }
                 finally
@@ -2255,13 +2377,13 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case AsExpressionSyntax assertion:
-                WriteExpression(assertion.Expression);
+                WriteExpression(assertion.Expression, needsValue);
                 break;
             case TypeAssertionExpressionSyntax typeAssertion:
-                WriteExpression(typeAssertion.Expression);
+                WriteExpression(typeAssertion.Expression, needsValue);
                 break;
             case NonNullExpressionSyntax nonNull:
-                WriteExpression(nonNull.Expression);
+                WriteExpression(nonNull.Expression, needsValue);
                 break;
             case InstantiationExpressionSyntax instantiation:
                 if (IsOptionalChainParticipant(instantiation.Expression))
