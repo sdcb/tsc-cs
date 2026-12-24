@@ -171,12 +171,13 @@ public sealed class TemplateLiteralTypesWave12Tests
         var diagnostics = CompileCheck(source);
 
         Assert.Equal(
-            [2322, 2322, 2322, 2322, 2322, 2322],
+            [2322, 2322, 2322, 2322, 2322, 2344, 2322],
             diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
         Assert.Contains("Type '`wrap-${string}`' is not assignable to type 'number'.", diagnostics[2].Message);
         Assert.Contains("Type '\"wrap-x\"' is not assignable to type '`wrap-${number}`'.", diagnostics[3].Message);
         Assert.Contains("Type '`wrap-${number}`' is not assignable to type 'number'.", diagnostics[4].Message);
-        Assert.Contains("Type '\"w-x\"' is not assignable to type '`w-${number}`'.", diagnostics[5].Message);
+        Assert.Contains("Type 'number' does not satisfy the constraint 'string'.", diagnostics[5].Message);
+        Assert.Contains("Type '\"w-x\"' is not assignable to type '`w-${number}`'.", diagnostics[6].Message);
     }
 
     [Fact]

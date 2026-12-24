@@ -1374,18 +1374,29 @@ internal sealed class InferenceConditionalType(
         var substitutedExtends = TypeRelations.Substitute(pattern, inferenceMapper);
         var matches = TypeRelations.IsAssignableTo(check, substitutedExtends);
         var branchSyntax = matches ? TrueTypeSyntax : FalseTypeSyntax;
-        var branchValues = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
-        foreach (var (name, identity) in InferIdentities)
+        IReadOnlyDictionary<string, TsType> branchEnvironment;
+        if (matches)
         {
-            branchValues[name] = bindings.TryGetValue(identity, out var bound) ? bound : PrimitiveType.Unknown;
+            // `infer` type parameters are in scope only in the true branch of a conditional
+            // type (provenance: internal/binder/nameresolver.go conditional type lookup).
+            var branchValues = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
+            foreach (var (name, identity) in InferIdentities)
+            {
+                branchValues[name] = bindings.TryGetValue(identity, out var bound) ? bound : PrimitiveType.Unknown;
+            }
+
+            branchEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
+                ? new TypeParameterEnvironment(
+                    branchValues,
+                    typeParameterEnvironment.DeclaredConstraints,
+                    typeParameterEnvironment.Owner)
+                : branchValues;
+        }
+        else
+        {
+            branchEnvironment = Environment;
         }
 
-        IReadOnlyDictionary<string, TsType> branchEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
-            ? new TypeParameterEnvironment(
-                branchValues,
-                typeParameterEnvironment.DeclaredConstraints,
-                typeParameterEnvironment.Owner)
-            : branchValues;
         var resolved = resolver.ResolveType(branchSyntax, branchEnvironment);
         var materialized = TypeRelations.MaterializeFresh(resolved);
         _materialized = materialized;
@@ -1824,7 +1835,9 @@ public sealed class TypeResolver
     internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
 
     private static readonly IReadOnlyDictionary<string, TsType> EmptyEnvironment = ImmutableDictionary<string, TsType>.Empty;
-    private readonly SourceText _source;
+    private static readonly UnionType PropertyKeyType = new(
+        [PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+    private SourceText _source;
     private DiagnosticBag _diagnostics;
     private readonly IReadOnlyDictionary<string, TypeSymbol> _types;
     private readonly IReadOnlyDictionary<string, ValueSymbol> _values;
@@ -1851,8 +1864,20 @@ public sealed class TypeResolver
     private readonly Dictionary<BindingElementSyntax, TypeQueryBinding> _typeQueryBindingsByElement =
         new(SyntaxIdentityComparer<BindingElementSyntax>.Instance);
     private readonly List<TypeQueryBinding> _unusedRenamedBindingCandidates = [];
+    private readonly Dictionary<TypeSymbol, IReadOnlyList<TypeParameterType>> _declaredTypeParametersCache =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<SyntaxNode> _checkedTypeArgumentReferences =
+        new(SyntaxIdentityComparer<SyntaxNode>.Instance);
+    private readonly HashSet<MappedTypeSyntax> _checkedMappedTypeKeyConstraints =
+        new(SyntaxIdentityComparer<MappedTypeSyntax>.Instance);
+    private readonly HashSet<InferTypeSyntax> _reportedIllegalInferDeclarations =
+        new(SyntaxIdentityComparer<InferTypeSyntax>.Instance);
+    private readonly HashSet<ConditionalTypeSyntax> _diagnosticallyCheckedConditionals =
+        new(SyntaxIdentityComparer<ConditionalTypeSyntax>.Instance);
     private bool _reportedUnusedRenamedBindings;
     private TextSpan? _currentTypeReferenceSpan;
+    private int _diagnosticSuppressionDepth;
+    private int _conditionalExtendsDepth;
 
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
@@ -1910,7 +1935,7 @@ public sealed class TypeResolver
             ConditionalTypeSyntax conditional => ResolveConditionalType(conditional, environment),
             IndexedAccessTypeSyntax indexed => ResolveIndexedAccessType(indexed, environment),
             KeyOfTypeSyntax keyOf => ResolveKeyOfType(ResolveType(keyOf.Type, environment)),
-            InferTypeSyntax infer => environment.TryGetValue(infer.Name.Value, out var inferred) ? inferred : new InferTypePlaceholder(infer.Name.Value),
+            InferTypeSyntax infer => ResolveInferType(infer, environment),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: ArrayTypeSyntax array } =>
                 new ArrayType(ResolveType(array.ElementType, environment), isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: TupleTypeSyntax tuple } =>
@@ -1930,6 +1955,34 @@ public sealed class TypeResolver
             ImportTypeSyntax => ErrorType.Instance,
             _ => new OpaqueType(type.Text),
         };
+    }
+
+    private TsType ResolveInferType(InferTypeSyntax infer, IReadOnlyDictionary<string, TsType> environment)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkInferType.
+        // `infer` declarations are legal only when an ancestor is the extends type of a
+        // conditional type. While resolving an extends clause (including nested conditional
+        // types inside it) the depth stays positive.
+        if (_conditionalExtendsDepth == 0)
+        {
+            ReportIllegalInferDeclaration(infer);
+        }
+
+        return environment.TryGetValue(infer.Name.Value, out var inferred)
+            ? inferred
+            : new InferTypePlaceholder(infer.Name.Value);
+    }
+
+    private void ReportIllegalInferDeclaration(InferTypeSyntax infer)
+    {
+        if (_diagnosticSuppressionDepth > 0 ||
+            PreferLibraryTypes ||
+            !_reportedIllegalInferDeclarations.Add(infer))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(_source, infer.Span, 1338, DiagnosticMessages.Format(1338));
     }
 
     internal TsType ResolveTypeWithTypeQueryBindings(
@@ -2548,7 +2601,9 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType>? environment = null)
     {
         var previousDiagnostics = _diagnostics;
+        var previousSuppression = _diagnosticSuppressionDepth;
         _diagnostics = new DiagnosticBag();
+        _diagnosticSuppressionDepth++;
         try
         {
             return ResolveType(type, environment);
@@ -2556,6 +2611,7 @@ public sealed class TypeResolver
         finally
         {
             _diagnostics = previousDiagnostics;
+            _diagnosticSuppressionDepth = previousSuppression;
         }
     }
 
@@ -2564,7 +2620,9 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
     {
         var previousDiagnostics = _diagnostics;
+        var previousSuppression = _diagnosticSuppressionDepth;
         _diagnostics = new DiagnosticBag();
+        _diagnosticSuppressionDepth++;
         try
         {
             return CreateTypeArgumentMap(parameters, outerEnvironment);
@@ -2572,6 +2630,7 @@ public sealed class TypeResolver
         finally
         {
             _diagnostics = previousDiagnostics;
+            _diagnosticSuppressionDepth = previousSuppression;
         }
     }
 
@@ -5912,7 +5971,8 @@ public sealed class TypeResolver
         var typeParameters = GetTypeParameters(functionEnvironment, function.TypeParameters);
         if (function.IsConstructor)
         {
-            return new ConstructorType(parameters, returnType, typeParameters: typeParameters);
+            var isAbstract = function.Text.StartsWith("abstract", StringComparison.Ordinal);
+            return new ConstructorType(parameters, returnType, typeParameters: typeParameters, isAbstract: isAbstract);
         }
 
         return new FunctionType(
@@ -6006,13 +6066,13 @@ public sealed class TypeResolver
         {
             if (namespaceScope.Types.TryGetValue(name, out var scopedType))
             {
-                return ResolveTypeSymbol(scopedType, arguments, reference.Span);
+                return ResolveTypeSymbol(scopedType, arguments, reference.Span, typeArguments, environment, reference);
             }
         }
 
         if (LocalTypeLookup?.Invoke(name) is { } localType)
         {
-            return ResolveTypeSymbol(localType, arguments, reference.Span);
+            return ResolveTypeSymbol(localType, arguments, reference.Span, typeArguments, environment, reference);
         }
 
         if (name is "Array" or "ReadonlyArray")
@@ -6042,7 +6102,7 @@ public sealed class TypeResolver
 
         if (reference.TypeName is QualifiedNameSyntax qualifiedName)
         {
-            return ResolveQualifiedTypeReference(qualifiedName, arguments, reference.Span, environment);
+            return ResolveQualifiedTypeReference(qualifiedName, arguments, reference.Span, environment, typeArguments, reference);
         }
 
         TypeSymbol? symbol = null;
@@ -6071,10 +6131,16 @@ public sealed class TypeResolver
             return ErrorType.Instance;
         }
 
-        return ResolveTypeSymbol(symbol!, arguments, reference.Span);
+        return ResolveTypeSymbol(symbol!, arguments, reference.Span, typeArguments, environment, reference);
     }
 
-    private TsType ResolveTypeSymbol(TypeSymbol symbol, IReadOnlyList<TsType> arguments, TextSpan referenceSpan)
+    private TsType ResolveTypeSymbol(
+        TypeSymbol symbol,
+        IReadOnlyList<TsType> arguments,
+        TextSpan referenceSpan,
+        IReadOnlyList<TypeSyntax>? typeArgumentSyntaxes = null,
+        IReadOnlyDictionary<string, TsType>? environment = null,
+        SyntaxNode? constraintCheckNode = null)
     {
         var unwrapped = UnwrapImportedType(symbol, referenceSpan);
         if (unwrapped is null)
@@ -6100,6 +6166,18 @@ public sealed class TypeResolver
                 var display = $"{symbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
                 _diagnostics.ReportError(_source, referenceSpan, 2314, DiagnosticMessages.Format(2314, display, typeParameters.Count));
                 return ErrorType.Instance;
+            }
+
+            if (typeArgumentSyntaxes is { Count: > 0 } && arguments.Count > 0)
+            {
+                CheckTypeArgumentConstraints(
+                    symbol,
+                    typeParameters,
+                    arguments,
+                    typeArgumentSyntaxes,
+                    referenceSpan,
+                    environment,
+                    constraintCheckNode);
             }
         }
 
@@ -6140,6 +6218,460 @@ public sealed class TypeResolver
         }
 
         return symbol.Type;
+    }
+
+    private void CheckTypeArgumentConstraints(
+        TypeSymbol symbol,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        IReadOnlyList<TsType> arguments,
+        IReadOnlyList<TypeSyntax> typeArgumentSyntaxes,
+        TextSpan referenceSpan,
+        IReadOnlyDictionary<string, TsType>? environment,
+        SyntaxNode? constraintCheckNode)
+    {
+        if (_diagnosticSuppressionDepth > 0 || PreferLibraryTypes)
+        {
+            return;
+        }
+
+        if (constraintCheckNode is not null && _checkedTypeArgumentReferences.Contains(constraintCheckNode))
+        {
+            return;
+        }
+
+        if (environment is { Count: > 0 } && HasAnyConcretizedTypeBinding(environment))
+        {
+            foreach (var argumentSyntax in typeArgumentSyntaxes)
+            {
+                if (ContainsConcretizedTypeBinding(argumentSyntax, environment))
+                {
+                    return;
+                }
+            }
+        }
+
+        var declaredParameters = GetDeclaredTypeParameters(symbol, typeParameters);
+        if (declaredParameters.Count == 0 || arguments.Count == 0)
+        {
+            return;
+        }
+
+        if (constraintCheckNode is not null)
+        {
+            _checkedTypeArgumentReferences.Add(constraintCheckNode);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkTypeArgumentConstraints instantiates each constraint with a mapper from the
+        // declaration's type parameters to the effective type arguments, then reports TS2344
+        // at the failing argument node.
+        var sources = new TsType[declaredParameters.Count];
+        var targets = new TsType[declaredParameters.Count];
+        for (var i = 0; i < declaredParameters.Count; i++)
+        {
+            sources[i] = declaredParameters[i];
+            targets[i] = i < arguments.Count ? arguments[i] : declaredParameters[i];
+        }
+
+        TypeMapper? mapper = null;
+        var suppliedCount = Math.Min(arguments.Count, declaredParameters.Count);
+        for (var i = 0; i < suppliedCount; i++)
+        {
+            var declaredConstraint = declaredParameters[i].Constraint;
+            if (declaredConstraint is null)
+            {
+                continue;
+            }
+
+            mapper ??= TypeMapper.Create(sources, targets);
+            var instantiatedConstraint = TypeRelations.Materialize(
+                TypeRelations.Substitute(declaredConstraint, mapper));
+            var argument = arguments[i];
+            if (argument is TypeParameterType { ActualConstraint: null, Identity: TypeParameterSyntax declaredParameter } argumentParameter &&
+                declaredParameter.Constraint is not null &&
+                environment is not null)
+            {
+                // A constraint may reference a later type parameter in the same list, whose
+                // constraint placeholder has not been populated yet during environment setup.
+                var declaredArgumentConstraint = ResolveTypeForGrammarCheck(declaredParameter.Constraint, environment);
+                if (declaredArgumentConstraint is not TypeParameterType unresolvedParameter ||
+                    !ReferenceEquals(unresolvedParameter.Identity, declaredParameter))
+                {
+                    argument = argumentParameter.WithDeclaredConstraint(declaredArgumentConstraint);
+                }
+            }
+
+            if (TypeArgumentSatisfiesConstraint(argument, instantiatedConstraint, out var chain))
+            {
+                continue;
+            }
+
+            var span = i < typeArgumentSyntaxes.Count ? typeArgumentSyntaxes[i].Span : referenceSpan;
+            var message = DiagnosticMessages.Format(
+                2344,
+                TypeRelations.FormatTypeForDiagnostic(argument),
+                TypeRelations.FormatTypeForDiagnostic(instantiatedConstraint));
+            if (chain.Count > 0)
+            {
+                message += "\n" + string.Join("\n", chain);
+            }
+
+            _diagnostics.ReportError(_source, span, 2344, message);
+        }
+    }
+
+    private static bool TypeArgumentSatisfiesConstraint(
+        TsType argument,
+        TsType constraint,
+        out IReadOnlyList<string> chain)
+    {
+        chain = [];
+        if (ReferenceEquals(argument, constraint) ||
+            argument is InferTypePlaceholder infer &&
+            constraint is InferTypePlaceholder targetInfer &&
+            ReferenceEquals(infer.Identity, targetInfer.Identity) ||
+            argument is TypeParameterType parameter &&
+            constraint is TypeParameterType targetParameter &&
+            ReferenceEquals(parameter.Identity, targetParameter.Identity))
+        {
+            return true;
+        }
+
+        if (argument is ErrorType || argument.IsAny || argument.IsNever ||
+            constraint is ErrorType || constraint is PrimitiveType { DisplayName: "any" or "unknown" })
+        {
+            return true;
+        }
+
+        // Polymorphic `this` is constrained to its enclosing class/interface. The relation
+        // layer has no enclosing-class context here, so do not emit a speculative TS2344.
+        if (TypeMapper.IsThisTypeParameter(argument) ||
+            IsUndecidedDeferredType(argument) ||
+            IsUndecidedDeferredType(constraint))
+        {
+            return true;
+        }
+
+        if (argument is InferTypePlaceholder constrainedInfer)
+        {
+            // An `infer` placeholder inherits its constraint from the enclosing generic
+            // reference (or from an explicit `extends` clause). Check that inherited
+            // constraint and elaborate with it, while keeping the placeholder's name in the
+            // diagnostic head (for example `Type 'U' does not satisfy...`).
+            if (constrainedInfer.Constraint is null)
+            {
+                return false;
+            }
+
+            if (TypeRelations.TryCheckAssignable(constrainedInfer.Constraint, constraint, out var constraintFailure))
+            {
+                return true;
+            }
+
+            var lines = new List<string>();
+            foreach (var line in constraintFailure.Format().Split('\n'))
+            {
+                if (line.Length > 0)
+                {
+                    lines.Add("  " + line);
+                }
+            }
+
+            chain = lines;
+            return false;
+        }
+
+        if (constraint is UnionType &&
+            TypeRelations.Materialize(argument) is IntersectionType argumentIntersection &&
+            argumentIntersection.Types.Any(member => TypeRelations.IsAssignableTo(member, constraint)))
+        {
+            return true;
+        }
+
+        if (TypeRelations.TryCheckAssignable(argument, constraint, out var failure))
+        {
+            return true;
+        }
+
+        chain = failure.Chain;
+        return false;
+    }
+
+    private static bool IsUndecidedDeferredType(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            DeferredType => true,
+            TypeParameterType { ActualConstraint: { } constraint } =>
+                IsUndecidedDeferredType(constraint, depth + 1),
+            InferTypePlaceholder { Constraint: { } constraint } =>
+                IsUndecidedDeferredType(constraint, depth + 1),
+            ArrayType array => IsUndecidedDeferredType(array.ElementType, depth + 1),
+            TupleType tuple => tuple.ElementTypes.Any(element => IsUndecidedDeferredType(element, depth + 1)),
+            UnionType union => union.Types.Any(member => IsUndecidedDeferredType(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => IsUndecidedDeferredType(member, depth + 1)),
+            FunctionType function => IsUndecidedDeferredType(function.ReturnType, depth + 1) ||
+                function.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
+            ConstructorType constructor => IsUndecidedDeferredType(constructor.InstanceType, depth + 1) ||
+                constructor.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private IReadOnlyList<TypeParameterType> GetDeclaredTypeParameters(
+        TypeSymbol symbol,
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        if (parameters.Count == 0)
+        {
+            return [];
+        }
+
+        if (_declaredTypeParametersCache.TryGetValue(symbol, out var cached))
+        {
+            return cached;
+        }
+
+        // Seed the cache so self-referential constraints such as
+        // `type A<T, U extends A<any, any>>` can resolve while the cache is being built.
+        var seed = new TypeParameterType[parameters.Count];
+        for (var i = 0; i < seed.Length; i++)
+        {
+            seed[i] = new TypeParameterType(parameters[i].Name.Value, identity: parameters[i]);
+        }
+
+        _declaredTypeParametersCache[symbol] = seed;
+        var declarationSource = symbol switch
+        {
+            InterfaceSymbol interfaceSymbol => interfaceSymbol.Declaration.Source,
+            ClassSymbol classSymbol => classSymbol.Declaration.Source,
+            TypeAliasSymbol aliasSymbol => aliasSymbol.Declaration.Source,
+            _ => _source,
+        };
+        var previousSource = _source;
+        var previousDiagnostics = _diagnostics;
+        var previousSuppression = _diagnosticSuppressionDepth;
+        _source = declarationSource;
+        _diagnostics = new DiagnosticBag();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var environment = CreateTypeArgumentMap(parameters);
+            var resolved = new TypeParameterType[parameters.Count];
+            for (var i = 0; i < parameters.Count; i++)
+            {
+                resolved[i] = environment.TryGetValue(parameters[i].Name.Value, out var parameterType) &&
+                              parameterType is TypeParameterType typeParameter
+                    ? typeParameter
+                    : seed[i];
+            }
+
+            _declaredTypeParametersCache[symbol] = resolved;
+            return resolved;
+        }
+        finally
+        {
+            _source = previousSource;
+            _diagnostics = previousDiagnostics;
+            _diagnosticSuppressionDepth = previousSuppression;
+        }
+    }
+
+    private static bool HasAnyConcretizedTypeBinding(IReadOnlyDictionary<string, TsType> environment)
+    {
+        foreach (var pair in environment)
+        {
+            if (!IsSymbolicTypeBinding(pair.Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSymbolicTypeBinding(TsType type) => type switch
+    {
+        TypeParameterType => true,
+        InferTypePlaceholder => true,
+        IntersectionType intersection => intersection.Types.Any(IsSymbolicTypeBinding),
+        UnionType union => union.Types.Any(IsSymbolicTypeBinding),
+        _ => false,
+    };
+
+    private static bool ContainsConcretizedTypeBinding(
+        TypeSyntax type,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        switch (type)
+        {
+            case TypeReferenceSyntax reference:
+                if (reference.TypeArguments.Count == 0 &&
+                    reference.TypeName is IdentifierNameSyntax referenceName &&
+                    environment.TryGetValue(referenceName.Value, out var bound) &&
+                    !IsSymbolicTypeBinding(bound))
+                {
+                    return true;
+                }
+
+                foreach (var argument in reference.TypeArguments)
+                {
+                    if (ContainsConcretizedTypeBinding(argument, environment))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case InferTypeSyntax infer:
+                if (environment.TryGetValue(infer.Name.Value, out var inferBound) &&
+                    !IsSymbolicTypeBinding(inferBound))
+                {
+                    return true;
+                }
+
+                return infer.Constraint is not null && ContainsConcretizedTypeBinding(infer.Constraint, environment);
+            case ArrayTypeSyntax array:
+                return ContainsConcretizedTypeBinding(array.ElementType, environment);
+            case TupleTypeSyntax tuple:
+                return tuple.Elements.Any(element => ContainsConcretizedTypeBinding(element, environment));
+            case UnionTypeSyntax union:
+                return union.Types.Any(member => ContainsConcretizedTypeBinding(member, environment));
+            case IntersectionTypeSyntax intersection:
+                return intersection.Types.Any(member => ContainsConcretizedTypeBinding(member, environment));
+            case ParenthesizedTypeSyntax parenthesized:
+                return ContainsConcretizedTypeBinding(parenthesized.Type, environment);
+            case ConditionalTypeSyntax conditional:
+                return ContainsConcretizedTypeBinding(conditional.CheckType, environment) ||
+                    ContainsConcretizedTypeBinding(conditional.ExtendsType, environment) ||
+                    ContainsConcretizedTypeBinding(conditional.TrueType, environment) ||
+                    ContainsConcretizedTypeBinding(conditional.FalseType, environment);
+            case MappedTypeSyntax mappedType:
+                return ContainsConcretizedTypeBinding(mappedType.Constraint, environment) ||
+                    (mappedType.NameType is not null && ContainsConcretizedTypeBinding(mappedType.NameType, environment)) ||
+                    (mappedType.Type is not null && ContainsConcretizedTypeBinding(mappedType.Type, environment));
+            case IndexedAccessTypeSyntax indexedAccess:
+                return ContainsConcretizedTypeBinding(indexedAccess.ObjectType, environment) ||
+                    ContainsConcretizedTypeBinding(indexedAccess.IndexType, environment);
+            case KeyOfTypeSyntax keyOf:
+                return ContainsConcretizedTypeBinding(keyOf.Type, environment);
+            case TypeOperatorSyntax typeOperator:
+                return ContainsConcretizedTypeBinding(typeOperator.Type, environment);
+            case TypeQuerySyntax typeQuery:
+                return typeQuery.TypeArguments.Any(argument => ContainsConcretizedTypeBinding(argument, environment));
+            case TypePredicateSyntax { Type: { } predicateType }:
+                return ContainsConcretizedTypeBinding(predicateType, environment);
+            case FunctionTypeSyntax functionType:
+                if (functionType.TypeParameters.Any(ContainsTypeParameterConcretizedBinding))
+                {
+                    return true;
+                }
+
+                return functionType.Parameters.Any(parameter =>
+                        parameter.Type is not null && ContainsConcretizedTypeBinding(parameter.Type, environment)) ||
+                    (functionType.ReturnType is not null && ContainsConcretizedTypeBinding(functionType.ReturnType, environment));
+            case RestTypeSyntax restType:
+                return ContainsConcretizedTypeBinding(restType.Type, environment);
+            case OptionalTypeSyntax optionalType:
+                return ContainsConcretizedTypeBinding(optionalType.Type, environment);
+            case NamedTupleMemberSyntax namedTupleMember:
+                return ContainsConcretizedTypeBinding(namedTupleMember.Type, environment);
+            case ImportTypeSyntax importType:
+                return ContainsConcretizedTypeBinding(importType.Argument, environment) ||
+                    (importType.Attributes is not null && ContainsConcretizedTypeBinding(importType.Attributes, environment)) ||
+                    importType.TypeArguments.Any(argument => ContainsConcretizedTypeBinding(argument, environment));
+            case TemplateLiteralTypeSyntax templateLiteral:
+                return templateLiteral.Spans.Any(span => ContainsConcretizedTypeBinding(span.Type, environment));
+            case ObjectTypeSyntax objectType:
+                return ContainsConcretizedBindingInElements(objectType.Members, environment);
+            default:
+                return false;
+        }
+
+        bool ContainsTypeParameterConcretizedBinding(TypeParameterSyntax parameter) =>
+            (parameter.Constraint is not null && ContainsConcretizedTypeBinding(parameter.Constraint, environment)) ||
+            (parameter.Default is not null && ContainsConcretizedTypeBinding(parameter.Default, environment));
+    }
+
+    private static bool ContainsConcretizedBindingInElements(
+        IReadOnlyList<TypeElementSyntax> members,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax property:
+                    if (property.Type is not null && ContainsConcretizedTypeBinding(property.Type, environment))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case MethodSignatureSyntax method:
+                    if (method.TypeParameters.Any(parameter =>
+                            (parameter.Constraint is not null && ContainsConcretizedTypeBinding(parameter.Constraint, environment)) ||
+                            (parameter.Default is not null && ContainsConcretizedTypeBinding(parameter.Default, environment))) ||
+                        method.Parameters.Any(parameter =>
+                            parameter.Type is not null && ContainsConcretizedTypeBinding(parameter.Type, environment)) ||
+                        (method.ReturnType is not null && ContainsConcretizedTypeBinding(method.ReturnType, environment)))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case CallSignatureSyntax call:
+                    if (call.TypeParameters.Any(parameter =>
+                            (parameter.Constraint is not null && ContainsConcretizedTypeBinding(parameter.Constraint, environment)) ||
+                            (parameter.Default is not null && ContainsConcretizedTypeBinding(parameter.Default, environment))) ||
+                        call.Parameters.Any(parameter =>
+                            parameter.Type is not null && ContainsConcretizedTypeBinding(parameter.Type, environment)) ||
+                        (call.ReturnType is not null && ContainsConcretizedTypeBinding(call.ReturnType, environment)))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case ConstructSignatureSyntax construct:
+                    if (construct.TypeParameters.Any(parameter =>
+                            (parameter.Constraint is not null && ContainsConcretizedTypeBinding(parameter.Constraint, environment)) ||
+                            (parameter.Default is not null && ContainsConcretizedTypeBinding(parameter.Default, environment))) ||
+                        construct.Parameters.Any(parameter =>
+                            parameter.Type is not null && ContainsConcretizedTypeBinding(parameter.Type, environment)) ||
+                        (construct.ReturnType is not null && ContainsConcretizedTypeBinding(construct.ReturnType, environment)))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case IndexSignatureSyntax indexSignature:
+                    if (ContainsConcretizedTypeBinding(indexSignature.KeyType, environment) ||
+                        ContainsConcretizedTypeBinding(indexSignature.ValueType, environment))
+                    {
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    private static TypeSyntax UnwrapParenthesizedType(TypeSyntax type)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        return type;
     }
 
     private static int GetRequiredClassTypeArgumentCount(ClassSymbol symbol)
@@ -6296,7 +6828,7 @@ public sealed class TypeResolver
             {
                 if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
                 {
-                    return ResolveTypeSymbol(scopedType, arguments, heritage.Span);
+                    return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
                 }
 
                 if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
@@ -6318,7 +6850,7 @@ public sealed class TypeResolver
 
             if (_types.TryGetValue(identifier.Value, out var symbol) || (_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
             {
-                return ResolveTypeSymbol(symbol!, arguments, heritage.Span);
+                return ResolveTypeSymbol(symbol!, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
             }
 
             if (_values.TryGetValue(identifier.Value, out var valueSymbol))
@@ -6492,7 +7024,9 @@ public sealed class TypeResolver
         QualifiedNameSyntax qualifiedName,
         IReadOnlyList<TsType> arguments,
         TextSpan referenceSpan,
-        IReadOnlyDictionary<string, TsType> environment)
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<TypeSyntax>? typeArgumentSyntaxes = null,
+        SyntaxNode? constraintCheckNode = null)
     {
         var segments = GetQualifiedNameSegments(qualifiedName);
         var segmentSpans = GetQualifiedNameSegmentSpans(qualifiedName);
@@ -6541,7 +7075,7 @@ public sealed class TypeResolver
                 {
                     if (localScope.ExportedTypes.TryGetValue(segment, out var localType))
                     {
-                        return ResolveTypeSymbol(localType, arguments, referenceSpan);
+                        return ResolveTypeSymbol(localType, arguments, referenceSpan, typeArgumentSyntaxes, environment, constraintCheckNode);
                     }
 
                     if (localScope.ExportedValues.TryGetValue(segment, out var localValue))
@@ -6607,7 +7141,7 @@ public sealed class TypeResolver
         {
             if (namespacePrefix.ExportedTypes.TryGetValue(segments[^1], out var prefixedType))
             {
-                return ResolveTypeSymbol(prefixedType, arguments, referenceSpan);
+                return ResolveTypeSymbol(prefixedType, arguments, referenceSpan, typeArgumentSyntaxes, environment, constraintCheckNode);
             }
 
             if (namespacePrefix.ExportedValues.TryGetValue(segments[^1], out var prefixedValue))
@@ -6629,7 +7163,7 @@ public sealed class TypeResolver
                 {
                     if (localScope.ExportedTypes.TryGetValue(segment, out var globalType))
                     {
-                        return ResolveTypeSymbol(globalType, arguments, referenceSpan);
+                        return ResolveTypeSymbol(globalType, arguments, referenceSpan, typeArgumentSyntaxes, environment, constraintCheckNode);
                     }
 
                     break;
@@ -6703,7 +7237,7 @@ public sealed class TypeResolver
             {
                 if (binding.TypeSymbol is { } typeSymbol)
                 {
-                    return ResolveTypeSymbol(typeSymbol, arguments, referenceSpan);
+                    return ResolveTypeSymbol(typeSymbol, arguments, referenceSpan, typeArgumentSyntaxes, environment, constraintCheckNode);
                 }
 
                 if (binding.ValueSymbol is { } valueSymbol)
@@ -7014,6 +7548,12 @@ public sealed class TypeResolver
         builder[mapped.TypeParameterName.Value] = parameter;
         var nameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, builder);
         var valueType = mapped.Type is null ? PrimitiveType.Any : ResolveType(mapped.Type, builder);
+        CheckMappedTypeKeyConstraint(
+            mapped,
+            constraint,
+            nameType,
+            environment,
+            mapped.NameType is null ? environment : builder.ToImmutable());
         TypeParameterType? rebindableSourceParameter = null;
         TsType? rebindableNameType = null;
         TsType? rebindableValueType = null;
@@ -7051,6 +7591,55 @@ public sealed class TypeResolver
             rebindableSourceParameter,
             rebindableNameType,
             rebindableValueType);
+    }
+
+    private void CheckMappedTypeKeyConstraint(
+        MappedTypeSyntax mapped,
+        TsType constraint,
+        TsType? nameType,
+        IReadOnlyDictionary<string, TsType> constraintEnvironment,
+        IReadOnlyDictionary<string, TsType> nameTypeEnvironment)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go checkMappedType.
+        // The mapped key constraint (or remapped key) must be assignable to PropertyKey.
+        if (_diagnosticSuppressionDepth > 0 ||
+            PreferLibraryTypes ||
+            _checkedMappedTypeKeyConstraints.Contains(mapped))
+        {
+            return;
+        }
+
+        var keyType = mapped.NameType is null ? constraint : nameType;
+        if (keyType is null)
+        {
+            return;
+        }
+
+        // Deferred remapped keys (for example `P extends K ? never : P`) are decided by
+        // concrete relation paths; avoid speculative failures while the key is open.
+        if (mapped.NameType is not null && keyType is DeferredType)
+        {
+            return;
+        }
+
+        var keySyntax = mapped.NameType is null ? mapped.Constraint : mapped.NameType;
+        var keyEnvironment = mapped.NameType is null ? constraintEnvironment : nameTypeEnvironment;
+        if (keyEnvironment.Count > 0 &&
+            HasAnyConcretizedTypeBinding(keyEnvironment) &&
+            ContainsConcretizedTypeBinding(keySyntax, keyEnvironment))
+        {
+            return;
+        }
+
+        _checkedMappedTypeKeyConstraints.Add(mapped);
+        if (TypeRelations.TryCheckAssignable(keyType, PropertyKeyType, out var failure) ||
+            (TypeRelations.Materialize(keyType) is IntersectionType keyIntersection &&
+             keyIntersection.Types.Any(member => TypeRelations.IsAssignableTo(member, PropertyKeyType))))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(_source, keySyntax.Span, 2322, failure.Format());
     }
 
     private static bool TryGetKeyOfTypeOperand(TypeSyntax constraint, out TypeSyntax operand)
@@ -7204,14 +7793,32 @@ public sealed class TypeResolver
         }
 
         var inferIdentities = new Dictionary<string, object>(StringComparer.Ordinal);
-        var inferPlaceholders = new List<InferTypePlaceholder>(inferTypes.Count);
+        var inferPlaceholders = new List<InferTypePlaceholder>();
         foreach (var infer in inferTypes)
         {
-            var constraint = infer.Constraint is null ? null : ResolveType(infer.Constraint, builder);
-            var placeholder = new InferTypePlaceholder(infer.Name.Value, constraint);
+            if (inferIdentities.ContainsKey(infer.Name.Value))
+            {
+                continue;
+            }
+
+            var placeholder = new InferTypePlaceholder(infer.Name.Value);
             builder[infer.Name.Value] = placeholder;
             inferIdentities[infer.Name.Value] = placeholder.Identity;
             inferPlaceholders.Add(placeholder);
+        }
+
+        if (inferPlaceholders.Count > 0)
+        {
+            var previousExtendsDepth = _conditionalExtendsDepth;
+            _conditionalExtendsDepth++;
+            try
+            {
+                ApplyInferConstraints(conditional.ExtendsType, inferTypes, builder);
+            }
+            finally
+            {
+                _conditionalExtendsDepth = previousExtendsDepth;
+            }
         }
 
         var conditionalEnvironment = builder.ToImmutable();
@@ -7222,9 +7829,22 @@ public sealed class TypeResolver
                 typeParameterEnvironment.Owner)
             : conditionalEnvironment;
         var checkType = ResolveType(conditional.CheckType, environment);
-        var extendsType = ResolveType(conditional.ExtendsType, conditionalEnvironment);
+
+        TsType extendsType;
+        var extendsDepth = _conditionalExtendsDepth;
+        _conditionalExtendsDepth++;
+        try
+        {
+            extendsType = ResolveType(conditional.ExtendsType, conditionalEnvironment);
+        }
+        finally
+        {
+            _conditionalExtendsDepth = extendsDepth;
+        }
+
         if (inferTypes.Count > 0)
         {
+            CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
             // Resolve the branches lazily so inferred arguments become concrete before alias
             // instantiations embed their display names.
             return new InferenceConditionalType(
@@ -7251,6 +7871,7 @@ public sealed class TypeResolver
 
         if (HasUnresolvedEnvironment(environment))
         {
+            CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
             return new ConditionalType(
                 checkType,
                 extendsType,
@@ -7273,6 +7894,578 @@ public sealed class TypeResolver
             falseType,
             checkParameterIdentity,
             checkParameter: checkParameter);
+    }
+
+    private enum InferConstraintSiteKind
+    {
+        TypeReferenceArgument,
+        TemplateLiteralSpan,
+        Rest,
+        MappedKey,
+    }
+
+    private readonly record struct InferTypeReferenceSite(
+        InferTypeSyntax Infer,
+        TypeReferenceSyntax? Reference,
+        int Index,
+        InferConstraintSiteKind Kind);
+
+    private void ApplyInferConstraints(
+        TypeSyntax extendsTypeSyntax,
+        IReadOnlyList<InferTypeSyntax> inferTypes,
+        ImmutableDictionary<string, TsType>.Builder builder)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getInferredTypeParameterConstraint. An `infer U` directly inside a generic type
+        // reference inherits the referenced type parameter's constraint, instantiated with the
+        // reference's effective type arguments; repeated declarations of the same name merge
+        // their constraints into an intersection.
+        var constraints = new Dictionary<string, List<TsType>>(StringComparer.Ordinal);
+        var placeholders = new Dictionary<string, InferTypePlaceholder>(StringComparer.Ordinal);
+
+        InferTypePlaceholder? GetPlaceholder(string name)
+        {
+            if (placeholders.TryGetValue(name, out var existing))
+            {
+                return existing;
+            }
+
+            if (builder.TryGetValue(name, out var bound) && bound is InferTypePlaceholder placeholder)
+            {
+                placeholders[name] = placeholder;
+                return placeholder;
+            }
+
+            return null;
+        }
+
+        foreach (var infer in inferTypes)
+        {
+            var placeholder = GetPlaceholder(infer.Name.Value);
+            if (placeholder is null || infer.Constraint is null)
+            {
+                continue;
+            }
+
+            var constraint = ResolveType(infer.Constraint, builder);
+            if (!ReferencesSamePlaceholder(constraint, placeholder))
+            {
+                AddInferConstraint(constraints, infer.Name.Value, constraint);
+            }
+        }
+
+        var sites = new List<InferTypeReferenceSite>();
+        CollectInferTypeReferenceSites(extendsTypeSyntax, sites);
+        foreach (var site in sites)
+        {
+            var placeholder = GetPlaceholder(site.Infer.Name.Value);
+            if (placeholder is null)
+            {
+                continue;
+            }
+
+            var constraint = site.Kind switch
+            {
+                InferConstraintSiteKind.TypeReferenceArgument => ResolveInferredConstraintFromReference(site, builder),
+                InferConstraintSiteKind.TemplateLiteralSpan => PrimitiveType.String,
+                InferConstraintSiteKind.Rest => new ArrayType(PrimitiveType.Unknown),
+                InferConstraintSiteKind.MappedKey => PropertyKeyType,
+                _ => null,
+            };
+            if (constraint is not null && !ReferencesSamePlaceholder(constraint, placeholder))
+            {
+                AddInferConstraint(constraints, site.Infer.Name.Value, constraint);
+            }
+        }
+
+        foreach (var (name, values) in constraints)
+        {
+            var placeholder = GetPlaceholder(name);
+            if (placeholder is null || values.Count == 0)
+            {
+                continue;
+            }
+
+            TsType merged = values[0];
+            for (var i = 1; i < values.Count; i++)
+            {
+                if (ReferenceEquals(merged, values[i]) || TypeRelations.AreIdentical(merged, values[i]))
+                {
+                    continue;
+                }
+
+                merged = new IntersectionType([merged, values[i]]);
+            }
+
+            placeholder.Constraint = merged;
+        }
+    }
+
+    private static bool ReferencesSamePlaceholder(TsType type, InferTypePlaceholder placeholder) =>
+        ReferenceEquals(type, placeholder) ||
+        type is InferTypePlaceholder infer && ReferenceEquals(infer.Identity, placeholder.Identity);
+
+    private static void AddInferConstraint(
+        Dictionary<string, List<TsType>> constraints,
+        string name,
+        TsType constraint)
+    {
+        if (!constraints.TryGetValue(name, out var list))
+        {
+            list = [];
+            constraints[name] = list;
+        }
+
+        list.Add(constraint);
+    }
+
+    private TsType? ResolveInferredConstraintFromReference(
+        InferTypeReferenceSite site,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (site.Reference is not { } reference)
+        {
+            return null;
+        }
+
+        if (reference.TypeArguments.Count == 0)
+        {
+            return null;
+        }
+
+        if (reference.TypeName is IdentifierNameSyntax identifier && environment.ContainsKey(identifier.Value))
+        {
+            return null;
+        }
+
+        var symbol = TryLookupTypeSymbolForConstraint(reference);
+        if (symbol is null)
+        {
+            return null;
+        }
+
+        var typeParameters = symbol switch
+        {
+            InterfaceSymbol interfaceSymbol => interfaceSymbol.Declaration.TypeParameters,
+            ClassSymbol classSymbol => classSymbol.Declaration.TypeParameters,
+            TypeAliasSymbol aliasSymbol => aliasSymbol.Declaration.TypeParameters,
+            _ => null,
+        };
+        if (typeParameters is null || site.Index < 0 || site.Index >= typeParameters.Count)
+        {
+            return null;
+        }
+
+        var declaredParameters = GetDeclaredTypeParameters(symbol, typeParameters);
+        if (site.Index >= declaredParameters.Count)
+        {
+            return null;
+        }
+
+        var declaredConstraint = declaredParameters[site.Index].Constraint;
+        if (declaredConstraint is null)
+        {
+            return null;
+        }
+
+        var referenceArguments = new TsType[reference.TypeArguments.Count];
+        for (var i = 0; i < referenceArguments.Length; i++)
+        {
+            referenceArguments[i] = ResolveType(reference.TypeArguments[i], environment);
+        }
+
+        var sources = new TsType[declaredParameters.Count];
+        var targets = new TsType[declaredParameters.Count];
+        for (var i = 0; i < declaredParameters.Count; i++)
+        {
+            sources[i] = declaredParameters[i];
+            targets[i] = i < referenceArguments.Length ? referenceArguments[i] : declaredParameters[i];
+        }
+
+        var mapper = TypeMapper.Create(sources, targets);
+        return TypeRelations.Materialize(TypeRelations.Substitute(declaredConstraint, mapper));
+    }
+
+    private TypeSymbol? TryLookupTypeSymbolForConstraint(TypeReferenceSyntax reference)
+    {
+        if (reference.TypeName is not IdentifierNameSyntax identifier)
+        {
+            return null;
+        }
+
+        var name = identifier.Value;
+        if (name is "Array" or "ReadonlyArray")
+        {
+            return null;
+        }
+
+        foreach (var namespaceScope in _namespaceScopes)
+        {
+            if (namespaceScope.Types.TryGetValue(name, out var scopedType))
+            {
+                return scopedType;
+            }
+        }
+
+        if (LocalTypeLookup?.Invoke(name) is { } localType)
+        {
+            return localType;
+        }
+
+        if (PreferLibraryTypes && _libraries is not null && _libraries.TryGetType(name, out var preferredLibraryType))
+        {
+            return preferredLibraryType;
+        }
+
+        return _types.TryGetValue(name, out var type)
+            ? type
+            : _libraries is not null && _libraries.TryGetType(name, out var libraryType)
+                ? libraryType
+                : null;
+    }
+
+    private void CheckConditionalBranchDiagnostics(
+        ConditionalTypeSyntax conditional,
+        IReadOnlyDictionary<string, TsType> outerEnvironment,
+        IReadOnlyDictionary<string, TsType> trueBranchEnvironment,
+        TsType extendsType)
+    {
+        // The normal conditional resolution path keeps branches lazy when the check or extends
+        // types are generic. The pinned checker still visits both branches, so perform one
+        // symbolic diagnostic pass per conditional node with the true branch narrowed by the
+        // conditional's implied constraint (mirroring getConditionalFlowTypeOfType).
+        if (_diagnosticSuppressionDepth > 0 ||
+            PreferLibraryTypes ||
+            !_diagnosticallyCheckedConditionals.Add(conditional))
+        {
+            return;
+        }
+
+        var trueDiagnosticEnvironment = CreateConditionalTrueDiagnosticEnvironment(
+            conditional,
+            outerEnvironment,
+            trueBranchEnvironment,
+            extendsType);
+        _ = ResolveType(conditional.TrueType, trueDiagnosticEnvironment);
+        _ = ResolveType(conditional.FalseType, outerEnvironment);
+    }
+
+    private IReadOnlyDictionary<string, TsType> CreateConditionalTrueDiagnosticEnvironment(
+        ConditionalTypeSyntax conditional,
+        IReadOnlyDictionary<string, TsType> outerEnvironment,
+        IReadOnlyDictionary<string, TsType> trueBranchEnvironment,
+        TsType extendsType)
+    {
+        var checkType = UnwrapParenthesizedType(conditional.CheckType);
+        var extendsSyntax = UnwrapParenthesizedType(conditional.ExtendsType);
+        var impliedConstraint = extendsType;
+        if (checkType is TupleTypeSyntax { Elements.Count: 1 } checkTuple &&
+            extendsSyntax is TupleTypeSyntax { Elements.Count: 1 } &&
+            extendsType is TupleType { ElementTypes.Count: 1 } extendsTuple)
+        {
+            checkType = UnwrapParenthesizedType(checkTuple.Elements[0]);
+            impliedConstraint = extendsTuple.ElementTypes[0];
+        }
+
+        if (checkType is not TypeReferenceSyntax { TypeArguments.Count: 0, TypeName: IdentifierNameSyntax checkName })
+        {
+            return trueBranchEnvironment;
+        }
+
+        var parameterName = checkName.Value;
+        if (trueBranchEnvironment.TryGetValue(parameterName, out var branchBinding) &&
+            branchBinding is InferTypePlaceholder &&
+            (!outerEnvironment.TryGetValue(parameterName, out var outerShadow) ||
+             !ReferenceEquals(branchBinding, outerShadow)))
+        {
+            // An `infer` declaration in the extends clause shadows the outer type parameter
+            // in the true branch.
+            return trueBranchEnvironment;
+        }
+
+        if (!outerEnvironment.TryGetValue(parameterName, out var binding) ||
+            !IsSymbolicNarrowableBinding(binding) ||
+            impliedConstraint is ErrorType or PrimitiveType { DisplayName: "any" or "unknown" })
+        {
+            return trueBranchEnvironment;
+        }
+
+        var narrowed = new IntersectionType([impliedConstraint, binding]);
+        if (ReferenceEquals(narrowed, binding))
+        {
+            return trueBranchEnvironment;
+        }
+
+        var values = new Dictionary<string, TsType>(trueBranchEnvironment, StringComparer.Ordinal)
+        {
+            [parameterName] = narrowed,
+        };
+        return trueBranchEnvironment is TypeParameterEnvironment typeParameterEnvironment
+            ? new TypeParameterEnvironment(
+                values,
+                typeParameterEnvironment.DeclaredConstraints,
+                typeParameterEnvironment.Owner)
+            : values;
+    }
+
+    private static bool IsSymbolicNarrowableBinding(TsType type) => type switch
+    {
+        TypeParameterType => true,
+        IntersectionType intersection => intersection.Types.Any(IsSymbolicNarrowableBinding),
+        _ => false,
+    };
+
+    private static void CollectInferTypeReferenceSites(TypeSyntax type, List<InferTypeReferenceSite> sites)
+    {
+        switch (type)
+        {
+            case InferTypeSyntax infer:
+                if (infer.Constraint is not null)
+                {
+                    CollectInferTypeReferenceSites(infer.Constraint, sites);
+                }
+
+                break;
+            case TypeReferenceSyntax reference:
+                for (var i = 0; i < reference.TypeArguments.Count; i++)
+                {
+                    var argument = reference.TypeArguments[i];
+                    if (UnwrapParenthesizedType(argument) is InferTypeSyntax inferArgument)
+                    {
+                        sites.Add(new InferTypeReferenceSite(
+                            inferArgument,
+                            reference,
+                            i,
+                            InferConstraintSiteKind.TypeReferenceArgument));
+                    }
+
+                    CollectInferTypeReferenceSites(argument, sites);
+                }
+
+                break;
+            case ArrayTypeSyntax array:
+                CollectInferTypeReferenceSites(array.ElementType, sites);
+                break;
+            case TupleTypeSyntax tuple:
+                foreach (var element in tuple.Elements)
+                {
+                    CollectInferTypeReferenceSites(element, sites);
+                }
+
+                break;
+            case UnionTypeSyntax union:
+                foreach (var member in union.Types)
+                {
+                    CollectInferTypeReferenceSites(member, sites);
+                }
+
+                break;
+            case IntersectionTypeSyntax intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectInferTypeReferenceSites(member, sites);
+                }
+
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectInferTypeReferenceSites(parenthesized.Type, sites);
+                break;
+            case ConditionalTypeSyntax conditional:
+                CollectInferTypeReferenceSites(conditional.CheckType, sites);
+                CollectInferTypeReferenceSites(conditional.ExtendsType, sites);
+                CollectInferTypeReferenceSites(conditional.TrueType, sites);
+                CollectInferTypeReferenceSites(conditional.FalseType, sites);
+                break;
+            case MappedTypeSyntax mapped:
+                if (UnwrapParenthesizedType(mapped.Constraint) is InferTypeSyntax mappedKeyInfer)
+                {
+                    sites.Add(new InferTypeReferenceSite(
+                        mappedKeyInfer,
+                        null,
+                        -1,
+                        InferConstraintSiteKind.MappedKey));
+                }
+
+                CollectInferTypeReferenceSites(mapped.Constraint, sites);
+                if (mapped.NameType is not null)
+                {
+                    CollectInferTypeReferenceSites(mapped.NameType, sites);
+                }
+
+                if (mapped.Type is not null)
+                {
+                    CollectInferTypeReferenceSites(mapped.Type, sites);
+                }
+
+                break;
+            case IndexedAccessTypeSyntax indexedAccess:
+                CollectInferTypeReferenceSites(indexedAccess.ObjectType, sites);
+                CollectInferTypeReferenceSites(indexedAccess.IndexType, sites);
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectInferTypeReferenceSites(keyOf.Type, sites);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CollectInferTypeReferenceSites(typeOperator.Type, sites);
+                break;
+            case TypeQuerySyntax query:
+                foreach (var argument in query.TypeArguments)
+                {
+                    CollectInferTypeReferenceSites(argument, sites);
+                }
+
+                break;
+            case TypePredicateSyntax { Type: { } predicateType }:
+                CollectInferTypeReferenceSites(predicateType, sites);
+                break;
+            case FunctionTypeSyntax function:
+                foreach (var typeParameter in function.TypeParameters)
+                {
+                    if (typeParameter.Constraint is not null)
+                    {
+                        CollectInferTypeReferenceSites(typeParameter.Constraint, sites);
+                    }
+
+                    if (typeParameter.Default is not null)
+                    {
+                        CollectInferTypeReferenceSites(typeParameter.Default, sites);
+                    }
+                }
+
+                CollectInferTypeReferenceSitesFromParameters(function.Parameters, sites);
+                if (function.ReturnType is not null)
+                {
+                    CollectInferTypeReferenceSites(function.ReturnType, sites);
+                }
+
+                break;
+            case RestTypeSyntax rest:
+                if (UnwrapParenthesizedType(rest.Type) is InferTypeSyntax restInfer)
+                {
+                    sites.Add(new InferTypeReferenceSite(
+                        restInfer,
+                        null,
+                        -1,
+                        InferConstraintSiteKind.Rest));
+                }
+
+                CollectInferTypeReferenceSites(rest.Type, sites);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectInferTypeReferenceSites(optional.Type, sites);
+                break;
+            case NamedTupleMemberSyntax namedTupleMember:
+                if (namedTupleMember.IsRest &&
+                    UnwrapParenthesizedType(namedTupleMember.Type) is InferTypeSyntax namedRestInfer)
+                {
+                    sites.Add(new InferTypeReferenceSite(
+                        namedRestInfer,
+                        null,
+                        -1,
+                        InferConstraintSiteKind.Rest));
+                }
+
+                CollectInferTypeReferenceSites(namedTupleMember.Type, sites);
+                break;
+            case ImportTypeSyntax importType:
+                CollectInferTypeReferenceSites(importType.Argument, sites);
+                if (importType.Attributes is not null)
+                {
+                    CollectInferTypeReferenceSites(importType.Attributes, sites);
+                }
+
+                foreach (var argument in importType.TypeArguments)
+                {
+                    CollectInferTypeReferenceSites(argument, sites);
+                }
+
+                break;
+            case TemplateLiteralTypeSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    if (UnwrapParenthesizedType(span.Type) is InferTypeSyntax templateInfer)
+                    {
+                        sites.Add(new InferTypeReferenceSite(
+                            templateInfer,
+                            null,
+                            -1,
+                            InferConstraintSiteKind.TemplateLiteralSpan));
+                    }
+
+                    CollectInferTypeReferenceSites(span.Type, sites);
+                }
+
+                break;
+            case ObjectTypeSyntax objectType:
+                CollectInferTypeReferenceSitesFromElements(objectType.Members, sites);
+                break;
+        }
+    }
+
+    private static void CollectInferTypeReferenceSitesFromParameters(
+        IReadOnlyList<ParameterSyntax> parameters,
+        List<InferTypeReferenceSite> sites)
+    {
+        foreach (var parameter in parameters)
+        {
+            if (parameter.Type is not null)
+            {
+                if (parameter.IsRest &&
+                    UnwrapParenthesizedType(parameter.Type) is InferTypeSyntax restInfer)
+                {
+                    sites.Add(new InferTypeReferenceSite(
+                        restInfer,
+                        null,
+                        -1,
+                        InferConstraintSiteKind.Rest));
+                }
+
+                CollectInferTypeReferenceSites(parameter.Type, sites);
+            }
+        }
+    }
+
+    private static void CollectInferTypeReferenceSitesFromElements(
+        IReadOnlyList<TypeElementSyntax> members,
+        List<InferTypeReferenceSite> sites)
+    {
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertySignatureSyntax { Type: { } propertyType }:
+                    CollectInferTypeReferenceSites(propertyType, sites);
+                    break;
+                case IndexSignatureSyntax indexSignature:
+                    CollectInferTypeReferenceSites(indexSignature.KeyType, sites);
+                    CollectInferTypeReferenceSites(indexSignature.ValueType, sites);
+                    break;
+                case MethodSignatureSyntax method:
+                    CollectInferTypeReferenceSitesFromParameters(method.Parameters, sites);
+                    if (method.ReturnType is not null)
+                    {
+                        CollectInferTypeReferenceSites(method.ReturnType, sites);
+                    }
+
+                    break;
+                case CallSignatureSyntax call:
+                    CollectInferTypeReferenceSitesFromParameters(call.Parameters, sites);
+                    if (call.ReturnType is not null)
+                    {
+                        CollectInferTypeReferenceSites(call.ReturnType, sites);
+                    }
+
+                    break;
+                case ConstructSignatureSyntax construct:
+                    CollectInferTypeReferenceSitesFromParameters(construct.Parameters, sites);
+                    if (construct.ReturnType is not null)
+                    {
+                        CollectInferTypeReferenceSites(construct.ReturnType, sites);
+                    }
+
+                    break;
+            }
+        }
     }
 
     private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
@@ -8351,7 +9544,9 @@ public sealed class TypeResolver
 
     private void ReportCircularTypeParameterConstraint(TypeParameterSyntax parameter)
     {
-        if (!_reportedCircularConstraints.Add(parameter) || parameter.Constraint is null)
+        if (_diagnosticSuppressionDepth > 0 ||
+            !_reportedCircularConstraints.Add(parameter) ||
+            parameter.Constraint is null)
         {
             return;
         }

@@ -916,13 +916,24 @@ public sealed partial class Checker
 
     private void ResolveTopLevelTypeAliases()
     {
-        foreach (var statement in _sourceFile.Statements)
+        // Resolve generic aliases symbolically before non-generic aliases can instantiate
+        // them with concrete arguments. This keeps type-argument constraint diagnostics on
+        // the declaration's own type parameters, matching the pinned checker's AST pass.
+        for (var pass = 0; pass < 2; pass++)
         {
-            if (statement is TypeAliasDeclarationSyntax declaration &&
-                _types.TryGetValue(declaration.Name.Value, out var symbol) &&
-                symbol is TypeAliasSymbol alias)
+            foreach (var statement in _sourceFile.Statements)
             {
-                _ = alias.Type;
+                if (statement is not TypeAliasDeclarationSyntax declaration ||
+                    (declaration.TypeParameters.Count > 0) != (pass == 0))
+                {
+                    continue;
+                }
+
+                if (_types.TryGetValue(declaration.Name.Value, out var symbol) &&
+                    symbol is TypeAliasSymbol alias)
+                {
+                    _ = alias.Type;
+                }
             }
         }
     }

@@ -100,7 +100,9 @@ internal sealed class InferTypePlaceholder(string name, TsType? constraint = nul
 {
     public string Name { get; } = name;
 
-    public TsType? Constraint { get; } = constraint;
+    // Multiple `infer U` declarations in one conditional type share a symbol; their
+    // explicit and inferred constraints are merged after the placeholder is created.
+    public TsType? Constraint { get; internal set; } = constraint;
 
     public object Identity { get; } = new();
 

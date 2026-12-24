@@ -1662,7 +1662,8 @@ public sealed class ConstructorType(
     IReadOnlyList<ParameterType> parameters,
     TsType instanceType,
     string? name = null,
-    IReadOnlyList<TypeParameterType>? typeParameters = null) : TsType
+    IReadOnlyList<TypeParameterType>? typeParameters = null,
+    bool isAbstract = false) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
 
@@ -1671,6 +1672,8 @@ public sealed class ConstructorType(
     public string? Name { get; } = name;
 
     public IReadOnlyList<TypeParameterType> TypeParameters { get; } = typeParameters ?? [];
+
+    public bool IsAbstract { get; } = isAbstract;
 
     public override bool IsObjectLike => true;
 
@@ -2543,6 +2546,22 @@ public static class TypeRelations
                 IsUnconstrainedIndexedAccessObject(sourceIndexedInUnion.ObjectType))
             {
                 return RelateSourceIndexedAccessToTarget(sourceIndexedInUnion, targetUnion, active, out failure);
+            }
+
+            if (source is TypeParameterType { ActualConstraint: { } actualConstraint } constrainedSource &&
+                !ReferenceEquals(actualConstraint, constrainedSource) &&
+                !IsAssignableTo(actualConstraint, targetUnion, active, out var constraintUnionFailure))
+            {
+                var mismatch = Mismatch(source, target);
+                failure = constraintUnionFailure is null || constraintUnionFailure.Message == mismatch.Message
+                    ? mismatch
+                    : new RelationFailure(
+                        mismatch.Message,
+                        new[] { "  " + constraintUnionFailure.Message }
+                            .Concat(constraintUnionFailure.Chain.Select(static line => "  " + line))
+                            .ToArray(),
+                        mismatch.PreferredCode);
+                return false;
             }
 
             failure = Mismatch(source, target);
@@ -3545,6 +3564,70 @@ public static class TypeRelations
                     out failure);
             }
 
+            // Provenance: pinned internal/checker/relater.go signaturesRelatedTo. A source
+            // without matching call/construct signatures reports the target signature it could
+            // not match. `object` is represented by its apparent empty object type in the
+            // explanation, matching the pinned checker's diagnostic chain.
+            if (source is ObjectType sourceNonCallable && target is FunctionType targetCallableSignature &&
+                sourceNonCallable.CallSignatures.Count == 0)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchCallSignature(targetCallableSignature)}'."]);
+                return false;
+            }
+
+            if (source is ConstructorType constructorSource && target is FunctionType targetCallableForConstructor)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchCallSignature(targetCallableForConstructor)}'."]);
+                return false;
+            }
+
+            if (source is ObjectType sourceNonConstructable && target is ConstructorType targetConstructSignature &&
+                sourceNonConstructable.ConstructSignatures.Count == 0)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchConstructSignature(targetConstructSignature)}'."]);
+                return false;
+            }
+
+            if (target is FunctionType targetCallableForComposite &&
+                source is ArrayType or TupleType or MappedType)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchCallSignature(targetCallableForComposite)}'."]);
+                return false;
+            }
+
+            if (target is ConstructorType targetConstructForComposite &&
+                source is ArrayType or TupleType or MappedType)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{FormatDiagnosticTypeDisplay(source)}' provides no match for the signature '{FormatNoMatchConstructSignature(targetConstructForComposite)}'."]);
+                return false;
+            }
+
+            if (source is PrimitiveType { DisplayName: "object" } && target is FunctionType targetCallableForObject)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{{}}' provides no match for the signature '{FormatNoMatchCallSignature(targetCallableForObject)}'."]);
+                return false;
+            }
+
+            if (source is PrimitiveType { DisplayName: "object" } && target is ConstructorType targetConstructForObject)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Type '{{}}' provides no match for the signature '{FormatNoMatchConstructSignature(targetConstructForObject)}'."]);
+                return false;
+            }
+
             if (ReferenceEquals(source, target) || source.GetType() == target.GetType() && source.DisplayName == target.DisplayName)
             {
                 return true;
@@ -3739,6 +3822,8 @@ public static class TypeRelations
 
     [ThreadStatic]
     private static int t_materializeSteps;
+
+    internal static string FormatTypeForDiagnostic(TsType type) => FormatDiagnosticTypeDisplay(type);
 
     private static string FormatDiagnosticTypeDisplay(TsType type) =>
         type is ConstructorType { Name: null } anonymousConstructor
@@ -6034,7 +6119,7 @@ public static class TypeRelations
         }
 
         var instanceType = Substitute(signature.InstanceType, mapping);
-        return new ConstructorType(parameters, instanceType, signature.Name, []);
+        return new ConstructorType(parameters, instanceType, signature.Name, [], signature.IsAbstract);
     }
 
     private static bool AreCallSignaturesAssignableTo(
@@ -6850,7 +6935,8 @@ public static class TypeRelations
         var name = signature.Name is { } constructorName
             ? constructorName + typeParameters
             : typeParameters;
-        return $"new {name}({parameters}) => {signature.InstanceType.DisplayName}";
+        var abstractPrefix = signature.IsAbstract ? "abstract " : string.Empty;
+        return $"{abstractPrefix}new {name}({parameters}) => {signature.InstanceType.DisplayName}";
     }
 
     private static bool SameTypeParameterDeclaration(
@@ -9706,7 +9792,7 @@ public static class TypeRelations
             var instanceType = Apply(constructor.InstanceType);
             changed |= !ReferenceEquals(instanceType, constructor.InstanceType);
             var result = changed
-                ? new ConstructorType(parameters, instanceType, constructor.Name, effectiveTypeParameters)
+                ? new ConstructorType(parameters, instanceType, constructor.Name, effectiveTypeParameters, constructor.IsAbstract)
                 : constructor;
             _constructors[constructor] = result;
             return result;
