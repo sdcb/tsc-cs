@@ -4887,10 +4887,42 @@ public sealed partial class Checker
             };
         }
 
-        if (type is TypeParameterType parameter && parameter.Constraint is not null)
+        if (type is TypeParameterType parameter)
         {
-            var narrowed = NarrowTypeForTypeof(parameter.Constraint, kind, keep);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
+            if (parameter.Constraint is not null)
+            {
+                var narrowed = NarrowTypeForTypeof(parameter.Constraint, kind, keep);
+                return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
+            }
+
+            if (!keep)
+            {
+                return parameter;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByTypeFacts
+            // and checker.go getTypeFactsWorker. An unconstrained type parameter has the facts
+            // of its unknown constraint: matching a typeof kind intersects T with the implied
+            // type instead of collapsing the generic reference to never.
+            if (kind == "function" &&
+                _libraries is not null &&
+                _libraries.TryGetType("Function", out var functionSymbol))
+            {
+                return IntersectFlowTypes(parameter, functionSymbol.Type);
+            }
+
+            var impliedType = kind switch
+            {
+                "string" => PrimitiveType.String,
+                "number" => PrimitiveType.Number,
+                "boolean" => PrimitiveType.Boolean,
+                "bigint" => PrimitiveType.BigInt,
+                "symbol" => PrimitiveType.Symbol,
+                "undefined" => PrimitiveType.Undefined,
+                "object" => PrimitiveType.Object,
+                _ => null,
+            };
+            return impliedType is null ? parameter : IntersectFlowTypes(parameter, impliedType);
         }
 
         var matches = MatchesTypeofKind(type, kind);
