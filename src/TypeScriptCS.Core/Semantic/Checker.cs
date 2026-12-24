@@ -18360,7 +18360,7 @@ public sealed partial class Checker
 
             if (explicitParts.Count > 0)
             {
-                return explicitParts.Count == 1 ? explicitParts[0] : new IntersectionType(explicitParts);
+                return explicitParts.Count == 1 ? explicitParts[0] : IntersectionType.CreateNormalized(explicitParts);
             }
 
             var indexParts = new List<TsType>();
@@ -18441,7 +18441,7 @@ public sealed partial class Checker
 
                 if (parts.Count > 0)
                 {
-                    propertyType = parts.Count == 1 ? parts[0] : new IntersectionType(parts);
+                    propertyType = parts.Count == 1 ? parts[0] : IntersectionType.CreateNormalized(parts);
                     return true;
                 }
 
