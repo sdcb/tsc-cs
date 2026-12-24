@@ -1916,10 +1916,72 @@ public sealed class TypeResolver
             uniqueSymbolPropertyName = $"[{symbolName.Value}]";
         }
 
-        return new IntersectionAwareIndexedAccess(
-            ResolveType(indexed.ObjectType, environment),
-            ResolveType(indexed.IndexType, environment),
-            uniqueSymbolPropertyName);
+        var objectType = ResolveType(indexed.ObjectType, environment);
+        var indexType = ResolveType(indexed.IndexType, environment);
+        CheckPrivateIndexedAccessOnTypeParameter(indexed, objectType, indexType);
+        return new IntersectionAwareIndexedAccess(objectType, indexType, uniqueSymbolPropertyName);
+    }
+
+    private void CheckPrivateIndexedAccessOnTypeParameter(
+        IndexedAccessTypeSyntax indexed,
+        TsType objectType,
+        TsType indexType)
+    {
+        if (!ContainsTypeParameterOrInstantiable(objectType) ||
+            !TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(indexType), out var propertyName) ||
+            !HasNonPublicConstituentProperty(objectType, propertyName))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(
+            _source,
+            indexed.ObjectType.Span,
+            4105,
+            DiagnosticMessages.Format(4105, propertyName));
+    }
+
+    private static bool ContainsTypeParameterOrInstantiable(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        return type switch
+        {
+            TypeParameterType => true,
+            UnionType union => union.Types.Any(ContainsTypeParameterOrInstantiable),
+            IntersectionType intersection => intersection.Types.Any(ContainsTypeParameterOrInstantiable),
+            _ => false,
+        };
+    }
+
+    private static bool HasNonPublicConstituentProperty(TsType type, string propertyName)
+    {
+        type = TypeRelations.Materialize(type);
+        switch (type)
+        {
+            case TypeParameterType parameter:
+                if (parameter.ActualConstraint is not { } constraint)
+                {
+                    return false;
+                }
+
+                constraint = TypeRelations.Materialize(constraint);
+                if (constraint is IntersectionType)
+                {
+                    // An intersection constraint synthesizes a combined property rather than
+                    // exposing one declaration's accessibility flags.
+                    return false;
+                }
+
+                return HasNonPublicConstituentProperty(constraint, propertyName);
+            case UnionType union:
+                return union.Types.Any(member => HasNonPublicConstituentProperty(member, propertyName));
+            case ObjectType objectType:
+                return objectType.Properties.Any(property =>
+                    property.Name == propertyName &&
+                    property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected));
+            default:
+                return false;
+        }
     }
 
     private TupleType ResolveTupleType(TupleTypeSyntax tuple, IReadOnlyDictionary<string, TsType> environment, bool isReadonly)
