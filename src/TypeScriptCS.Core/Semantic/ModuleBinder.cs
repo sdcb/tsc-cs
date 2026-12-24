@@ -1016,7 +1016,11 @@ internal sealed class ModuleLinkContext
             var statements = binder.Module.Syntax.Statements;
             for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
             {
-                if (statements[statementIndex] is ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } &&
+                if (statements[statementIndex] is ModuleDeclarationSyntax
+                    {
+                        Keyword: not SyntaxKind.GlobalKeyword,
+                        Name: IdentifierNameSyntax namespaceName,
+                    } &&
                     otherValueNames.Contains(namespaceName.Value))
                 {
                     binder.Module.Diagnostics.ReportError(
@@ -1217,7 +1221,7 @@ internal sealed partial class ModuleBinder
                         valueSymbol: null,
                         implicitlyExported: _module.IsImplicitlyExported(declaration));
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     RegisterNamespaceDeclarations(
                         [namespaceName.Value],
@@ -1343,7 +1347,7 @@ internal sealed partial class ModuleBinder
                     }
 
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } moduleBlock:
                     if (_namespaceSymbolsByName is null ||
                         !_namespaceSymbolsByName.TryGetValue(namespaceName.Value, out var namespaceValue))
@@ -1462,7 +1466,7 @@ internal sealed partial class ModuleBinder
                     }
 
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock &&
                          SymbolFlagsAdapter.IsInstantiatedNamespace(namespaceBlock.Statements):
                     AddValueExportDeclaration(
@@ -1472,7 +1476,7 @@ internal sealed partial class ModuleBinder
                     break;
             }
 
-            if (statement is ModuleDeclarationSyntax moduleBlockDeclaration &&
+            if (statement is ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword } moduleBlockDeclaration &&
                 NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleBlockDeclaration) is { } nestedBlock)
             {
                 var nestedAmbient = ambientContext ||
@@ -1681,7 +1685,7 @@ internal sealed partial class ModuleBinder
         for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
             var statement = statements[statementIndex];
-            if (statement is not ModuleDeclarationSyntax moduleDeclaration)
+            if (statement is not ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword } moduleDeclaration)
             {
                 continue;
             }
@@ -1782,7 +1786,7 @@ internal sealed partial class ModuleBinder
                     FunctionDeclarationSyntax function => function.Modifiers,
                     ClassDeclarationSyntax @class => @class.Modifiers,
                     EnumDeclarationSyntax @enum => @enum.Modifiers,
-                    ModuleDeclarationSyntax module => module.Modifiers,
+                    ModuleDeclarationSyntax module when module.Keyword != SyntaxKind.GlobalKeyword => module.Modifiers,
                     _ => SyntaxModifiers.None,
                 };
                 if ((modifiers & SyntaxModifiers.Export) == 0 &&
@@ -1832,7 +1836,7 @@ internal sealed partial class ModuleBinder
                     case EnumDeclarationSyntax enumDeclaration:
                         properties.Add(new TsProperty(enumDeclaration.Name.Value, PrimitiveType.Any, false, false));
                         break;
-                    case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                    case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax nestedName } nestedDeclaration
                         when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                         var nestedAmbient = isAmbientNamespace ||
                                             _module.IsImplicitlyExported(nestedDeclaration) ||
@@ -2829,6 +2833,7 @@ internal sealed partial class ModuleBinder
         {
             if (statements[statementIndex] is ModuleDeclarationSyntax
                 {
+                    Keyword: not SyntaxKind.GlobalKeyword,
                     Name: IdentifierNameSyntax namespaceName,
                 } namespaceDeclaration &&
                 NamespaceDeclarationSyntaxHelpers.GetModuleBlock(namespaceDeclaration) is { } block &&
@@ -3178,6 +3183,7 @@ internal sealed partial class ModuleBinder
             var statement = statements[statementIndex];
             if (statement is ModuleDeclarationSyntax
                 {
+                    Keyword: not SyntaxKind.GlobalKeyword,
                     Name: IdentifierNameSyntax namespaceName,
                 } moduleDeclaration &&
                 NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } block &&
@@ -4119,7 +4125,7 @@ internal sealed partial class ModuleBinder
                         new InterfaceSymbol(declaration, augmentationResolver),
                         null);
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax namespaceName } moduleDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
                     MergeAugmentedNamespace(namespaceName.Value, namespaceBlock, augmentationOrigin);
                     break;
@@ -4481,7 +4487,7 @@ internal sealed partial class ModuleBinder
                     }
 
                     break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
+                case ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword, Name: IdentifierNameSyntax nestedName } nestedDeclaration
                     when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                     var nestedPath = new List<string>(namespacePath.Count + 1);
                     for (var pathIndex = 0; pathIndex < namespacePath.Count; pathIndex++)
