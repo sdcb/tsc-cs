@@ -1372,13 +1372,36 @@ public sealed class ObjectType : TsType
                 }
 
                 var signatures = IndexSignatures;
-                return signatures.Count == 0
-                    ? "{}"
-                    : $"{{ {string.Join("; ", signatures.Select(static signature => $"[key: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
+                if (signatures.Count > 0)
+                {
+                    return $"{{ {string.Join("; ", signatures.Select(static signature => $"[key: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
+                }
+
+                if (CallSignatures.Count == 1 && ConstructSignatures.Count == 0)
+                {
+                    return CallSignatures[0].DisplayName;
+                }
+
+                if (ConstructSignatures.Count == 1 && CallSignatures.Count == 0)
+                {
+                    return FormatConstructSignature(ConstructSignatures[0]);
+                }
+
+                return "{}";
             }
 
             return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
         }
+    }
+
+    internal static string FormatConstructSignature(ConstructorType signature)
+    {
+        var typeParameters = signature.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.Name))}>";
+        var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        return $"new {typeParameters}({parameters}) => {signature.InstanceType.DisplayName}";
     }
 
     private static string FormatProperty(TsProperty property)
@@ -4693,6 +4716,13 @@ public static class TypeRelations
             if (!matched)
             {
                 failure = matchFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                if (sourceSignatures.Count == 0)
+                {
+                    failure = new RelationFailure(
+                        Mismatch(sourceDisplay, targetDisplay).Message,
+                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchCallSignature(targetSignature)}'."]);
+                }
+
                 return false;
             }
         }
@@ -4740,11 +4770,38 @@ public static class TypeRelations
             if (!matched)
             {
                 failure = matchFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                if (sourceSignatures.Count == 0)
+                {
+                    failure = new RelationFailure(
+                        Mismatch(sourceDisplay, targetDisplay).Message,
+                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(targetSignature)}'."]);
+                }
+
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static string FormatNoMatchCallSignature(FunctionType signature)
+    {
+        var typeParameters = signature.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.Name))}>";
+        var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        return $"{typeParameters}({parameters}): {signature.ReturnType.DisplayName}";
+    }
+
+    private static string FormatNoMatchConstructSignature(ConstructorType signature)
+    {
+        var typeParameters = signature.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.Name))}>";
+        var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        return $"new {typeParameters}({parameters}): {signature.InstanceType.DisplayName}";
     }
 
     private static bool AreIntersectionSignaturesAssignableToObject(
