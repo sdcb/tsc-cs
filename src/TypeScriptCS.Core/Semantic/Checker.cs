@@ -1760,6 +1760,9 @@ public sealed partial class Checker
                         CheckIllegalStatementDecorators(exportAssignment);
                         _ = CheckExpression(exportAssignment.Expression);
                         break;
+                    case ImportEqualsDeclarationSyntax importEquals:
+                        CheckIllegalStatementDecorators(importEquals);
+                        break;
                     case ModuleDeclarationSyntax { Name: IdentifierNameSyntax nestedName } nestedDeclaration
                         when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(nestedDeclaration) is { } nestedBlock:
                         CheckIllegalStatementDecorators(nestedDeclaration);
