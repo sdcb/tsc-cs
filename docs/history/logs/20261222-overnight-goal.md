@@ -137,6 +137,6 @@ After resumption, the overnight evidence was revalidated and consolidated:
   75.40 → 69.28 ms (-8.1%), parse allocation -15.1%, scanner-only -50.1%, with all output
   fingerprints unchanged. CoreCLR showed corresponding gains.
 - Expanded TSX/source-map/module/library/options runs are now the primary queue; new gaps
-  are documented in `docs/experiments/0008` and the final aggregate in `0010`.
+  are documented in `docs/history/experiments/0008` and the final aggregate in `0010`.
 
 All work is committed and pushed to private `sdcb/tsc-cs`; Git working tree is clean.

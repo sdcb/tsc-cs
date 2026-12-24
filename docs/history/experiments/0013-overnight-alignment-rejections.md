@@ -1,4 +1,6 @@
-# Overnight alignment experiments and rejections (2026-12-24)
+# Experiment 0013: overnight alignment experiments and rejections
+
+Date: 2026-12-24
 
 ## Rejected: global polymorphic-`this` relaxation in `ContainsUnresolved`
 

@@ -61,7 +61,7 @@ Raw local artifacts (all outside the shared checkout):
   - Operator longest-match and near-miss probes, trivia/BOM/comment boundaries, string and
     template escapes plus numeric separators, Unicode identifiers with malformed UTF-8/WTF-8
     rejection, and JSX text/identifier/attribute behavior.
-- `docs/experiments/0012-scanner-hotpaths.md` (this record).
+- `docs/history/experiments/0012-scanner-hotpaths.md` (this record).
 
 ## Microbenchmark methodology
 

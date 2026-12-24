@@ -5,7 +5,7 @@ Updated: 2026-12-23
 This map analyzes the **70 failing curated configurations** in the wave-2 conformance run
 against the pinned TypeScript-Go oracle. It is based on:
 
-- `docs/experiments/0005-official-conformance-wave2.md`
+- `docs/history/experiments/0005-official-conformance-wave2.md`
 - `benchmarks/conformance/wave2-summary.json`
 - `artifacts/conformance/wave2-ee3228c/results.json`
 

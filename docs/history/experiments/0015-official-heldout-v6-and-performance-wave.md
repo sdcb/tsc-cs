@@ -1,7 +1,9 @@
 # Experiment 0015: held-out v6 and performance parity wave
 
-Date: 2026-12-24. Compiler snapshot for the measurements below: `e59b104` (Native AOT
-win-x64 unless marked CoreCLR).
+Date: 2026-12-24
+
+Compiler snapshot for the measurements below: `e59b104` (Native AOT win-x64 unless marked
+CoreCLR).
 
 ## Question
 

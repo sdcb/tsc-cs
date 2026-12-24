@@ -14,6 +14,7 @@ for this phase. Do not silently update it or weaken expected results to make a t
   source files.
 - Run the smallest relevant test while iterating; run the full correctness gate before a
   performance claim.
-- Record rejected experiments as well as accepted ones under `docs/experiments/`.
+- Record rejected experiments as well as accepted ones under `docs/history/experiments/`.
 - New contributors work in disjoint paths or separate worktrees. Do not overwrite another
   contributor's changes; inspect the worktree before editing shared files.
+- For the chronological history and document map, read [`docs/history/index.md`](docs/history/index.md).

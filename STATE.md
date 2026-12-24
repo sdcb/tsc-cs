@@ -49,7 +49,8 @@ compiler. The project compares behavior against one pinned Go oracle and explore
   `declarations` 1.77×, `huge-file` 0.87×; lower peak RSS on all four workloads
 
 Correctness, real-project coverage, performance and robustness work continues on `main` after this
-snapshot. See `docs/` for architecture notes and historical experiment records.
+snapshot. See [`docs/history/index.md`](docs/history/index.md) for the chronological history and
+document map, and `docs/` for architecture notes and experiment records.
 
 ## Known limitations
 

@@ -8,9 +8,9 @@ manifest-driven differential check against the pinned `typescript-go` CLI and th
 TypeScript submodule baselines. It is a measured slice, not a claim of full TypeScript
 conformance. Wave-5 measured results, newly exposed failures, candidate-oracle parity, and
 the regression-gate result against the retained wave-4 baseline are recorded in
-`docs/experiments/0008-official-conformance-wave5.md` and
+`docs/history/experiments/0008-official-conformance-wave5.md` and
 `benchmarks/conformance/wave5-summary.json`. Historical wave-2 results remain in
-`docs/experiments/0005-official-conformance-wave2.md` and
+`docs/history/experiments/0005-official-conformance-wave2.md` and
 `benchmarks/conformance/wave2-summary.json`. The regression gate, its pinned wave-5
 baseline, normalized outcome rules, filtered scope, and exit codes are documented in
 [`conformance-regression-gate.md`](conformance-regression-gate.md).

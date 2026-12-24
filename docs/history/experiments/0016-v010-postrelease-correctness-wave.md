@@ -1,7 +1,8 @@
 # Experiment 0016: v0.1.0 post-release correctness wave and performance probes
 
-Date: 2026-12-24. Compiler snapshot: `2829e0c` (Native AOT win-x64 unless marked
-CoreCLR).
+Date: 2026-12-24
+
+Compiler snapshot: `2829e0c` (Native AOT win-x64 unless marked CoreCLR).
 
 ## Question
 

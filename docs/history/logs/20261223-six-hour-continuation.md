@@ -115,7 +115,7 @@ artifacts for any reported conformance/performance claim.
   `tsxErrorRecovery1/2/3` and `jsxParsingError3` to full candidate-oracle parity;
   two focused recovery/formatting tests were added.
 - Commit `6ecc4f7` integrated the completed Text/StringUtil optimization wave and
-  its report `docs/experiments/0011-text-stringutil-hotpaths.md`: short-line
+  its report `docs/history/experiments/0011-text-stringutil-hotpaths.md`: short-line
   UTF-16 position scans, validated UTF-8 fast paths, owned WTF-8 pair handling,
   and single-allocation JS string quoting. The clean output gate passed on all
   four harness workloads. In-process probes reduced Unicode literal decode from

@@ -313,7 +313,7 @@ oracle-baseline failed / 3 skipped with 0 candidate regressions, 0 new skips,
   binds receiver `this`, and erases overload generics in upstream style. The
   single-`FunctionType` branch remains deferred because an existing unit test
   expects only a body diagnostic where the oracle also reports TS2322; the
-  rejected experiment is recorded in `docs/experiments/0014-...md`. Added
+  rejected experiment is recorded in `docs/history/experiments/0014-...md`. Added
   exact `RelationFlags`/`Ternary` models and tests.
 - `6de0c2e` — Wired `InferenceCandidateSet` into union-source inference and
   propagated `InferencePriority.ReturnType` through contextual return,

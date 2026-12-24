@@ -455,7 +455,7 @@ paired end-to-end gate.
    must pass byte-exact correctness, explain malformed-input and raw-output behavior, and
    improve the practical frontier without relying on a single synthetic case or a tuned
    runtime-only anomaly. Otherwise retain UTF-8 and record the negative result under
-   `docs/experiments/`.
+   `docs/history/experiments/`.
 
 Rollback is straightforward: the prototype lives on an isolated history, the official oracle
 and baselines remain unchanged, and no persisted compiler file format has to change to

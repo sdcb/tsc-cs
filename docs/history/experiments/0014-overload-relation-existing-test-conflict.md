@@ -1,4 +1,6 @@
-# Overload relation alignment and existing-test boundary (2026-12-24)
+# Experiment 0014: overload relation alignment and existing-test boundary
+
+Date: 2026-12-24
 
 ## Accepted subset
 
