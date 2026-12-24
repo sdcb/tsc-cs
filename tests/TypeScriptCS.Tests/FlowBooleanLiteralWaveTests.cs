@@ -249,6 +249,23 @@ public sealed class FlowBooleanLiteralWaveTests
             CompileCheck(source));
     }
 
+    [Fact]
+    public void CapturedOuterNamedBindingInMethodConditionIsNotReportedUnassigned()
+    {
+        const string source = """
+            class C {}
+            let cached: C;
+            class Holder {
+              get(): C {
+                if (!cached) cached = new C();
+                return cached;
+              }
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

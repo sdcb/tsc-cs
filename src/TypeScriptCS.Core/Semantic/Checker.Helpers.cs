@@ -5924,7 +5924,9 @@ public sealed partial class Checker
 
     private bool IsBenignSuppressedUnassigned(ValueSymbol symbol)
     {
-        if (!StrictNullChecks || symbol.VariableDeclaration is { HasExclamation: true })
+        if (_functionNestingDepth > 0 ||
+            !StrictNullChecks ||
+            symbol.VariableDeclaration is { HasExclamation: true })
         {
             return false;
         }
