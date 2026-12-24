@@ -469,6 +469,18 @@ public sealed class Parser
                 return;
             }
 
+            if (assignment.IsExportEquals)
+            {
+                for (var i = 0; i < modifierNodes.Count; i++)
+                {
+                    if (modifierNodes[i].Kind is not (SyntaxKind.ExportKeyword or SyntaxKind.DefaultKeyword))
+                    {
+                        _diagnostics.ReportError(_source, firstTokenSpan, 1120, DiagnosticMessages.Format(1120));
+                        return;
+                    }
+                }
+            }
+
             // In the pinned AST, `export` and `export default` belong to the export assignment
             // syntax itself rather than its modifier list.
             ValidateModifierGrammar(
@@ -1440,10 +1452,37 @@ public sealed class Parser
         // Mirrors internal/parser/parser.go parseHeritageClauses/parseHeritageClause
         // and isValidHeritageClauseObjectLiteral for class heritage recovery.
         var clauses = new SyntaxListBuilder<HeritageClauseSyntax>();
+        var seenExtendsClause = false;
+        var seenImplementsClause = false;
+        var reportedHeritageDuplicate = false;
         while (At(SyntaxKind.ExtendsKeyword) || At(SyntaxKind.ImplementsKeyword))
         {
             var start = _current.Start;
             var token = _current.Kind;
+            var keywordSpan = _current.Span;
+            if (!reportedHeritageDuplicate)
+            {
+                if (token == SyntaxKind.ExtendsKeyword && seenExtendsClause)
+                {
+                    _diagnostics.ReportError(_source, keywordSpan, 1172, DiagnosticMessages.Format(1172));
+                    reportedHeritageDuplicate = true;
+                }
+                else if (token == SyntaxKind.ImplementsKeyword && seenImplementsClause)
+                {
+                    _diagnostics.ReportError(_source, keywordSpan, 1175, DiagnosticMessages.Format(1175));
+                    reportedHeritageDuplicate = true;
+                }
+            }
+
+            if (token == SyntaxKind.ExtendsKeyword)
+            {
+                seenExtendsClause = true;
+            }
+            else
+            {
+                seenImplementsClause = true;
+            }
+
             NextToken();
             var types = new SyntaxListBuilder<ExpressionWithTypeArgumentsSyntax>();
             int? trailingCommaStart = null;
@@ -6479,8 +6518,14 @@ public sealed class Parser
         var start = _current.Start;
         var head = CreateTemplateLiteralToken(ConsumeToken());
         var spans = new SyntaxListBuilder<TemplateSpanSyntax>();
-        while (!At(SyntaxKind.EndOfFileToken))
+        while (true)
         {
+            if (At(SyntaxKind.EndOfFileToken))
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1109, DiagnosticMessages.Format(1109));
+                break;
+            }
+
             var expression = ParseExpression();
             if (!At(SyntaxKind.CloseBraceToken))
             {
