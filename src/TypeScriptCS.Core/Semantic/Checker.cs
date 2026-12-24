@@ -1394,7 +1394,9 @@ public sealed partial class Checker
 
         var isGlobalSymbol = ReferenceEquals(symbolValue, librarySymbol) ||
             symbolValue.FunctionDeclaration is { Source.FilePath: var sourcePath } &&
-            sourcePath.StartsWith("<bundled>/", StringComparison.Ordinal);
+            sourcePath.StartsWith("<bundled>/", StringComparison.Ordinal) ||
+            symbolValue.VariableDeclaration is { Source.FilePath: var variablePath } &&
+            variablePath.StartsWith("<bundled>/", StringComparison.Ordinal);
         if (!isGlobalSymbol)
         {
             return false;
