@@ -3474,6 +3474,11 @@ public sealed partial class Checker
             contextualType = registeredContext;
         }
 
+        if (contextualType is IntersectionType)
+        {
+            contextualType = NormalizeContextualType(contextualType);
+        }
+
         return expression switch
         {
             IdentifierExpressionSyntax identifier => ResolveIdentifier(identifier),
@@ -3540,6 +3545,11 @@ public sealed partial class Checker
         TsType? context,
         bool reportContextualMismatches = true)
     {
+        if (context is not null)
+        {
+            context = NormalizeContextualType(context);
+        }
+
         RegisterContextualExpressionTypes(expression, context);
         return CheckExpressionWithContextResult(expression, context, reportContextualMismatches);
     }
@@ -3559,7 +3569,7 @@ public sealed partial class Checker
             return;
         }
 
-        var context = TypeRelations.Materialize(rawContext);
+        var context = NormalizeContextualType(rawContext);
         if (context is PrimitiveType { IsAny: true } || context is ErrorType)
         {
             return;
@@ -5087,6 +5097,7 @@ public sealed partial class Checker
                     // argument's inferred result. Nested callbacks retain their contexts.
                     var aggregateArgument = UnwrapParentheses(arguments[i]);
                     var aggregateContext = parameterType;
+                    var useDirectAggregateContext = false;
                     if (aggregateArgument is ObjectLiteralExpressionSyntax aggregateObject &&
                         TypeRelations.Materialize(parameterType) is ObjectType aggregateParameterObject)
                     {
@@ -5145,61 +5156,90 @@ public sealed partial class Checker
                         }
                     }
 
-                    RegisterContextualExpressionTypes(aggregateArgument, aggregateContext, registerExpression: false);
-                    _contextualExpressionTypes.Remove(aggregateArgument);
-                    if (isNew && aggregateArgument is ArrayLiteralExpressionSyntax)
+                    if (TryPreInferReverseMappedAggregateContext(
+                            aggregateArgument,
+                            parameterType,
+                            mapping,
+                            typeParameters,
+                            out var reverseMappedContext))
                     {
-                        var contextualArray = aggregateContext;
-                        if (!TryGetContextualArrayType(contextualArray, out _))
-                        {
-                            var candidates = TypeRelations.Materialize(contextualArray) is UnionType contextualUnion
-                                ? contextualUnion.Types
-                                : [contextualArray];
-                            var iterableElements = new List<TsType>();
-                            foreach (var candidate in candidates)
-                            {
-                                if (TryGetIterableElementType(candidate, out var iterableElement))
-                                {
-                                    iterableElements.Add(iterableElement);
-                                }
-                            }
-
-                            contextualArray = iterableElements.Count switch
-                            {
-                                0 => contextualArray,
-                                1 => new ArrayType(iterableElements[0]),
-                                _ => contextualArray,
-                            };
-                        }
-
-                        if (TryGetContextualArrayType(contextualArray, out _))
-                        {
-                            var contextualMapping = new Dictionary<object, TsType>(
-                                mapping,
-                                ReferenceEqualityComparer.Instance);
-                            foreach (var typeParameter in typeParameters)
-                            {
-                                if (!contextualMapping.ContainsKey(typeParameter.Identity))
-                                {
-                                    contextualMapping[typeParameter.Identity] = PrimitiveType.Unknown;
-                                }
-                            }
-
-                            var checkingContext = TypeRelations.Substitute(contextualArray, contextualMapping);
-                            argumentTypes[i] = CheckExpressionWithContextResult(aggregateArgument, checkingContext).Type;
-                            if (parameter is not null && typeParameters.Count > 0)
-                            {
-                                var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
-                                    ? restArray.ElementType
-                                    : parameter.Type;
-                                InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
-                            }
-
-                            continue;
-                        }
+                        aggregateContext = reverseMappedContext;
+                        useDirectAggregateContext = true;
+                    }
+                    else if (aggregateContext is IntersectionType &&
+                             NormalizeContextualType(aggregateContext) is { } normalizedAggregateContext &&
+                             normalizedAggregateContext is TupleType or ArrayType or ObjectType &&
+                             !ContainsAnyTypeParameterIdentity(normalizedAggregateContext, typeParameters))
+                    {
+                        aggregateContext = normalizedAggregateContext;
+                        useDirectAggregateContext = true;
                     }
 
-                    parameterType = null;
+                    if (useDirectAggregateContext)
+                    {
+                        // The inferred reverse mapped context is concrete enough to let the
+                        // ordinary contextual expression checker validate the aggregate and
+                        // build a tuple for array literals in homomorphic mapped tuple context.
+                        parameterType = aggregateContext;
+                    }
+                    else
+                    {
+                        RegisterContextualExpressionTypes(aggregateArgument, aggregateContext, registerExpression: false);
+                        _contextualExpressionTypes.Remove(aggregateArgument);
+                        if (isNew && aggregateArgument is ArrayLiteralExpressionSyntax)
+                        {
+                            var contextualArray = aggregateContext;
+                            if (!TryGetContextualArrayType(contextualArray, out _))
+                            {
+                                var candidates = TypeRelations.Materialize(contextualArray) is UnionType contextualUnion
+                                    ? contextualUnion.Types
+                                    : [contextualArray];
+                                var iterableElements = new List<TsType>();
+                                foreach (var candidate in candidates)
+                                {
+                                    if (TryGetIterableElementType(candidate, out var iterableElement))
+                                    {
+                                        iterableElements.Add(iterableElement);
+                                    }
+                                }
+
+                                contextualArray = iterableElements.Count switch
+                                {
+                                    0 => contextualArray,
+                                    1 => new ArrayType(iterableElements[0]),
+                                    _ => contextualArray,
+                                };
+                            }
+
+                            if (TryGetContextualArrayType(contextualArray, out _))
+                            {
+                                var contextualMapping = new Dictionary<object, TsType>(
+                                    mapping,
+                                    ReferenceEqualityComparer.Instance);
+                                foreach (var typeParameter in typeParameters)
+                                {
+                                    if (!contextualMapping.ContainsKey(typeParameter.Identity))
+                                    {
+                                        contextualMapping[typeParameter.Identity] = PrimitiveType.Unknown;
+                                    }
+                                }
+
+                                var checkingContext = TypeRelations.Substitute(contextualArray, contextualMapping);
+                                argumentTypes[i] = CheckExpressionWithContextResult(aggregateArgument, checkingContext).Type;
+                                if (parameter is not null && typeParameters.Count > 0)
+                                {
+                                    var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
+                                        ? restArray.ElementType
+                                        : parameter.Type;
+                                    InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
+                                }
+
+                                continue;
+                            }
+                        }
+
+                        parameterType = null;
+                    }
                 }
                 else
                 {
@@ -7509,7 +7549,7 @@ public sealed partial class Checker
                 deferWidening: true,
                 priority: Priority);
 
-        public void TryBind(object identity, TsType argumentType)
+        public void TryBind(object identity, TsType argumentType, bool deferWidening = false)
         {
             if (t_inferenceContextPlaceholderDepth > 0 &&
                 ContainsAnyTypeParameterIdentityCore(
@@ -7569,7 +7609,7 @@ public sealed partial class Checker
                 }
             }
 
-            if (!DeferWidening &&
+            if (!DeferWidening && !deferWidening &&
                 (argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
@@ -8227,6 +8267,9 @@ public sealed partial class Checker
 
                 InferFunctionTypeArguments(parameterFunction, argumentFunction, state, depth);
                 return;
+            case MappedType parameterMapped:
+                TryInferFromMappedType(parameterMapped, argumentType, state, depth);
+                return;
         }
     }
 
@@ -8557,6 +8600,983 @@ public sealed partial class Checker
                 break;
             }
         }
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/inference.go inferToMappedType / inferTypeForHomomorphicMappedType /
+    // createReverseMappedType / inferReverseMappedType. A homomorphic mapped type over an
+    // open type parameter is inferred in reverse from the source shape: arrays and tuples
+    // map element-wise, and object literals retain one inferred entry per source key.
+    private static bool TryInferFromMappedType(
+        MappedType mapped,
+        TsType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        if (mapped.NameType is not null || mapped.ValueType is null || depth > 16)
+        {
+            return false;
+        }
+
+        return TryInferToMappedTypeConstraint(mapped, mapped.Constraint, argumentType, state, depth);
+    }
+
+    private static bool TryInferToMappedTypeConstraint(
+        MappedType mapped,
+        TsType rawConstraint,
+        TsType argumentType,
+        InferenceState state,
+        int depth)
+    {
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        switch (constraint)
+        {
+            case UnionType union:
+            {
+                var result = false;
+                foreach (var member in union.Types)
+                {
+                    result = TryInferToMappedTypeConstraint(mapped, member, argumentType, state, depth) || result;
+                }
+
+                return result;
+            }
+            case IntersectionType intersection:
+            {
+                var result = false;
+                foreach (var member in intersection.Types)
+                {
+                    result = TryInferToMappedTypeConstraint(mapped, member, argumentType, state, depth) || result;
+                }
+
+                return result;
+            }
+            case KeyOfType keyOf:
+            {
+                var target = TypeRelations.Materialize(keyOf.Target);
+                if (target is TypeParameterType targetParameter &&
+                    state.TargetIdentities.Contains(targetParameter.Identity) &&
+                    !state.Mapping.ContainsKey(targetParameter.Identity))
+                {
+                    var source = TypeRelations.Materialize(argumentType);
+                    var inferredType = CreateReverseMappedType(source, mapped, keyOf, depth + 1);
+                    if (inferredType is not null)
+                    {
+                        var priority = ContainsContextSensitivePlaceholder(source)
+                            ? InferencePriority.PartialHomomorphicMappedType
+                            : InferencePriority.HomomorphicMappedType;
+                        using (state.WithPriority(priority))
+                        {
+                            // Fresh literals in an object/array literal argument are widened while
+                            // building the context-free aggregate type. Preserve literal types
+                            // already present on declared source types (for example the contextual
+                            // return type of Object.freeze({ status: "aborted" })).
+                            state.TryBind(targetParameter.Identity, inferredType, deferWidening: true);
+                        }
+                    }
+                }
+
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static TsType? CreateReverseMappedType(
+        TsType source,
+        MappedType mapped,
+        KeyOfType constraint,
+        int depth)
+    {
+        if (depth > 16 || !IsReverseMappableSource(source))
+        {
+            return null;
+        }
+
+        switch (source)
+        {
+            case ArrayType array:
+            {
+                var elementType = InferReverseMappedType(array.ElementType, mapped, constraint, depth + 1);
+                return elementType is null ? null : new ArrayType(elementType, array.IsReadonly);
+            }
+            case TupleType tuple:
+            {
+                var elementTypes = new List<TsType>(tuple.ElementTypes.Count);
+                foreach (var element in tuple.ElementTypes)
+                {
+                    var inferredElement = InferReverseMappedType(element, mapped, constraint, depth + 1);
+                    if (inferredElement is null)
+                    {
+                        return null;
+                    }
+
+                    elementTypes.Add(inferredElement);
+                }
+
+                return new TupleType(elementTypes, tuple.IsReadonly, tuple.OptionalElements, tuple.DeclaredElementTypes);
+            }
+            case ObjectType obj:
+            {
+                var properties = new List<TsProperty>(obj.Properties.Count);
+                foreach (var property in obj.Properties)
+                {
+                    var inferredProperty = InferReverseMappedType(property.Type, mapped, constraint, depth + 1);
+                    properties.Add(property with { Type = inferredProperty ?? PrimitiveType.Unknown });
+                }
+
+                return new ObjectType(null, () => properties);
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static TsType? InferReverseMappedType(
+        TsType source,
+        MappedType mapped,
+        KeyOfType constraint,
+        int depth)
+    {
+        var sourceType = TypeRelations.Materialize(source);
+        if (depth > 16)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        var placeholder = new TypeParameterType(mapped.Parameter.Name, identity: new object());
+        var template = mapped.ValueType is null
+            ? PrimitiveType.Any
+            : RewriteReverseMappedTemplate(
+                mapped.ValueType,
+                constraint.Target,
+                mapped.Parameter,
+                placeholder,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0);
+        var miniMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        var miniState = new InferenceState(miniMapping, [placeholder], 1024, deferWidening: true);
+        InferTypeArgumentsCore(template, sourceType, miniState, 0);
+        return miniMapping.TryGetValue(placeholder.Identity, out var inferred)
+            ? inferred
+            : PrimitiveType.Unknown;
+    }
+
+    private static bool IsReverseMappableSource(TsType rawSource)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        return source switch
+        {
+            ArrayType array => IsPartiallyInferableType(array.ElementType),
+            TupleType tuple => tuple.ElementTypes.Any(IsPartiallyInferableType),
+            ObjectType obj => (obj.Properties.Count != 0 || obj.IndexSignatures.Count != 0 || obj.IndexValueType is not null) &&
+                IsPartiallyInferableType(obj),
+            UnionType union => union.Types.Any(IsReverseMappableSource),
+            _ => false,
+        };
+    }
+
+    private static bool IsPartiallyInferableType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ContextSensitivePlaceholderType => false,
+            ObjectType { Name: null } obj => obj.Properties.Any(static property => IsPartiallyInferableType(property.Type)),
+            TupleType tuple => tuple.ElementTypes.Any(IsPartiallyInferableType),
+            ArrayType array => IsPartiallyInferableType(array.ElementType),
+            _ => true,
+        };
+    }
+
+    private static bool ContainsContextSensitivePlaceholder(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ContextSensitivePlaceholderType => true,
+            ObjectType { Name: null } obj => obj.Properties.Any(property => ContainsContextSensitivePlaceholder(property.Type, depth + 1)),
+            TupleType tuple => tuple.ElementTypes.Any(element => ContainsContextSensitivePlaceholder(element, depth + 1)),
+            ArrayType array => ContainsContextSensitivePlaceholder(array.ElementType, depth + 1),
+            FunctionType function => function.Parameters.Any(parameter => ContainsContextSensitivePlaceholder(parameter.Type, depth + 1)) ||
+                ContainsContextSensitivePlaceholder(function.ReturnType, depth + 1),
+            UnionType union => union.Types.Any(member => ContainsContextSensitivePlaceholder(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => ContainsContextSensitivePlaceholder(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static TsType RewriteReverseMappedTemplate(
+        TsType type,
+        TsType constraintTarget,
+        TypeParameterType mappedParameter,
+        TypeParameterType placeholder,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 24)
+        {
+            return type;
+        }
+
+        if (type is IntersectionAwareIndexedAccess intersectionIndexed &&
+            MatchesReverseMappedTarget(intersectionIndexed.ObjectType, constraintTarget) &&
+            MatchesReverseMappedParameter(intersectionIndexed.IndexType, mappedParameter))
+        {
+            return placeholder;
+        }
+
+        if (type is IndexedAccessType indexed &&
+            MatchesReverseMappedTarget(indexed.ObjectType, constraintTarget) &&
+            MatchesReverseMappedParameter(indexed.IndexType, mappedParameter))
+        {
+            return placeholder;
+        }
+
+        if (!active.Add(type))
+        {
+            return type;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case ArrayType array:
+                    return new ArrayType(RewriteReverseMappedTemplate(array.ElementType, constraintTarget, mappedParameter, placeholder, active, depth + 1), array.IsReadonly);
+                case TupleType tuple:
+                    return new TupleType(
+                        tuple.ElementTypes.Select(element => RewriteReverseMappedTemplate(element, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray(),
+                        tuple.IsReadonly,
+                        tuple.OptionalElements,
+                        tuple.DeclaredElementTypes?.Select(element => RewriteReverseMappedTemplate(element, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray());
+                case UnionType union:
+                    return new UnionType(union.Types.Select(member => RewriteReverseMappedTemplate(member, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray());
+                case IntersectionType intersection:
+                    return IntersectionType.CreateNormalized(intersection.Types.Select(member => RewriteReverseMappedTemplate(member, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray());
+                case FunctionType function:
+                    return new FunctionType(
+                        function.Parameters.Select(parameter => parameter with
+                        {
+                            Type = RewriteReverseMappedTemplate(parameter.Type, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        }).ToArray(),
+                        RewriteReverseMappedTemplate(function.ReturnType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        function.Name,
+                        typeParameterNames: function.TypeParameterNames,
+                        typeParameters: function.TypeParameters,
+                        typePredicate: function.TypePredicate is null
+                            ? null
+                            : new TypePredicateInfo(
+                                function.TypePredicate.ParameterName,
+                                RewriteReverseMappedTemplate(function.TypePredicate.AssertedType, constraintTarget, mappedParameter, placeholder, active, depth + 1)),
+                        aliasDisplayName: function.AliasDisplayName);
+                case ConstructorType constructor:
+                    return new ConstructorType(
+                        constructor.Parameters.Select(parameter => parameter with
+                        {
+                            Type = RewriteReverseMappedTemplate(parameter.Type, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        }).ToArray(),
+                        RewriteReverseMappedTemplate(constructor.InstanceType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        constructor.Name,
+                        constructor.TypeParameters);
+                case ObjectType obj:
+                    var properties = obj.Properties.Select(property => property with
+                    {
+                        Type = RewriteReverseMappedTemplate(property.Type, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                    }).ToArray();
+                    var indexSignatures = obj.IndexSignatures.Select(signature => new IndexSignatureType(
+                        signature.KeyType,
+                        RewriteReverseMappedTemplate(signature.ValueType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        signature.IsReadonly)).ToArray();
+                    var callSignatures = obj.CallSignatures.Select(signature =>
+                        (FunctionType)RewriteReverseMappedTemplate(signature, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray();
+                    var constructSignatures = obj.ConstructSignatures.Select(signature =>
+                        (ConstructorType)RewriteReverseMappedTemplate(signature, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray();
+                    return new ObjectType(
+                        obj.Name,
+                        () => properties,
+                        typeArguments: obj.TypeArguments,
+                        indexValueType: obj.IndexValueType is null
+                            ? null
+                            : RewriteReverseMappedTemplate(obj.IndexValueType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        constructSignatures: constructSignatures,
+                        callSignatures: callSignatures,
+                        arrayElementType: obj.ArrayElementType is null
+                            ? null
+                            : RewriteReverseMappedTemplate(obj.ArrayElementType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                        isArrayDerived: obj.IsArrayDerived,
+                        aliasDisplayName: obj.AliasDisplayName,
+                        indexSignatures: indexSignatures);
+                default:
+                    return type;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static bool MatchesReverseMappedTarget(TsType candidate, TsType target)
+    {
+        if (ReferenceEquals(candidate, target))
+        {
+            return true;
+        }
+
+        var materializedCandidate = TypeRelations.Materialize(candidate);
+        var materializedTarget = TypeRelations.Materialize(target);
+        if (ReferenceEquals(materializedCandidate, materializedTarget))
+        {
+            return true;
+        }
+
+        return materializedCandidate is TypeParameterType candidateParameter &&
+            materializedTarget is TypeParameterType targetParameter &&
+            ReferenceEquals(candidateParameter.Identity, targetParameter.Identity);
+    }
+
+    private static bool MatchesReverseMappedParameter(TsType candidate, TypeParameterType mappedParameter)
+    {
+        if (ReferenceEquals(candidate, mappedParameter))
+        {
+            return true;
+        }
+
+        return TypeRelations.Materialize(candidate) is TypeParameterType candidateParameter &&
+            ReferenceEquals(candidateParameter.Identity, mappedParameter.Identity);
+    }
+
+    private sealed class ContextSensitivePlaceholderType : TsType
+    {
+        public static readonly ContextSensitivePlaceholderType Instance = new();
+
+        private ContextSensitivePlaceholderType()
+        {
+        }
+
+        public override string DisplayName => "any";
+    }
+
+    private bool TryPreInferReverseMappedAggregateContext(
+        ExpressionSyntax aggregateArgument,
+        TsType parameterType,
+        Dictionary<object, TsType> mapping,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        out TsType context)
+    {
+        context = parameterType;
+        var calleeIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in typeParameters)
+        {
+            calleeIdentities.Add(typeParameter.Identity);
+        }
+
+        var mappedTargets = new List<TypeParameterType>();
+        CollectGenericHomomorphicMappedTypeParameters(parameterType, calleeIdentities, mappedTargets, 0);
+        if (mappedTargets.Count == 0)
+        {
+            return false;
+        }
+
+        var tupleContext = aggregateArgument is ArrayLiteralExpressionSyntax && IsTupleContextualType(parameterType, 0);
+        var contextFreeType = BuildContextFreeInferenceType(aggregateArgument, tupleContext, 0);
+        if (contextFreeType is null)
+        {
+            return false;
+        }
+
+        var temporaryMapping = new Dictionary<object, TsType>(mapping, ReferenceEqualityComparer.Instance);
+        InferTypeArguments(parameterType, contextFreeType, temporaryMapping, typeParameters);
+        if (mappedTargets.Any(target => !temporaryMapping.ContainsKey(target.Identity)))
+        {
+            return false;
+        }
+
+        var contextualMapping = new Dictionary<object, TsType>(temporaryMapping, ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!contextualMapping.ContainsKey(typeParameter.Identity) && typeParameter.Constraint is not null)
+            {
+                contextualMapping[typeParameter.Identity] = TypeRelations.Materialize(
+                    TypeRelations.Substitute(typeParameter.Constraint, contextualMapping));
+            }
+        }
+
+        var normalized = NormalizeContextualType(TypeRelations.Substitute(parameterType, contextualMapping));
+        if (normalized is not (TupleType or ArrayType or ObjectType) ||
+            ContainsAnyTypeParameterIdentity(normalized, typeParameters))
+        {
+            return false;
+        }
+
+        foreach (var pair in temporaryMapping)
+        {
+            if (!mapping.ContainsKey(pair.Key))
+            {
+                mapping[pair.Key] = pair.Value;
+            }
+        }
+
+        context = normalized;
+        return true;
+    }
+
+    private static void CollectGenericHomomorphicMappedTypeParameters(
+        TsType rawType,
+        HashSet<object> calleeIdentities,
+        List<TypeParameterType> targets,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return;
+        }
+
+        switch (rawType)
+        {
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectGenericHomomorphicMappedTypeParameters(member, calleeIdentities, targets, depth + 1);
+                }
+
+                return;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    CollectGenericHomomorphicMappedTypeParameters(member, calleeIdentities, targets, depth + 1);
+                }
+
+                return;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is MappedType { NameType: null, Constraint: KeyOfType keyOf } &&
+            TypeRelations.Materialize(keyOf.Target) is TypeParameterType targetParameter &&
+            calleeIdentities.Contains(targetParameter.Identity) &&
+            !targets.Any(existing => ReferenceEquals(existing.Identity, targetParameter.Identity)))
+        {
+            targets.Add(targetParameter);
+        }
+    }
+
+    private static bool IsTupleContextualType(TsType rawType, int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            TupleType => true,
+            IntersectionType intersection => intersection.Types.Any(member => IsTupleContextualType(member, depth + 1)),
+            UnionType union => union.Types.Any(member => IsTupleContextualType(member, depth + 1)),
+            MappedType { NameType: null, Constraint: KeyOfType keyOf } =>
+                TypeRelations.Materialize(keyOf.Target) is TypeParameterType,
+            _ => false,
+        };
+    }
+
+    private TsType? BuildContextFreeInferenceType(ExpressionSyntax expression, bool tupleContext, int depth)
+    {
+        if (depth > 16)
+        {
+            return null;
+        }
+
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case ArrowFunctionSyntax or FunctionExpressionSyntax:
+                // Context-sensitive callbacks are non-inferrable during this pre-pass, as in
+                // upstream CheckMode.SkipContextSensitive (checker.ts returns anyFunctionType).
+                return ContextSensitivePlaceholderType.Instance;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+            {
+                var properties = new List<TsProperty>();
+                foreach (var element in objectLiteral.Properties)
+                {
+                    switch (element)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                        {
+                            var valueType = BuildContextFreeInferenceType(assignment.Initializer, tupleContext: false, depth + 1);
+                            if (valueType is null)
+                            {
+                                return null;
+                            }
+
+                            properties.Add(new TsProperty(GetPropertyName(assignment.Name), valueType, false, false));
+                            break;
+                        }
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                        {
+                            var valueType = CheckExpressionForContextFreeInference(shorthand.Name);
+                            properties.Add(new TsProperty(shorthand.Name.Value, valueType, false, false));
+                            break;
+                        }
+                        case MethodDeclarationSyntax method:
+                            properties.Add(new TsProperty(GetPropertyName(method.Name), ContextSensitivePlaceholderType.Instance, false, false));
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                        {
+                            var spreadType = TypeRelations.Materialize(CheckExpressionForContextFreeInference(spread.Expression));
+                            if (spreadType is not ObjectType spreadObject)
+                            {
+                                return null;
+                            }
+
+                            properties.AddRange(spreadObject.Properties);
+                            break;
+                        }
+                        default:
+                            return null;
+                    }
+                }
+
+                return new ObjectType(null, () => properties);
+            }
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+            {
+                if (arrayLiteral.Elements.Any(static element => element is SpreadElementSyntax or OmittedExpressionSyntax))
+                {
+                    return null;
+                }
+
+                var elementTypes = new List<TsType>(arrayLiteral.Elements.Count);
+                foreach (var element in arrayLiteral.Elements)
+                {
+                    var elementType = BuildContextFreeInferenceType(element, tupleContext: false, depth + 1);
+                    if (elementType is null)
+                    {
+                        return null;
+                    }
+
+                    elementTypes.Add(elementType);
+                }
+
+                if (tupleContext)
+                {
+                    return new TupleType(elementTypes);
+                }
+
+                TsType arrayElementType = elementTypes.Count switch
+                {
+                    0 => PrimitiveType.Any,
+                    1 => elementTypes[0],
+                    _ => CreateCollapsedUnion(elementTypes),
+                };
+                return new ArrayType(arrayElementType);
+            }
+            default:
+                return CheckExpressionForContextFreeInference(expression);
+        }
+    }
+
+    private TsType CheckExpressionForContextFreeInference(ExpressionSyntax expression)
+    {
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var type = CheckExpression(expression);
+            return type is LiteralType literal ? literal.BaseType : type;
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+        }
+    }
+
+    private TsType NormalizeContextualType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not IntersectionType && type is not MappedType)
+        {
+            return type;
+        }
+
+        return NormalizeContextualTypeCore(type, 0);
+    }
+
+    private TsType NormalizeContextualTypeCore(TsType rawType, int depth)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (depth > 12)
+        {
+            return type;
+        }
+
+        switch (type)
+        {
+            case IntersectionType intersection:
+                return NormalizeContextualIntersectionMembers(intersection.Types, depth + 1);
+            case MappedType mapped:
+                var materialized = TypeRelations.Materialize(mapped);
+                return ReferenceEquals(materialized, mapped)
+                    ? mapped
+                    : NormalizeContextualTypeCore(materialized, depth + 1);
+            default:
+                return type;
+        }
+    }
+
+    private TsType NormalizeContextualIntersectionMembers(IReadOnlyList<TsType> rawMembers, int depth)
+    {
+        if (depth > 16)
+        {
+            return new IntersectionType(rawMembers);
+        }
+
+        var members = new List<TsType>();
+        foreach (var rawMember in rawMembers)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is MappedType mapped)
+            {
+                var materializedMapped = TypeRelations.Materialize(mapped);
+                if (!ReferenceEquals(materializedMapped, mapped))
+                {
+                    member = materializedMapped;
+                }
+            }
+
+            if (member is IntersectionType { AliasDisplayName: null } nested)
+            {
+                members.AddRange(nested.Types);
+                continue;
+            }
+
+            // Upstream appendContextualPropertyTypeConstituent treats any as contributing
+            // no contextual constraints, which is equivalent to the intersection identity unknown.
+            if (member.IsAny || member is PrimitiveType { DisplayName: "unknown" })
+            {
+                continue;
+            }
+
+            members.Add(member);
+        }
+
+        if (members.Count == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        if (members.Count == 1)
+        {
+            return NormalizeContextualTypeCore(members[0], depth + 1);
+        }
+
+        var normalized = IntersectionType.CreateNormalized(members);
+        if (normalized is UnionType union)
+        {
+            return new UnionType(union.Types.Select(member => NormalizeContextualTypeCore(member, depth + 1)));
+        }
+
+        if (normalized is MappedType normalizedMapped)
+        {
+            return NormalizeContextualTypeCore(normalizedMapped, depth + 1);
+        }
+
+        if (normalized is not IntersectionType intersection)
+        {
+            return normalized;
+        }
+
+        var constituents = intersection.Types;
+        if (constituents.All(static constituent => constituent is TupleType))
+        {
+            return MergeContextualTupleTypes(constituents.Cast<TupleType>().ToArray(), depth + 1);
+        }
+
+        if (constituents.All(static constituent => constituent is ArrayType))
+        {
+            return MergeContextualArrayTypes(constituents.Cast<ArrayType>().ToArray(), depth + 1);
+        }
+
+        if (constituents.All(static constituent => constituent is TupleType or ArrayType))
+        {
+            return MergeContextualArrayAndTupleTypes(constituents, depth + 1);
+        }
+
+        if (constituents.All(static constituent => constituent is ObjectType))
+        {
+            return MergeContextualObjectTypes(constituents.Cast<ObjectType>().ToArray(), depth + 1);
+        }
+
+        if (constituents.All(static constituent => constituent is FunctionType))
+        {
+            return MergeContextualFunctionTypes(constituents.Cast<FunctionType>().ToArray(), depth + 1);
+        }
+
+        return intersection;
+    }
+
+    private TsType MergeContextualTupleTypes(IReadOnlyList<TupleType> tuples, int depth)
+    {
+        var maxLength = tuples.Max(static tuple => tuple.ElementTypes.Count);
+        var elements = new List<TsType>(maxLength);
+        var optionalElements = new List<bool>(maxLength);
+        var hasOptional = false;
+        for (var i = 0; i < maxLength; i++)
+        {
+            var parts = new List<TsType>();
+            var allOptional = true;
+            foreach (var tuple in tuples)
+            {
+                if (i >= tuple.ElementTypes.Count)
+                {
+                    continue;
+                }
+
+                parts.Add(GetContextualTupleElementType(tuple, i));
+                if (!tuple.IsOptionalElement(i))
+                {
+                    allOptional = false;
+                }
+            }
+
+            elements.Add(parts.Count == 0
+                ? PrimitiveType.Undefined
+                : NormalizeContextualIntersectionMembers(parts, depth + 1));
+            optionalElements.Add(allOptional);
+            hasOptional |= allOptional;
+        }
+
+        return new TupleType(
+            elements,
+            tuples.All(static tuple => tuple.IsReadonly),
+            hasOptional ? optionalElements : null);
+    }
+
+    private TsType MergeContextualArrayTypes(IReadOnlyList<ArrayType> arrays, int depth)
+    {
+        var parts = arrays.Select(static array => array.ElementType).ToArray();
+        return new ArrayType(
+            NormalizeContextualIntersectionMembers(parts, depth + 1),
+            arrays.All(static array => array.IsReadonly));
+    }
+
+    private TsType MergeContextualArrayAndTupleTypes(IReadOnlyList<TsType> constituents, int depth)
+    {
+        var arrays = constituents.OfType<ArrayType>().ToArray();
+        var tuples = constituents.OfType<TupleType>().ToArray();
+        var tupleLength = tuples.Length == 0 ? 0 : tuples.Max(static tuple => tuple.ElementTypes.Count);
+        if (tupleLength == 0)
+        {
+            return MergeContextualArrayTypes(arrays, depth + 1);
+        }
+
+        var elements = new List<TsType>(tupleLength);
+        var optionalElements = new List<bool>(tupleLength);
+        var hasOptional = false;
+        for (var i = 0; i < tupleLength; i++)
+        {
+            var parts = new List<TsType>();
+            foreach (var array in arrays)
+            {
+                parts.Add(array.ElementType);
+            }
+
+            var allOptional = true;
+            foreach (var tuple in tuples)
+            {
+                if (i >= tuple.ElementTypes.Count)
+                {
+                    continue;
+                }
+
+                parts.Add(GetContextualTupleElementType(tuple, i));
+                if (!tuple.IsOptionalElement(i))
+                {
+                    allOptional = false;
+                }
+            }
+
+            elements.Add(parts.Count == 0
+                ? PrimitiveType.Undefined
+                : NormalizeContextualIntersectionMembers(parts, depth + 1));
+            optionalElements.Add(allOptional);
+            hasOptional |= allOptional;
+        }
+
+        var isReadonly = constituents.All(static constituent => constituent switch
+        {
+            ArrayType array => array.IsReadonly,
+            TupleType tuple => tuple.IsReadonly,
+            _ => false,
+        });
+        return new TupleType(elements, isReadonly, hasOptional ? optionalElements : null);
+    }
+
+    private TsType MergeContextualObjectTypes(IReadOnlyList<ObjectType> objects, int depth)
+    {
+        var propertyNames = new List<string>();
+        foreach (var obj in objects)
+        {
+            foreach (var property in obj.Properties)
+            {
+                if (!propertyNames.Contains(property.Name, StringComparer.Ordinal))
+                {
+                    propertyNames.Add(property.Name);
+                }
+            }
+        }
+
+        var properties = new List<TsProperty>(propertyNames.Count);
+        foreach (var name in propertyNames)
+        {
+            var parts = new List<TsType>();
+            var foundExplicitProperty = false;
+            var isOptional = true;
+            var isReadonly = true;
+            foreach (var obj in objects)
+            {
+                var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == name);
+                if (property is null)
+                {
+                    continue;
+                }
+
+                foundExplicitProperty = true;
+                parts.Add(GetContextualPropertyType(property));
+                if (!property.IsOptional)
+                {
+                    isOptional = false;
+                }
+
+                if (!property.IsReadonly)
+                {
+                    isReadonly = false;
+                }
+            }
+
+            if (!foundExplicitProperty)
+            {
+                foreach (var obj in objects)
+                {
+                    var indexType = GetContextualIndexType(obj, name);
+                    if (indexType is not null)
+                    {
+                        parts.Add(indexType);
+                    }
+                }
+            }
+
+            if (parts.Count == 0)
+            {
+                continue;
+            }
+
+            var mergedType = parts.Count == 1
+                ? NormalizeContextualTypeCore(parts[0], depth + 1)
+                : NormalizeContextualIntersectionMembers(parts, depth + 1);
+            properties.Add(new TsProperty(name, mergedType, isOptional, isReadonly));
+        }
+
+        var indexTypes = new List<TsType>();
+        foreach (var obj in objects)
+        {
+            var indexType = GetContextualIndexType(obj, "property");
+            if (indexType is not null)
+            {
+                indexTypes.Add(indexType);
+            }
+        }
+
+        return new ObjectType(
+            null,
+            () => properties,
+            indexValueType: indexTypes.Count == 0
+                ? null
+                : NormalizeContextualIntersectionMembers(indexTypes, depth + 1));
+    }
+
+    private static TsType? GetContextualIndexType(ObjectType obj, string propertyName)
+    {
+        var direct = obj.GetIndexValueType(PrimitiveType.String);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        foreach (var signature in obj.IndexSignatures)
+        {
+            if (IndexSignatureAppliesToPropertyName(signature.KeyType, propertyName))
+            {
+                return signature.ValueType;
+            }
+        }
+
+        return obj.IndexValueType;
+    }
+
+    private static bool IndexSignatureAppliesToPropertyName(TsType rawKeyType, string propertyName)
+    {
+        var keyType = TypeRelations.Materialize(rawKeyType);
+        return keyType switch
+        {
+            PrimitiveType { IsAny: true } => true,
+            PrimitiveType { DisplayName: "string" } => true,
+            PrimitiveType { DisplayName: "number" } => propertyName.Length > 0 && char.IsDigit(propertyName[0]),
+            UnionType union => union.Types.Any(member => IndexSignatureAppliesToPropertyName(member, propertyName)),
+            _ => false,
+        };
+    }
+
+    private TsType MergeContextualFunctionTypes(IReadOnlyList<FunctionType> functions, int depth)
+    {
+        if (functions.Any(static function => function.TypeParameters.Count != 0) ||
+            functions.Select(static function => function.Parameters.Count).Distinct().Count() != 1)
+        {
+            return new IntersectionType(functions);
+        }
+
+        var parameterCount = functions[0].Parameters.Count;
+        var parameters = new List<ParameterType>(parameterCount);
+        for (var i = 0; i < parameterCount; i++)
+        {
+            var parameterTypes = new List<TsType>();
+            foreach (var function in functions)
+            {
+                var parameterType = function.Parameters[i].Type;
+                if (!parameterTypes.Any(existing => ReferenceEquals(existing, parameterType) || AreKnownIdentical(existing, parameterType)))
+                {
+                    parameterTypes.Add(parameterType);
+                }
+            }
+
+            var mergedParameterType = parameterTypes.Count == 1
+                ? parameterTypes[0]
+                : new UnionType(parameterTypes);
+            var first = functions[0].Parameters[i];
+            parameters.Add(new ParameterType(
+                first.Name,
+                mergedParameterType,
+                functions.All(function => function.Parameters[i].IsOptional),
+                functions.All(function => function.Parameters[i].IsRest)));
+        }
+
+        var returnTypes = functions.Select(static function => function.ReturnType).ToArray();
+        return new FunctionType(
+            parameters,
+            NormalizeContextualIntersectionMembers(returnTypes, depth + 1),
+            functions[0].Name,
+            typeParameters: functions[0].TypeParameters,
+            typePredicate: functions[0].TypePredicate,
+            aliasDisplayName: functions[0].AliasDisplayName);
     }
 
     private static bool TryGetInferentialFunctionType(TsType type, out FunctionType function)
