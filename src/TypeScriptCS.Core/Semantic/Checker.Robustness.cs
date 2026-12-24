@@ -120,11 +120,11 @@ public sealed partial class Checker
         return true;
     }
 
-    private TsType CheckPrefixUnaryOrChain(PrefixUnaryExpressionSyntax expression)
+    private TsType CheckPrefixUnaryOrChain(PrefixUnaryExpressionSyntax expression, TsType? contextualType = null)
     {
         if (!IsSimplePrefixUnaryOperator(expression.OperatorToken))
         {
-            return CheckPrefixUnary(expression);
+            return CheckPrefixUnary(expression, contextualType);
         }
 
         var operators = new List<PrefixUnaryExpressionSyntax>();

@@ -2437,6 +2437,29 @@ public sealed partial class Checker
         return new UnionType([awaitedType, promiseLikeType]);
     }
 
+    private TsType? CreateAwaitOperandContext(TsType? contextualType)
+    {
+        if (contextualType is null)
+        {
+            return null;
+        }
+
+        var context = TypeRelations.Materialize(contextualType);
+        if (context.IsAny || context is PrimitiveType { DisplayName: "unknown" })
+        {
+            return null;
+        }
+
+        if (TryGetPromiseAwaitType(context, out _) ||
+            context is UnionType union &&
+            union.Types.Any(static member => TryGetPromiseAwaitType(TypeRelations.Materialize(member), out _)))
+        {
+            return context;
+        }
+
+        return CreateAsyncReturnExpressionContext(context);
+    }
+
     private static bool IsPromiseReturnType(TsType rawType)
     {
         if (TypeRelations.Materialize(rawType) is not ObjectType { Name: { } name })
@@ -4393,7 +4416,7 @@ public sealed partial class Checker
                 ? CheckObjectLiteralWithContext(objectLiteral, objectContext, inConstContext: inConstContext).Type
                 : CheckObjectLiteral(objectLiteral, inConstContext),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral, inConstContext),
-            PrefixUnaryExpressionSyntax prefix => CheckPrefixUnaryOrChain(prefix),
+            PrefixUnaryExpressionSyntax prefix => CheckPrefixUnaryOrChain(prefix, contextualType),
             PostfixUnaryExpressionSyntax postfix => CheckPostfixUnary(postfix),
             BinaryExpressionSyntax binary => CheckBinary(binary, contextualType),
             ConditionalExpressionSyntax conditional => CheckConditionalExpression(conditional, contextualType),
@@ -5086,7 +5109,7 @@ public sealed partial class Checker
         return new ArrayType(elementType);
     }
 
-    private TsType CheckPrefixUnary(PrefixUnaryExpressionSyntax expression)
+    private TsType CheckPrefixUnary(PrefixUnaryExpressionSyntax expression, TsType? contextualType = null)
     {
         if (expression.OperatorToken == SyntaxKind.DeleteKeyword)
         {
@@ -5112,7 +5135,12 @@ public sealed partial class Checker
             }
         }
 
-        var operand = CheckExpression(expression.Operand);
+        var operandContext = expression.OperatorToken == SyntaxKind.AwaitKeyword
+            ? CreateAwaitOperandContext(contextualType)
+            : null;
+        var operand = operandContext is null
+            ? CheckExpression(expression.Operand)
+            : CheckExpressionWithContextPropagated(expression.Operand, operandContext).Type;
         if (invalidAwaitContext)
         {
             return ErrorType.Instance;
