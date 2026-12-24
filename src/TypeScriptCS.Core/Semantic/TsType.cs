@@ -1715,6 +1715,80 @@ public sealed class TypeParameterType(
 }
 
 /// <summary>
+/// Type target for a generic rest parameter whose declared type parameter is constrained
+/// to an array, for example <c>...values: T</c> with <c>T extends any[]</c>. Before
+/// inference it materializes as the original type parameter marked with a single-rest
+/// tuple constraint so callers pack all supplied arguments into one tuple. After the
+/// mapping is applied it becomes a fresh type parameter constrained by that inferred
+/// tuple, allowing argument checking to select each positional element without mistaking
+/// a fixed element whose type happens to be an array for a trailing rest element.
+/// </summary>
+internal sealed class GenericRestParameterType(
+    TypeParameterType parameter,
+    TypeParameterType materializedParameter) : DeferredType
+{
+    public TypeParameterType Parameter { get; } = parameter;
+
+    public override string DisplayName => Parameter.Name;
+
+    internal override TsType Materialize() => materializedParameter;
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var substituted = substituter.Apply(Parameter);
+        if (ReferenceEquals(substituted, Parameter))
+        {
+            return this;
+        }
+
+        var materialized = TypeRelations.Materialize(substituted);
+        var constraint = materialized is TupleType tuple
+            ? PreserveTrailingArrayElement(tuple)
+            : substituted;
+        return new TypeParameterType(
+            Parameter.Name,
+            constraint,
+            identity: new object(),
+            displayConstraint: false,
+            declaredConstraint: Parameter.ActualConstraint,
+            defaultType: Parameter.DefaultType,
+            displayedDeclaredConstraint: Parameter.DeclaredConstraint);
+    }
+
+    private static TupleType PreserveTrailingArrayElement(TupleType tuple)
+    {
+        if (tuple.ElementTypes.Count == 0 ||
+            tuple.IsRestElement(tuple.ElementTypes.Count - 1) ||
+            tuple.ElementTypes[^1] is not ArrayType trailingArray)
+        {
+            return tuple;
+        }
+
+        // Generic rest positional lookup treats a trailing ArrayType as a rest carrier.
+        // Wrap an actual fixed array-typed argument in a single-member union so the
+        // constraint keeps the tuple position while the lookup returns the array itself.
+        var elements = tuple.ElementTypes.ToArray();
+        elements[^1] = new UnionType([trailingArray]);
+        TsType[]? declared = null;
+        if (tuple.DeclaredElementTypes is { } declaredElements)
+        {
+            declared = declaredElements.ToArray();
+            if (declared.Length > 0 && declared[^1] is ArrayType declaredArray)
+            {
+                declared[^1] = new UnionType([declaredArray]);
+            }
+        }
+
+        return new TupleType(
+            elements,
+            tuple.IsReadonly,
+            tuple.OptionalElements,
+            declared,
+            tuple.RestElements);
+    }
+}
+
+/// <summary>
 /// Identifies an alias instantiation independently of when its result object was created. Repeated
 /// resolutions of the same alias with the same type arguments can produce distinct structural
 /// objects; retaining this key lets recursive relation checks cut off on the same instantiation
@@ -3065,8 +3139,7 @@ public static class TypeRelations
                     if (targetTupleInfo.RestArrayIndex >= 0)
                     {
                         var targetRestIndex = targetTupleInfo.RestArrayIndex;
-                        if (sourceTupleInfo.Elements.Count < targetRestIndex ||
-                            targetTupleInfo.Elements[targetRestIndex] is not ArrayType targetRestArray)
+                        if (targetTupleInfo.Elements[targetRestIndex] is not ArrayType targetRestArray)
                         {
                             failure = new RelationFailure(
                                 Mismatch(source, target).Message,
@@ -3074,40 +3147,79 @@ public static class TypeRelations
                             return false;
                         }
 
-                        for (var i = 0; i < targetRestIndex; i++)
+                        var targetArity = targetTupleInfo.Elements.Count;
+                        var targetEndCount = targetArity - targetRestIndex - 1;
+                        var requiredRestTargetCount = 0;
+                        for (var requiredIndex = 0; requiredIndex < targetArity; requiredIndex++)
                         {
-                            if (!targetTupleInfo.Optional[i] && sourceTupleInfo.Optional[i])
+                            if (requiredIndex != targetRestIndex && !targetTupleInfo.Optional[requiredIndex])
                             {
-                                failure = new RelationFailure(
-                                    Mismatch(source, target).Message,
-                                    [$"  Source provides no match for required element at position {i} in target."]);
-                                return false;
-                            }
-
-                            if (!IsAssignableTo(sourceTupleInfo.Elements[i], targetTupleInfo.Elements[i], active, out var prefixFailure))
-                            {
-                                failure = prefixFailure is null
-                                    ? Mismatch(source, target)
-                                    : new RelationFailure(
-                                        Mismatch(source, target).Message,
-                                        new[] { "  " + prefixFailure.Message }.Concat(prefixFailure.Chain.Select(static line => "  " + line)).ToArray());
-                                return false;
+                                requiredRestTargetCount++;
                             }
                         }
 
-                        for (var i = targetRestIndex; i < sourceTupleInfo.Elements.Count; i++)
+                        if (sourceTupleInfo.RestArrayIndex < 0 &&
+                            sourceTupleInfo.Elements.Count < requiredRestTargetCount)
                         {
-                            var sourceElement = i == sourceTupleInfo.RestArrayIndex &&
-                                sourceTupleInfo.Elements[i] is ArrayType sourceRest
-                                ? sourceRest.ElementType
-                                : sourceTupleInfo.Elements[i];
-                            if (!IsAssignableTo(sourceElement, targetRestArray.ElementType, active, out var restFailure))
+                            failure = new RelationFailure(
+                                Mismatch(source, target).Message,
+                                [$"  Target requires {targetTuple.ElementTypes.Count} element(s) but source may have fewer."]);
+                            return false;
+                        }
+
+                        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                        // internal/checker/relater.go propertiesRelatedTo (tuple target loop).
+                        // Align leading elements from the front and trailing fixed elements
+                        // from the end; positions between them are checked against the rest
+                        // element. This permits omitted optional elements before a rest element
+                        // while still rejecting incompatible fixed and rest payloads.
+                        for (var sourcePosition = 0; sourcePosition < sourceTupleInfo.Elements.Count; sourcePosition++)
+                        {
+                            var sourcePositionFromEnd = sourceTupleInfo.Elements.Count - 1 - sourcePosition;
+                            int targetPosition;
+                            if (sourcePosition >= targetRestIndex)
                             {
-                                failure = restFailure is null
+                                targetPosition = targetArity - 1 - Math.Min(sourcePositionFromEnd, targetEndCount);
+                            }
+                            else
+                            {
+                                if (sourcePosition >= targetArity)
+                                {
+                                    failure = new RelationFailure(
+                                        Mismatch(source, target).Message,
+                                        [$"  Source may have more elements than target allows at position {sourcePosition}."]);
+                                    return false;
+                                }
+
+                                targetPosition = sourcePosition;
+                            }
+
+                            if (!targetTupleInfo.Optional[targetPosition] && sourceTupleInfo.Optional[sourcePosition])
+                            {
+                                failure = new RelationFailure(
+                                    Mismatch(source, target).Message,
+                                    [$"  Source provides no match for required element at position {targetPosition} in target."]);
+                                return false;
+                            }
+
+                            var sourceIsRest = sourcePosition == sourceTupleInfo.RestArrayIndex;
+                            var sourceElement = sourceIsRest &&
+                                sourceTupleInfo.Elements[sourcePosition] is ArrayType sourceRestArray
+                                    ? sourceRestArray.ElementType
+                                    : sourceTupleInfo.Elements[sourcePosition];
+                            var targetIsRest = targetPosition == targetRestIndex;
+                            var targetElement = targetIsRest
+                                ? targetRestArray.ElementType
+                                : targetTupleInfo.Elements[targetPosition];
+                            if (!IsAssignableTo(sourceElement, targetElement, active, out var elementFailure))
+                            {
+                                failure = elementFailure is null
                                     ? Mismatch(source, target)
                                     : new RelationFailure(
                                         Mismatch(source, target).Message,
-                                        new[] { "  " + restFailure.Message }.Concat(restFailure.Chain.Select(static line => "  " + line)).ToArray());
+                                        new[] { "  " + elementFailure.Message }
+                                            .Concat(elementFailure.Chain.Select(static line => "  " + line))
+                                            .ToArray());
                                 return false;
                             }
                         }

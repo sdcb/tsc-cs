@@ -285,7 +285,10 @@ internal sealed class MappedType(
     TsType? homomorphicSource,
     TsType? homomorphicConstraint,
     TypeParameterType? homomorphicSourceParameter,
-    string displayText) : DeferredType
+    string displayText,
+    TypeParameterType? rebindableSourceParameter = null,
+    TsType? rebindableNameType = null,
+    TsType? rebindableValueType = null) : DeferredType
 {
     public TypeParameterType Parameter { get; } = parameter;
 
@@ -313,6 +316,18 @@ internal sealed class MappedType(
     public TsType? HomomorphicConstraint { get; } = homomorphicConstraint;
 
     public TypeParameterType? HomomorphicSourceParameter { get; } = homomorphicSourceParameter;
+
+    /// <summary>
+    /// Retains a template for concrete homomorphic sources so array/tuple variable
+    /// elements can be remapped by prepending a fresh source binding, matching
+    /// instantiateMappedTupleType's mapper override without losing the direct template
+    /// shape used by mapped-to-mapped relations.
+    /// </summary>
+    public TypeParameterType? RebindableSourceParameter { get; } = rebindableSourceParameter;
+
+    public TsType? RebindableNameType { get; } = rebindableNameType;
+
+    public TsType? RebindableValueType { get; } = rebindableValueType;
 
     // Provenance: pinned typescript-go internal/checker/checker.go getHomomorphicTypeVariable.
     // Distribution, array/tuple remapping, and primitive preservation apply only when the
@@ -375,6 +390,9 @@ internal sealed class MappedType(
         var homomorphicSource = HomomorphicSource is null ? null : substituter.Apply(HomomorphicSource);
         var homomorphicConstraint = HomomorphicConstraint is null ? null : substituter.Apply(HomomorphicConstraint);
         var homomorphicSourceParameter = HomomorphicSourceParameter;
+        var rebindableSourceParameter = RebindableSourceParameter;
+        var rebindableNameType = RebindableNameType is null ? null : substituter.Apply(RebindableNameType);
+        var rebindableValueType = RebindableValueType is null ? null : substituter.Apply(RebindableValueType);
 
         // When a generic homomorphic mapped type is substituted with a distributable union or
         // intersection source, retain a source parameter placeholder in the template.
@@ -401,6 +419,15 @@ internal sealed class MappedType(
                 else
                 {
                     homomorphicSourceParameter = null;
+                    rebindableSourceParameter = new TypeParameterType(
+                        HomomorphicSourceParameter.Name,
+                        identity: new object());
+                    rebindableNameType = NameType is null
+                        ? null
+                        : substituter.ApplyWithOverride(NameType, HomomorphicSourceParameter.Identity, rebindableSourceParameter);
+                    rebindableValueType = ValueType is null
+                        ? null
+                        : substituter.ApplyWithOverride(ValueType, HomomorphicSourceParameter.Identity, rebindableSourceParameter);
                 }
             }
             else if (homomorphicSource is TypeParameterType sourceParameter)
@@ -411,7 +438,10 @@ internal sealed class MappedType(
         if (ReferenceEquals(constraint, Constraint) && ReferenceEquals(nameType, NameType) &&
             ReferenceEquals(valueType, ValueType) && ReferenceEquals(homomorphicSource, HomomorphicSource) &&
             ReferenceEquals(homomorphicConstraint, HomomorphicConstraint) &&
-            ReferenceEquals(homomorphicSourceParameter, HomomorphicSourceParameter))
+            ReferenceEquals(homomorphicSourceParameter, HomomorphicSourceParameter) &&
+            ReferenceEquals(rebindableSourceParameter, RebindableSourceParameter) &&
+            ReferenceEquals(rebindableNameType, RebindableNameType) &&
+            ReferenceEquals(rebindableValueType, RebindableValueType))
         {
             return this;
         }
@@ -428,7 +458,10 @@ internal sealed class MappedType(
             homomorphicSource,
             homomorphicConstraint,
             homomorphicSourceParameter,
-            DisplayText)
+            DisplayText,
+            rebindableSourceParameter,
+            rebindableNameType,
+            rebindableValueType)
         {
             AliasDisplayName = AliasDisplayName,
         };
@@ -1560,6 +1593,11 @@ internal static class TypeOperations
         if (source is ArrayType array)
         {
             var element = SubstituteMappedParameter(bound, PrimitiveType.Number);
+            if (bound.RemoveOptional)
+            {
+                element = RemoveMappedOptionalUndefined(element);
+            }
+
             var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || array.IsReadonly;
             return new ArrayType(element, isReadonly);
         }
@@ -1567,14 +1605,73 @@ internal static class TypeOperations
         if (source is TupleType tuple)
         {
             var elements = new List<TsType>(tuple.ElementTypes.Count);
+            var optionalElements = new List<bool>(tuple.ElementTypes.Count);
+            var declaredElementTypes = new List<TsType>(tuple.ElementTypes.Count);
+            var hasOptional = false;
+            var firstVariableIndex = tuple.ElementTypes.Count;
             for (var i = 0; i < tuple.ElementTypes.Count; i++)
             {
-                var key = new LiteralType(new ExpressionSyntaxValue(i.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
-                elements.Add(SubstituteMappedParameter(bound, key));
+                if (tuple.IsRestElement(i))
+                {
+                    firstVariableIndex = i;
+                    break;
+                }
+            }
+
+            for (var i = 0; i < tuple.ElementTypes.Count; i++)
+            {
+                TsType declared;
+                var isOptional = false;
+                if (i < firstVariableIndex)
+                {
+                    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                    // internal/checker/checker.go instantiateMappedTupleType. Fixed tuple
+                    // elements use sequential string property keys and preserve or modify
+                    // their optional element flags independently of the mapped modifier.
+                    var key = StringLiteral(i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    declared = SubstituteMappedParameter(bound, key);
+                    if (bound.RemoveOptional && tuple.IsOptionalElement(i))
+                    {
+                        declared = RemoveMappedOptionalUndefined(declared);
+                    }
+
+                    isOptional = bound.RemoveOptional ? false : bound.IsOptional || tuple.IsOptionalElement(i);
+                }
+                else if (tuple.IsRestElement(i))
+                {
+                    // Rest and variadic elements are mapped as a whole carrier. For an
+                    // array carrier this maps the element type while retaining the rest
+                    // position; for a variadic tuple parameter the result remains deferred.
+                    declared = ResolveHomomorphicTupleVariableElement(mapped, tuple.ElementTypes[i]);
+                }
+                else
+                {
+                    // Elements after a variable part have no stable tuple index. Follow
+                    // upstream instantiateMappedTupleType by mapping them through an array
+                    // carrier so the template is instantiated with the number key type.
+                    var carrier = new ArrayType(tuple.ElementTypes[i]);
+                    var mappedCarrier = ResolveHomomorphicTupleVariableElement(mapped, carrier);
+                    declared = mappedCarrier is ArrayType mappedArray
+                        ? mappedArray.ElementType
+                        : mappedCarrier;
+                    isOptional = bound.RemoveOptional ? false : bound.IsOptional || tuple.IsOptionalElement(i);
+                }
+
+                elements.Add(isOptional
+                    ? new UnionType([declared, PrimitiveType.Undefined])
+                    : declared);
+                optionalElements.Add(isOptional);
+                declaredElementTypes.Add(declared);
+                hasOptional |= isOptional;
             }
 
             var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || tuple.IsReadonly;
-            return new TupleType(elements, isReadonly, restElements: tuple.RestElements);
+            return new TupleType(
+                elements,
+                isReadonly,
+                hasOptional ? optionalElements : null,
+                hasOptional ? declaredElementTypes : null,
+                tuple.RestElements);
         }
 
         if (source is ObjectType obj)
@@ -1652,9 +1749,49 @@ internal static class TypeOperations
             return new ObjectType(null) { AliasDisplayName = bound.AliasDisplayName };
         }
 
+        if (source is TypeParameterType or InferTypePlaceholder or DeferredType or NoInferType)
+        {
+            // A mapped type instantiated over an open variadic tuple element remains
+            // deferred until that element is substituted with a concrete array/tuple.
+            return mapped.HomomorphicSourceParameter is null && mapped.IsHomomorphic
+                ? mapped
+                : source;
+        }
+
         // Provenance: instantiateConstituent returns primitive/non-mappable constituents
         // unchanged, preserving string/number/boolean literal unions and nullish members.
         return source;
+    }
+
+    private static TsType ResolveHomomorphicTupleVariableElement(MappedType mapped, TsType element)
+    {
+        var boundElement = BindHomomorphicSource(mapped, element, preserveAliasDisplayName: false);
+        return ResolveHomomorphic(boundElement, element, isConstituent: true);
+    }
+
+    private static TsType RemoveMappedOptionalUndefined(TsType type)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        if (materialized is PrimitiveType { DisplayName: "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (materialized is not UnionType union ||
+            !union.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return materialized;
+        }
+
+        var remaining = union.Types
+            .Where(static member => member is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        return remaining.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => remaining[0],
+            _ => UnionType.CreateFromResolvedTypes(remaining),
+        };
     }
 
     private static TsType ResolveHomomorphicIntersectionObject(
@@ -1823,6 +1960,36 @@ internal static class TypeOperations
     {
         if (mapped.HomomorphicSourceParameter is not { } parameter)
         {
+            if (mapped.RebindableSourceParameter is { } rebindableParameter &&
+                mapped.RebindableValueType is { } rebindableValueType &&
+                !ReferenceEquals(mapped.HomomorphicSource, source))
+            {
+                var templateMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                {
+                    [rebindableParameter.Identity] = source,
+                };
+                var reboundNameType = mapped.RebindableNameType is null
+                    ? null
+                    : TypeRelations.Substitute(mapped.RebindableNameType, templateMapping);
+                var reboundValueType = TypeRelations.Substitute(rebindableValueType, templateMapping);
+                return new MappedType(
+                    mapped.Parameter,
+                    mapped.Constraint,
+                    reboundNameType,
+                    reboundValueType,
+                    mapped.IsOptional,
+                    mapped.IsReadonly,
+                    mapped.RemoveOptional,
+                    mapped.RemoveReadonly,
+                    source,
+                    mapped.HomomorphicConstraint,
+                    homomorphicSourceParameter: null,
+                    mapped.DisplayText)
+                {
+                    AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+                };
+            }
+
             return mapped;
         }
 

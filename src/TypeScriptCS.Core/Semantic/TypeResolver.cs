@@ -285,6 +285,29 @@ internal sealed class TypeParameterEnvironment(
     public IReadOnlyList<TypeParameterSyntax>? Owner { get; } = owner;
 }
 
+internal sealed class SignatureTypeParameterEnvironment(
+    IReadOnlyDictionary<string, TsType> values,
+    IReadOnlyList<TypeParameterSyntax> owner) : IReadOnlyDictionary<string, TsType>
+{
+    public IReadOnlyList<TypeParameterSyntax> Owner { get; } = owner;
+
+    public TsType this[string key] => values[key];
+
+    public IEnumerable<string> Keys => values.Keys;
+
+    public IEnumerable<TsType> Values => values.Values;
+
+    public int Count => values.Count;
+
+    public bool ContainsKey(string key) => values.ContainsKey(key);
+
+    public bool TryGetValue(string key, out TsType value) => values.TryGetValue(key, out value!);
+
+    public IEnumerator<KeyValuePair<string, TsType>> GetEnumerator() => values.GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
 internal static class TypeSubstitutionHelpers
 {
     private sealed class TypeIdentityComparer : IEqualityComparer<TsType>
@@ -2081,12 +2104,63 @@ public sealed class TypeResolver
 
         var inheritContextualModifiers = contextualParameter is not null &&
             (hasExplicitType is false || inheritContextualModifiersWhenAnnotated);
+        var isRest = parameter.IsRest || (inheritContextualModifiers && contextualParameter!.IsRest);
+        if (isRest && ShouldNormalizeGenericRestParameterType(parameterType, environment))
+        {
+            parameterType = NormalizeGenericRestParameterType(parameterType);
+        }
+
         return new ParameterType(
             parameter.Name.Value,
             parameterType,
             parameter.IsOptional || parameter.Initializer is not null ||
                 (inheritContextualModifiers && contextualParameter!.IsOptional),
-            parameter.IsRest || (inheritContextualModifiers && contextualParameter!.IsRest));
+            isRest);
+    }
+
+    private static TsType NormalizeGenericRestParameterType(TsType type)
+    {
+        if (type is not TypeParameterType parameter || parameter.Constraint is null)
+        {
+            return type;
+        }
+
+        var constraint = TypeRelations.Materialize(parameter.Constraint);
+        if (constraint is not ArrayType arrayConstraint)
+        {
+            return type;
+        }
+
+        // A generic rest parameter `...values: T` with `T extends any[]` is inferred
+        // and checked as a tuple of the supplied arguments. Retain the declared
+        // constraint metadata on the parameter view while marking the internal
+        // constraint as the equivalent single-rest tuple carrier consumed by tuple
+        // inference and contextual argument checking.
+        var tupleConstraint = new TupleType(
+            [arrayConstraint],
+            isReadonly: false,
+            restElements: [true]);
+        var materializedParameter = parameter.WithConstraintParts(
+            tupleConstraint,
+            parameter.ActualConstraint,
+            parameter.DefaultType,
+            parameter.DeclaredConstraint);
+        return new GenericRestParameterType(parameter, materializedParameter);
+    }
+
+    private static bool ShouldNormalizeGenericRestParameterType(
+        TsType type,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (environment is not SignatureTypeParameterEnvironment { Owner.Count: > 0 } signatureEnvironment ||
+            type is not TypeParameterType parameter ||
+            parameter.Constraint is null ||
+            TypeRelations.Materialize(parameter.Constraint) is not ArrayType)
+        {
+            return false;
+        }
+
+        return signatureEnvironment.Owner.Any(candidate => ReferenceEquals(candidate, parameter.Identity));
     }
 
     internal void ReportUnusedRenamedBindingElements()
@@ -3451,7 +3525,7 @@ public sealed class TypeResolver
     {
         if (parameters.Count == 0 && (outerEnvironment is null || outerEnvironment.Count == 0))
         {
-            return EmptyEnvironment;
+            return new SignatureTypeParameterEnvironment(EmptyEnvironment, parameters);
         }
 
         var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
@@ -3482,7 +3556,7 @@ public sealed class TypeResolver
 
         _ = NormalizeCircularTypeParameterConstraints(parameters, builder);
 
-        return builder.ToImmutable();
+        return new SignatureTypeParameterEnvironment(builder.ToImmutable(), parameters);
     }
 
     public static IReadOnlyList<TypeParameterType> GetTypeParameters(
@@ -6917,19 +6991,46 @@ public sealed class TypeResolver
         // The value/name template must keep referring to the mapped declaration's source
         // parameter while the constraint itself stays instantiated (for example keyof Union).
         // ResolveHomomorphic binds that placeholder before resolving each concrete constituent.
+        string? templateOperandName = null;
         if (homomorphicSourceParameter is not null &&
             TryGetKeyOfTypeOperand(mapped.Constraint, out var templateOperand) &&
             templateOperand is TypeReferenceSyntax { TypeArguments.Count: 0 } templateReference &&
             environment.TryGetValue(templateReference.TypeName.Value, out var environmentSource) &&
             !ReferenceEquals(environmentSource, homomorphicSourceParameter))
         {
+            templateOperandName = templateReference.TypeName.Value;
             builder[templateReference.TypeName.Value] = homomorphicSourceParameter;
+        }
+        else if (homomorphicSourceParameter is null &&
+                 homomorphicSource is ArrayType or TupleType &&
+                 TryGetKeyOfTypeOperand(mapped.Constraint, out var concreteTemplateOperand) &&
+                 concreteTemplateOperand is TypeReferenceSyntax { TypeArguments.Count: 0 } concreteTemplateReference &&
+                 environment.ContainsKey(concreteTemplateReference.TypeName.Value))
+        {
+            templateOperandName = concreteTemplateReference.TypeName.Value;
         }
 
         var parameter = new TypeParameterType(mapped.TypeParameterName.Value, constraint, identity: mapped);
         builder[mapped.TypeParameterName.Value] = parameter;
         var nameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, builder);
         var valueType = mapped.Type is null ? PrimitiveType.Any : ResolveType(mapped.Type, builder);
+        TypeParameterType? rebindableSourceParameter = null;
+        TsType? rebindableNameType = null;
+        TsType? rebindableValueType = null;
+        if (homomorphicSourceParameter is null &&
+            homomorphicSource is ArrayType or TupleType &&
+            templateOperandName is not null)
+        {
+            rebindableSourceParameter = new TypeParameterType(
+                templateOperandName,
+                identity: new object());
+            var rebindableBuilder = builder.ToImmutable().ToBuilder();
+            rebindableBuilder[templateOperandName] = rebindableSourceParameter;
+            var rebindableEnvironment = rebindableBuilder.ToImmutable();
+            rebindableNameType = mapped.NameType is null ? null : ResolveType(mapped.NameType, rebindableEnvironment);
+            rebindableValueType = mapped.Type is null ? null : ResolveType(mapped.Type, rebindableEnvironment);
+        }
+
         var isReadonly = (mapped.Modifiers & SyntaxModifiers.Readonly) != 0;
         var removeReadonly = isReadonly && mapped.Text.Contains("-readonly", StringComparison.Ordinal);
         var isOptional = mapped.QuestionToken is not null;
@@ -6946,7 +7047,10 @@ public sealed class TypeResolver
             homomorphicSource,
             homomorphicConstraint,
             homomorphicSourceParameter,
-            mapped.Text);
+            mapped.Text,
+            rebindableSourceParameter,
+            rebindableNameType,
+            rebindableValueType);
     }
 
     private static bool TryGetKeyOfTypeOperand(TypeSyntax constraint, out TypeSyntax operand)
@@ -8094,7 +8198,7 @@ public sealed class TypeResolver
     {
         if (typeParameters.Count == 0)
         {
-            return outerEnvironment;
+            return new SignatureTypeParameterEnvironment(outerEnvironment, typeParameters);
         }
 
         var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
@@ -8120,7 +8224,7 @@ public sealed class TypeResolver
 
         _ = NormalizeCircularTypeParameterConstraints(typeParameters, builder);
 
-        return builder.ToImmutable();
+        return new SignatureTypeParameterEnvironment(builder.ToImmutable(), typeParameters);
     }
 
     private HashSet<TypeParameterSyntax>? NormalizeCircularTypeParameterConstraints(
