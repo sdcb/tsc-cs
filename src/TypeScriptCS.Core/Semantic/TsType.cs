@@ -1489,7 +1489,9 @@ public sealed class ObjectType : TsType
             return $"{property.Name}: {typeName}";
         }
 
-        if (TypeRelations.StrictNullChecks && !ContainsUndefined(property.Type, new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+        if (TypeRelations.StrictNullChecks &&
+            !TypeRelations.ExactOptionalPropertyTypes &&
+            !ContainsUndefined(property.Type, new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
         {
             typeName += " | undefined";
         }
@@ -3925,16 +3927,17 @@ public static class TypeRelations
 
         foreach (var targetProperty in target.Properties)
         {
-            var matchingProperties = sources
-                .Select(member => member is ObjectType obj
-                    ? obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name) is { } property
-                        ? GetRelationPropertyType(obj, property, CanBindReceiverThis(obj))
-                        : null
-                    : null)
-                .Where(static property => property is not null)
-                .Select(static property => property!)
-                .ToArray();
-            if (matchingProperties.Length == 0)
+            var matchingProperties = new List<(ObjectType Owner, TsProperty Property)>();
+            foreach (var member in sources)
+            {
+                if (member is ObjectType obj &&
+                    obj.Properties.FirstOrDefault(property => property.Name == targetProperty.Name) is { } property)
+                {
+                    matchingProperties.Add((obj, property));
+                }
+            }
+
+            if (matchingProperties.Count == 0)
             {
                 if (!targetProperty.IsOptional)
                 {
@@ -3947,13 +3950,56 @@ public static class TypeRelations
                 continue;
             }
 
-            var sourcePropertyType = matchingProperties.Length == 1
-                ? matchingProperties[0]
-                : new IntersectionType(matchingProperties);
+            var boundSourcePropertyTypes = matchingProperties
+                .Select(static item => GetRelationPropertyType(item.Owner, item.Property, CanBindReceiverThis(item.Owner)))
+                .ToArray();
+            var sourcePropertyType = boundSourcePropertyTypes.Length == 1
+                ? boundSourcePropertyTypes[0]
+                : new IntersectionType(boundSourcePropertyTypes);
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
                 : targetPropertyTypeBound;
+            var sourcePropertyIsOptional = matchingProperties.All(static item => item.Property.IsOptional);
+            if (sourcePropertyIsOptional && StrictNullChecks)
+            {
+                if (ExactOptionalPropertyTypes)
+                {
+                    if (!targetProperty.IsOptional)
+                    {
+                        failure = new RelationFailure(
+                            Mismatch(source, target).Message,
+                            [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
+                            2322);
+                        return false;
+                    }
+                }
+                else
+                {
+                    // A read of an optional property includes undefined. Without this constituent,
+                    // `{x?: T}` would be treated as satisfying `{x: T}` and as matching `{x: infer R}`.
+                    sourcePropertyType = new UnionType([sourcePropertyType, PrimitiveType.Undefined]);
+                    if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var optionalPropertyFailure))
+                    {
+                        var outerOptional = Mismatch(source, target);
+                        var optionalLines = new List<string>
+                        {
+                            $"  Types of property '{targetProperty.Name}' are incompatible.",
+                        };
+                        if (optionalPropertyFailure is not null)
+                        {
+                            optionalLines.Add("    " + optionalPropertyFailure.Message);
+                            optionalLines.AddRange(optionalPropertyFailure.Chain.Select(static line => "    " + line));
+                        }
+
+                        failure = new RelationFailure(outerOptional.Message, optionalLines, outerOptional.PreferredCode);
+                        return false;
+                    }
+
+                    continue;
+                }
+            }
+
             if (!IsAssignableTo(sourcePropertyType, targetPropertyType, active, out var propertyFailure))
             {
                 var outer = Mismatch(source, target);
@@ -3968,6 +4014,15 @@ public static class TypeRelations
                 }
 
                 failure = new RelationFailure(outer.Message, lines, outer.PreferredCode);
+                return false;
+            }
+
+            if (sourcePropertyIsOptional && !targetProperty.IsOptional && StrictNullChecks)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
+                    2322);
                 return false;
             }
         }
@@ -6146,6 +6201,25 @@ public static class TypeRelations
                 sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             }
 
+            if (sourceProperty is { IsOptional: true } && StrictNullChecks)
+            {
+                if (ExactOptionalPropertyTypes)
+                {
+                    if (!targetProperty.IsOptional)
+                    {
+                        failure = new RelationFailure(
+                            Mismatch(source, target).Message,
+                            [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
+                            2322);
+                        return false;
+                    }
+                }
+                else
+                {
+                    sourcePropertyTypeBound = new UnionType([sourcePropertyTypeBound, PrimitiveType.Undefined]);
+                }
+            }
+
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
@@ -6157,6 +6231,7 @@ public static class TypeRelations
             var sourcePropertyType = Materialize(sourcePropertyTypeBound);
             var targetPropertyTypeForMethod = Materialize(targetPropertyTypeBound);
             if (methodLikePair &&
+                !(sourceProperty is { IsOptional: true } && StrictNullChecks && !ExactOptionalPropertyTypes) &&
                 sourcePropertyType is FunctionType sourceMethod &&
                 targetPropertyTypeForMethod is FunctionType targetMethod)
             {
@@ -6205,6 +6280,15 @@ public static class TypeRelations
                 }
 
                 failure = new RelationFailure(outer.Message, lines, outer.PreferredCode);
+                return false;
+            }
+
+            if (sourceProperty is { IsOptional: true } && !targetProperty.IsOptional && StrictNullChecks)
+            {
+                failure = new RelationFailure(
+                    Mismatch(source, target).Message,
+                    [$"  Property '{targetProperty.Name}' is optional in type '{source.DisplayName}' but required in type '{target.DisplayName}'."],
+                    2322);
                 return false;
             }
         }

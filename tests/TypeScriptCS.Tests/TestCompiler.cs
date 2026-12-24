@@ -19,9 +19,10 @@ internal static class TestCompiler
         bool noErrorTruncation = false,
         bool sortByFile = true,
         string? module = null,
-        bool experimentalDecorators = false)
+        bool experimentalDecorators = false,
+        bool exactOptionalPropertyTypes = false)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators);
+        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators, exactOptionalPropertyTypes);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -40,9 +41,10 @@ internal static class TestCompiler
         bool noErrorTruncation = false,
         bool sortByFile = true,
         string? module = null,
-        bool experimentalDecorators = false)
+        bool experimentalDecorators = false,
+        bool exactOptionalPropertyTypes = false)
     {
-        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators);
+        var result = CompileSingleFile(source, target, strict, noErrorTruncation, module, experimentalDecorators, exactOptionalPropertyTypes);
         var diagnostics = sortByFile
             ? result.Diagnostics
                 .OrderBy(static diagnostic => diagnostic.FilePath, StringComparer.Ordinal)
@@ -86,7 +88,8 @@ internal static class TestCompiler
         bool? strict,
         bool noErrorTruncation,
         string? module,
-        bool experimentalDecorators = false)
+        bool experimentalDecorators = false,
+        bool exactOptionalPropertyTypes = false)
     {
         var compilerOptions = new Dictionary<string, object?>
         {
@@ -112,6 +115,11 @@ internal static class TestCompiler
         if (experimentalDecorators)
         {
             compilerOptions["experimentalDecorators"] = true;
+        }
+
+        if (exactOptionalPropertyTypes)
+        {
+            compilerOptions["exactOptionalPropertyTypes"] = true;
         }
 
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

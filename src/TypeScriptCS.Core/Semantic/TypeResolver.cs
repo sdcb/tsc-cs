@@ -5043,6 +5043,24 @@ public sealed class TypeResolver
             }
         }
 
+        void MergeSpreadProperty(TsProperty property)
+        {
+            var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
+            if (existingIndex < 0)
+            {
+                properties.Add(property);
+                return;
+            }
+
+            var existing = properties[existingIndex];
+            properties[existingIndex] = property with
+            {
+                Type = new UnionType([existing.Type, property.Type]),
+                IsOptional = existing.IsOptional && property.IsOptional,
+                IsReadonly = existing.IsReadonly && property.IsReadonly,
+            };
+        }
+
         foreach (var element in literal.Properties)
         {
             switch (element)
@@ -5091,7 +5109,7 @@ public sealed class TypeResolver
                         {
                             foreach (var spreadProperty in spreadProperties)
                             {
-                                SetProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
+                                MergeSpreadProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                             }
                         }
                     }

@@ -4368,6 +4368,24 @@ public sealed partial class Checker
             }
         }
 
+        void MergeSpreadProperty(TsProperty property)
+        {
+            var index = properties.FindIndex(existing => existing.Name == property.Name);
+            if (index < 0)
+            {
+                properties.Add(property);
+                return;
+            }
+
+            var existing = properties[index];
+            properties[index] = property with
+            {
+                Type = new UnionType([existing.Type, property.Type]),
+                IsOptional = existing.IsOptional && property.IsOptional,
+                IsReadonly = existing.IsReadonly && property.IsReadonly,
+            };
+        }
+
         bool WillBeOverwritten(int index, string name)
         {
             for (var later = index + 1; later < literal.Properties.Count; later++)
@@ -4843,7 +4861,7 @@ public sealed partial class Checker
                             }
 
                             directExcessSpans.Remove(spreadProperty.Name);
-                            SetProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
+                            MergeSpreadProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                         }
                     }
                     else if (!hasSpreadAny &&
