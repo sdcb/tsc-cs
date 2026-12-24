@@ -1250,6 +1250,13 @@ internal sealed partial class ModuleBinder
 
     public SourceModule Module => _module;
 
+    /// <summary>
+    /// Root value type of a resolved JSON module. Importers use this directly for
+    /// CommonJS namespace imports and wrap it in <c>{ default: ... }</c> for ESM imports
+    /// under the node16+ module kinds, matching the pinned checker.
+    /// </summary>
+    internal TsType? JsonRootType { get; private set; }
+
     internal ModuleBinder? GetNestedNamespaceBinder(string name) =>
         _nestedNamespaceBindersByName?.GetValueOrDefault(name);
 
@@ -2019,6 +2026,8 @@ internal sealed partial class ModuleBinder
             rootType = PrimitiveType.Any;
         }
 
+        JsonRootType = rootType;
+
         var defaultSymbol = new ValueSymbol("default", _module.Syntax.Span)
         {
             Type = rootType,
@@ -2055,7 +2064,9 @@ internal sealed partial class ModuleBinder
                     properties.Add(new TsProperty(property.Name, ConvertJsonType(property.Value, depth + 1), false, false));
                 }
 
-                return new ObjectType("object", () => properties);
+                // Leave the anonymous object unnamed so diagnostics print its structural
+                // shape (for example `{ version: number; }`) like the pinned checker.
+                return new ObjectType(null, () => properties);
             }
             case JsonValueKind.Array:
             {
@@ -2198,6 +2209,22 @@ internal sealed partial class ModuleBinder
                 Report(edge.SpecifierSpan, 1479, DiagnosticMessages.Format(1479, edge.Specifier));
             }
 
+            // Provenance: pinned typescript-go internal/checker/checker.go checkImportDeclaration.
+            // ESM imports of JSON modules (and .d.json.ts declarations) require an explicit
+            // `type: "json"` attribute starting with module node18; node16 reports TS2823 from
+            // checkImportAttributes instead.
+            if (hasImportClause &&
+                !import.IsTypeOnly &&
+                Context.Options.Module is "node18" or "node20" or "nodenext" &&
+                IsOnlyImportableAsDefault(target) &&
+                !HasTypeJsonImportAttribute(import.ImportAttributes))
+            {
+                Report(
+                    edge.SpecifierSpan,
+                    1543,
+                    DiagnosticMessages.Format(1543, GetModuleKindDisplayName(Context.Options.Module)));
+            }
+
             var validateTarget = target.Syntax.IsExternalModule;
             if (import.DefaultImport is { } defaultImport)
             {
@@ -2242,7 +2269,7 @@ internal sealed partial class ModuleBinder
             if (import.NamespaceImport is { } namespaceImport)
             {
                 var symbol = new NamespaceValueSymbol(validateTarget ? targetBinder : null, namespaceImport.Value, namespaceImport.Span, import.IsTypeOnly);
-                symbol.Type = symbol.NamespaceType is { } namespaceType ? namespaceType : ErrorType.Instance;
+                symbol.Type = CreateNamespaceImportType(target, symbol.NamespaceType);
                 symbol.IsTypeResolved = true;
                 RegisterImportedValue(symbol);
                 if (validateTarget)
@@ -2745,6 +2772,129 @@ internal sealed partial class ModuleBinder
         _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
         directive.Target.Module.ImpliedNodeFormat == ModuleFormat.CommonJs &&
         directive.Target.Module.Syntax.IsExternalModule;
+
+    /// <summary>
+    /// Provenance: pinned typescript-go internal/checker/checker.go isOnlyImportableAsDefault
+    /// combined with resolveESModuleSymbol/getTypeWithSyntheticDefaultOnly. In node16+ module
+    /// modes an ESM namespace import of a JSON module exposes only <c>default</c> (wrapping the
+    /// JSON root value), while a CommonJS namespace import sees the JSON object shape directly.
+    /// </summary>
+    private TsType CreateNamespaceImportType(SourceModule target, ModuleNamespaceType? namespaceType)
+    {
+        if (target.IsJsonFile && target.Binder.JsonRootType is { } jsonRootType)
+        {
+            if (IsOnlyImportableAsDefault(target))
+            {
+                var defaultProperty = new TsProperty("default", jsonRootType, false, false);
+                return new ObjectType(null, () => [defaultProperty]);
+            }
+
+            return CreateCommonJsJsonNamespaceType(jsonRootType);
+        }
+
+        return namespaceType ?? (TsType)ErrorType.Instance;
+    }
+
+    private static TsType CreateCommonJsJsonNamespaceType(TsType jsonRootType)
+    {
+        if (jsonRootType is not ObjectType rootObject)
+        {
+            return jsonRootType;
+        }
+
+        var rootProperties = rootObject.Properties;
+        var hasDefaultProperty = false;
+        for (var i = 0; i < rootProperties.Count; i++)
+        {
+            if (rootProperties[i].Name == "default")
+            {
+                hasDefaultProperty = true;
+                break;
+            }
+        }
+
+        if (!hasDefaultProperty)
+        {
+            return jsonRootType;
+        }
+
+        // Provenance: pinned checker getTypeWithSyntheticDefaultImportType spreads the JSON
+        // object with a synthetic default wrapper, so `default` resolves to the JSON root
+        // while the remaining JSON object members stay visible on the CJS namespace.
+        return new ObjectType(null, () =>
+        {
+            var properties = new List<TsProperty>(rootProperties.Count);
+            for (var i = 0; i < rootProperties.Count; i++)
+            {
+                var property = rootProperties[i];
+                properties.Add(property.Name == "default"
+                    ? new TsProperty("default", jsonRootType, false, false)
+                    : property);
+            }
+
+            return properties;
+        });
+    }
+
+    private bool IsOnlyImportableAsDefault(SourceModule target) =>
+        ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module) &&
+        _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
+        IsJsonModuleTarget(target);
+
+    private static bool IsJsonModuleTarget(SourceModule target) =>
+        target.IsJsonFile || IsJsonDeclarationFileName(target.FilePath);
+
+    private static bool IsJsonDeclarationFileName(string filePath)
+    {
+        // Mirrors pinned tspath.GetDeclarationFileExtension(fileName) == ".d.json.ts".
+        var baseName = Path.GetFileName(filePath);
+        if (baseName.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            baseName.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+            baseName.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase) ||
+            !baseName.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var declarationIndex = baseName.IndexOf(".d.", StringComparison.OrdinalIgnoreCase);
+        return declarationIndex >= 0 &&
+               string.Equals(baseName[declarationIndex..], ".d.json.ts", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string GetModuleKindDisplayName(string module) => module switch
+    {
+        "node16" => "Node16",
+        "node18" => "Node18",
+        "node20" => "Node20",
+        "nodenext" => "NodeNext",
+        _ => module,
+    };
+
+    private static bool HasTypeJsonImportAttribute(ImportAttributesSyntax? attributes)
+    {
+        if (attributes is null)
+        {
+            return false;
+        }
+
+        foreach (var attribute in attributes.Attributes)
+        {
+            var attributeName = attribute.Name is LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literalName
+                ? JsStringLiteralDecoder.DecodeQuoted(literalName.Source.Slice(literalName.Span)).Value
+                : attribute.Name.Value;
+            if (attributeName == "type" &&
+                attribute.Value is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } valueLiteral &&
+                valueLiteral.CookedValue == "json")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private bool IsCjsEmitFormat()
     {
@@ -3453,6 +3603,20 @@ internal sealed partial class ModuleBinder
                 var targetBinder = validation.Target.Binder;
                 if (validation.IsDefault && validation.ValueAlias?.UseNodeCjsDefaultWrapper == true)
                 {
+                    continue;
+                }
+
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getExternalModuleMember: ESM named imports from JSON modules are rejected
+                // under node16 and later, but still resolve to the JSON property symbol.
+                if (!validation.IsDefault &&
+                    validation.ImportedName != "default" &&
+                    IsOnlyImportableAsDefault(validation.Target))
+                {
+                    Report(
+                        validation.Span,
+                        1544,
+                        DiagnosticMessages.Format(1544, GetModuleKindDisplayName(Context.Options.Module)));
                     continue;
                 }
 
