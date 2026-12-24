@@ -140,6 +140,7 @@ internal sealed class CommandLineOptions
     public bool PhaseTimings { get; private set; }
 
     public bool? NoEmitHelpers { get; private set; }
+    public bool? AllowImportingTsExtensions { get; private set; }
     public bool? Strict { get; private set; }
     public string? ModuleResolution { get; private set; }
     public bool? Composite { get; private set; }
@@ -411,6 +412,11 @@ internal sealed class CommandLineOptions
         if (NoEmitHelpers is not null)
         {
             compilerOptions.NoEmitHelpers = NoEmitHelpers.Value;
+        }
+
+        if (AllowImportingTsExtensions is not null)
+        {
+            compilerOptions.AllowImportingTsExtensions = AllowImportingTsExtensions.Value;
         }
 
         if (Strict is not null)
