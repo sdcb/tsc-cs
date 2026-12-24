@@ -1573,8 +1573,24 @@ public sealed class FunctionType(
             var typeParameters = TypeParameters is { Count: > 0 }
                 ? $"<{string.Join(", ", TypeParameters.Select(FormatTypeParameter))}>"
                 : string.Empty;
-            return $"{typeParameters}({parameters}) => {ReturnType.DisplayName}";
+            var returnDisplay = TypePredicate is { } predicate
+                ? FormatTypePredicate(predicate)
+                : ReturnType.DisplayName;
+            return $"{typeParameters}({parameters}) => {returnDisplay}";
         }
+    }
+
+    internal static string FormatTypePredicate(TypePredicateInfo predicate)
+    {
+        var name = predicate.Kind switch
+        {
+            TypePredicateKind.This or TypePredicateKind.AssertsThis => "this",
+            _ => predicate.ParameterName,
+        };
+        var prefix = predicate.IsAsserts ? "asserts " : string.Empty;
+        return predicate.HasAssertedType
+            ? $"{prefix}{name} is {predicate.AssertedType.DisplayName}"
+            : $"{prefix}{name}";
     }
 
     private static string FormatTypeParameter(TypeParameterType parameter) =>
@@ -7065,12 +7081,24 @@ public static class TypeRelations
 
         if (target.TypePredicate is { } targetPredicate)
         {
+            RelationFailure? predicateFailure = null;
             if (substitutedSource.TypePredicate is not { } sourcePredicate ||
-                !IsAssignableTo(sourcePredicate.AssertedType, targetPredicate.AssertedType, active, out var predicateFailure))
+                !IsAssignableTo(sourcePredicate.AssertedType, targetPredicate.AssertedType, active, out predicateFailure))
             {
-                failure = new RelationFailure(
-                    Top(),
-                    [$"  Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'."]);
+                if (substitutedSource.TypePredicate is { } sourcePredicateForDisplay)
+                {
+                    var predicateHead = $"Type predicate '{FunctionType.FormatTypePredicate(sourcePredicateForDisplay)}' " +
+                        $"is not assignable to '{FunctionType.FormatTypePredicate(targetPredicate)}'.";
+                    var predicateDetail = predicateFailure is null
+                        ? new RelationFailure(predicateHead, [])
+                        : predicateFailure.Nest(predicateHead) with { PreferredCode = null };
+                    failure = predicateDetail.Nest(Top());
+                }
+                else
+                {
+                    failure = new RelationFailure(Top(), []);
+                }
+
                 return false;
             }
         }
