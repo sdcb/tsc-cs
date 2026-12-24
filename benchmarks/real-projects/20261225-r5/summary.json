@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "batch": "20261225-r5",
+  "recordedAtUtc": "2026-12-24T14:45:00+00:00",
+  "runner": {
+    "baseScript": "eng/real-projects.ps1",
+    "baseScriptSha256": "334DF6A047A1B0BB0D6BB7DB744F69A636B2697F66CFBCA763311817E7B06CA8",
+    "temporaryPatchedCopy": "C:\\Users\\sdfly\\scratch\\tscs-real-projects-20261225-r5-tools\\real-projects-r5.ps1",
+    "temporaryPatchedCopySha256": "B810455E7F3D022527A6D2ED0493DA36DBE07F0A75ECAC886DA7D81E08F6D099",
+    "note": "The base script at ea1be37 validates batches only through 20261224-r4 and cannot be edited under this task's scope; the scratch copy only adds r5 registration/selection and the worktree root."
+  },
+  "tools": {
+    "oracle": {
+      "path": "C:\\Users\\sdfly\\source\\repos\\tsc-cs\\artifacts\\tools\\tsgo.exe",
+      "version": "7.1.0-dev",
+      "bytes": 29468672,
+      "sha256": "28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5"
+    },
+    "candidate": {
+      "path": "C:\\Users\\sdfly\\source\\repos\\tsc-cs\\artifacts\\publish\\win-x64-aot\\tsc-cs.exe",
+      "version": "0.1.0",
+      "bytes": 13849088,
+      "sha256": "DF15697F21AD654E24DE359F7C5B597DBF63F0663438D9C3CA2E6B10D265307E"
+    }
+  },
+  "runs": {
+    "check": {
+      "outputDirectory": "artifacts/session-20261225/r5-check-v3",
+      "timeoutSeconds": 180
+    },
+    "emit": {
+      "outputDirectory": "artifacts/session-20261225/r5-emit-v1",
+      "timeoutSeconds": 240
+    }
+  },
+  "aggregate": {
+    "check": {
+      "projects": 4,
+      "passed": 0,
+      "failed": 4,
+      "oracleExitCodes": {
+        "0": 3,
+        "2": 1
+      },
+      "candidateExitCodes": {
+        "2": 4
+      },
+      "oracleDiagnostics": 1,
+      "candidateDiagnostics": 217,
+      "missingCandidateDiagnostics": 1,
+      "extraCandidateDiagnostics": 217
+    },
+    "emit": {
+      "projects": 4,
+      "passed": 0,
+      "failed": 4,
+      "oracleFileCount": 722,
+      "candidateFileCount": 722,
+      "byteIdenticalFileCount": 471,
+      "changedFileCount": 251,
+      "missingArtifactFileCount": 0,
+      "extraArtifactFileCount": 0,
+      "identicalJavaScriptCount": 314,
+      "changedJavaScriptCount": 107,
+      "identicalSourceMapCount": 157,
+      "changedSourceMapCount": 144
+    }
+  },
+  "projects": [
+    {
+      "id": "ky",
+      "tag": "v2.3.0",
+      "commit": "253f2974a1c8e61f885a62206471e4e3972518b5",
+      "fileCount": 35,
+      "totalBytes": 199717,
+      "check": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleDiagnosticCount": 0,
+        "candidateDiagnosticCount": 50,
+        "missingDiagnosticCount": 0,
+        "extraDiagnosticCount": 50,
+        "candidateCodeCounts": {
+          "2313": 1,
+          "2322": 12,
+          "2339": 6,
+          "2345": 10,
+          "2430": 1,
+          "2456": 4,
+          "2554": 1,
+          "2741": 9,
+          "7006": 3,
+          "18048": 3
+        }
+      },
+      "emit": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleFileCount": 62,
+        "candidateFileCount": 62,
+        "byteIdenticalFileCount": 33,
+        "changedFileCount": 29,
+        "changedJavaScriptCount": 7,
+        "changedSourceMapCount": 22,
+        "missingArtifactFileCount": 0,
+        "extraArtifactFileCount": 0
+      },
+      "residualFocus": "NodeNext ESM, Fetch/ReadableStream library overloads, recursive hook types, @ts-expect-error, Promise<void> resolve, and verbatim type-only side-effect imports."
+    },
+    {
+      "id": "lit",
+      "tag": "lit@3.3.3",
+      "commit": "20afabd3c5bfd49fdcdf1b8518e05c7f99a46db6",
+      "fileCount": 473,
+      "totalBytes": 8680445,
+      "check": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleDiagnosticCount": 0,
+        "candidateDiagnosticCount": 73,
+        "missingDiagnosticCount": 0,
+        "extraDiagnosticCount": 73,
+        "candidateCodeCounts": {
+          "1243": 1,
+          "2304": 1,
+          "2306": 10,
+          "2322": 6,
+          "2339": 21,
+          "2345": 6,
+          "2367": 1,
+          "2451": 2,
+          "2540": 3,
+          "2554": 1,
+          "2739": 1,
+          "2740": 1,
+          "7005": 9,
+          "7006": 1,
+          "7034": 3,
+          "18048": 6
+        }
+      },
+      "emit": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleFileCount": 218,
+        "candidateFileCount": 218,
+        "byteIdenticalFileCount": 100,
+        "changedFileCount": 118,
+        "changedJavaScriptCount": 17,
+        "changedSourceMapCount": 101,
+        "missingArtifactFileCount": 0,
+        "extraArtifactFileCount": 0
+      },
+      "residualFocus": "TC39 standard decorators and metadata contexts, private accessor/setter downlevel emit, DOM/global declarations, @types module recognition, and heavy template/part inference."
+    },
+    {
+      "id": "react-hook-form",
+      "tag": "v7.94.0",
+      "commit": "236477d0660dc03c99f8f194a0c3399dce7fe229",
+      "fileCount": 169,
+      "totalBytes": 2143577,
+      "check": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleDiagnosticCount": 0,
+        "candidateDiagnosticCount": 85,
+        "missingDiagnosticCount": 0,
+        "extraDiagnosticCount": 85,
+        "candidateCodeCounts": {
+          "1042": 1,
+          "18048": 1,
+          "2304": 2,
+          "2322": 29,
+          "2323": 3,
+          "2339": 20,
+          "2345": 9,
+          "2349": 4,
+          "2352": 2,
+          "2393": 3,
+          "2589": 2,
+          "2769": 4,
+          "7006": 5
+        }
+      },
+      "emit": {
+        "status": "fail",
+        "oracleExitCode": 0,
+        "candidateExitCode": 2,
+        "oracleFileCount": 120,
+        "candidateFileCount": 120,
+        "byteIdenticalFileCount": 54,
+        "changedFileCount": 66,
+        "changedJavaScriptCount": 66,
+        "changedSourceMapCount": 0,
+        "missingArtifactFileCount": 0,
+        "extraArtifactFileCount": 0
+      },
+      "residualFocus": "React 19/classic TSX declarations, deep conditional/mapped/path types, generic default-export async arrow parsing, declaration stripping, and type-only re-export emit."
+    },
+    {
+      "id": "class-validator",
+      "tag": "v0.15.1",
+      "commit": "2e1a5c27dbd65b80e27fe96b49bd6e6641fa3603",
+      "fileCount": 1481,
+      "totalBytes": 11525647,
+      "check": {
+        "status": "fail",
+        "oracleExitCode": 2,
+        "candidateExitCode": 2,
+        "oracleDiagnosticCount": 1,
+        "candidateDiagnosticCount": 9,
+        "missingDiagnosticCount": 1,
+        "extraDiagnosticCount": 9,
+        "oracleCodeCounts": {
+          "2322": 1
+        },
+        "candidateCodeCounts": {
+          "2322": 7,
+          "2352": 1,
+          "2769": 1
+        }
+      },
+      "emit": {
+        "status": "fail",
+        "oracleExitCode": 2,
+        "candidateExitCode": 2,
+        "oracleFileCount": 322,
+        "candidateFileCount": 322,
+        "byteIdenticalFileCount": 284,
+        "changedFileCount": 38,
+        "changedJavaScriptCount": 17,
+        "changedSourceMapCount": 21,
+        "missingArtifactFileCount": 0,
+        "extraArtifactFileCount": 0
+      },
+      "residualFocus": "Legacy property/custom decorators, emitDecoratorMetadata design:type/paramtypes, enum assignability, CommonJS interop, and decorator-import retention."
+    }
+  ]
+}

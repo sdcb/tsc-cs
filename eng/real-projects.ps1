@@ -2,7 +2,7 @@
 param(
     [ValidateSet('freeze', 'verify', 'run')]
     [string]$Mode = 'verify',
-    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4')]
+    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4', '20261225-r5')]
     [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
     [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
@@ -55,6 +55,86 @@ function Get-TreeDigest([object[]]$Entries) {
 }
 
 function Get-FrozenProjectSpecs {
+    if ($Batch -eq '20261225-r5') {
+        return @(
+            [ordered]@{
+                id = 'ky'
+                repoUrl = 'https://github.com/sindresorhus/ky.git'
+                tag = 'v2.3.0'
+                commit = '253f2974a1c8e61f885a62206471e4e3972518b5'
+                checkoutDirectory = 'ky'
+                rationale = 'Pinned ESM fetch client with NodeNext resolution, conditional response/schema types, erasable syntax constraints, and strict indexed-access options.'
+                externalDependencies = [ordered]@{
+                    '@type-challenges/utils' = '0.1.1'
+                }
+                configs = [ordered]@{
+                    check = 'configs/ky/check.tsconfig.json'
+                    emit = 'configs/ky/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'lit'
+                repoUrl = 'https://github.com/lit/lit.git'
+                tag = 'lit@3.3.3'
+                commit = '20afabd3c5bfd49fdcdf1b8518e05c7f99a46db6'
+                checkoutDirectory = 'lit'
+                rationale = 'Core Lit packages plus the complete standard-decorator test sources: NodeNext ESM, DOM template types, private accessor/setter decorators, and decorator metadata contexts without experimentalDecorators.'
+                externalDependencies = [ordered]@{
+                    chai = '5.3.1'
+                    'assertion-error' = '2.0.1'
+                    'check-error' = '2.1.3'
+                    'deep-eql' = '5.0.2'
+                    loupe = '3.2.1'
+                    pathval = '2.0.1'
+                    '@types/mocha' = '9.1.1'
+                    '@types/chai' = '4.3.20'
+                    '@types/trusted-types' = '2.0.7'
+                    '@webcomponents/webcomponentsjs' = '2.8.0'
+                }
+                configs = [ordered]@{
+                    check = 'configs/lit/check.tsconfig.json'
+                    emit = 'configs/lit/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'react-hook-form'
+                repoUrl = 'https://github.com/react-hook-form/react-hook-form.git'
+                tag = 'v7.94.0'
+                commit = '236477d0660dc03c99f8f194a0c3399dce7fe229'
+                checkoutDirectory = 'react-hook-form'
+                rationale = 'Dense React hooks/TSX library with deep path, mapped, conditional, and field-array generic types; classic JSX emit against React 19 declarations.'
+                externalDependencies = [ordered]@{
+                    react = '19.2.7'
+                    '@types/react' = '19.2.17'
+                    csstype = '3.2.3'
+                }
+                configs = [ordered]@{
+                    check = 'configs/react-hook-form/check.tsconfig.json'
+                    emit = 'configs/react-hook-form/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'class-validator'
+                repoUrl = 'https://github.com/typestack/class-validator.git'
+                tag = 'v0.15.1'
+                commit = '2e1a5c27dbd65b80e27fe96b49bd6e6641fa3603'
+                checkoutDirectory = 'class-validator'
+                rationale = 'Production source plus the complete sample set: legacy property/custom-constraint decorators, emitDecoratorMetadata, CommonJS resolution, and validator/libphonenumber declaration imports.'
+                externalDependencies = [ordered]@{
+                    validator = '13.15.22'
+                    '@types/validator' = '13.15.3'
+                    'libphonenumber-js' = '1.11.1'
+                    '@types/node' = '20.12.10'
+                    'undici-types' = '5.26.5'
+                }
+                configs = [ordered]@{
+                    check = 'configs/class-validator/check.tsconfig.json'
+                    emit = 'configs/class-validator/emit.tsconfig.json'
+                }
+            }
+        )
+    }
+
     if ($Batch -eq '20261224-r4') {
         return @(
             [ordered]@{
@@ -285,6 +365,64 @@ function Get-SelectedSourcePaths([string]$CheckoutRoot, [string]$ProjectId) {
     }
 
     switch ($ProjectId) {
+        'ky' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'source') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules\@type-challenges\utils') -Recurse -File | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+        }
+        'lit' {
+            foreach ($packageName in @('reactive-element', 'lit-html', 'lit-element', 'lit')) {
+                $paths.Add("packages/$packageName/package.json")
+                $packageSource = Join-Path $CheckoutRoot "packages\$packageName\src"
+                Get-ChildItem -LiteralPath $packageSource -Recurse -File -Filter '*.ts' | ForEach-Object {
+                    $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                    if ($relative -notlike "packages/$packageName/src/test/*") {
+                        $paths.Add($relative)
+                    }
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'packages\reactive-element\src\test\decorators-modern') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            $paths.Add('packages/reactive-element/src/test/test-helpers.ts')
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'react-hook-form' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -File -Include '*.ts', '*.tsx' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '^src/(__tests__|__typetest__)/' -and $relative -notmatch '\.test\.tsx?$') {
+                    $paths.Add($relative)
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'class-validator' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '\.spec\.ts$') {
+                    $paths.Add($relative)
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'sample') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
         'ts-pattern' {
             Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -Filter '*.ts' | ForEach-Object {
                 $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))

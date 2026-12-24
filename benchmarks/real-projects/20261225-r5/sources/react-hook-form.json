@@ -1,0 +1,855 @@
+{
+  "schemaVersion": 1,
+  "projectId": "react-hook-form",
+  "commit": "236477d0660dc03c99f8f194a0c3399dce7fe229",
+  "fileCount": 169,
+  "totalBytes": 2143577,
+  "treeDigest": "F7116DACF1D18501CAFC45F3A7E1C0A76F66A8642D5A76E149778BE45B16EC72",
+  "files": [
+    {
+      "path": "node_modules/@types/react/canary.d.ts",
+      "bytes": 6278,
+      "sha256": "2BEFF543F6E9A9701DF88DAEEE3CDD70A34B4A1C11CB4C734472195A5CB2AF54"
+    },
+    {
+      "path": "node_modules/@types/react/compiler-runtime.d.ts",
+      "bytes": 116,
+      "sha256": "20FA37B636FDCC1746EA0738F733D0AED17890D1CD7CB1B2F37010222C23F13E"
+    },
+    {
+      "path": "node_modules/@types/react/experimental.d.ts",
+      "bytes": 7255,
+      "sha256": "2E07ABF27AA06353D46F4448C0BBAC73431F6065EEF7113128A5CD804D0C384D"
+    },
+    {
+      "path": "node_modules/@types/react/global.d.ts",
+      "bytes": 7520,
+      "sha256": "7E29F41B158DE217F94CB9676BF9CBD0CD9B5A46E1985141ED36E075C52BF6AD"
+    },
+    {
+      "path": "node_modules/@types/react/index.d.ts",
+      "bytes": 177457,
+      "sha256": "DC782FF85B2CB10075ECFFC158AF7BFB27FF97BF8491C917EFEA0C3D622D5AC4"
+    },
+    {
+      "path": "node_modules/@types/react/jsx-dev-runtime.d.ts",
+      "bytes": 740,
+      "sha256": "C30436B130B6218B7714314DC41D3F459590DB4BDF099EECD51CB1BDA32109A8"
+    },
+    {
+      "path": "node_modules/@types/react/jsx-runtime.d.ts",
+      "bytes": 532,
+      "sha256": "B838D4C72740EB0AFD284BF7575B74C624B105EFF2E8C7B4AEEAD57E7AC320FF"
+    },
+    {
+      "path": "node_modules/@types/react/LICENSE",
+      "bytes": 1141,
+      "sha256": "C2CFCCB812FE482101A8F04597DFC5A9991A6B2748266C47AC91B6A5AAE15383"
+    },
+    {
+      "path": "node_modules/@types/react/package.json",
+      "bytes": 6109,
+      "sha256": "36496FC09A9DCF31B0CA969CE5677C9CE9EBB5C89DA9BD6212E0C89B6FAE3F88"
+    },
+    {
+      "path": "node_modules/@types/react/README.md",
+      "bytes": 1750,
+      "sha256": "1296C693E78B1C9A71971B619F68A98213FEE9F4E2F2D3B33BEA6943F8DF3FA0"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/canary.d.ts",
+      "bytes": 6278,
+      "sha256": "2BEFF543F6E9A9701DF88DAEEE3CDD70A34B4A1C11CB4C734472195A5CB2AF54"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/experimental.d.ts",
+      "bytes": 7255,
+      "sha256": "2E07ABF27AA06353D46F4448C0BBAC73431F6065EEF7113128A5CD804D0C384D"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/global.d.ts",
+      "bytes": 7520,
+      "sha256": "7E29F41B158DE217F94CB9676BF9CBD0CD9B5A46E1985141ED36E075C52BF6AD"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/index.d.ts",
+      "bytes": 176430,
+      "sha256": "2337A1929E2B8BB16E34D7C94776521A550A28B8BBB22BC06D9703E0963EC9F5"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/jsx-dev-runtime.d.ts",
+      "bytes": 740,
+      "sha256": "C30436B130B6218B7714314DC41D3F459590DB4BDF099EECD51CB1BDA32109A8"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/jsx-runtime.d.ts",
+      "bytes": 532,
+      "sha256": "B838D4C72740EB0AFD284BF7575B74C624B105EFF2E8C7B4AEEAD57E7AC320FF"
+    },
+    {
+      "path": "node_modules/csstype/index.d.ts",
+      "bytes": 894969,
+      "sha256": "AC51DD7D31333793807A6ABAA5AE168512B6131BD41D9C5B98477FC3B7800F9F"
+    },
+    {
+      "path": "node_modules/csstype/index.js.flow",
+      "bytes": 344546,
+      "sha256": "8D20689A1573ADE72736A2516EBBE096982674E15BC04579CF4E89ED20EA8DED"
+    },
+    {
+      "path": "node_modules/csstype/LICENSE",
+      "bytes": 1062,
+      "sha256": "11D55BD4541C75EE7879547AC49089C489163DAE49551389713C3D026CAB383E"
+    },
+    {
+      "path": "node_modules/csstype/package.json",
+      "bytes": 1985,
+      "sha256": "C818B74A9BC1556488B7EC2A65399224738F6619228F9A6491C5C02CA91F849E"
+    },
+    {
+      "path": "node_modules/csstype/README.md",
+      "bytes": 10887,
+      "sha256": "25AD18F8910493055F30A9429DA429C2A92A2D503829EF850C3BF40095FB2339"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.development.js",
+      "bytes": 1090,
+      "sha256": "7AE8FA77A54C404572CBA7065E14FE599A3D8CC0B68D34D649D8ACC776E4E096"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.production.js",
+      "bytes": 463,
+      "sha256": "F7D518F5C043CD008514B4FD8C665A9D2FA5686BD36C6E7D44D78187C0438700"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.profiling.js",
+      "bytes": 462,
+      "sha256": "821FC2969277B5BC7814965E0AC07F815AAFB3880D8BCA31BCB53CE5D875EDD3"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.development.js",
+      "bytes": 12056,
+      "sha256": "5A36D0FBB3554BE840E6367736F88EBAFDB1873A4F40C13F499C3969FA918DD6"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.production.js",
+      "bytes": 387,
+      "sha256": "BA9B367119971ED746925A600256D342EB4CC3F2389DE013F61E36FF1F3594A5"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.profiling.js",
+      "bytes": 386,
+      "sha256": "C89FE850B7E66B6E1A10496321EA9D778A64512960D01DCCF49FF0FD5D256B20"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.react-server.development.js",
+      "bytes": 13213,
+      "sha256": "020946778A8DC16D04209BD6AB003BBFB929C96C2D195BF689BF60D7BAEABE8B"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.react-server.production.js",
+      "bytes": 1316,
+      "sha256": "C56F744270C8CD4D733575757EAF48DE91EDFA04D0F5E01EF5043BF9848263B3"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.development.js",
+      "bytes": 12452,
+      "sha256": "DD50FD0DB2FBA44E0EEE66243A45C81CFA3774CF41E4E6C0C080A601815C694D"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.production.js",
+      "bytes": 976,
+      "sha256": "1E46F15002696985E80C61D47AAA30DABB03C954270A690F5F7DFBBACFA9002B"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.profiling.js",
+      "bytes": 975,
+      "sha256": "27B2FB3D04F9878687AB58717172592650E256DE727E910366340BE87E0F8352"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.react-server.development.js",
+      "bytes": 13209,
+      "sha256": "2338D052C495176D4E996090CB07BFF4831F2FAF95B89AD116E4E31769A5CA78"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.react-server.production.js",
+      "bytes": 1312,
+      "sha256": "44BDD0DBBF51D5D49AC46ECE12E919151C7F27B7F5B174790C4CA6AEF0B6A1EB"
+    },
+    {
+      "path": "node_modules/react/cjs/react.development.js",
+      "bytes": 47219,
+      "sha256": "A5A052EAC47E030DC93231E9226DEFB5E44980EB014961A504C241285966910E"
+    },
+    {
+      "path": "node_modules/react/cjs/react.production.js",
+      "bytes": 17217,
+      "sha256": "66FA8FC8149E02F61DD5F26E3D0EA7BD03BAC64A52D15601019F50A61260A115"
+    },
+    {
+      "path": "node_modules/react/cjs/react.react-server.development.js",
+      "bytes": 30389,
+      "sha256": "66361497AEEFB399E58C2424AEC13A16EB11B05E373EB1404CD8A56FAFB70072"
+    },
+    {
+      "path": "node_modules/react/cjs/react.react-server.production.js",
+      "bytes": 13270,
+      "sha256": "4119BE9E0917240BBA45E7811782346EA47A24D19967FA8C31ADF9EDB5E5E1B9"
+    },
+    {
+      "path": "node_modules/react/compiler-runtime.js",
+      "bytes": 412,
+      "sha256": "5C00456A0180B7B6B2366348F7218B0EA2C3A85C7FEFE24C18533ED54126F601"
+    },
+    {
+      "path": "node_modules/react/index.js",
+      "bytes": 186,
+      "sha256": "60CAFFDECBDC5DB3BC4EC4E83DF9488345CCB271D07533B9210BF5750918D97E"
+    },
+    {
+      "path": "node_modules/react/jsx-dev-runtime.js",
+      "bytes": 218,
+      "sha256": "486589120A962721C8281B5ACEC2F6D49E60CE5F9D908CC814DDFE71C6163ACE"
+    },
+    {
+      "path": "node_modules/react/jsx-dev-runtime.react-server.js",
+      "bytes": 244,
+      "sha256": "29CBE21640848ED3E8AEBFDC47AF7FF24EDDCAEA57B29F98958DC2C3E8FD279D"
+    },
+    {
+      "path": "node_modules/react/jsx-runtime.js",
+      "bytes": 210,
+      "sha256": "B392951A77D0A2E6A6BD017E49D768481AE5B63C4109C6C31F622CF7B2433EDC"
+    },
+    {
+      "path": "node_modules/react/jsx-runtime.react-server.js",
+      "bytes": 236,
+      "sha256": "47346212FA0EC5C7F3A9AB36C658CDCE7BB02D4F66F00AA5E11CADC0EE258853"
+    },
+    {
+      "path": "node_modules/react/LICENSE",
+      "bytes": 1088,
+      "sha256": "DA6D3703ED11CBE42BD212C725957C98DA23CBFF1998C05FA4B3D976D1A58E93"
+    },
+    {
+      "path": "node_modules/react/package.json",
+      "bytes": 1248,
+      "sha256": "51966AE9C8C377FF592B5D69C980966992101BC6791BF83A1E5C7AD9BCEFA7F4"
+    },
+    {
+      "path": "node_modules/react/react.react-server.js",
+      "bytes": 212,
+      "sha256": "CED6F228807A193B8A0EC436304B96CA44492BAE8899C3E84C2A88162843DC14"
+    },
+    {
+      "path": "node_modules/react/README.md",
+      "bytes": 1158,
+      "sha256": "FAF7A5814BEDADB9ECABCB8CF727A3477696BB0D3A5B57D5433110AA6094B85E"
+    },
+    {
+      "path": "package.json",
+      "bytes": 4808,
+      "sha256": "E72822A134FC8897E80C944E9DBB1B1DE1EE6167D357FBD12775FFA112CACF81"
+    },
+    {
+      "path": "src/constants.ts",
+      "bytes": 1017,
+      "sha256": "5F424ED8FF182F7EC80686FBE82E6F911D40069FAF74B53C82B116F77691D6B5"
+    },
+    {
+      "path": "src/controller.tsx",
+      "bytes": 800,
+      "sha256": "F920527A83892819F510AB582E6AA2844EC9E4FF896AA22EA17B50062F0F745D"
+    },
+    {
+      "path": "src/devtools/devTool.tsx",
+      "bytes": 5305,
+      "sha256": "3626CD9A9872146C9279FC19EB4693F7A06167A34789C2FF1DC5487B88F229D9"
+    },
+    {
+      "path": "src/devtools/index.ts",
+      "bytes": 97,
+      "sha256": "D60D45D0EED4DF1583D3570E27E3C97C688D681EA758DE365B0E7BDEE34C934E"
+    },
+    {
+      "path": "src/devtools/logo.tsx",
+      "bytes": 849,
+      "sha256": "9833F71567494661DF4EBE5FF4C541446CB1959109C22CEBF007F6D04F8287FE"
+    },
+    {
+      "path": "src/devtools/panel.tsx",
+      "bytes": 5774,
+      "sha256": "C8D88354FEA819B031D6E61D990D7BA45D8E7BAF0B69AB247055ED61A0B836EC"
+    },
+    {
+      "path": "src/devtools/styles.ts",
+      "bytes": 9550,
+      "sha256": "6F87AA375131D4DD81CCFDCE4151B6EDCDF0D41756D6A99FFF3FB665667BFE03"
+    },
+    {
+      "path": "src/errorMessage.tsx",
+      "bytes": 1652,
+      "sha256": "E2A185EA8C8AEBAF0D1C9A143D899EF3270DF9CBE55FA881EC80146D13DD35BB"
+    },
+    {
+      "path": "src/fieldArray.tsx",
+      "bytes": 1416,
+      "sha256": "360790015C39240B9DB305A8E24CB64D84EB1F50CF7B471ADC0BEAE56C79266A"
+    },
+    {
+      "path": "src/form.tsx",
+      "bytes": 5442,
+      "sha256": "DFDC93C3D58789E12C9EDDA929874039D5EC2927275184C62C79A599C12BC070"
+    },
+    {
+      "path": "src/formState.tsx",
+      "bytes": 1235,
+      "sha256": "988AB2600DEEFABA08AC16C5E63BC5A7545070D7A72F630CBFF52CB9C182139B"
+    },
+    {
+      "path": "src/index.react-server.ts",
+      "bytes": 52,
+      "sha256": "8B82205E11A41CB2C6A2E4D5E8CB5ECA004F9B76F5FFAC8F1AD392518D07A6F6"
+    },
+    {
+      "path": "src/index.ts",
+      "bytes": 569,
+      "sha256": "A0BFF28EE85CC98E5C156D08678DB14C703649CFEE1AFAE43E8A7B3D37A3EF00"
+    },
+    {
+      "path": "src/logic/appendErrors.ts",
+      "bytes": 496,
+      "sha256": "D2DE4C7F196A88D2EECA011D793D78152E079D7C4F5272FC8900C4F32DCBED24"
+    },
+    {
+      "path": "src/logic/collectDirtyFieldNames.ts",
+      "bytes": 776,
+      "sha256": "967FF55159928E80ADD0DFC9E6ED848C39F1FED1307E9329AF73D5C00C06FCA3"
+    },
+    {
+      "path": "src/logic/createFormControl.ts",
+      "bytes": 82823,
+      "sha256": "34F8E56ADB63D2758AA025C9654D721E880C927C695B16660AB9B656C245914E"
+    },
+    {
+      "path": "src/logic/generateId.ts",
+      "bytes": 295,
+      "sha256": "88C2B03AF83C85BDBEEF07E4C80F0947836376BED7099D5AEC8A1D9010FBC623"
+    },
+    {
+      "path": "src/logic/generateWatchOutput.ts",
+      "bytes": 741,
+      "sha256": "97D6260FA5457A4809E54C6DAFCA88AD4AF662EDCAC77AA6740CC664FFD80A57"
+    },
+    {
+      "path": "src/logic/getCheckboxValue.ts",
+      "bytes": 1025,
+      "sha256": "A0B32F6EEAE9B9E9F950DEA76BA8715024031A868281F5E426E13B4E6399C8B7"
+    },
+    {
+      "path": "src/logic/getDirtyFields.ts",
+      "bytes": 3450,
+      "sha256": "18688A917EE704FE65962FADE7ED6528CF333965D33A55D46F8F653BEAF4F07A"
+    },
+    {
+      "path": "src/logic/getEventValue.ts",
+      "bytes": 515,
+      "sha256": "33109903928D0DA424A1FCF60B47FBF92870B285D0C6BCB45F375E38C9827CD3"
+    },
+    {
+      "path": "src/logic/getFieldArrayItemNames.ts",
+      "bytes": 457,
+      "sha256": "E7755015B06DA7131D2DDBEA430E8E679BB4A48CB6362F062A07CC989464C4CB"
+    },
+    {
+      "path": "src/logic/getFieldValue.ts",
+      "bytes": 961,
+      "sha256": "A62F9B89AA67DECD91952CD0FD69530B29F7DCAAD3E4D31B779B720F2D799AD2"
+    },
+    {
+      "path": "src/logic/getFieldValueAs.ts",
+      "bytes": 566,
+      "sha256": "7580E9C510EEB85A0C4257796C39908F008BB2A66DD8395AD5DBCD417FA18EE3"
+    },
+    {
+      "path": "src/logic/getFocusFieldName.ts",
+      "bytes": 424,
+      "sha256": "AA47C098486F6FBF75AD934D8C45519A971D330DCC80E993AD3CF57CABF62D26"
+    },
+    {
+      "path": "src/logic/getNullAncestorValue.ts",
+      "bytes": 772,
+      "sha256": "3188362D8665B659655D285C361C86C08848B3B188BCC0DC00F4877BC61A8030"
+    },
+    {
+      "path": "src/logic/getProxyFormState.ts",
+      "bytes": 953,
+      "sha256": "AC5C76021D94CABF2FA29C068C504EED94707B23BC30EEEE161816209E824A7D"
+    },
+    {
+      "path": "src/logic/getRadioValue.ts",
+      "bytes": 578,
+      "sha256": "DF3D748CAB6DF6ECB9273FADBAFFA0CD1CA6F8CE0611B8AFED30A4D715D8934E"
+    },
+    {
+      "path": "src/logic/getResolverOptions.ts",
+      "bytes": 831,
+      "sha256": "A03130D060C3D716F7B6FF038CCFE7DB7EE5E7BDECF1BDA91EB1E57445CFABA9"
+    },
+    {
+      "path": "src/logic/getRuleValue.ts",
+      "bytes": 546,
+      "sha256": "B1716A61A8F50CDB95AFC9BE846F49FBFCB8DFA6A441BB49E0C6745486B7355D"
+    },
+    {
+      "path": "src/logic/getValidateError.ts",
+      "bytes": 541,
+      "sha256": "B08ED432E549B240667C6C98510AE15BA56EED59523E2BF7F9B5BE0B24FCC7C5"
+    },
+    {
+      "path": "src/logic/getValidationModes.ts",
+      "bytes": 420,
+      "sha256": "6B14D2C2C004879C3D19906E808F843A85327590312B5AB9E684738E6CF1B4BA"
+    },
+    {
+      "path": "src/logic/getValueAndMessage.ts",
+      "bytes": 339,
+      "sha256": "1ACF2332829981725CF0B00F913A380B9CD5463955A263DE9AAF639EB3B8BA2F"
+    },
+    {
+      "path": "src/logic/hasPromiseValidation.ts",
+      "bytes": 659,
+      "sha256": "7D2425676834A84F53CFC9F3B1F831E7F27E7BD22909BBDACE84F15A3BF4F4CD"
+    },
+    {
+      "path": "src/logic/hasValidation.ts",
+      "bytes": 444,
+      "sha256": "8D07D7392C15FE0505FEB7EF6DB59FECEE8AE6BC05A20F5D93E833AAC06BBD64"
+    },
+    {
+      "path": "src/logic/index.ts",
+      "bytes": 117,
+      "sha256": "580AA1E57CE1852F3EBD012F1E6A40EA8CF73C9BA0A3304C9F35AB3F4443C4E9"
+    },
+    {
+      "path": "src/logic/isNameInFieldArray.ts",
+      "bytes": 279,
+      "sha256": "7DE2620CABDA54515B79A2DFAC257B01F360BEAD172F0F4279A9A3D26016A4F4"
+    },
+    {
+      "path": "src/logic/isWatched.ts",
+      "bytes": 519,
+      "sha256": "9F6F230E25C8CA1DE06E591EFA657F03EEFA2B1288EF48588087F9F6A5D35DA1"
+    },
+    {
+      "path": "src/logic/iterateFieldsByAction.ts",
+      "bytes": 1257,
+      "sha256": "29B3141762759743E158B1FF47E6DD190649B9D8C5FB7FD80C98379BE161EDD0"
+    },
+    {
+      "path": "src/logic/schemaErrorLookup.ts",
+      "bytes": 1224,
+      "sha256": "1E745A53298CEB0C8B683EE2F55CEACD2122E0D84D6875C7751ECA01A8C85588"
+    },
+    {
+      "path": "src/logic/shouldRenderFormState.ts",
+      "bytes": 703,
+      "sha256": "6CCF97167167AFFA63215EA2132D98F9E9C1A08D878EE3CB446F108338B87B15"
+    },
+    {
+      "path": "src/logic/shouldSubscribeByName.ts",
+      "bytes": 739,
+      "sha256": "BB8DA4F8D93C8A7ACCFCA9C73AA74CBB9F1E95ECE5477A5238876E22656BE93C"
+    },
+    {
+      "path": "src/logic/skipValidation.ts",
+      "bytes": 620,
+      "sha256": "4717BAB4CCA87A9D273640BB290D74D8DFDD7A759D0D6ABF7FDB07FD6DC748CF"
+    },
+    {
+      "path": "src/logic/unsetEmptyArray.ts",
+      "bytes": 317,
+      "sha256": "348B958074E2169B18CECDB7F3E7E9D81333BF9366E7972FC6C842E46CFE5A03"
+    },
+    {
+      "path": "src/logic/updateFieldArrayRootError.ts",
+      "bytes": 702,
+      "sha256": "91EF584D38A4B54185708B312BBBF2A1EBE613E5B2DD41CB71AB053DC0548361"
+    },
+    {
+      "path": "src/logic/validateField.ts",
+      "bytes": 9817,
+      "sha256": "ECB95DD6519AACB13AB83A2B6691D0287B41DBA18B8FE9A6D63949E0B2AE36D8"
+    },
+    {
+      "path": "src/types/controller.ts",
+      "bytes": 2592,
+      "sha256": "28A99C3FF7CED7FFC3CAA84707856BA635B9FD5CA07ED137772CA5CE2E197D4D"
+    },
+    {
+      "path": "src/types/errors.ts",
+      "bytes": 2363,
+      "sha256": "E1EBBFE38B0C99AFFD2323D4BC0F3AD062CAA37E70F6A2680C2F90B9D2C586A7"
+    },
+    {
+      "path": "src/types/events.ts",
+      "bytes": 445,
+      "sha256": "4CA88D221CD5CE96FDF7B50008558D8FE17BFE7210DD50DC0CF45582C55F644E"
+    },
+    {
+      "path": "src/types/fieldArray.ts",
+      "bytes": 9296,
+      "sha256": "05AFCAD3E25C6FF1ACB8DA88727A971E9783DF35855DACB63D25280CAF502EAB"
+    },
+    {
+      "path": "src/types/fields.ts",
+      "bytes": 1366,
+      "sha256": "93EFE3089ABE27F1341F9B04D1492898FFDB30819DCEC77967B17864F93D850F"
+    },
+    {
+      "path": "src/types/form.ts",
+      "bytes": 34041,
+      "sha256": "09F4222B8DD01A5B118DB016799D15FC40D91DF3D09C874C60BAC935AFBC36E9"
+    },
+    {
+      "path": "src/types/index.ts",
+      "bytes": 305,
+      "sha256": "82F40FD2E8687659C7861D89FF772D6AECDED6055CB1C2DCCEF5F9EF785D362D"
+    },
+    {
+      "path": "src/types/path/common.ts",
+      "bytes": 12765,
+      "sha256": "189B1B231F5A382FBCE15FBD64CAFAD5C4B50D483825058D4BD9E5D6E2F45A96"
+    },
+    {
+      "path": "src/types/path/eager.ts",
+      "bytes": 8049,
+      "sha256": "560A19B2076AC6D4AF490C8E322D1D2AE36C9D5ACF176D40E39308707FD67874"
+    },
+    {
+      "path": "src/types/path/index.ts",
+      "bytes": 280,
+      "sha256": "D541A2EE989109B323D207AAE1A4D917F037F824DF45F2D562442D96C56479AB"
+    },
+    {
+      "path": "src/types/resolvers.ts",
+      "bytes": 1274,
+      "sha256": "E7A990B733EB7B152ED434D1315EDDA5614D5F9B2D093D4DFBD457BEE44C983F"
+    },
+    {
+      "path": "src/types/utils.ts",
+      "bytes": 4829,
+      "sha256": "3EC19602AC14750EB19A18920A5DFB26413DD06F230EBF2B552DC0519F25F869"
+    },
+    {
+      "path": "src/types/validator.ts",
+      "bytes": 3063,
+      "sha256": "7F5FBDDDC3CD499EE4AED0931F30250D3EE78880477BADD49BF117EA6156DCB2"
+    },
+    {
+      "path": "src/types/watch.ts",
+      "bytes": 2321,
+      "sha256": "A12768A404D52BE1C871EBB2A1B5A229D60BE7ABD3901D097BFFA911E96A5974"
+    },
+    {
+      "path": "src/useController.ts",
+      "bytes": 8775,
+      "sha256": "B5BB67D8A353694F652E6E9B44DB6954BDD14B2B326B6B069968C06AEB161A3D"
+    },
+    {
+      "path": "src/useFieldArray.ts",
+      "bytes": 19331,
+      "sha256": "10C73BB8B808FA7883C6D77888F485B251BAFAACDF1033D528A6E0F136AF3067"
+    },
+    {
+      "path": "src/useForm.ts",
+      "bytes": 8454,
+      "sha256": "F913021F3D511505AACF718EAAAA2773085C62E8961E988EF6A79A4F7838B372"
+    },
+    {
+      "path": "src/useFormContext.tsx",
+      "bytes": 2933,
+      "sha256": "CF5C986C266DAF0FC08B7D031D53B76C1BADB98ED040BEFB59340ACB3C1BD7F7"
+    },
+    {
+      "path": "src/useFormControlContext.ts",
+      "bytes": 784,
+      "sha256": "CDB1CA5428DE79830A1F99F9544B0B556EFE087B26E495AA648C74C9FE97FBB9"
+    },
+    {
+      "path": "src/useFormState.ts",
+      "bytes": 2839,
+      "sha256": "551032AF64B42CFD85177C994334FA354A0872836084F3CB507EA4236A8386FD"
+    },
+    {
+      "path": "src/useIsomorphicLayoutEffect.ts",
+      "bytes": 148,
+      "sha256": "43D881FF584297A15E1DA06FE5D08013EA7317AF7FBA64878110A5D816BDD2F1"
+    },
+    {
+      "path": "src/useResyncOnReconnect.ts",
+      "bytes": 1559,
+      "sha256": "351B847E3CCB6849E8E39649D05B87DD7D56FD69166EB5E7AA2AD9A15960FDAB"
+    },
+    {
+      "path": "src/useWatch.ts",
+      "bytes": 8820,
+      "sha256": "7D7EC259110AB3BD09C9E83D1B62114B399A4F1DB11F1C7061BEB604BFE7D3FB"
+    },
+    {
+      "path": "src/utils/append.ts",
+      "bytes": 173,
+      "sha256": "AB776E0FA835B56A1CF820FA408CED01F6BCDEB709D58E9DDF6B69DCE4A1E1FF"
+    },
+    {
+      "path": "src/utils/cloneObject.ts",
+      "bytes": 811,
+      "sha256": "E3BA40DB7018FEBF83D5A678BC7F3725295C31A688F202F984441D7F36488325"
+    },
+    {
+      "path": "src/utils/compact.ts",
+      "bytes": 99,
+      "sha256": "0A0E46E1A8E7658F2EF887E529C2B9F6F72454F4848B4F557542C6D6E9D0BD72"
+    },
+    {
+      "path": "src/utils/convertToArrayPayload.ts",
+      "bytes": 75,
+      "sha256": "F940A48E997895F6AAB14963665AA20F8094D501A60B9213FA345C0E9969E8CA"
+    },
+    {
+      "path": "src/utils/createSubject.ts",
+      "bytes": 1242,
+      "sha256": "19C56D00E39DC235A4E255687BBB7562970731E47A2192970C3CC0E3378026BC"
+    },
+    {
+      "path": "src/utils/deepEqual.ts",
+      "bytes": 2308,
+      "sha256": "712CF6530CCCEF8F094F7E145CF2B84D0CCED6393C9E3FF4852D73875608EDA7"
+    },
+    {
+      "path": "src/utils/extractFormValues.ts",
+      "bytes": 784,
+      "sha256": "7410D7DAF3A105607E8417C7710857CE09E60016F9DA1657A96AA5F811A474E1"
+    },
+    {
+      "path": "src/utils/fillEmptyArray.ts",
+      "bytes": 130,
+      "sha256": "5F2FB00CE6DD30C9E8D08CEEE2DDB0FFD6BC4D9DEEA9A084BE972D575EA524D5"
+    },
+    {
+      "path": "src/utils/flatten.ts",
+      "bytes": 888,
+      "sha256": "926E58D1E804E244E82E858AA833AF6B4C262EC3E7EF2ECABCEC78FE5426089E"
+    },
+    {
+      "path": "src/utils/formData.ts",
+      "bytes": 751,
+      "sha256": "F1EA9F3F0EF07CFFCB1B69CD10B8F925955D23DC092CD86C6E0DEBAB4EE376CC"
+    },
+    {
+      "path": "src/utils/get.ts",
+      "bytes": 1018,
+      "sha256": "2084974911FDEE9A12003AC66A8C44C032B2C214864427C82A21386CC743B2D9"
+    },
+    {
+      "path": "src/utils/has.ts",
+      "bytes": 727,
+      "sha256": "82729A57251847DCBAB8833C66543D00CD56BF50BB25D0FCABAA649BA6A7A898"
+    },
+    {
+      "path": "src/utils/index.ts",
+      "bytes": 82,
+      "sha256": "E053D399EB5D0CD3BE4DF30680D55558C4DF8A94408E9E6EA5138B2451C9FF8E"
+    },
+    {
+      "path": "src/utils/insert.ts",
+      "bytes": 469,
+      "sha256": "2CE3B05CD7E88713EB538D6DB90D778C58949E54C54D5187EBCC527F962BD158"
+    },
+    {
+      "path": "src/utils/isBoolean.ts",
+      "bytes": 82,
+      "sha256": "5D5FACDB16D48C4D8DC149B0DA51560A0F21BB3BD6080A4EFBD3D750DE2491B8"
+    },
+    {
+      "path": "src/utils/isCheckBoxInput.ts",
+      "bytes": 153,
+      "sha256": "CDC51D8256223BD1EE9957283C32311C728DE01ABD21B327390ECFCF62932FC5"
+    },
+    {
+      "path": "src/utils/isDateObject.ts",
+      "bytes": 74,
+      "sha256": "25BE1B22F62DB7A09E8B087AA00FFAA6268D7285110D37ED43299F06634ABAF5"
+    },
+    {
+      "path": "src/utils/isEdited.ts",
+      "bytes": 1058,
+      "sha256": "0B0717EA3BE543EC923D0550393A1576F0D42F1E209D15939C896E7984C97DA4"
+    },
+    {
+      "path": "src/utils/isEmptyObject.ts",
+      "bytes": 194,
+      "sha256": "A364C40245B9F6241C41926FA0581E333C89D82AD2B32382F23910BAEF75EC29"
+    },
+    {
+      "path": "src/utils/isFileInput.ts",
+      "bytes": 149,
+      "sha256": "F8187958873FC08C9A705E3603F0DE083DA78C3EB71411131785429A45314157"
+    },
+    {
+      "path": "src/utils/isFileList.ts",
+      "bytes": 120,
+      "sha256": "A06D0998ABE00C5FBE1FB74D82EA91890A590D1A6503AF414B1FFD22375AF9ED"
+    },
+    {
+      "path": "src/utils/isFocusable.ts",
+      "bytes": 164,
+      "sha256": "6C3FF918C3A9DA69CD6708118B6B404AD757918C2F81D1AA4ED11E5EA05DAFD0"
+    },
+    {
+      "path": "src/utils/isFunction.ts",
+      "bytes": 87,
+      "sha256": "7D95CA7A509F9795E8BB4EF80ACA57E78963E8B24EB180EED746BDA1EF817DFA"
+    },
+    {
+      "path": "src/utils/isHTMLElement.ts",
+      "bytes": 326,
+      "sha256": "D4FD55779F4CB8DA8071995D8F2AE10B34AD16F41E298683EBBC7CAEC7A916AC"
+    },
+    {
+      "path": "src/utils/isKey.ts",
+      "bytes": 88,
+      "sha256": "F89C9C5CB1046CFB0FB1078950121D31149482DA33D283693A87A44DB15763BA"
+    },
+    {
+      "path": "src/utils/isMultipleSelect.ts",
+      "bytes": 161,
+      "sha256": "D7A2BDD81DA765A28933BBD8DF33B0A355FA078BF8613174635AE8B900495E4D"
+    },
+    {
+      "path": "src/utils/isNullOrUndefined.ts",
+      "bytes": 78,
+      "sha256": "0F025AC728E91F5511CEF70096CD4B11BF6B6053B7B8DDE84D589CBCD3EC0A73"
+    },
+    {
+      "path": "src/utils/isObject.ts",
+      "bytes": 375,
+      "sha256": "5057439A41090E9E527B8E900FC6E1B5A680766344742A03DEECD65AE9BAE6C8"
+    },
+    {
+      "path": "src/utils/isPlainObject.ts",
+      "bytes": 272,
+      "sha256": "E354C9FC6FCD8D5D56031ABA6B64C25AA978EC3B870B2A3EE9EDF22711D124CE"
+    },
+    {
+      "path": "src/utils/isPrimitive.ts",
+      "bytes": 255,
+      "sha256": "76141741E4DBEAA5940BABAB4FD8809FEF1FF8F74D809BE68AC22E97636FBC85"
+    },
+    {
+      "path": "src/utils/isRadioInput.ts",
+      "bytes": 150,
+      "sha256": "020F8E50C5A1FF1A5442571D4C83BA60690DE3A1C747A6FB7A5CAD0A2FFB077E"
+    },
+    {
+      "path": "src/utils/isRadioOrCheckbox.ts",
+      "bytes": 255,
+      "sha256": "4846C3910660A934A44CD0ACBE4F8B783D2FA4B222D3E07D056AD6B3D685CBCA"
+    },
+    {
+      "path": "src/utils/isRegex.ts",
+      "bytes": 78,
+      "sha256": "38A4B3FB425E5813D15B807C50B89E0D41B52B1E45EC256777F56A4C4573BF02"
+    },
+    {
+      "path": "src/utils/isString.ts",
+      "bytes": 80,
+      "sha256": "2D643E0CB54AB973B90461C93A0994C8077B73F9443749075F80E3820BDB0045"
+    },
+    {
+      "path": "src/utils/isTraversable.ts",
+      "bytes": 209,
+      "sha256": "C8878AF05EFB5F9B8F527249A85BDEB14E9FE6DD72D694A8F1319A68143EF10F"
+    },
+    {
+      "path": "src/utils/isUndefined.ts",
+      "bytes": 71,
+      "sha256": "9D2DC0BE6B87AD9C05236579138E53E52B65A3E3DCDF0DF8D8DD30A66FBFC3F5"
+    },
+    {
+      "path": "src/utils/isWeb.ts",
+      "bytes": 133,
+      "sha256": "09F189CD0932862D1A46777E1535CCE7833360676D08A91F289F59CBB05AC31E"
+    },
+    {
+      "path": "src/utils/json.ts",
+      "bytes": 426,
+      "sha256": "611CC6AC9E47FFE1EBA14621CD67B93BFFE90C74D7D123A4DEFE7D519210221B"
+    },
+    {
+      "path": "src/utils/live.ts",
+      "bytes": 157,
+      "sha256": "AD70903D806AA1D5B4E60FB36EE9D6400B6DD8857723AA0155450F5E646A6D48"
+    },
+    {
+      "path": "src/utils/move.ts",
+      "bytes": 340,
+      "sha256": "1F2844077D707520683332FAAF25A3C42435F2E80F4AB9A4E31E0C7F14EC88FA"
+    },
+    {
+      "path": "src/utils/noop.ts",
+      "bytes": 35,
+      "sha256": "9D72DB9D723BD95A1B8CC2FF146EE608C25788DF288375D71B7AB5BAD8D78592"
+    },
+    {
+      "path": "src/utils/objectHasFunction.ts",
+      "bytes": 201,
+      "sha256": "D10B814E1ECEB0C08DD591D10BF7FBD74C0691CB8D63C23D266088029E32EC76"
+    },
+    {
+      "path": "src/utils/prepend.ts",
+      "bytes": 196,
+      "sha256": "8358EF4C238E63AD54F41CE05A0CC74A43EA6FDD1932365047F90140BC79E8F1"
+    },
+    {
+      "path": "src/utils/remove.ts",
+      "bytes": 638,
+      "sha256": "6640B0A986B523BDE4FFD7F8E411458EC24DAEE7BB971E14B806D47EA45F5D82"
+    },
+    {
+      "path": "src/utils/set.ts",
+      "bytes": 957,
+      "sha256": "5213990CC02F464950ABC354DB0B256FDEF28AE7359F276FE7C72F997FD75B74"
+    },
+    {
+      "path": "src/utils/sleep.ts",
+      "bytes": 86,
+      "sha256": "49E233BDE94E78403CA43D5148DBB3AC35ADEA88C298928A77613F73B0631351"
+    },
+    {
+      "path": "src/utils/stringToPath.ts",
+      "bytes": 129,
+      "sha256": "63AAC36A6C4CD54495E59349F020A71365CA0026AC6EF085AC5870172A62E4D2"
+    },
+    {
+      "path": "src/utils/swap.ts",
+      "bytes": 142,
+      "sha256": "B73B9B88003E78C3FC80A05E2D4685353EA0F8562EFD534D9C9BCD1B726DC2DC"
+    },
+    {
+      "path": "src/utils/unset.ts",
+      "bytes": 1984,
+      "sha256": "F318575531A7EF1375AD343F59B0C5948ABDDC7E7DA73C202553AEDC94210850"
+    },
+    {
+      "path": "src/utils/update.ts",
+      "bytes": 126,
+      "sha256": "466701BABD89E9E60588FFFE47155E4B393B9A08B5426E5661B6447F6BD62665"
+    },
+    {
+      "path": "src/watch.tsx",
+      "bytes": 1181,
+      "sha256": "43E5DBAE19F34DFCF300FA15709D5065C7322774C401318FD37543BD94E43BEC"
+    }
+  ]
+}

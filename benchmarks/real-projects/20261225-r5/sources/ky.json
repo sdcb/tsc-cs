@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 1,
+  "projectId": "ky",
+  "commit": "253f2974a1c8e61f885a62206471e4e3972518b5",
+  "fileCount": 35,
+  "totalBytes": 199717,
+  "treeDigest": "9E871E2C12BCC0831B8E83A46826F55479262A2F0B33E344E8CFDCEE3A1F50DE",
+  "files": [
+    {
+      "path": "node_modules/@type-challenges/utils/index.d.ts",
+      "bytes": 1170,
+      "sha256": "5A3CA19FBE13C3611F2C360ED7A4E526CD2A732DE200B8B080389599066A231E"
+    },
+    {
+      "path": "node_modules/@type-challenges/utils/package.json",
+      "bytes": 275,
+      "sha256": "1AC51C735A59AD64103974AFD1B7A000CB0E3E7DD89BEFC0E3760C4F67BC35DF"
+    },
+    {
+      "path": "node_modules/@type-challenges/utils/README.md",
+      "bytes": 82,
+      "sha256": "9F3EE52D14F07B3A6B817E4FE8225E0703FDC693931659981C76C0DA0ED796D0"
+    },
+    {
+      "path": "package.json",
+      "bytes": 2351,
+      "sha256": "EED20E01AB9E70680CB08C4677412F37B3FC97D77CBBF102CE5F2D0C153B9F70"
+    },
+    {
+      "path": "source/core/constants.ts",
+      "bytes": 11036,
+      "sha256": "88F1976DE318F859391850A642D27A90BCA2302C8EB4B3B9CC3639DBFF194EB4"
+    },
+    {
+      "path": "source/core/Ky.ts",
+      "bytes": 53888,
+      "sha256": "55B543457694AA0E72344CB3E8F06B3543C7610A4BC61F45F3530B997CF72F03"
+    },
+    {
+      "path": "source/core/retry-timing.ts",
+      "bytes": 5766,
+      "sha256": "BC1C75576875BCD4F3B53BCB42DF56537FFCE44DD1CB6B8A59A7EC112BDD073F"
+    },
+    {
+      "path": "source/errors/ForceRetryError.ts",
+      "bytes": 2350,
+      "sha256": "168D48467FEF3026EFAAFEBE28E97161470026773EA444E48BB1F02D565E4708"
+    },
+    {
+      "path": "source/errors/HTTPError.ts",
+      "bytes": 2682,
+      "sha256": "7A78DF4FDE7BEAA0B1D2DCA8DA8FBCB144AF9060D8BEEE2B25599ED50D971E4E"
+    },
+    {
+      "path": "source/errors/KyError.ts",
+      "bytes": 682,
+      "sha256": "A661DA0280C4D2AEED971D433237FFD38D1C4F8293CA5BE878456C24347A35A5"
+    },
+    {
+      "path": "source/errors/NetworkError.ts",
+      "bytes": 1094,
+      "sha256": "5E662EBEC835BC252E7A1D4A573521ADCC2A94BC4E74B4F28ABEB4F781D9B147"
+    },
+    {
+      "path": "source/errors/NonError.ts",
+      "bytes": 1013,
+      "sha256": "FDA281848469F7990F57114B55641594DB9E722DC287262BAE6B823516A92310"
+    },
+    {
+      "path": "source/errors/ResponseSizeError.ts",
+      "bytes": 909,
+      "sha256": "66442C7B8F521352865B12B3182BDC94E9E7C61A0593135F4E49B41F8964DEE2"
+    },
+    {
+      "path": "source/errors/SchemaValidationError.ts",
+      "bytes": 1104,
+      "sha256": "9898F840CB3EE5DFC3A071EF377DDFE4E8AD057FE9409ADF7CE7C40268EC2EC0"
+    },
+    {
+      "path": "source/errors/TimeoutError.ts",
+      "bytes": 421,
+      "sha256": "1BBAFDD078AC08E7B0DFF920FEE713716897E2D39178F6C364BE48221342A1D4"
+    },
+    {
+      "path": "source/index.ts",
+      "bytes": 4251,
+      "sha256": "D988BDE0416A6488B099E63DBDF1BEB09AAF8F970B702EA6209B168ADF29FF6D"
+    },
+    {
+      "path": "source/types/common.ts",
+      "bytes": 285,
+      "sha256": "E54EE08CE7A9A84AB1CCF46D5E224AFD020F2E759B8D4F3917741D1B678ABEB4"
+    },
+    {
+      "path": "source/types/hooks.ts",
+      "bytes": 17433,
+      "sha256": "C319AAF61D8DF59E74C568D90EDFA98ADDB85505194E5E1E6EC6183BDF1EE568"
+    },
+    {
+      "path": "source/types/ky.ts",
+      "bytes": 7366,
+      "sha256": "4AE943BC2F7A84EBA2090814C554F2C5CE55360F212220E0D805FAD7F97B9A9C"
+    },
+    {
+      "path": "source/types/options.ts",
+      "bytes": 25472,
+      "sha256": "4172D5F872E91AD43F0FF6790935ACAC2A4D49B84B94B64F3EA5FAAFF3A123FC"
+    },
+    {
+      "path": "source/types/request.ts",
+      "bytes": 112,
+      "sha256": "5E667D2B8B4E2876614D2C82927C560DA73D913699E42BDAC81B3579D5A98838"
+    },
+    {
+      "path": "source/types/response.ts",
+      "bytes": 115,
+      "sha256": "FC81EA656A945C5BCB17F5D39BE0CD06F9CAB7A558576B2936B7E8C5392A5B98"
+    },
+    {
+      "path": "source/types/ResponsePromise.ts",
+      "bytes": 2825,
+      "sha256": "0612DF8580C643F26B25AD90CC96B1D96F46B9653727BE17848806882CA981BC"
+    },
+    {
+      "path": "source/types/retry.ts",
+      "bytes": 5774,
+      "sha256": "0B8D6C75EE71E8563A722495CD630DA1BC52EC35DD8DB09E58E12A09818B3BB7"
+    },
+    {
+      "path": "source/types/standard-schema.ts",
+      "bytes": 1565,
+      "sha256": "7D91CBFE25FB3C6D6A9AE21AF45122FDEF26C03F54CDE2B276B68A0C569E5B98"
+    },
+    {
+      "path": "source/utils/body.ts",
+      "bytes": 11664,
+      "sha256": "F8352D2623A334F6D53A7C5DF5BC105CE936B394E78E0102F1F7D3DDD7A770E8"
+    },
+    {
+      "path": "source/utils/delay.ts",
+      "bytes": 690,
+      "sha256": "2CE1012C8CBA206DFCA65B5B9CE54C8E6BA8A06E5E87ACA74F3C97CFDF2CAA9B"
+    },
+    {
+      "path": "source/utils/is-network-error.ts",
+      "bytes": 1530,
+      "sha256": "418ADDA03D59250EA09BD8E2CF39120E2D73555229AA294BC7C9F989C693E638"
+    },
+    {
+      "path": "source/utils/is.ts",
+      "bytes": 2725,
+      "sha256": "9ACFED2FE3A3BA5230DC68FE5D3A5B2F9F0B96D5A737E4766733FFC6BD8BD084"
+    },
+    {
+      "path": "source/utils/merge.ts",
+      "bytes": 20880,
+      "sha256": "69FE0AB320BD9713793E016179EC5EFEE2DE7A32F29A5F783BCF096C1E0670EB"
+    },
+    {
+      "path": "source/utils/normalize.ts",
+      "bytes": 4107,
+      "sha256": "05BB30244DB8D2F63575D46FC27011F4215AF42519B77027D748272CF099AAB0"
+    },
+    {
+      "path": "source/utils/options.ts",
+      "bytes": 2470,
+      "sha256": "FA585CA84728454A2202021385B07CDB412D41830A48916F09F29D55FBE5FFAA"
+    },
+    {
+      "path": "source/utils/timeout.ts",
+      "bytes": 1423,
+      "sha256": "06D8DF0754E87BC4AABFB4A0030D964FF54B5990CCC076D81C5846CDBED847D2"
+    },
+    {
+      "path": "source/utils/type-guards.ts",
+      "bytes": 4146,
+      "sha256": "C3EE1844D28419B0AFE838BC4D882B9CFB78E08B3C5642E839553220C2A6D8AC"
+    },
+    {
+      "path": "source/utils/types.ts",
+      "bytes": 61,
+      "sha256": "915A9033BCF7890DE630ADE5D9D1F99BECBFB16324C03B1A41169E2E3324A27E"
+    }
+  ]
+}

@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 1,
+  "name": "ten-hour-real-projects-20261225-r5",
+  "frozenAtUtc": "2026-12-24T14:41:40.1975585+00:00",
+  "toolchain": {
+    "dotnetSdk": "11.0.101",
+    "dotnetRuntime": "Microsoft.NETCore.App 11.0.1 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]",
+    "typescriptGoCommit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "typescriptSubmoduleCommit": "5848bc5157b22ff7f4e3369f4645a514a433b15f",
+    "goOracleToolchain": "go1.26.3 (from upstream.lock.json)"
+  },
+  "projects": [
+    {
+      "id": "ky",
+      "repoUrl": "https://github.com/sindresorhus/ky.git",
+      "tag": "v2.3.0",
+      "commit": "253f2974a1c8e61f885a62206471e4e3972518b5",
+      "checkoutDirectory": "ky",
+      "rationale": "Pinned ESM fetch client with NodeNext resolution, conditional response/schema types, erasable syntax constraints, and strict indexed-access options.",
+      "materializedDirectory": "artifacts/real-projects/ky",
+      "sourceManifest": "sources/ky.json",
+      "sourceManifestSha256": "22A36551FAC80B14FB2A07E1ED65342256CD53E2829E52329D6DCC97EA0F54E2",
+      "fileCount": 35,
+      "totalBytes": 199717,
+      "treeDigest": "9E871E2C12BCC0831B8E83A46826F55479262A2F0B33E344E8CFDCEE3A1F50DE",
+      "configs": {
+        "check": {
+          "path": "configs/ky/check.tsconfig.json",
+          "sha256": "7B9C29F107CB2506455686A9B457FAE73A109741CB5AFE0EC76F13494C420CA5"
+        },
+        "emit": {
+          "path": "configs/ky/emit.tsconfig.json",
+          "sha256": "F040CD3603780643EB0DE6A84505B1DC24DBD6A4E1424B81196888C99144EB97"
+        }
+      },
+      "externalDependencies": {
+        "@type-challenges/utils": "0.1.1"
+      }
+    },
+    {
+      "id": "lit",
+      "repoUrl": "https://github.com/lit/lit.git",
+      "tag": "lit@3.3.3",
+      "commit": "20afabd3c5bfd49fdcdf1b8518e05c7f99a46db6",
+      "checkoutDirectory": "lit",
+      "rationale": "Core Lit packages plus the complete standard-decorator test sources: NodeNext ESM, DOM template types, private accessor/setter decorators, and decorator metadata contexts without experimentalDecorators.",
+      "materializedDirectory": "artifacts/real-projects/lit",
+      "sourceManifest": "sources/lit.json",
+      "sourceManifestSha256": "EA92D0B76C4D02C6685AA018ACC22E33C6E91C80D1B0AC1C1DADA9D12827F9FA",
+      "fileCount": 473,
+      "totalBytes": 8680445,
+      "treeDigest": "978333DFBA269EE4592216A2EC439462CA01B48B13A31260EC3AA5B618983080",
+      "configs": {
+        "check": {
+          "path": "configs/lit/check.tsconfig.json",
+          "sha256": "308C538A33976877BA29EB846DB44E870F429FB050E7E13A3FB6EACC21C15377"
+        },
+        "emit": {
+          "path": "configs/lit/emit.tsconfig.json",
+          "sha256": "144704385A50567E0104D9C04BE04EE06EB93907A8E90AAAF46A9F603F9EC069"
+        }
+      },
+      "externalDependencies": {
+        "chai": "5.3.1",
+        "assertion-error": "2.0.1",
+        "check-error": "2.1.3",
+        "deep-eql": "5.0.2",
+        "loupe": "3.2.1",
+        "pathval": "2.0.1",
+        "@types/mocha": "9.1.1",
+        "@types/chai": "4.3.20",
+        "@types/trusted-types": "2.0.7",
+        "@webcomponents/webcomponentsjs": "2.8.0"
+      }
+    },
+    {
+      "id": "react-hook-form",
+      "repoUrl": "https://github.com/react-hook-form/react-hook-form.git",
+      "tag": "v7.94.0",
+      "commit": "236477d0660dc03c99f8f194a0c3399dce7fe229",
+      "checkoutDirectory": "react-hook-form",
+      "rationale": "Dense React hooks/TSX library with deep path, mapped, conditional, and field-array generic types; classic JSX emit against React 19 declarations.",
+      "materializedDirectory": "artifacts/real-projects/react-hook-form",
+      "sourceManifest": "sources/react-hook-form.json",
+      "sourceManifestSha256": "CB424C59B90A50F89E295661B3FCF0C3BC3CE95440F709A21FDA89CD227988E7",
+      "fileCount": 169,
+      "totalBytes": 2143577,
+      "treeDigest": "F7116DACF1D18501CAFC45F3A7E1C0A76F66A8642D5A76E149778BE45B16EC72",
+      "configs": {
+        "check": {
+          "path": "configs/react-hook-form/check.tsconfig.json",
+          "sha256": "843DBA8B6536C1D53842B689F534D99BE7DF1D569FB65432C9E5E7B31B1D898B"
+        },
+        "emit": {
+          "path": "configs/react-hook-form/emit.tsconfig.json",
+          "sha256": "5BABD7A1446B191B45EDFCC05437F1D8DFD2C0306F51A28D8A0FFD87D898FF94"
+        }
+      },
+      "externalDependencies": {
+        "react": "19.2.7",
+        "@types/react": "19.2.17",
+        "csstype": "3.2.3"
+      }
+    },
+    {
+      "id": "class-validator",
+      "repoUrl": "https://github.com/typestack/class-validator.git",
+      "tag": "v0.15.1",
+      "commit": "2e1a5c27dbd65b80e27fe96b49bd6e6641fa3603",
+      "checkoutDirectory": "class-validator",
+      "rationale": "Production source plus the complete sample set: legacy property/custom-constraint decorators, emitDecoratorMetadata, CommonJS resolution, and validator/libphonenumber declaration imports.",
+      "materializedDirectory": "artifacts/real-projects/class-validator",
+      "sourceManifest": "sources/class-validator.json",
+      "sourceManifestSha256": "FD7651117081A27C6C7631A37D65CA333CAD731D0D53DD169CD7FF2AD21BEA13",
+      "fileCount": 1481,
+      "totalBytes": 11525647,
+      "treeDigest": "27E294F0283919A1CA3BE5984E421D75D06AA189900D287FB62E1E357E9F7781",
+      "configs": {
+        "check": {
+          "path": "configs/class-validator/check.tsconfig.json",
+          "sha256": "16E76E523574F7B3E09A5A4A72BE54C4E99CBDA1555B13CEFED34B9C547E68B5"
+        },
+        "emit": {
+          "path": "configs/class-validator/emit.tsconfig.json",
+          "sha256": "34A1A4E3B79D7DBF8F64C640BF309053A8D24FC404C873E8F92B01952201206C"
+        }
+      },
+      "externalDependencies": {
+        "validator": "13.15.22",
+        "@types/validator": "13.15.3",
+        "libphonenumber-js": "1.11.1",
+        "@types/node": "20.12.10",
+        "undici-types": "5.26.5"
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "target": "es2021",
+    "lib": ["es2021", "DOM", "DOM.Iterable", "esnext.decorators"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitAny": true,
+    "noImplicitThis": true,
+    "noImplicitOverride": true,
+    "allowSyntheticDefaultImports": true,
+    "stripInternal": true,
+    "skipLibCheck": true,
+    "types": ["mocha"],
+    "paths": {
+      "@lit/reactive-element": ["./packages/reactive-element/src/reactive-element.ts"],
+      "@lit/reactive-element/*.js": ["./packages/reactive-element/src/*.ts"],
+      "lit-html": ["./packages/lit-html/src/lit-html.ts"],
+      "lit-html/*.js": ["./packages/lit-html/src/*.ts"],
+      "lit-element": ["./packages/lit-element/src/index.ts"],
+      "lit-element/*.js": ["./packages/lit-element/src/*.ts"],
+      "lit": ["./packages/lit/src/index.ts"],
+      "lit/*.js": ["./packages/lit/src/*.ts"]
+    },
+    "noEmit": true
+  },
+  "include": [
+    "node_modules/@webcomponents/webcomponentsjs/webcomponents-bundle.d.ts",
+    "packages/reactive-element/src/*.ts",
+    "packages/reactive-element/src/decorators/*.ts",
+    "packages/reactive-element/src/test/test-helpers.ts",
+    "packages/reactive-element/src/test/decorators-modern/**/*.ts",
+    "packages/lit-html/src/**/*.ts",
+    "packages/lit-element/src/**/*.ts",
+    "packages/lit/src/**/*.ts"
+  ]
+}
