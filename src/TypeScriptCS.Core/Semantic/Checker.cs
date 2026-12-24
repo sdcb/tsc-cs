@@ -5419,6 +5419,11 @@ public sealed partial class Checker
         if (call.Arguments.Count == 1 && call.Arguments[0] is SpreadElementSyntax spreadArgument)
         {
             var spreadType = TypeRelations.Materialize(CheckExpression(spreadArgument.Expression));
+            if (!StrictNullChecks)
+            {
+                spreadType = RemoveNullish(spreadType);
+            }
+
             handledSingleSpread = true;
             if (spreadType is TupleType tupleSpread)
             {
