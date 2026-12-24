@@ -190,4 +190,33 @@ public sealed class ContextualTypePropagationRegressionTests
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source, target: "es2022"));
         Assert.Equal(2741, diagnostic.Code);
     }
+
+    [Fact]
+    public void InterfaceHeritageIntersectionPreservesInheritedPropsForRest()
+    {
+        const string source = """
+            declare namespace JSX {
+              interface IntrinsicElements {
+                svg: { fill?: string; width?: string | number; height?: string | number };
+              }
+            }
+            type ComponentProps<T> = T extends keyof JSX.IntrinsicElements
+              ? JSX.IntrinsicElements[T]
+              : never;
+            type PropsWithRef<T> = ComponentProps<T> & { ref?: unknown };
+            interface FloatingArrowProps extends PropsWithRef<'svg'> {
+              context: { placement: string };
+              width?: number;
+              height?: number;
+            }
+            function arrow(props: FloatingArrowProps) {
+              const direct: string | undefined = props.fill;
+              const { context, width, height, ...rest } = props;
+              const fill: string | undefined = rest.fill;
+              return { context, rest, direct, fill };
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

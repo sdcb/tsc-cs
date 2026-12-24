@@ -3861,62 +3861,83 @@ public sealed class TypeResolver
             Dictionary<string, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
             List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
             var recordInheritedOrigins = declaration.Extends.Count > 1;
+            void AddObjectHeritage(ObjectType baseType)
+            {
+                var baseProperties = baseType.Properties;
+                if (baseProperties.Count > 0 && properties is null)
+                {
+                    properties = new List<TsProperty>(baseProperties.Count + declaration.Members.Count);
+                }
+
+                for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
+                {
+                    var baseProperty = baseProperties[propertyIndex];
+                    if (recordInheritedOrigins)
+                    {
+                        inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(
+                            baseProperties.Count,
+                            StringComparer.Ordinal);
+                        if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
+                        {
+                            (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
+                        }
+                        else
+                        {
+                            inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
+                        }
+                    }
+
+                    AddOrReplaceProperty(
+                        properties!,
+                        baseProperty.Name,
+                        baseProperty.Type,
+                        baseProperty.IsOptional,
+                        baseProperty.IsReadonly,
+                        baseProperty.CheckFlags,
+                        baseProperty.DeclarationName,
+                        baseProperty.NameSpan,
+                        baseProperty.TypeSpan,
+                        declaration: baseProperty.Declaration);
+                }
+
+                if (baseType.IndexSignatures.Count > 0)
+                {
+                    (inheritedIndexSignatures ??= []).AddRange(baseType.IndexSignatures);
+                }
+
+                if (baseType.CallSignatures.Count > 0)
+                {
+                    (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
+                }
+
+                if (baseType.ConstructSignatures.Count > 0)
+                {
+                    (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
+                }
+            }
+
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
                 var extended = declaration.Extends[extendIndex];
                 var resolvedBase = MaterializeHeritageBase(ResolveType(extended, environment));
                 if (resolvedBase is ObjectType baseType)
                 {
-                    var baseProperties = baseType.Properties;
-                    if (baseProperties.Count > 0 && properties is null)
+                    AddObjectHeritage(baseType);
+                }
+                else if (resolvedBase is IntersectionType baseIntersection)
+                {
+                    foreach (var rawBasePart in baseIntersection.Types)
                     {
-                        properties = new List<TsProperty>(baseProperties.Count + declaration.Members.Count);
-                    }
-
-                    for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
-                    {
-                        var baseProperty = baseProperties[propertyIndex];
-                        if (recordInheritedOrigins)
+                        var basePart = MaterializeHeritageBase(TypeRelations.Materialize(rawBasePart));
+                        if (basePart is ObjectType partObject)
                         {
-                            inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(
-                                baseProperties.Count,
-                                StringComparer.Ordinal);
-                            if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
-                            {
-                                (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
-                            }
-                            else
-                            {
-                                inheritedOrigins[baseProperty.Name] = (baseType, baseProperty);
-                            }
+                            AddObjectHeritage(partObject);
                         }
-
-                        AddOrReplaceProperty(
-                            properties!,
-                            baseProperty.Name,
-                            baseProperty.Type,
-                            baseProperty.IsOptional,
-                            baseProperty.IsReadonly,
-                            baseProperty.CheckFlags,
-                            baseProperty.DeclarationName,
-                            baseProperty.NameSpan,
-                            baseProperty.TypeSpan,
-                            declaration: baseProperty.Declaration);
-                    }
-
-                    if (baseType.IndexSignatures.Count > 0)
-                    {
-                        (inheritedIndexSignatures ??= []).AddRange(baseType.IndexSignatures);
-                    }
-
-                    if (baseType.CallSignatures.Count > 0)
-                    {
-                        (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
-                    }
-
-                    if (baseType.ConstructSignatures.Count > 0)
-                    {
-                        (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
+                        else if (basePart is ArrayType partArray)
+                        {
+                            properties ??= new List<TsProperty>(declaration.Members.Count + 1);
+                            AddArrayHeritageMembers(partArray, properties);
+                        }
                     }
                 }
                 else if (resolvedBase is ArrayType arrayBase)
