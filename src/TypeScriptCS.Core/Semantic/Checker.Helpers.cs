@@ -6844,9 +6844,21 @@ public sealed partial class Checker
         return type.IsAny || type is ErrorType || type is PrimitiveType { DisplayName: "unknown" };
     }
 
+    private static bool IsJsxEmptyObjectProps(TsType rawType) =>
+        TypeRelations.Materialize(rawType) is ObjectType
+        {
+            Properties.Count: 0,
+            IndexSignatures.Count: 0,
+            IndexValueType: null,
+            CallSignatures.Count: 0,
+            ConstructSignatures.Count: 0,
+        };
+
     private void CheckJsxAttributes(ExpressionSyntax tagName, JsxAttributesResult raw, TsType effectiveProps)
     {
-        if (raw.HasSpreadAny || IsJsxUnconstrainedProps(effectiveProps))
+        if (raw.HasSpreadAny ||
+            IsJsxUnconstrainedProps(effectiveProps) ||
+            IsJsxEmptyObjectProps(effectiveProps))
         {
             return;
         }
