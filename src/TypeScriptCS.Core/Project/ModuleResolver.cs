@@ -68,8 +68,16 @@ public sealed class ModuleResolver
         return result.Status == ResolutionStatus.Found ? result.Module : null;
     }
 
-    public ModuleFormat GetFileModuleFormat(string filePath) =>
-        ModuleFormatHelpers.GetImpliedNodeFormatForFile(filePath, _packages.GetPackageScopeType(filePath));
+    public ModuleFormat GetFileModuleFormat(string filePath)
+    {
+        var resolutionKind = _options.EffectiveModuleResolutionKind;
+        var needsPackageScope = resolutionKind is "node16" or "nodenext" ||
+                                filePath.Contains(
+                                    $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}",
+                                    StringComparison.OrdinalIgnoreCase);
+        var packageType = needsPackageScope ? _packages.GetPackageScopeType(filePath) : null;
+        return ModuleFormatHelpers.GetImpliedNodeFormatForFile(filePath, packageType);
+    }
 
     private ResolutionState CreateState(string containingFile, string containingDirectory)
     {

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
@@ -41,13 +42,59 @@ internal sealed class ModuleGraph
         var queue = new Queue<string>();
         DiagnosticBag? referencePathDiagnostics = null;
 
+        var initialPaths = new List<string>(project.SourceFiles.Count);
         foreach (var sourceFile in project.SourceFiles)
         {
             var fullPath = Path.GetFullPath(sourceFile);
             if (queued.Add(fullPath))
             {
-                queue.Enqueue(fullPath);
+                initialPaths.Add(fullPath);
             }
+        }
+
+        // All project roots are known before dependency discovery, so their file reads and
+        // parses can run in parallel while preserving the original root order in the graph.
+        var initialModules = new SourceModule?[initialPaths.Count];
+        if (initialPaths.Count > 1 && Environment.ProcessorCount > 1)
+        {
+            var errors = new Exception?[initialPaths.Count];
+            Parallel.For(
+                0,
+                initialPaths.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, initialPaths.Count) },
+                index =>
+                {
+                    try
+                    {
+                        initialModules[index] = ParseModule(initialPaths[index], resolver);
+                    }
+                    catch (Exception exception)
+                    {
+                        errors[index] = exception;
+                    }
+                });
+            foreach (var error in errors)
+            {
+                if (error is not null)
+                {
+                    ExceptionDispatchInfo.Capture(error).Throw();
+                }
+            }
+        }
+        else
+        {
+            for (var index = 0; index < initialPaths.Count; index++)
+            {
+                initialModules[index] = ParseModule(initialPaths[index], resolver);
+            }
+        }
+
+        foreach (var initialModule in initialModules)
+        {
+            var module = initialModule!;
+            modules[module.FilePath] = module;
+            orderedModules.Add(module);
+            ProcessModule(module, queue, queued, resolver, ref referencePathDiagnostics);
         }
 
         while (queue.Count > 0)
@@ -58,101 +105,10 @@ internal sealed class ModuleGraph
                 continue;
             }
 
-            var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
-            var source = isJson
-                ? SourceText.FromString("export {};\n", filePath)
-                : SourceText.FromFile(filePath);
-            var diagnostics = new DiagnosticBag();
-            var syntax = Parser.ParseSourceFile(source, diagnostics);
-            var module = new SourceModule(filePath, source, syntax, diagnostics)
-            {
-                ImpliedNodeFormat = resolver.GetFileModuleFormat(filePath),
-                IsJsonFile = isJson,
-            };
+            var module = ParseModule(filePath, resolver);
             modules[filePath] = module;
             orderedModules.Add(module);
-
-            if (isJson)
-            {
-                ReferencedLibraries.AddOrUpdate(module, Array.Empty<string>());
-                continue;
-            }
-
-            var directiveText = GetReferenceDirectiveText(source, out var hasPath, out var hasLib);
-            if (directiveText is not null && hasPath)
-            {
-                foreach (Match match in ReferencePathPattern.Matches(directiveText))
-                {
-                    var directory = Path.GetDirectoryName(filePath);
-                    if (string.IsNullOrEmpty(directory))
-                    {
-                        continue;
-                    }
-
-                    var pathGroup = match.Groups["path"];
-                    var pathText = pathGroup.Value;
-                    var referencedPath = Path.GetFullPath(Path.Combine(
-                        directory,
-                        pathText.Replace('/', Path.DirectorySeparatorChar)));
-                    if (!File.Exists(referencedPath))
-                    {
-                        referencePathDiagnostics ??= new DiagnosticBag();
-                        // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
-                        var utf16Start = pathGroup.Index;
-                        var utf16End = utf16Start + pathGroup.Length;
-                        var start = source.Utf16OffsetToUtf8Offset(utf16Start);
-                        var end = source.Utf16OffsetToUtf8Offset(utf16End);
-                        referencePathDiagnostics.ReportError(
-                            source,
-                            new TextSpan(start, end - start),
-                            6053,
-                            DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
-                        continue;
-                    }
-
-                    if (queued.Add(referencedPath))
-                    {
-                        queue.Enqueue(referencedPath);
-                    }
-                }
-            }
-
-            ReferencedLibraries.AddOrUpdate(
-                module,
-                directiveText is not null && hasLib
-                    ? ExtractReferencedLibraries(directiveText)
-                    : Array.Empty<string>());
-
-            foreach (var statement in syntax.Statements)
-            {
-                var rawSpecifier = statement switch
-                {
-                    ImportDeclarationSyntax import => import.ModuleSpecifier,
-                    ImportEqualsDeclarationSyntax { ModuleReference: ExternalModuleReferenceSyntax { Expression: LiteralExpressionSyntax literal } } => literal.Text,
-                    ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
-                    _ => null,
-                };
-                if (rawSpecifier is null)
-                {
-                    continue;
-                }
-
-                var specifier = Unquote(rawSpecifier);
-                var resolution = resolver.Resolve(filePath, specifier);
-                var edge = new ModuleEdge(
-                    statement,
-                    rawSpecifier,
-                    specifier,
-                    FindSpecifierSpan(statement, rawSpecifier),
-                    resolution,
-                    statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
-                module.Edges[statement] = edge;
-
-                if (resolution is not null && queued.Add(resolution.FilePath))
-                {
-                    queue.Enqueue(resolution.FilePath);
-                }
-            }
+            ProcessModule(module, queue, queued, resolver, ref referencePathDiagnostics);
         }
 
         if (referencePathDiagnostics is not null)
@@ -180,6 +136,114 @@ internal sealed class ModuleGraph
         }
 
         return new ModuleGraph(new ModuleLinkContext(orderedModules, project.Options));
+    }
+
+    private static SourceModule ParseModule(string filePath, ModuleResolver resolver)
+    {
+        var isJson = filePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+        var source = isJson
+            ? SourceText.FromString("export {};\n", filePath)
+            : SourceText.FromFile(filePath);
+        var diagnostics = new DiagnosticBag();
+        var syntax = Parser.ParseSourceFile(source, diagnostics);
+        return new SourceModule(filePath, source, syntax, diagnostics)
+        {
+            ImpliedNodeFormat = resolver.GetFileModuleFormat(filePath),
+            IsJsonFile = isJson,
+        };
+    }
+
+    private static void ProcessModule(
+        SourceModule module,
+        Queue<string> queue,
+        HashSet<string> queued,
+        ModuleResolver resolver,
+        ref DiagnosticBag? referencePathDiagnostics)
+    {
+        if (module.IsJsonFile)
+        {
+            ReferencedLibraries.AddOrUpdate(module, Array.Empty<string>());
+            return;
+        }
+
+        var filePath = module.FilePath;
+        var source = module.Source;
+        var syntax = module.Syntax;
+        var directiveText = GetReferenceDirectiveText(source, out var hasPath, out var hasLib);
+        if (directiveText is not null && hasPath)
+        {
+            foreach (Match match in ReferencePathPattern.Matches(directiveText))
+            {
+                var directory = Path.GetDirectoryName(filePath);
+                if (string.IsNullOrEmpty(directory))
+                {
+                    continue;
+                }
+
+                var pathGroup = match.Groups["path"];
+                var pathText = pathGroup.Value;
+                var referencedPath = Path.GetFullPath(Path.Combine(
+                    directory,
+                    pathText.Replace('/', Path.DirectorySeparatorChar)));
+                if (!File.Exists(referencedPath))
+                {
+                    referencePathDiagnostics ??= new DiagnosticBag();
+                    // Regex indices are UTF-16 code-unit offsets; SourceText spans are UTF-8 bytes.
+                    var utf16Start = pathGroup.Index;
+                    var utf16End = utf16Start + pathGroup.Length;
+                    var start = source.Utf16OffsetToUtf8Offset(utf16Start);
+                    var end = source.Utf16OffsetToUtf8Offset(utf16End);
+                    referencePathDiagnostics.ReportError(
+                        source,
+                        new TextSpan(start, end - start),
+                        6053,
+                        DiagnosticMessages.Format(6053, pathText.Replace('\\', '/')));
+                    continue;
+                }
+
+                if (queued.Add(referencedPath))
+                {
+                    queue.Enqueue(referencedPath);
+                }
+            }
+        }
+
+        ReferencedLibraries.AddOrUpdate(
+            module,
+            directiveText is not null && hasLib
+                ? ExtractReferencedLibraries(directiveText)
+                : Array.Empty<string>());
+
+        foreach (var statement in syntax.Statements)
+        {
+            var rawSpecifier = statement switch
+            {
+                ImportDeclarationSyntax import => import.ModuleSpecifier,
+                ImportEqualsDeclarationSyntax { ModuleReference: ExternalModuleReferenceSyntax { Expression: LiteralExpressionSyntax literal } } => literal.Text,
+                ExportDeclarationSyntax { ModuleSpecifier: not null } export => export.ModuleSpecifier,
+                _ => null,
+            };
+            if (rawSpecifier is null)
+            {
+                continue;
+            }
+
+            var specifier = Unquote(rawSpecifier);
+            var resolution = resolver.Resolve(filePath, specifier);
+            var edge = new ModuleEdge(
+                statement,
+                rawSpecifier,
+                specifier,
+                FindSpecifierSpan(statement, rawSpecifier),
+                resolution,
+                statement is ImportDeclarationSyntax or ImportEqualsDeclarationSyntax);
+            module.Edges[statement] = edge;
+
+            if (resolution is not null && queued.Add(resolution.FilePath))
+            {
+                queue.Enqueue(resolution.FilePath);
+            }
+        }
     }
 
     private static string CreateReferenceDiagnosticsPath(CompilerProject project, Dictionary<string, SourceModule> modules)
