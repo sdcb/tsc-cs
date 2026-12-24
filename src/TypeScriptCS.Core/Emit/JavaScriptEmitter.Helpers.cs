@@ -14,6 +14,7 @@ internal enum EmitHelperKind
     ImportDefault,
     RunInitializers,
     EsDecorate,
+    PropKey,
     SetFunctionName,
     Decorate,
     Metadata,
@@ -842,6 +843,7 @@ internal static class EmitHelperTexts
         EmitHelperKind.ClassPrivateFieldIn => "__classPrivateFieldIn",
         EmitHelperKind.EsDecorate => "__esDecorate",
         EmitHelperKind.RunInitializers => "__runInitializers",
+        EmitHelperKind.PropKey => "__propKey",
         EmitHelperKind.SetFunctionName => "__setFunctionName",
         EmitHelperKind.CreateBinding => "__createBinding",
         EmitHelperKind.SetModuleDefault => "__setModuleDefault",
@@ -865,6 +867,7 @@ internal static class EmitHelperTexts
         EmitHelperKind.ClassPrivateFieldIn => ClassPrivateFieldIn,
         EmitHelperKind.EsDecorate => EsDecorate,
         EmitHelperKind.RunInitializers => RunInitializers,
+        EmitHelperKind.PropKey => PropKey,
         EmitHelperKind.SetFunctionName => SetFunctionName,
         EmitHelperKind.CreateBinding => CreateBinding,
         EmitHelperKind.SetModuleDefault => SetModuleDefault,
@@ -996,6 +999,10 @@ internal static class EmitHelperTexts
         "        value = useValue ? initializers[i].call(thisArg, value) : initializers[i].call(thisArg);\n" +
         "    }\n" +
         "    return useValue ? value : void 0;\n" +
+        "};";
+
+    private const string PropKey = "var __propKey = (this && this.__propKey) || function (x) {\n" +
+        "    return typeof x === \"symbol\" ? x : \"\".concat(x);\n" +
         "};";
 
     private const string SetFunctionName = "var __setFunctionName = (this && this.__setFunctionName) || function (f, name, prefix) {\n" +

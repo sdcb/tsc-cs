@@ -705,7 +705,12 @@ public sealed partial class JavaScriptEmitter
                     (byte)')');
                 if (closeParen >= 0)
                 {
-                    EmitCommentsInRange(source, sourceCall.Arguments[i].Span.End, closeParen);
+                    EmitCommentsInRange(
+                        source,
+                        sourceCall.Arguments[i].Span.End,
+                        closeParen,
+                        pendingBlockSpace: false,
+                        preserveTrailingBlockCommentLineBreak: false);
                 }
             }
         }

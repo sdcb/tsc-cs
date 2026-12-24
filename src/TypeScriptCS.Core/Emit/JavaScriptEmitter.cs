@@ -189,6 +189,14 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
+            if (_cjsPlan?.IsActive != true &&
+                statement is ModuleDeclarationSyntax namespaceDeclaration &&
+                !ShouldEmitNamespaceDeclaration(namespaceDeclaration))
+            {
+                WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
+                continue;
+            }
+
             if (_hasUsingTransform && _cjsPlan?.IsActive != true && statement is VariableStatementSyntax { DeclarationList.IsUsing: true })
             {
                 EmitStatementListFrom(sourceFile.Statements, isTopLevel: true, statementIndex, usingScratch: false);
@@ -323,7 +331,10 @@ public sealed partial class JavaScriptEmitter
 
         if (export.NamedExports.Count == 0)
         {
-            return export.ModuleSpecifier is not null && !IsStarExportClause(export, export.Span.End);
+            // An empty local export marker carries no runtime export of its own. The printer
+            // preserves module identity with a synthetic `export {};` after the statement list,
+            // so elide the source declaration here just as the pinned oracle does.
+            return export.ModuleSpecifier is null || !IsStarExportClause(export, export.Span.End);
         }
 
         // Re-export specifiers cannot be guessed from local value usage: the link-time
@@ -1135,7 +1146,7 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    EmitForInOrOfStatement("of", forOfStatement.InitializerDeclaration, forOfStatement.InitializerExpression, forOfStatement.Expression, forOfStatement.Statement, forOfStatement.IsAwait);
+                    EmitForInOrOfStatement("of", forOfStatement.InitializerDeclaration, forOfStatement.InitializerExpression, forOfStatement.Expression, forOfStatement.Statement, forOfStatement.IsAwait, forOfStatement);
                 }
 
                 break;
@@ -1297,13 +1308,27 @@ public sealed partial class JavaScriptEmitter
         return false;
     }
 
-    private void WriteHeritageClauses(IReadOnlyList<HeritageClauseSyntax> clauses)
+    private void WriteHeritageClauses(IReadOnlyList<HeritageClauseSyntax> clauses, int headerEnd = -1)
     {
         foreach (var clause in clauses)
         {
             if (clause.Token != SyntaxKind.ExtendsKeyword || clause.Types.Count == 0)
             {
                 continue;
+            }
+
+            var extendsPosition = SourceMapRanges.FindToken(
+                clause.Source,
+                clause.Span.Start,
+                clause.Types[0].Span.Start,
+                "extends");
+            if (_sourceMayHaveComments && headerEnd >= 0 && extendsPosition > headerEnd)
+            {
+                EmitCommentsInRange(
+                    clause.Source,
+                    headerEnd,
+                    extendsPosition,
+                    pendingBlockSpace: false);
             }
 
             EnterNode(clause);
@@ -2419,7 +2444,13 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
-                    _writer.WriteLine(":");
+                    _writer.Write(':');
+                    if (clause.Statements.Count == 0 && colonPosition >= 0)
+                    {
+                        MapSourcePosition(colonPosition + 1);
+                    }
+
+                    _writer.WriteLine();
                 }
             }
             else
@@ -2638,6 +2669,9 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(']');
                 ExitNode(arrayPattern);
                 break;
+            case ComputedPropertyNameSyntax:
+                WritePropertyName(name);
+                break;
             default:
                 WriteIdentifier(name);
                 break;
@@ -2687,7 +2721,8 @@ public sealed partial class JavaScriptEmitter
                 ifStatement.Source,
                 ifStatement.Condition.Span.End,
                 closeParen,
-                pendingBlockSpace: false);
+                pendingBlockSpace: false,
+                preserveTrailingBlockCommentLineBreak: false);
         }
 
         _writer.Write(')');
@@ -2783,12 +2818,26 @@ public sealed partial class JavaScriptEmitter
         ExpressionSyntax? initializerExpression,
         ExpressionSyntax expression,
         StatementSyntax statement,
-        bool isAwait = false)
+        bool isAwait = false,
+        SyntaxNode? owner = null)
     {
         _writer.Write("for");
         if (isAwait)
         {
-            _writer.Write(" await");
+            _writer.Write(' ');
+            var awaitPosition = owner is null
+                ? -1
+                : SourceMapRanges.FindToken(owner.Source, owner.Span.Start, expression.Span.Start, "await");
+            if (awaitPosition >= 0)
+            {
+                MapSourcePosition(awaitPosition);
+            }
+
+            _writer.Write("await");
+            if (awaitPosition >= 0)
+            {
+                MapSourcePosition(awaitPosition + 5);
+            }
         }
 
         _writer.Write(" (");
@@ -3172,10 +3221,19 @@ public sealed partial class JavaScriptEmitter
 
                 if (lineBreakAfterQuestion)
                 {
-                    _writer.WriteLine();
                     _writer.Indent();
                 }
-                else
+
+                var wroteQuestionComments = questionPos >= 0 &&
+                    EmitCommentsInRange(conditional.Source, questionPos + 1, conditional.WhenTrue.Span.Start);
+                if (lineBreakAfterQuestion)
+                {
+                    if (!_writer.IsAtStartOfLine)
+                    {
+                        _writer.WriteLine();
+                    }
+                }
+                else if (!wroteQuestionComments)
                 {
                     _writer.Write(' ');
                 }
@@ -3215,10 +3273,19 @@ public sealed partial class JavaScriptEmitter
 
                 if (lineBreakAfterColon)
                 {
-                    _writer.WriteLine();
                     _writer.Indent();
                 }
-                else
+
+                var wroteColonComments = colonPos >= 0 &&
+                    EmitCommentsInRange(conditional.Source, colonPos + 1, conditional.WhenFalse.Span.Start);
+                if (lineBreakAfterColon)
+                {
+                    if (!_writer.IsAtStartOfLine)
+                    {
+                        _writer.WriteLine();
+                    }
+                }
+                else if (!wroteColonComments)
                 {
                     _writer.Write(' ');
                 }
@@ -3371,11 +3438,11 @@ public sealed partial class JavaScriptEmitter
                 var arrowTokenPosition = FindArrowTokenPosition(arrow);
                 WriteArrowToken(arrow);
                 _writer.Write(' ');
-                IReadOnlyList<string> leadingBodyComments = [];
+                IReadOnlyList<SourceComment> leadingBodyComments = [];
                 if (arrowTokenPosition >= 0 && arrow.Body is ExpressionSyntax arrowBodyExpression)
                 {
-                    leadingBodyComments = FindCommentsBetween(
-                        arrow,
+                    leadingBodyComments = ScanCommentsInRange(
+                        arrow.Source,
                         arrowTokenPosition + 2,
                         arrowBodyExpression.Span.Start);
                     if (leadingBodyComments.Count > 0)
@@ -3383,7 +3450,10 @@ public sealed partial class JavaScriptEmitter
                         _writer.WriteLine();
                         foreach (var comment in leadingBodyComments)
                         {
-                            _writer.WriteLine(comment);
+                            if (WriteSourceComment(arrow.Source, comment))
+                            {
+                                _writer.WriteLine();
+                            }
                         }
                     }
                 }
@@ -4065,6 +4135,7 @@ public sealed partial class JavaScriptEmitter
         foreach (var span in template.Spans)
         {
             WriteExpression(span.Expression);
+            MapSourcePosition(SourceMapRanges.GetStart(span.Literal));
             _writer.WriteUtf8(span.Literal.Source.Slice(span.Literal.Span));
         }
     }
@@ -4702,7 +4773,12 @@ public sealed partial class JavaScriptEmitter
                     (byte)')');
                 if (closeParen >= 0)
                 {
-                    EmitCommentsInRange(source, expressions[i].Span.End, closeParen);
+                    EmitCommentsInRange(
+                        source,
+                        expressions[i].Span.End,
+                        closeParen,
+                        pendingBlockSpace: false,
+                        preserveTrailingBlockCommentLineBreak: false);
                 }
             }
         }

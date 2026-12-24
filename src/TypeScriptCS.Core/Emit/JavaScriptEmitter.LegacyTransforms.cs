@@ -78,7 +78,7 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteDownleveledAsyncArrow(ArrowFunctionSyntax arrow)
     {
-        WriteParameterListPreservingDecorators(arrow.Parameters);
+        WriteParameterListPreservingDecorators(arrow.Parameters, arrow);
         _writer.Write(' ');
         WriteArrowToken(arrow);
         _writer.Write(' ');
@@ -152,7 +152,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(' ');
         }
 
-        WriteParameterListPreservingDecorators(function.Parameters);
+        WriteParameterListPreservingDecorators(function.Parameters, function);
         _writer.WriteLine(" {");
         _writer.Indent();
         PushCjsShadowScope(function.Parameters);

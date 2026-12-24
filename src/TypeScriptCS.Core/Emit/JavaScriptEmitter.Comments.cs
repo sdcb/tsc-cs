@@ -276,7 +276,8 @@ public sealed partial class JavaScriptEmitter
         int start,
         int end,
         bool pendingBlockSpace = true,
-        bool spaceBeforeInlineComment = true)
+        bool spaceBeforeInlineComment = true,
+        bool preserveTrailingBlockCommentLineBreak = true)
     {
         if (!_sourceMayHaveComments)
         {
@@ -320,7 +321,9 @@ public sealed partial class JavaScriptEmitter
             WriteSourceComment(source, comment);
             wroteAny = true;
             var nextStart = i + 1 < comments.Count ? comments[i + 1].Start : end;
-            if (comment.IsLine || HasLineBreakBetween(source, comment.End, nextStart))
+            if (comment.IsLine ||
+                (preserveTrailingBlockCommentLineBreak &&
+                 HasLineBreakBetween(source, comment.End, nextStart)))
             {
                 _writer.WriteLine();
             }

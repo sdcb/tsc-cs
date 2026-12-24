@@ -111,7 +111,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(' ');
         }
 
-        WriteParameterListPreservingDecorators(function.Parameters);
+        WriteParameterListPreservingDecorators(function.Parameters, function);
         if (function.Body is null)
         {
             _writer.Write(';');

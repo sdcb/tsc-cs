@@ -310,7 +310,12 @@ public sealed partial class JavaScriptEmitter
 
         if (source is not null && closeParen >= 0)
         {
-            EmitCommentsInRange(source, emittedParameters[^1].Span.End, closeParen);
+            EmitCommentsInRange(
+                source,
+                emittedParameters[^1].Span.End,
+                closeParen,
+                pendingBlockSpace: false,
+                preserveTrailingBlockCommentLineBreak: false);
         }
 
         _writer.Write(')');

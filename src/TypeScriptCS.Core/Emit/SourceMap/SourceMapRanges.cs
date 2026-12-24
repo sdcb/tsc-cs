@@ -21,6 +21,7 @@ internal static class SourceMapRanges
             KeyOfTypeSyntax keyOfType => Math.Max(keyOfType.Span.End, GetEnd(keyOfType.Type)),
             TypeOperatorSyntax typeOperator => Math.Max(typeOperator.Span.End, GetEnd(typeOperator.Type)),
             ConditionalTypeSyntax conditionalType => Math.Max(conditionalType.Span.End, GetEnd(conditionalType.FalseType)),
+            AsExpressionSyntax asExpression => Math.Max(asExpression.Span.End, GetEnd(asExpression.Type)),
             PostfixUnaryExpressionSyntax postfix => GetPostfixEnd(postfix),
             SpreadElementSyntax spread => Math.Max(spread.Span.End, GetEnd(spread.Expression)),
             VariableDeclarationListSyntax list => GetVariableDeclarationListEnd(list),

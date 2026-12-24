@@ -70,6 +70,8 @@ public sealed partial class JavaScriptEmitter
 
         public bool IsAnonymousClassExpression { get; init; }
 
+        public bool NeedsPropKey { get; init; }
+
         public bool NeedsClassExpressionWrapper { get; set; }
 
         public string? ClassExpressionAssignedName { get; set; }
@@ -659,6 +661,10 @@ public sealed partial class JavaScriptEmitter
             HasPrivateBodyRead = hasPrivateBodyRead,
             HasPrivateBodyWrite = hasPrivateBodyWrite,
             IsAnonymousClassExpression = node is ClassExpressionSyntax && className is null,
+            NeedsPropKey = members.Any(static member =>
+                member.HasDecorators &&
+                GetStandardMemberName(member) is ComputedPropertyNameSyntax computed &&
+                !IsStandardPropertyNameLiteralExpression(computed.Expression)),
         };
 
         if (hasDecorators &&
@@ -1430,7 +1436,7 @@ public sealed partial class JavaScriptEmitter
             }
 
             _suppressClassAliasSubstitution = true;
-            WriteHeritageClauses(heritageClauses);
+            WriteHeritageClauses(heritageClauses, name?.Span.End ?? -1);
             _suppressClassAliasSubstitution = false;
             var isDerived = heritageClauses.Any(static clause => clause.Token == SyntaxKind.ExtendsKeyword);
             WriteClassBodyWithPlan(members, isDerived, plan, node);
@@ -1808,7 +1814,7 @@ public sealed partial class JavaScriptEmitter
         if (body.Statements.Count == 0 && instanceInitializers.Count == 0 && !hasParameterProperties && !HasBlockComments(body))
         {
             _writer.Write("constructor");
-            WriteParameterListPreservingDecorators(constructor.Parameters);
+            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
             _writer.Write(' ');
             EmitFunctionBody(body);
             _writer.WriteLine();
@@ -1829,7 +1835,7 @@ public sealed partial class JavaScriptEmitter
             (!isDerived || firstIsSuperCall))
         {
             _writer.Write("constructor");
-            WriteParameterListPreservingDecorators(constructor.Parameters);
+            WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
             _writer.Write(' ');
             PushCjsShadowScope(constructor.Parameters);
             EmitFunctionBody(body);
@@ -1840,7 +1846,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write("constructor");
-        WriteParameterListPreservingDecorators(constructor.Parameters);
+        WriteParameterListPreservingDecorators(constructor.Parameters, constructor);
         _writer.WriteLine(" {");
         _writer.Indent();
         var objectRestScope = PushObjectRestScopeForBlock(body);
@@ -1972,6 +1978,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write('[');
             WriteExpression(computed.Expression);
             _writer.Write(']');
+            MapSourcePosition(SourceMapRanges.GetEnd(field.Name));
         }
         else
         {
@@ -2051,6 +2058,14 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
+        var mapAssignmentEndToName = plan.RequiresConstructorTemp ||
+            plan.RequiresSuperClassTemp ||
+            plan.PrivateFields.Count > 0 ||
+            plan.PrivateAccesses.Count > 0 ||
+            members.Any(static member => member is PropertyDeclarationSyntax property &&
+                (property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                (property.Initializer is not null || (property.Modifiers & SyntaxModifiers.Accessor) != 0));
+
         foreach (var member in members)
         {
             if (member is ClassStaticBlockDeclarationSyntax staticBlock)
@@ -2092,22 +2107,32 @@ public sealed partial class JavaScriptEmitter
                 }
                 else
                 {
+                    MapSourcePosition(SourceMapRanges.GetStart(property.Name));
                     _writer.Write(receiver);
                     if (property.Name is ComputedPropertyNameSyntax computed)
                     {
                         _writer.Write('[');
                         WriteExpression(computed.Expression);
                         _writer.Write(']');
+                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
                     }
                     else
                     {
                         _writer.Write('.');
-                        WriteIdentifier(property.Name);
+                        _writer.WriteUtf8(property.Name.Source.Slice(property.Name.Span));
+                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
                     }
 
                     _writer.Write(" = ");
                     WriteExpression(property.Initializer!);
-                    _writer.WriteLine(";");
+                    if (mapAssignmentEndToName)
+                    {
+                        MapSourcePosition(SourceMapRanges.GetEnd(property.Name));
+                    }
+
+                    _writer.Write(';');
+                    MapSourcePosition(SourceMapRanges.GetEnd(property));
+                    _writer.WriteLine();
                 }
             }
         }
