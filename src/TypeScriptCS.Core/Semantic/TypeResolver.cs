@@ -1759,6 +1759,7 @@ public sealed class TypeResolver
     private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(ReferenceEqualityComparer.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
+    private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(ReferenceEqualityComparer.Instance);
     private TextSpan? _currentTypeReferenceSpan;
 
     internal bool PreferLibraryTypes =>
@@ -2022,6 +2023,7 @@ public sealed class TypeResolver
         var optionalElements = new List<bool>(tuple.Elements.Count);
         var declaredElementTypes = new List<TsType>(tuple.Elements.Count);
         var hasOptional = false;
+        var reportedRequiredAfterOptional = false;
         foreach (var element in tuple.Elements)
         {
             TypeSyntax inner = element;
@@ -2040,6 +2042,16 @@ public sealed class TypeResolver
             if (element is RestTypeSyntax rest)
             {
                 inner = rest.Type;
+            }
+
+            var isRestElement = element is RestTypeSyntax or NamedTupleMemberSyntax { IsRest: true };
+            if (hasOptional && !isOptional && !isRestElement && !reportedRequiredAfterOptional)
+            {
+                reportedRequiredAfterOptional = true;
+                if (_reportedRequiredAfterOptionalTupleElements.Add(element))
+                {
+                    _diagnostics.ReportError(_source, element.Span, 1257, DiagnosticMessages.Format(1257));
+                }
             }
 
             var declaredType = ResolveType(inner, environment);

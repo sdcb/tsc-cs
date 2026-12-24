@@ -591,6 +591,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                     {
                         functionType.AliasDisplayName = Name;
                     }
+                    else if (resolved is TupleType { AliasDisplayName: null } tupleType)
+                    {
+                        tupleType.AliasDisplayName = Name;
+                    }
                 }
 
                 Links.DeclaredType = resolved;
@@ -762,6 +766,10 @@ public sealed class TypeAliasSymbol : TypeSymbol
                 else if (result is FunctionType { AliasDisplayName: null } functionType && KeepsAliasDisplayName(_declaration.Type))
                 {
                     functionType.AliasDisplayName = GetAliasDisplayName();
+                }
+                else if (result is TupleType { AliasDisplayName: null } tupleType && KeepsAliasDisplayName(_declaration.Type))
+                {
+                    tupleType.AliasDisplayName = GetAliasDisplayName();
                 }
             }
 

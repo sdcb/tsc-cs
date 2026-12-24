@@ -159,14 +159,19 @@ public sealed class TupleType(
         OptionalElements is not null && index >= 0 && index < OptionalElements.Count && OptionalElements[index];
 
     public TupleType WithReadonly(bool isReadonly) =>
-        new(ElementTypes, isReadonly, OptionalElements, DeclaredElementTypes);
+        new(ElementTypes, isReadonly, OptionalElements, DeclaredElementTypes)
+        {
+            AliasDisplayName = AliasDisplayName,
+        };
 
     public override bool IsObjectLike => true;
 
+    public string? AliasDisplayName { get; internal set; }
+
     private string? _displayName;
 
-    public override string DisplayName => _displayName ??=
-        $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select(static type => type.DisplayName))}]";
+    public override string DisplayName => AliasDisplayName ?? (_displayName ??=
+        $"{(IsReadonly ? "readonly " : string.Empty)}[{string.Join(", ", ElementTypes.Select(static type => type.DisplayName))}]");
 }
 
 public sealed class UnionType : TsType
@@ -2793,6 +2798,14 @@ public static class TypeRelations
 
                     for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
                     {
+                        if (!targetTuple.IsOptionalElement(i) && sourceTuple.IsOptionalElement(i))
+                        {
+                            failure = new RelationFailure(
+                                Mismatch(source, target).Message,
+                                [$"  Source provides no match for required element at position {i} in target."]);
+                            return false;
+                        }
+
                         if (!IsAssignableTo(sourceTuple.ElementTypes[i], targetTuple.ElementTypes[i], active, out var elementFailure))
                         {
                             failure = elementFailure is null

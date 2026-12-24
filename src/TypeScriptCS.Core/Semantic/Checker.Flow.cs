@@ -1306,8 +1306,8 @@ public sealed partial class Checker
             case ConditionalExpressionSyntax conditional:
                 return GetSyntacticTruthiness(conditional.WhenTrue) | GetSyntacticTruthiness(conditional.WhenFalse);
             case IdentifierExpressionSyntax identifier when identifier.Value == "undefined" &&
-                TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
-                TypeRelations.Materialize(symbol.Type) is PrimitiveType { DisplayName: "undefined" }:
+                (!TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
+                 TypeRelations.Materialize(symbol.Type) is PrimitiveType { DisplayName: "undefined" }):
                 return SyntacticTruthiness.Never;
             default:
                 return SyntacticTruthiness.Sometimes;
