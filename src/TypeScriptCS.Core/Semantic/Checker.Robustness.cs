@@ -1,10 +1,40 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private bool IsBlockScopedUsedBeforeDeclaration(ValueSymbol symbol, TextSpan useSpan)
+    {
+        if (symbol.DeclarationKind is not (
+                SyntaxKind.LetKeyword or
+                SyntaxKind.ConstKeyword or
+                SyntaxKind.UsingKeyword or
+                SyntaxKind.ClassKeyword) ||
+            symbol.Span.Start <= useSpan.Start ||
+            !_lexicalDeclarationScopes.TryGetValue(symbol, out var declarationScope))
+        {
+            return false;
+        }
+
+        foreach (var scope in _localScopes)
+        {
+            if (ReferenceEquals(scope, declarationScope))
+            {
+                return true;
+            }
+
+            if (_functionBodyValueScopes.Contains(scope))
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
     private void ReportRestrictedLexicalBindingNames(VariableDeclarationListSyntax list)
     {
         if (list.DeclarationKind is not (SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword))

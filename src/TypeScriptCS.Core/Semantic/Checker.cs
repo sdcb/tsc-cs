@@ -111,6 +111,7 @@ public sealed partial class Checker
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
+    private readonly Dictionary<ValueSymbol, Dictionary<string, ValueSymbol>> _lexicalDeclarationScopes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
@@ -2234,14 +2235,19 @@ public sealed partial class Checker
 
                     break;
                 case ClassDeclarationSyntax { Name: { } className } classDeclaration:
-                    valueScope.TryAdd(className.Value, new ValueSymbol(className.Value, className.Span)
+                    var classValue = new ValueSymbol(className.Value, className.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,
                         DeclarationKind = SyntaxKind.ClassKeyword,
                         ClassDeclaration = classDeclaration,
                         Type = PrimitiveType.Any,
                         IsTypeResolved = true,
-                    });
+                    };
+                    if (valueScope.TryAdd(className.Value, classValue))
+                    {
+                        _lexicalDeclarationScopes[classValue] = valueScope;
+                    }
+
                     break;
             }
         }
@@ -2268,6 +2274,7 @@ public sealed partial class Checker
             };
             if (valueScope.TryAdd(identifier.Value, symbol))
             {
+                _lexicalDeclarationScopes[symbol] = valueScope;
                 _predeclaredLexicalTypeResolvers[symbol] = () =>
                     ResolvePredeclaredLexicalBindingType(declaration, isConst, declarationEnvironment);
             }
@@ -2335,6 +2342,7 @@ public sealed partial class Checker
             };
             if (valueScope.TryAdd(identifier.Value, symbol))
             {
+                _lexicalDeclarationScopes[symbol] = valueScope;
                 var symbolProjection = project;
                 _predeclaredLexicalTypeResolvers[symbol] = () => symbolProjection(ResolveSourceType());
             }
@@ -3785,6 +3793,11 @@ public sealed partial class Checker
 
         if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
+            if (IsBlockScopedUsedBeforeDeclaration(symbol, identifier.Span))
+            {
+                Report(identifier.Span, 2448, DiagnosticMessages.Format(2448, identifier.Value));
+            }
+
             if (symbol.IsEvolvingAny && _functionNestingDepth > symbol.ImplicitAnyDeclarationDepth)
             {
                 if (Strict)
@@ -13745,7 +13758,8 @@ public sealed partial class Checker
         {
             if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
             {
-                if (_inStaticBlockControlContext &&
+                if (IsBlockScopedUsedBeforeDeclaration(symbol, identifier.Span) ||
+                    _inStaticBlockControlContext &&
                     symbol.DeclarationKind is SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword &&
                     symbol.Span.Start > identifier.Span.Start)
                 {
