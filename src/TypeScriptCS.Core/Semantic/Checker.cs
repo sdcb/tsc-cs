@@ -11965,7 +11965,9 @@ public sealed partial class Checker
                 // Provenance: internal/checker/relater.go elaborateArrayLiteral. Fresh array
                 // literal arguments are reported at their mismatching elements instead of as
                 // a top-level TS2345 when the target is an array or tuple type.
-                if (!elaborateArrayLiterals || !TryElaborateArrayLiteralArgument(argumentExpressions[i], target))
+                if (!elaborateArrayLiterals ||
+                    (!TryElaborateArrayLiteralArgument(argumentExpressions[i], target) &&
+                     !TryElaborateContextualArrowReturn(argumentExpressions[i], argumentTypes[i], target)))
                 {
                     ReportArgumentFailure(
                         argumentTypes[i],
@@ -11978,6 +11980,52 @@ public sealed partial class Checker
         }
 
         return !hadError;
+    }
+
+    private bool TryElaborateContextualArrowReturn(
+        ExpressionSyntax rawExpression,
+        TsType rawSource,
+        TsType rawTarget)
+    {
+        var expression = UnwrapParentheses(rawExpression);
+        if (expression is not ArrowFunctionSyntax { Body: ExpressionSyntax body } ||
+            TypeRelations.Materialize(rawSource) is not FunctionType sourceFunction ||
+            TypeRelations.Materialize(rawTarget) is not FunctionType targetFunction ||
+            sourceFunction.TypeParameters.Count != 0 ||
+            targetFunction.TypeParameters.Count != 0 ||
+            sourceFunction.Parameters.Count != targetFunction.Parameters.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < sourceFunction.Parameters.Count; i++)
+        {
+            var sourceParameter = sourceFunction.Parameters[i];
+            var targetParameter = targetFunction.Parameters[i];
+            if (sourceParameter.IsRest != targetParameter.IsRest ||
+                sourceParameter.IsOptional != targetParameter.IsOptional ||
+                !TypeRelations.IsAssignableTo(targetParameter.Type, sourceParameter.Type))
+            {
+                return false;
+            }
+        }
+
+        var returnTarget = TypeRelations.Materialize(targetFunction.ReturnType);
+        if (IsAssignableToConsideringUnconstrainedTypeParameter(sourceFunction.ReturnType, returnTarget) ||
+            AreKnownIdentical(sourceFunction.ReturnType, returnTarget))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go checkApplicableSignature / checkExpression
+        // reports an unannotated contextual arrow's return mismatch at the returned
+        // expression instead of as a whole-function mismatch at the argument head.
+        var displayedReturn = GetFreshLiteralRelationDisplayType(
+            sourceFunction.ReturnType,
+            returnTarget,
+            body);
+        ReportRelationFailure(displayedReturn, returnTarget, body.Span, 2322);
+        return true;
     }
 
     private static bool IsDiscriminatedObjectAssignableToUnion(TsType rawSource, TsType rawTarget)
