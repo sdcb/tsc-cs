@@ -3715,7 +3715,7 @@ public sealed class TypeResolver
                     SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
                     SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => PrimitiveType.String,
                     SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => PrimitiveType.Boolean,
-                    SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
+                    SyntaxKind.NullLiteralExpression => TypeRelations.StrictNullChecks ? PrimitiveType.Null : PrimitiveType.Any,
                     SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
                     _ => PrimitiveType.Any,
                 };

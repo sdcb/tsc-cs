@@ -7022,6 +7022,47 @@ public sealed partial class Checker
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0));
                     break;
+                case GetAccessorDeclarationSyntax getter:
+                    if ((getter.Modifiers & SyntaxModifiers.Static) == 0)
+                    {
+                        break;
+                    }
+
+                    var getterType = getter.ReturnType is not null
+                        ? _resolver.ResolveType(getter.ReturnType, environment)
+                        : getter.Body is { Statements.Count: 1 } getterBody &&
+                          getterBody.Statements[0] is ReturnStatementSyntax { Expression: { } getterExpression }
+                            ? _resolver.InferSimpleExpressionReturnType(getterExpression, environment)
+                            : PrimitiveType.Any;
+                    AddOrMergeStaticProperty(properties, new TsProperty(
+                        Unquote(getter.Name.Value),
+                        getterType,
+                        IsOptional: false,
+                        IsReadonly: false));
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    if ((setter.Modifiers & SyntaxModifiers.Static) == 0)
+                    {
+                        break;
+                    }
+
+                    var setterName = Unquote(setter.Name.Value);
+                    var existingIndex = properties.FindIndex(property => property.Name == setterName);
+                    if (existingIndex >= 0)
+                    {
+                        properties[existingIndex] = properties[existingIndex] with { IsReadonly = false };
+                        break;
+                    }
+
+                    var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } setterParameterType
+                        ? _resolver.ResolveType(setterParameterType, environment)
+                        : PrimitiveType.Any;
+                    AddOrMergeStaticProperty(properties, new TsProperty(
+                        setterName,
+                        setterType,
+                        IsOptional: false,
+                        IsReadonly: false));
+                    break;
             }
         }
 
