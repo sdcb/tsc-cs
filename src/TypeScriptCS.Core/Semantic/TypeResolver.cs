@@ -8166,22 +8166,349 @@ public sealed class TypeResolver
     private TsType MaterializeHeritageBase(TsType type)
     {
         var materialized = TypeRelations.Materialize(type);
-        for (var depth = 0; depth < 8 && materialized is TypeAliasReference aliasReference; depth++)
+        for (var depth = 0; depth < 8; depth++)
         {
-            var environment = CreateEnvironment(
-                aliasReference.Alias.Declaration.TypeParameters,
-                aliasReference.Arguments);
-            var next = TypeRelations.MaterializeFresh(
-                ResolveTypeAlias(aliasReference.Alias.Declaration, environment));
-            if (ReferenceEquals(next, materialized))
+            if (materialized is TypeAliasReference aliasReference)
             {
-                break;
+                var environment = CreateEnvironment(
+                    aliasReference.Alias.Declaration.TypeParameters,
+                    aliasReference.Arguments);
+                var next = TypeRelations.MaterializeFresh(
+                    ResolveTypeAlias(aliasReference.Alias.Declaration, environment));
+                if (ReferenceEquals(next, materialized))
+                {
+                    break;
+                }
+
+                materialized = next;
+                continue;
             }
 
-            materialized = next;
+            if (materialized is ConditionalType conditional &&
+                TryResolveHeritageConditional(conditional, out var branch))
+            {
+                var next = TypeRelations.MaterializeFresh(branch);
+                if (ReferenceEquals(next, materialized))
+                {
+                    break;
+                }
+
+                materialized = next;
+                continue;
+            }
+
+            break;
         }
 
         return materialized;
+    }
+
+    private static bool TryResolveHeritageConditional(ConditionalType conditional, out TsType resolved)
+    {
+        var check = TypeRelations.MaterializeFresh(conditional.CheckType);
+        var extendsType = TypeRelations.MaterializeFresh(conditional.ExtendsType);
+        // Keep the same deferral boundary as TypeOperations.ResolveConditional: a deferred
+        // top-level operand must not be forced into one branch. The concreteness walk below only
+        // exists to ignore polymorphic `this` inside already-materialized structural operands.
+        if (IsDeferredHeritageConditionalOperand(check) ||
+            IsDeferredHeritageConditionalOperand(extendsType))
+        {
+            resolved = PrimitiveType.Never;
+            return false;
+        }
+
+        if (conditional.CheckParameterIdentity is not null && check is UnionType distributed)
+        {
+            if (distributed.Types.Count == 0)
+            {
+                resolved = PrimitiveType.Never;
+                return true;
+            }
+
+            if (!IsConcreteHeritageConditionalOperand(check))
+            {
+                resolved = PrimitiveType.Never;
+                return false;
+            }
+
+            var checkParameter = conditional.CheckParameter;
+            var results = new List<TsType>(distributed.Types.Count);
+            foreach (var member in distributed.Types)
+            {
+                var branchMapper = checkParameter is not null &&
+                    ReferenceEquals(checkParameter.Identity, conditional.CheckParameterIdentity)
+                    ? TypeMapper.Simple(checkParameter, member)
+                    : null;
+                var identityMapping = branchMapper is null
+                    ? new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                    {
+                        [conditional.CheckParameterIdentity] = member,
+                    }
+                    : null;
+                var substitutedExtends = branchMapper is not null
+                    ? TypeRelations.Substitute(extendsType, branchMapper)
+                    : TypeRelations.Substitute(extendsType, identityMapping!);
+                var substitutedTrue = branchMapper is not null
+                    ? TypeRelations.Substitute(conditional.TrueType, branchMapper)
+                    : TypeRelations.Substitute(conditional.TrueType, identityMapping!);
+                var substitutedFalse = branchMapper is not null
+                    ? TypeRelations.Substitute(conditional.FalseType, branchMapper)
+                    : TypeRelations.Substitute(conditional.FalseType, identityMapping!);
+                if (!TryEvaluateHeritageConditionalBranch(
+                        member,
+                        substitutedExtends,
+                        substitutedTrue,
+                        substitutedFalse,
+                        out var branchResult))
+                {
+                    resolved = PrimitiveType.Never;
+                    return false;
+                }
+
+                results.Add(branchResult);
+            }
+
+            resolved = new UnionType(results);
+            return true;
+        }
+
+        if (conditional.CheckParameterIdentity is not null && check is PrimitiveType { DisplayName: "never" })
+        {
+            resolved = PrimitiveType.Never;
+            return true;
+        }
+
+        return TryEvaluateHeritageConditionalBranch(
+            check,
+            extendsType,
+            conditional.TrueType,
+            conditional.FalseType,
+            out resolved);
+    }
+
+    private static bool TryEvaluateHeritageConditionalBranch(
+        TsType rawCheck,
+        TsType rawExtends,
+        TsType rawTrue,
+        TsType rawFalse,
+        out TsType resolved)
+    {
+        var check = TypeRelations.MaterializeFresh(rawCheck);
+        var extendsType = TypeRelations.MaterializeFresh(rawExtends);
+        if (IsDeferredHeritageConditionalOperand(check) ||
+            IsDeferredHeritageConditionalOperand(extendsType) ||
+            !IsConcreteHeritageConditionalOperand(check) ||
+            !IsConcreteHeritageConditionalOperand(extendsType))
+        {
+            resolved = PrimitiveType.Never;
+            return false;
+        }
+
+        if (check is PrimitiveType { IsAny: true })
+        {
+            if (extendsType is PrimitiveType { DisplayName: "any" or "unknown" })
+            {
+                resolved = TypeRelations.MaterializeFresh(rawTrue);
+                return true;
+            }
+
+            resolved = new UnionType([
+                TypeRelations.MaterializeFresh(rawTrue),
+                TypeRelations.MaterializeFresh(rawFalse),
+            ]);
+            return true;
+        }
+
+        resolved = TypeRelations.IsAssignableTo(check, extendsType)
+            ? TypeRelations.MaterializeFresh(rawTrue)
+            : TypeRelations.MaterializeFresh(rawFalse);
+        return true;
+    }
+
+    private static bool IsDeferredHeritageConditionalOperand(TsType type) =>
+        type is DeferredType && type is not TemplateLiteralType;
+
+    /// <summary>
+    /// Checks that a materialized conditional operand has no free inference placeholder or
+    /// generic type parameter. Unlike TypeOperations.ContainsUnresolved, polymorphic `this`
+    /// is concrete; React's DOM-based SVG props reach methods such as CustomStateSet.add that
+    /// return `this`, which otherwise leaves ComponentPropsWithRef's conditional unresolved in
+    /// interface heritage. Generic function/constructor parameters are tracked per scope, and
+    /// provisional objects remain unresolved to avoid forcing recursive interface resolution.
+    /// </summary>
+    private static bool IsConcreteHeritageConditionalOperand(TsType type)
+    {
+        var rootVisited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+
+        bool Check(TsType current, HashSet<object>? bound, HashSet<TsType> visited, int depth)
+        {
+            if (depth > 48)
+            {
+                return true;
+            }
+
+            if (!ReferenceEquals(visited, rootVisited) && rootVisited.Contains(current))
+            {
+                return true;
+            }
+
+            if (!visited.Add(current))
+            {
+                return true;
+            }
+
+            switch (current)
+            {
+                case TypeParameterType parameter:
+                    return ReferenceEquals(parameter.Identity, ThisTypeIdentity) ||
+                        bound is not null && bound.Contains(parameter.Identity);
+                case InferTypePlaceholder:
+                    return false;
+                case NoInferType noInfer:
+                    return Check(noInfer.Inner, bound, visited, depth + 1);
+                case TemplateLiteralType:
+                    break;
+                case DeferredType:
+                case PrimitiveType:
+                case LiteralType:
+                case EnumType:
+                case OpaqueType:
+                case ErrorType:
+                    return true;
+            }
+
+            switch (current)
+            {
+                case ArrayType array:
+                    return Check(array.ElementType, bound, visited, depth + 1);
+                case TupleType tuple:
+                    for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                    {
+                        if (!Check(tuple.ElementTypes[i], bound, visited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case UnionType union:
+                    for (var i = 0; i < union.Types.Count; i++)
+                    {
+                        if (!Check(union.Types[i], bound, visited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case IntersectionType intersection:
+                    for (var i = 0; i < intersection.Types.Count; i++)
+                    {
+                        if (!Check(intersection.Types[i], bound, visited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case TemplateLiteralType templateLiteral:
+                    for (var i = 0; i < templateLiteral.Types.Count; i++)
+                    {
+                        if (!Check(templateLiteral.Types[i], bound, visited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case FunctionType function:
+                    var (functionBound, functionVisited) = CreateBoundScope(
+                        bound,
+                        visited,
+                        function.TypeParameters);
+                    if (!Check(function.ReturnType, functionBound, functionVisited, depth + 1))
+                    {
+                        return false;
+                    }
+
+                    for (var i = 0; i < function.Parameters.Count; i++)
+                    {
+                        if (!Check(function.Parameters[i].Type, functionBound, functionVisited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return function.TypePredicate is not { } predicate ||
+                        Check(predicate.AssertedType, functionBound, functionVisited, depth + 1);
+                case ConstructorType constructor:
+                    var (constructorBound, constructorVisited) = CreateBoundScope(
+                        bound,
+                        visited,
+                        constructor.TypeParameters);
+                    if (!Check(constructor.InstanceType, constructorBound, constructorVisited, depth + 1))
+                    {
+                        return false;
+                    }
+
+                    for (var i = 0; i < constructor.Parameters.Count; i++)
+                    {
+                        if (!Check(constructor.Parameters[i].Type, constructorBound, constructorVisited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                case ObjectType obj:
+                    if (obj.MappedIntersectionSource is { } mappedIntersectionSource &&
+                        !Check(mappedIntersectionSource, bound, visited, depth + 1))
+                    {
+                        return false;
+                    }
+
+                    var properties = obj.Properties;
+                    if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+                    {
+                        return false;
+                    }
+
+                    for (var i = 0; i < properties.Count; i++)
+                    {
+                        if (!Check(properties[i].Type, bound, visited, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        (HashSet<object>? Bound, HashSet<TsType> Visited) CreateBoundScope(
+            HashSet<object>? bound,
+            HashSet<TsType> visited,
+            IReadOnlyList<TypeParameterType> typeParameters)
+        {
+            if (typeParameters.Count == 0)
+            {
+                return (bound, visited);
+            }
+
+            var expanded = bound is null
+                ? new HashSet<object>(ReferenceEqualityComparer.Instance)
+                : new HashSet<object>(bound, ReferenceEqualityComparer.Instance);
+            foreach (var typeParameter in typeParameters)
+            {
+                expanded.Add(typeParameter.Identity);
+            }
+
+            return (expanded, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+        }
+
+        return Check(type, bound: null, rootVisited, depth: 0);
     }
 
     private void ReportNamespaceMemberMissing(string namespaceName, string memberName, TextSpan span)
