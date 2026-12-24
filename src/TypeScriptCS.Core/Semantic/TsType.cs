@@ -1948,35 +1948,53 @@ public static class TypeRelations
     private static Stack<HashSet<ComparisonPair>>? t_activePool;
 
     [ThreadStatic]
-    private static Dictionary<object, int>? t_relationFamilyCounts;
+    private static Dictionary<RelationFamilyKey, int>? t_relationFamilyCounts;
 
     [ThreadStatic]
-    private static Stack<Dictionary<object, int>>? t_relationFamilyCountPool;
+    private static Stack<Dictionary<RelationFamilyKey, int>>? t_relationFamilyCountPool;
+
+    [ThreadStatic]
+    private static int t_relationDepth;
 
     [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
     private const int MaxRelationFamilyDepth = 5;
+    private const int MaxRelationRecursionDepth = 100;
 
-    private readonly struct RelationFamilyScope(Dictionary<object, int>? counts, object? key, bool exceeded) : IDisposable
+    private enum RelationFamilySide : byte
+    {
+        Source,
+        Target,
+    }
+
+    private readonly record struct RelationFamilyKey(object Family, RelationFamilySide Side)
+    {
+        public override int GetHashCode() => HashCode.Combine(Family, Side);
+    }
+
+    private readonly struct RelationFamilyScope(
+        Dictionary<RelationFamilyKey, int>? counts,
+        RelationFamilyKey? key,
+        bool exceeded) : IDisposable
     {
         public bool Exceeded { get; } = exceeded;
 
         public void Dispose()
         {
-            if (counts is null || key is null)
+            if (counts is null || key is not { } relationKey)
             {
                 return;
             }
 
-            var remaining = counts[key] - 1;
+            var remaining = counts[relationKey] - 1;
             if (remaining == 0)
             {
-                counts.Remove(key);
+                counts.Remove(relationKey);
             }
             else
             {
-                counts[key] = remaining;
+                counts[relationKey] = remaining;
             }
         }
     }
@@ -2043,20 +2061,23 @@ public static class TypeRelations
             : new HashSet<ComparisonPair>(16);
         var families = t_relationFamilyCountPool is { Count: > 0 } familyPool
             ? familyPool.Pop()
-            : new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
+            : new Dictionary<RelationFamilyKey, int>();
         var previousFamilies = t_relationFamilyCounts;
+        var previousDepth = t_relationDepth;
         t_relationFamilyCounts = families;
+        t_relationDepth = 0;
         try
         {
             return IsAssignableTo(source, target, active, out failure);
         }
         finally
         {
+            t_relationDepth = previousDepth;
             t_relationFamilyCounts = previousFamilies;
             active.Clear();
             (t_activePool ??= new Stack<HashSet<ComparisonPair>>()).Push(active);
             families.Clear();
-            (t_relationFamilyCountPool ??= new Stack<Dictionary<object, int>>()).Push(families);
+            (t_relationFamilyCountPool ??= new Stack<Dictionary<RelationFamilyKey, int>>()).Push(families);
         }
     }
 
@@ -2074,24 +2095,33 @@ public static class TypeRelations
         (t_thisIdentityActivePool ??= new Stack<HashSet<TsType>>()).Push(active);
     }
 
-    private static object? GetRelationFamilyKey(TsType type) => type switch
+    private static object? GetRelationFamilyKey(TsType type)
     {
-        TypeAliasReference aliasReference => aliasReference.Alias,
-        ObjectType { GenericSymbol: { } genericSymbol } => genericSymbol,
-        NamedObjectReference { Target.GenericSymbol: { } genericSymbol } => genericSymbol,
-        DeferredTypeReference deferredReference => GetRelationFamilyKey(deferredReference.Target),
-        IntersectionType { AliasDisplayName: not null } intersection => "intersection:" + BaseGenericName(intersection.AliasDisplayName),
-        UnionType { AliasDisplayName: not null } union => "union:" + BaseGenericName(union.AliasDisplayName),
-        _ => null,
-    };
+        if (type.InstantiationIdentity is { } instantiationIdentity)
+        {
+            return instantiationIdentity.Symbol;
+        }
 
-    private static RelationFamilyScope EnterRelationFamily(object? key)
+        return type switch
+        {
+            TypeAliasReference aliasReference => aliasReference.Alias,
+            ObjectType { GenericSymbol: { } genericSymbol } => genericSymbol,
+            NamedObjectReference { Target.GenericSymbol: { } genericSymbol } => genericSymbol,
+            DeferredTypeReference deferredReference => GetRelationFamilyKey(deferredReference.Target),
+            IntersectionType { AliasDisplayName: not null } intersection => "intersection:" + BaseGenericName(intersection.AliasDisplayName),
+            UnionType { AliasDisplayName: not null } union => "union:" + BaseGenericName(union.AliasDisplayName),
+            _ => null,
+        };
+    }
+
+    private static RelationFamilyScope EnterRelationFamily(object? family, RelationFamilySide side)
     {
-        if (key is null || t_relationFamilyCounts is null)
+        if (family is null || t_relationFamilyCounts is null)
         {
             return default;
         }
 
+        var key = new RelationFamilyKey(family, side);
         t_relationFamilyCounts.TryGetValue(key, out var count);
         count++;
         t_relationFamilyCounts[key] = count;
@@ -2101,15 +2131,36 @@ public static class TypeRelations
     private static bool IsAssignableTo(TsType rawSource, TsType rawTarget, HashSet<ComparisonPair> active, out RelationFailure? failure)
     {
         failure = null;
-        var sourceFamily = GetRelationFamilyKey(rawSource);
-        var targetFamily = GetRelationFamilyKey(rawTarget);
-        var familyKey = sourceFamily is not null && Equals(sourceFamily, targetFamily) ? sourceFamily : null;
-        using var familyScope = EnterRelationFamily(familyKey);
-        if (familyScope.Exceeded)
+        if (t_relationDepth >= MaxRelationRecursionDepth)
         {
             return true;
         }
 
+        t_relationDepth++;
+        try
+        {
+            var sourceFamilyScope = EnterRelationFamily(GetRelationFamilyKey(rawSource), RelationFamilySide.Source);
+            var targetFamilyScope = EnterRelationFamily(GetRelationFamilyKey(rawTarget), RelationFamilySide.Target);
+            using (sourceFamilyScope)
+            using (targetFamilyScope)
+            {
+                if (sourceFamilyScope.Exceeded && targetFamilyScope.Exceeded)
+                {
+                    return true;
+                }
+
+                return IsAssignableToCore(rawSource, rawTarget, active, out failure);
+            }
+        }
+        finally
+        {
+            t_relationDepth--;
+        }
+    }
+
+    private static bool IsAssignableToCore(TsType rawSource, TsType rawTarget, HashSet<ComparisonPair> active, out RelationFailure? failure)
+    {
+        failure = null;
         var source = MaterializeIfDeferred(rawSource);
         var target = MaterializeIfDeferred(rawTarget);
 
@@ -3040,11 +3091,34 @@ public static class TypeRelations
 
                         if (!IsAssignableTo(sourceTupleInfo.Elements[i], targetTupleInfo.Elements[i], active, out var elementFailure))
                         {
-                            failure = elementFailure is null
-                                ? Mismatch(source, target)
-                                : new RelationFailure(
+                            if (elementFailure is null)
+                            {
+                                failure = Mismatch(source, target);
+                            }
+                            else
+                            {
+                                RelationFailure nestedFailure;
+                                if (sourceTupleInfo.Elements.Count > 1 || targetTupleInfo.Elements.Count > 1)
+                                {
+                                    var positionMessage = $"Type at position {i} in source is not compatible with type at position {i} in target.";
+                                    nestedFailure = new RelationFailure(
+                                        positionMessage,
+                                        new[] { "  " + elementFailure.Message }
+                                            .Concat(elementFailure.Chain.Select(static line => "  " + line))
+                                            .ToArray());
+                                }
+                                else
+                                {
+                                    nestedFailure = elementFailure;
+                                }
+
+                                failure = new RelationFailure(
                                     Mismatch(source, target).Message,
-                                    new[] { "  " + elementFailure.Message }.Concat(elementFailure.Chain.Select(static line => "  " + line)).ToArray());
+                                    new[] { "  " + nestedFailure.Message }
+                                        .Concat(nestedFailure.Chain.Select(static line => "  " + line))
+                                        .ToArray());
+                            }
+
                             return false;
                         }
                     }
