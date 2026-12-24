@@ -61,10 +61,35 @@ public sealed class EmitLineBreakAndOverloadWaveTests
                 // eslint-disable-next-line
                 = { value: 1 };
             """ + "\n";
+        const string expected =
+            "export const name \n" +
+            "// eslint-disable-next-line\n" +
+            "= { value: 1 };\n";
+
+        Assert.Equal(expected, Emit(source));
+    }
+
+    [Fact]
+    public void PreservesTrailingCommentOnEmbeddedStatement()
+    {
+        const string source = """
+            function visit(items: any[]) {
+                for (const desc of items) {
+                    if (!desc)
+                        continue; // type guard
+                    use(desc);
+                }
+            }
+            """ + "\n";
         const string expected = """
-            export const name 
-            // eslint-disable-next-line
-            = { value: 1 };
+            "use strict";
+            function visit(items) {
+                for (const desc of items) {
+                    if (!desc)
+                        continue; // type guard
+                    use(desc);
+                }
+            }
             """ + "\n";
 
         Assert.Equal(expected, Emit(source));

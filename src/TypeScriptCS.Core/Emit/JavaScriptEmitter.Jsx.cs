@@ -1299,26 +1299,37 @@ public sealed partial class JavaScriptEmitter
             }
 
             var first = true;
+            ObjectLiteralElementSyntax? previousProperty = null;
             _writer.Write("{ ");
             // LFObjectLiteralExpressionProperties carries LFIndented in the oracle printer,
             // even when the synthesized JSX props object is emitted on a single line.
             _writer.Indent();
             foreach (var property in properties)
             {
+                if (!first)
+                {
+                    _writer.Write(", ");
+                    if (previousProperty is not null)
+                    {
+                        EmitJsxPropertyGapComments(previousProperty, property);
+                    }
+                }
+
                 if (property is JsxSpreadAttributeSyntax spread)
                 {
                     if (spread.Expression is ObjectLiteralExpressionSyntax literal && !HasJsxProtoProperty(literal))
                     {
+                        var wroteSpreadMember = false;
                         foreach (var member in literal.Properties)
                         {
-                            if (!first) _writer.Write(", ");
+                            if (wroteSpreadMember) _writer.Write(", ");
                             WriteJsxObjectLiteralMember(member);
+                            wroteSpreadMember = true;
                             first = false;
                         }
                     }
                     else
                     {
-                        if (!first) _writer.Write(", ");
                         _writer.Write("...");
                         WriteJsxExpressionValue(spread.Expression);
                         first = false;
@@ -1326,10 +1337,11 @@ public sealed partial class JavaScriptEmitter
                 }
                 else if (property is JsxAttributeSyntax attribute)
                 {
-                    if (!first) _writer.Write(", ");
                     WriteJsxAttributeProperty(attribute);
                     first = false;
                 }
+
+                previousProperty = property;
             }
 
             if (hasChildren)
@@ -1438,6 +1450,29 @@ public sealed partial class JavaScriptEmitter
             }
 
             _writer.Write(')');
+        }
+    }
+
+    private void EmitJsxPropertyGapComments(
+        ObjectLiteralElementSyntax previous,
+        ObjectLiteralElementSyntax current)
+    {
+        var start = previous.Span.End;
+        var end = current.Span.Start;
+        if (end <= start)
+        {
+            return;
+        }
+
+        var wroteComment = EmitCommentsInRange(
+            previous.Source,
+            start,
+            end,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: false);
+        if (wroteComment && !_writer.IsAtStartOfLine)
+        {
+            _writer.Write(' ');
         }
     }
 

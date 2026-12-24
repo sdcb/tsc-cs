@@ -2459,6 +2459,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Indent();
             WriteLeadingLineComments(statement);
             EmitStatement(statement);
+            WriteTrailingLineComment(statement);
             _writer.Unindent();
         }
     }
@@ -2485,6 +2486,17 @@ public sealed partial class JavaScriptEmitter
         EmitEmbeddedStatement(ifStatement.ThenStatement);
         if (ifStatement.ElseStatement is { } elseStatement)
         {
+            var thenEnd = ifStatement.ThenStatement.Span.End;
+            var elsePosition = SourceMapRanges.FindToken(
+                ifStatement.Source,
+                thenEnd,
+                elseStatement.Span.Start,
+                "else");
+            if (elsePosition >= 0)
+            {
+                EmitCommentsInRange(ifStatement.Source, thenEnd, elsePosition);
+            }
+
             if (elseStatement is IfStatementSyntax elseIf)
             {
                 _writer.Write("else ");
@@ -2917,52 +2929,20 @@ public sealed partial class JavaScriptEmitter
                         }
 
                         _writer.Write(operatorText);
-                        if (lineBreakAfterOperator)
-                        {
-                            _writer.WriteLine();
-                            _writer.Indent();
-                            EmitCommentsInRange(
-                                binary.Source,
-                                operatorPosition + operatorText.Length,
-                                binary.Right.Span.Start);
-                            if (!_writer.IsAtStartOfLine)
-                            {
-                                _writer.WriteLine();
-                            }
-                        }
-                        else
-                        {
-                            _writer.Write(' ');
-                            EmitCommentsInRange(
-                                binary.Source,
-                                operatorPosition + operatorText.Length,
-                                binary.Right.Span.Start);
-                        }
-
-                        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
-                        if (lineBreakAfterOperator)
-                        {
-                            _writer.Unindent();
-                        }
-
+                        WriteBinaryRightOperand(
+                            binary,
+                            operatorPosition + operatorText.Length,
+                            lineBreakAfterOperator);
                         _writer.Unindent();
                     }
                     else
                     {
                         _writer.Write(' ');
                         _writer.Write(operatorText);
-                        _writer.WriteLine();
-                        _writer.Indent();
-                        if (operatorPosition >= 0)
-                        {
-                            EmitCommentsInRange(
-                                binary.Source,
-                                operatorPosition + operatorText.Length,
-                                binary.Right.Span.Start);
-                        }
-
-                        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
-                        _writer.Unindent();
+                        WriteBinaryRightOperand(
+                            binary,
+                            operatorPosition >= 0 ? operatorPosition + operatorText.Length : -1,
+                            lineBreakAfterOperator);
                     }
                     break;
                 }
@@ -3823,6 +3803,68 @@ public sealed partial class JavaScriptEmitter
             WriteExpression(span.Expression);
             _writer.WriteUtf8(span.Literal.Source.Slice(span.Literal.Span));
         }
+    }
+
+    private void WriteBinaryRightOperand(
+        BinaryExpressionSyntax binary,
+        int operatorEnd,
+        bool lineBreakAfterOperator)
+    {
+        if (!lineBreakAfterOperator)
+        {
+            _writer.Write(' ');
+            if (operatorEnd >= 0)
+            {
+                EmitCommentsInRange(binary.Source, operatorEnd, binary.Right.Span.Start);
+            }
+
+            WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+            return;
+        }
+
+        var hasInlineComment = false;
+        if (operatorEnd >= 0)
+        {
+            foreach (var comment in ScanCommentsInRange(binary.Source, operatorEnd, binary.Right.Span.Start))
+            {
+                if (_emittedLeadingComments.Contains(comment.Start))
+                {
+                    continue;
+                }
+
+                hasInlineComment = !HasLineBreakBetween(binary.Source, operatorEnd, comment.Start);
+                break;
+            }
+        }
+
+        if (hasInlineComment && operatorEnd >= 0)
+        {
+            EmitCommentsInRange(
+                binary.Source,
+                operatorEnd,
+                binary.Right.Span.Start,
+                pendingBlockSpace: false);
+            if (!_writer.IsAtStartOfLine)
+            {
+                _writer.WriteLine();
+            }
+        }
+        else
+        {
+            _writer.WriteLine();
+            if (operatorEnd >= 0)
+            {
+                EmitCommentsInRange(binary.Source, operatorEnd, binary.Right.Span.Start);
+                if (!_writer.IsAtStartOfLine)
+                {
+                    _writer.WriteLine();
+                }
+            }
+        }
+
+        _writer.Indent();
+        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+        _writer.Unindent();
     }
 
     private void WriteFunctionExpression(FunctionDeclarationSyntax function)

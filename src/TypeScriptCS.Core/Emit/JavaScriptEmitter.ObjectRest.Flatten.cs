@@ -901,6 +901,7 @@ public sealed partial class JavaScriptEmitter
     private void EmitVariableDeclarationEntries(IReadOnlyList<VariableDeclarationSyntax> declarations)
     {
         var wroteAny = false;
+        VariableDeclarationSyntax? previousInlineDeclaration = null;
         foreach (var declaration in declarations)
         {
             if (_objectRestExportedVariablePlans.TryGetValue(declaration, out var plannedExportedDeclaration))
@@ -916,6 +917,7 @@ public sealed partial class JavaScriptEmitter
                     wroteAny = true;
                 }
 
+                previousInlineDeclaration = null;
                 continue;
             }
 
@@ -939,14 +941,16 @@ public sealed partial class JavaScriptEmitter
                     wroteAny = true;
                 }
 
+                previousInlineDeclaration = null;
                 continue;
             }
 
             if (wroteAny)
             {
-                _writer.Write(", ");
+                WriteVariableDeclarationSeparator(previousInlineDeclaration, declaration);
             }
 
+            previousInlineDeclaration = declaration;
             EnterNode(declaration);
             EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
@@ -1005,6 +1009,45 @@ public sealed partial class JavaScriptEmitter
 
             ExitNode(declaration);
             wroteAny = true;
+        }
+    }
+
+    private void WriteVariableDeclarationSeparator(
+        VariableDeclarationSyntax? previous,
+        VariableDeclarationSyntax next)
+    {
+        _writer.Write(", ");
+        if (previous is null)
+        {
+            return;
+        }
+
+        var start = previous.Span.End;
+        var end = next.Span.Start;
+        var hasComment = false;
+        foreach (var comment in ScanCommentsInRange(previous.Source, start, end))
+        {
+            if (!_emittedLeadingComments.Contains(comment.Start))
+            {
+                hasComment = true;
+                break;
+            }
+        }
+
+        if (!hasComment)
+        {
+            return;
+        }
+
+        EmitCommentsInRange(
+            previous.Source,
+            start,
+            end,
+            pendingBlockSpace: false,
+            spaceBeforeInlineComment: false);
+        if (!_writer.IsAtStartOfLine)
+        {
+            _writer.Write(' ');
         }
     }
 
