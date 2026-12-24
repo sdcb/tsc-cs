@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned workload catalog for eng/competitor-bench.ps1. Uses checked-in benchmarks/fixtures/smoke and existing tools/Harness-generated fixtures; does not modify frozen manifests or expected outputs.",
+  "workloads": [
+    {
+      "id": "smoke-emit",
+      "kind": "emit",
+      "gate": "emit-tree-vs-reference",
+      "source": "fixture",
+      "fixture": "benchmarks/fixtures/smoke",
+      "arguments": ["--project", ".", "--pretty", "false"],
+      "expectedExitCode": 0,
+      "requireEmittedFiles": true
+    },
+    {
+      "id": "smoke-check",
+      "kind": "check",
+      "gate": "check-output-vs-reference",
+      "source": "fixture",
+      "fixture": "benchmarks/fixtures/smoke",
+      "arguments": ["--project", ".", "--pretty", "false", "--noEmit"],
+      "expectedExitCode": 0,
+      "requireNoEmittedFiles": true
+    },
+    {
+      "id": "medium",
+      "kind": "emit",
+      "gate": "emit-tree-vs-reference",
+      "source": "harness",
+      "harnessWorkload": "medium",
+      "arguments": ["--project", ".", "--pretty", "false"],
+      "expectedExitCode": 0,
+      "requireEmittedFiles": true
+    },
+    {
+      "id": "declarations",
+      "kind": "emit",
+      "gate": "emit-tree-vs-reference",
+      "source": "harness",
+      "harnessWorkload": "declarations",
+      "arguments": ["--project", ".", "--pretty", "false"],
+      "expectedExitCode": 0,
+      "requireEmittedFiles": true
+    },
+    {
+      "id": "huge-file",
+      "kind": "emit",
+      "gate": "emit-tree-vs-reference",
+      "source": "harness",
+      "harnessWorkload": "huge-file",
+      "arguments": ["--project", ".", "--pretty", "false"],
+      "expectedExitCode": 0,
+      "requireEmittedFiles": true
+    },
+    {
+      "id": "version",
+      "kind": "version",
+      "gate": "version-output",
+      "source": "none",
+      "arguments": ["--version"],
+      "expectedExitCode": 0
+    }
+  ]
+}
+
+
