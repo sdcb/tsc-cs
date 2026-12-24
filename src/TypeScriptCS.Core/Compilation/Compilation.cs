@@ -245,161 +245,257 @@ public sealed class Compiler
     private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        var projectSyntax = files.Select(static file => file.Syntax).ToArray();
+        var projectFileIndex = DeclarationEmitter.BuildProjectFileIndex(files.Select(static file => file.Syntax));
+        var emissionRoot = GetEmissionRoot(project, files);
+        var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var moduleResolver = new ModuleResolver(project.Options);
         var emitSkipped = false;
-        foreach (var file in files)
+        var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
+        if (files.Count <= 1 || maxDegree <= 1)
         {
-            if (file.IsDeclarationFile)
+            for (var index = 0; index < files.Count; index++)
             {
-                continue;
+                var result = GenerateFileEmit(
+                    project,
+                    files[index],
+                    relativePaths[index],
+                    projectFileIndex,
+                    resolveJsonModule,
+                    moduleResolver);
+                WriteFileEmit(result, emitted, utf8);
+                emitSkipped |= result.Skipped;
             }
 
-            if (file.IsJsonFile)
+            return emitSkipped;
+        }
+
+        // Generate independent files in bounded batches, then commit them in source order.
+        // This parallelizes parser-independent emit work while keeping emitted path ordering,
+        // overwrite semantics, and bounded peak memory identical to the serial loop.
+        var batchSize = maxDegree;
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
+        for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
+        {
+            var batchCount = Math.Min(batchSize, files.Count - batchStart);
+            var batchResults = new FileEmitResult[batchCount];
+            if (batchCount == 1)
             {
-                if (resolveJsonModule && project.Options.OutDir is not null)
-                {
-                    var relativeJson = GetRelativeSourcePath(project, files, file.Source.FilePath);
-                    var jsonOutputPath = Path.Combine(project.Options.OutDir, relativeJson);
-                    Directory.CreateDirectory(Path.GetDirectoryName(jsonOutputPath)!);
-                    if (!string.Equals(Path.GetFullPath(jsonOutputPath), Path.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                var fileIndex = batchStart;
+                batchResults[0] = GenerateFileEmit(
+                    project,
+                    files[fileIndex],
+                    relativePaths[fileIndex],
+                    projectFileIndex,
+                    resolveJsonModule,
+                    moduleResolver);
+            }
+            else
+            {
+                Parallel.For(
+                    0,
+                    batchCount,
+                    parallelOptions,
+                    offset =>
                     {
-                        var jsonBytes = File.ReadAllBytes(file.Source.FilePath);
-                        if (jsonBytes.Length > 0 && jsonBytes[^1] != (byte)'\n')
-                        {
-                            var terminated = new byte[jsonBytes.Length + 1];
-                            jsonBytes.CopyTo(terminated, 0);
-                            terminated[^1] = (byte)'\n';
-                            jsonBytes = terminated;
-                        }
-
-                        File.WriteAllBytes(jsonOutputPath, jsonBytes);
-                    }
-
-                    emitted.Add(jsonOutputPath);
-                }
-
-                continue;
+                        var fileIndex = batchStart + offset;
+                        batchResults[offset] = GenerateFileEmit(
+                            project,
+                            files[fileIndex],
+                            relativePaths[fileIndex],
+                            projectFileIndex,
+                            resolveJsonModule,
+                            moduleResolver);
+                    });
             }
 
-            var relative = GetRelativeSourcePath(project, files, file.Source.FilePath);
-            var relativeOutputDirectory = Path.GetDirectoryName(relative);
-            var outputDirectory = project.Options.OutDir is null
-                ? Path.GetDirectoryName(file.Source.FilePath)!
-                : project.Options.OutDir;
-            if (project.Options.OutDir is not null && !string.IsNullOrEmpty(relativeOutputDirectory))
+            foreach (var result in batchResults)
             {
-                outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
-            }
-
-            Directory.CreateDirectory(outputDirectory);
-            var baseName = Path.GetFileNameWithoutExtension(relative);
-            var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
-            if (!project.Options.EmitDeclarationOnly)
-            {
-                var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
-                var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
-                var javaScriptOptions = CreateJavaScriptEmitOptions(
-                    project.Options,
-                    ModuleFormatHelpers.GetJavaScriptEmitModuleKind(project.Options, file.Source.FilePath));
-                if (project.Options.SourceMap)
-                {
-                    var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
-                    var emitResult = new JavaScriptEmitter(javaScriptOptions).EmitWithSourceMap(
-                        file.Syntax,
-                        generatedFileName,
-                        sourcePathInMap,
-                        sourceContent,
-                        project.Options.InlineSources);
-                    File.WriteAllText(javaScriptPath, emitResult.JavaScript, utf8);
-                    var sourceMapPath = Path.Combine(outputDirectory, emitResult.SourceMapFileName);
-                    File.WriteAllText(sourceMapPath, emitResult.SourceMap, utf8);
-                    emitted.Add(javaScriptPath);
-                    emitted.Add(sourceMapPath);
-                }
-                else
-                {
-                    File.WriteAllText(javaScriptPath, new JavaScriptEmitter(javaScriptOptions).Emit(file.Syntax), utf8);
-                    emitted.Add(javaScriptPath);
-                }
-            }
-
-            if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
-            {
-                var declarationOutputDirectory = outputDirectory;
-                if (project.Options.DeclarationDir is not null)
-                {
-                    declarationOutputDirectory = project.Options.DeclarationDir;
-                    if (!string.IsNullOrEmpty(relativeOutputDirectory))
-                    {
-                        declarationOutputDirectory = Path.Combine(declarationOutputDirectory, relativeOutputDirectory);
-                    }
-                }
-
-                Directory.CreateDirectory(declarationOutputDirectory);
-                var declarationDiagnosticCount = file.Diagnostics.Count;
-                var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
-                var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
-                var declarationSourcePathInMap = Path.GetRelativePath(declarationOutputDirectory, file.Source.FilePath).Replace('\\', '/');
-                var strictNullChecks = project.Options.EffectiveStrictNullChecks;
-                if (project.Options.DeclarationMap)
-                {
-                    // The pinned oracle ignores inlineSources for declaration maps
-                    // (internal/compiler/emitter.go emitDeclarationFile).
-                    var emitResult = new DeclarationEmitter(
-                        strictNullChecks,
-                        projectSyntax,
-                        project.Options.Module,
-                        resolveJsonModule,
-                        moduleResolver,
-                        file.Diagnostics).EmitWithSourceMap(
-                        file.Syntax,
-                        declarationFileName,
-                        declarationSourcePathInMap);
-                    if (file.Diagnostics.Count > declarationDiagnosticCount)
-                    {
-                        file.Diagnostics.SortAndDeduplicate();
-                        emitSkipped = true;
-                        continue;
-                    }
-                    // The pinned oracle forwards sourceRoot/mapRoot to declaration maps even
-                    // though DeclarationEmitter's current signature does not accept them.
-                    var declaration = ApplyDeclarationMapRoot(
-                        emitResult.Declaration,
-                        project.Options.MapRoot,
-                        declarationFileName);
-                    var declarationSourceMap = ApplySourceMapSourceRoot(
-                        emitResult.SourceMap,
-                        project.Options.SourceRoot);
-                    File.WriteAllText(declarationPath, declaration, utf8);
-                    var declarationMapPath = Path.Combine(declarationOutputDirectory, emitResult.SourceMapFileName);
-                    File.WriteAllText(declarationMapPath, declarationSourceMap, utf8);
-                    emitted.Add(declarationPath);
-                    emitted.Add(declarationMapPath);
-                }
-                else
-                {
-                    var declaration = new DeclarationEmitter(
-                        strictNullChecks,
-                        projectSyntax,
-                        project.Options.Module,
-                        resolveJsonModule,
-                        moduleResolver,
-                        file.Diagnostics).Emit(file.Syntax);
-                    if (file.Diagnostics.Count > declarationDiagnosticCount)
-                    {
-                        file.Diagnostics.SortAndDeduplicate();
-                        emitSkipped = true;
-                        continue;
-                    }
-                    File.WriteAllText(declarationPath, declaration, utf8);
-                    emitted.Add(declarationPath);
-                }
+                WriteFileEmit(result, emitted, utf8);
+                emitSkipped |= result.Skipped;
             }
         }
 
         return emitSkipped;
+    }
+
+    private sealed record EmitArtifact(string Path, string? Text, byte[]? Bytes);
+
+    private sealed record FileEmitResult(List<EmitArtifact> Artifacts, bool Skipped);
+
+    private static FileEmitResult GenerateFileEmit(
+        CompilerProject project,
+        FileCompilation file,
+        string relative,
+        Dictionary<string, SourceFileSyntax> projectFileIndex,
+        bool resolveJsonModule,
+        ModuleResolver moduleResolver)
+    {
+        var artifacts = new List<EmitArtifact>(2);
+        if (file.IsDeclarationFile)
+        {
+            return new FileEmitResult(artifacts, Skipped: false);
+        }
+
+        if (file.IsJsonFile)
+        {
+            if (resolveJsonModule && project.Options.OutDir is not null)
+            {
+                var jsonOutputPath = Path.Combine(project.Options.OutDir, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(jsonOutputPath)!);
+                if (!string.Equals(Path.GetFullPath(jsonOutputPath), Path.GetFullPath(file.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                {
+                    var jsonBytes = File.ReadAllBytes(file.Source.FilePath);
+                    if (jsonBytes.Length > 0 && jsonBytes[^1] != (byte)'\n')
+                    {
+                        var terminated = new byte[jsonBytes.Length + 1];
+                        jsonBytes.CopyTo(terminated, 0);
+                        terminated[^1] = (byte)'\n';
+                        jsonBytes = terminated;
+                    }
+
+                    artifacts.Add(new EmitArtifact(jsonOutputPath, Text: null, Bytes: jsonBytes));
+                }
+                else
+                {
+                    artifacts.Add(new EmitArtifact(jsonOutputPath, Text: null, Bytes: null));
+                }
+            }
+
+            return new FileEmitResult(artifacts, Skipped: false);
+        }
+
+        var relativeOutputDirectory = Path.GetDirectoryName(relative);
+        var outputDirectory = project.Options.OutDir is null
+            ? Path.GetDirectoryName(file.Source.FilePath)!
+            : project.Options.OutDir;
+        if (project.Options.OutDir is not null && !string.IsNullOrEmpty(relativeOutputDirectory))
+        {
+            outputDirectory = Path.Combine(outputDirectory, relativeOutputDirectory);
+        }
+
+        Directory.CreateDirectory(outputDirectory);
+        var baseName = Path.GetFileNameWithoutExtension(relative);
+        var sourcePathInMap = Path.GetRelativePath(outputDirectory, file.Source.FilePath).Replace('\\', '/');
+        if (!project.Options.EmitDeclarationOnly)
+        {
+            var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
+            var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
+            var javaScriptOptions = CreateJavaScriptEmitOptions(
+                project.Options,
+                ModuleFormatHelpers.GetJavaScriptEmitModuleKind(project.Options, file.Source.FilePath));
+            if (project.Options.SourceMap)
+            {
+                var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
+                var emitResult = new JavaScriptEmitter(javaScriptOptions).EmitWithSourceMap(
+                    file.Syntax,
+                    generatedFileName,
+                    sourcePathInMap,
+                    sourceContent,
+                    project.Options.InlineSources);
+                artifacts.Add(new EmitArtifact(javaScriptPath, emitResult.JavaScript, Bytes: null));
+                artifacts.Add(new EmitArtifact(
+                    Path.Combine(outputDirectory, emitResult.SourceMapFileName),
+                    emitResult.SourceMap,
+                    Bytes: null));
+            }
+            else
+            {
+                artifacts.Add(new EmitArtifact(
+                    javaScriptPath,
+                    new JavaScriptEmitter(javaScriptOptions).Emit(file.Syntax),
+                    Bytes: null));
+            }
+        }
+
+        if (project.Options.Declaration || project.Options.EmitDeclarationOnly)
+        {
+            var declarationOutputDirectory = outputDirectory;
+            if (project.Options.DeclarationDir is not null)
+            {
+                declarationOutputDirectory = project.Options.DeclarationDir;
+                if (!string.IsNullOrEmpty(relativeOutputDirectory))
+                {
+                    declarationOutputDirectory = Path.Combine(declarationOutputDirectory, relativeOutputDirectory);
+                }
+            }
+
+            Directory.CreateDirectory(declarationOutputDirectory);
+            var declarationDiagnosticCount = file.Diagnostics.Count;
+            var declarationFileName = baseName + GetDeclarationOutputExtension(file.Source.FilePath);
+            var declarationPath = Path.Combine(declarationOutputDirectory, declarationFileName);
+            var declarationSourcePathInMap = Path.GetRelativePath(declarationOutputDirectory, file.Source.FilePath).Replace('\\', '/');
+            var strictNullChecks = project.Options.EffectiveStrictNullChecks;
+            if (project.Options.DeclarationMap)
+            {
+                // The pinned oracle ignores inlineSources for declaration maps
+                // (internal/compiler/emitter.go emitDeclarationFile).
+                var emitResult = new DeclarationEmitter(
+                    strictNullChecks,
+                    projectFileIndex,
+                    project.Options.Module,
+                    resolveJsonModule,
+                    moduleResolver,
+                    file.Diagnostics).EmitWithSourceMap(
+                    file.Syntax,
+                    declarationFileName,
+                    declarationSourcePathInMap);
+                if (file.Diagnostics.Count > declarationDiagnosticCount)
+                {
+                    file.Diagnostics.SortAndDeduplicate();
+                    return new FileEmitResult(artifacts, Skipped: true);
+                }
+                // The pinned oracle forwards sourceRoot/mapRoot to declaration maps even
+                // though DeclarationEmitter's current signature does not accept them.
+                var declaration = ApplyDeclarationMapRoot(
+                    emitResult.Declaration,
+                    project.Options.MapRoot,
+                    declarationFileName);
+                var declarationSourceMap = ApplySourceMapSourceRoot(
+                    emitResult.SourceMap,
+                    project.Options.SourceRoot);
+                artifacts.Add(new EmitArtifact(declarationPath, declaration, Bytes: null));
+                artifacts.Add(new EmitArtifact(
+                    Path.Combine(declarationOutputDirectory, emitResult.SourceMapFileName),
+                    declarationSourceMap,
+                    Bytes: null));
+            }
+            else
+            {
+                var declaration = new DeclarationEmitter(
+                    strictNullChecks,
+                    projectFileIndex,
+                    project.Options.Module,
+                    resolveJsonModule,
+                    moduleResolver,
+                    file.Diagnostics).Emit(file.Syntax);
+                if (file.Diagnostics.Count > declarationDiagnosticCount)
+                {
+                    file.Diagnostics.SortAndDeduplicate();
+                    return new FileEmitResult(artifacts, Skipped: true);
+                }
+                artifacts.Add(new EmitArtifact(declarationPath, declaration, Bytes: null));
+            }
+        }
+
+        return new FileEmitResult(artifacts, Skipped: false);
+    }
+
+    private static void WriteFileEmit(FileEmitResult result, List<string> emitted, UTF8Encoding utf8)
+    {
+        foreach (var artifact in result.Artifacts)
+        {
+            if (artifact.Bytes is not null)
+            {
+                File.WriteAllBytes(artifact.Path, artifact.Bytes);
+            }
+            else if (artifact.Text is not null)
+            {
+                File.WriteAllText(artifact.Path, artifact.Text, utf8);
+            }
+
+            emitted.Add(artifact.Path);
+        }
     }
 
     private static JavaScriptEmitOptions CreateJavaScriptEmitOptions(CompilerOptions options, string moduleKind) =>
@@ -547,7 +643,7 @@ public sealed class Compiler
         return builder.ToString();
     }
 
-    private static string GetRelativeSourcePath(CompilerProject project, IReadOnlyList<FileCompilation> files, string sourcePath)
+    private static string GetEmissionRoot(CompilerProject project, IReadOnlyList<FileCompilation> files)
     {
         var root = project.Options.RootDir;
         if (root is null)
@@ -563,7 +659,7 @@ public sealed class Compiler
                     : project.Directory;
         }
 
-        return Path.GetRelativePath(root, sourcePath);
+        return root;
     }
 
     private static string GetCommonDirectory(IEnumerable<string> directories)

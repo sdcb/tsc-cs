@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 
 namespace TypeScriptCS.Project;
@@ -56,7 +57,7 @@ internal sealed class PackageJsonLookup
         CommentHandling = JsonCommentHandling.Skip,
     };
 
-    private readonly Dictionary<string, PackageJsonInfo> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PackageJsonInfo> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     public PackageJsonInfo Get(string packageDirectory)
     {
@@ -110,8 +111,7 @@ internal sealed class PackageJsonLookup
             }
         }
 
-        _cache[normalizedDirectory] = info;
-        return info;
+        return _cache.GetOrAdd(normalizedDirectory, info);
     }
 
     public PackageJsonInfo? GetScopeForDirectory(string directory)

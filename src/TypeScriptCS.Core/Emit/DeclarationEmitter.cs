@@ -44,7 +44,7 @@ public sealed partial class DeclarationEmitter
     private readonly Dictionary<FunctionDeclarationSyntax, DeclaredType> _functionReturnCache = [];
     private readonly Dictionary<(SourceFileSyntax File, string Name), DeclaredType> _topLevelTypes = [];
     private readonly HashSet<(SourceFileSyntax File, string Name)> _inferringTopLevel = [];
-    private readonly Dictionary<string, SourceFileSyntax> _projectFilesByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SourceFileSyntax> _projectFilesByPath;
     private readonly Dictionary<SourceFileSyntax, FileDeclarationIndex> _fileIndexCache = [];
     private bool _sawNonExportedDeclaration;
     private bool _hasExternalModuleIndicator;
@@ -77,22 +77,52 @@ public sealed partial class DeclarationEmitter
         _resolveJsonModule = resolveJsonModule;
         _moduleResolver = moduleResolver ?? ModuleResolver.Default;
         _diagnostics = diagnostics;
-        if (projectSyntax is not null)
-        {
-            foreach (var file in projectSyntax)
-            {
-                _projectFilesByPath[NormalizeProjectPath(file.Source.FilePath)] = file;
-            }
-        }
+        _projectFilesByPath = BuildProjectFileIndex(projectSyntax);
 
         _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
         _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter, ResolveDeclaredTypeName);
     }
 
+    internal DeclarationEmitter(
+        bool strictNullChecks,
+        Dictionary<string, SourceFileSyntax> projectFilesByPath,
+        string? moduleKind,
+        bool resolveJsonModule,
+        ModuleResolver moduleResolver,
+        DiagnosticBag diagnostics)
+    {
+        _strictNullChecks = strictNullChecks;
+        _moduleKind = string.IsNullOrWhiteSpace(moduleKind) ? null : moduleKind.Trim().ToLowerInvariant();
+        _resolveJsonModule = resolveJsonModule;
+        _moduleResolver = moduleResolver;
+        _diagnostics = diagnostics;
+        _projectFilesByPath = projectFilesByPath;
+        _typePrinter = new TypePrinter(_writer, EnterNode, ExitNode);
+        _declaredTypePrinter = new DeclaredTypePrinter(_writer, _typePrinter, ResolveDeclaredTypeName);
+    }
+
+    internal static Dictionary<string, SourceFileSyntax> BuildProjectFileIndex(IEnumerable<SourceFileSyntax>? projectSyntax)
+    {
+        var index = new Dictionary<string, SourceFileSyntax>(StringComparer.OrdinalIgnoreCase);
+        if (projectSyntax is not null)
+        {
+            foreach (var file in projectSyntax)
+            {
+                index[NormalizeProjectPath(file.Source.FilePath)] = file;
+            }
+        }
+
+        return index;
+    }
+
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
-        _projectFilesByPath[NormalizeProjectPath(sourceFile.Source.FilePath)] = sourceFile;
+        var normalizedSourcePath = NormalizeProjectPath(sourceFile.Source.FilePath);
+        if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
+        {
+            _projectFilesByPath[normalizedSourcePath] = sourceFile;
+        }
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         EmitLeadingLibReferenceDirectives(sourceFile);
         if (!sourceFile.IsExternalModule)
