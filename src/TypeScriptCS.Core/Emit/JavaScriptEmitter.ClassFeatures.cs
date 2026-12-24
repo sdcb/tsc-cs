@@ -1493,6 +1493,7 @@ public sealed partial class JavaScriptEmitter
                     EmitLegacyClassDecorators(classDeclaration!, legacyLocalName!);
                     if (legacyClassAlias && (modifiers & SyntaxModifiers.Export) != 0)
                     {
+                        _emittedEsmModuleIndicator = true;
                         if ((modifiers & SyntaxModifiers.Default) != 0)
                         {
                             _writer.Write("export default ");

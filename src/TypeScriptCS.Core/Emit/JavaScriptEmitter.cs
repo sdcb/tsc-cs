@@ -62,7 +62,7 @@ public sealed partial class JavaScriptEmitter
         PreAnalyzeSourceFile(sourceFile);
         PrepareEnumDeclarationFeatures(sourceFile.Statements);
         PrepareObjectRestAssignmentsForSourceFile(sourceFile);
-        var emittedRuntimeStatement = false;
+        _emittedEsmModuleIndicator = false;
         var startIndex = 0;
         HashSet<string>? unusedImportIdentifiers = null;
         if (sourceFile.IsExternalModule && !_isCommonJs)
@@ -116,7 +116,6 @@ public sealed partial class JavaScriptEmitter
                 EmitHoistedTempDeclarations();
             }
 
-            emittedRuntimeStatement = true;
         }
         else if (!sourceFile.IsExternalModule && !jsxRuntimeImport)
         {
@@ -139,7 +138,6 @@ public sealed partial class JavaScriptEmitter
             EmitRequestedHelpers();
             EmitObjectRestFileHoistedTemps();
             EmitHoistedTempDeclarations();
-            emittedRuntimeStatement = true;
         }
         else
         {
@@ -172,13 +170,14 @@ public sealed partial class JavaScriptEmitter
             }
 
             if (statement is ImportDeclarationSyntax import &&
-                (IsTypeOnlyImport(import) || ShouldElideUnusedValueImport(import, sourceFile, ref unusedImportIdentifiers)))
+                ShouldEraseEsmImport(import, sourceFile, ref unusedImportIdentifiers))
             {
                 WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
             }
 
-            if (statement is ExportDeclarationSyntax export && export.IsTypeOnly)
+            if (statement is ExportDeclarationSyntax export &&
+                (export.IsTypeOnly || (_cjsPlan?.IsActive != true && ShouldEraseEsmExport(export))))
             {
                 WriteLeadingLineComments(statement, referenceDirectivesOnly: true);
                 continue;
@@ -193,7 +192,6 @@ public sealed partial class JavaScriptEmitter
             if (_hasUsingTransform && _cjsPlan?.IsActive != true && statement is VariableStatementSyntax { DeclarationList.IsUsing: true })
             {
                 EmitStatementListFrom(sourceFile.Statements, isTopLevel: true, statementIndex, usingScratch: false);
-                emittedRuntimeStatement = true;
                 break;
             }
 
@@ -220,27 +218,19 @@ public sealed partial class JavaScriptEmitter
                     _commonJsTopLevelSpans.Add(new CommonJsTopLevelSpan(statement, mappingStartLine, _writer.CurrentLine));
                 }
 
-                if (statement is not ModuleDeclarationSyntax ||
-                    ShouldEmitNamespaceDeclaration((ModuleDeclarationSyntax)statement))
-                {
-                    emittedRuntimeStatement = true;
-                }
                 continue;
             }
 
             WriteLeadingLineComments(statement);
             EmitStatement(statement);
             WriteTrailingLineComment(statement);
-            if (statement is not ModuleDeclarationSyntax ||
-                ShouldEmitNamespaceDeclaration((ModuleDeclarationSyntax)statement))
-            {
-                emittedRuntimeStatement = true;
-            }
         }
 
         EmitCjsExportEqualsIfNeeded();
 
-        if (!emittedRuntimeStatement && sourceFile.IsExternalModule && !_isCommonJs)
+        // The oracle keeps an external module's runtime identity by appending `export {};`
+        // whenever elision removes every emitted import/export clause or declaration.
+        if (!_emittedEsmModuleIndicator && sourceFile.IsExternalModule && !_isCommonJs)
         {
             _writer.WriteLine("export {};");
         }
@@ -278,6 +268,67 @@ public sealed partial class JavaScriptEmitter
 
         unusedImportIdentifiers ??= GetValueIdentifierNamesOutsideImports(sourceFile);
         return IsUnusedImport(import, unusedImportIdentifiers);
+    }
+
+    private bool ShouldEraseEsmImport(
+        ImportDeclarationSyntax import,
+        SourceFileSyntax sourceFile,
+        ref HashSet<string>? unusedImportIdentifiers)
+    {
+        // `import type` declarations never survive into runtime output.
+        if (import.IsTypeOnly)
+        {
+            return true;
+        }
+
+        // Provenance: with verbatimModuleSyntax the pinned oracle keeps every non-`import type`
+        // declaration; type-only named specifiers are removed later and an all-type clause
+        // becomes `import {} from "..."` (see EmitImportDeclaration).
+        if (_semanticElisionSuppressed)
+        {
+            return false;
+        }
+
+        if (import.DefaultImport is null && import.NamespaceImport is null)
+        {
+            // Under default elision an empty `{}` clause and an all-`type` named clause carry
+            // no runtime binding, so the whole import declaration is erased before link-time
+            // side-effect evaluation.
+            if ((import.NamedImports.Count == 0 && import.HasNamedImportsClause) ||
+                (import.NamedImports.Count > 0 && import.NamedImports.All(static item => item.IsTypeOnly)))
+            {
+                return true;
+            }
+        }
+
+        return ShouldElideUnusedValueImport(import, sourceFile, ref unusedImportIdentifiers);
+    }
+
+    private bool ShouldEraseEsmExport(ExportDeclarationSyntax export)
+    {
+        if (export.IsTypeOnly)
+        {
+            return true;
+        }
+
+        if (_semanticElisionSuppressed)
+        {
+            return false;
+        }
+
+        if (export.NamespaceExport is not null)
+        {
+            return false;
+        }
+
+        if (export.NamedExports.Count == 0)
+        {
+            return export.ModuleSpecifier is not null && !IsStarExportClause(export, export.Span.End);
+        }
+
+        // Re-export specifiers cannot be guessed from local value usage: the link-time
+        // runtime export set decides whether each named re-export survives elision.
+        return !export.NamedExports.Any(specifier => ShouldEmitExportSpecifier(export, specifier));
     }
 
     public JavaScriptEmitResult EmitWithSourceMap(
@@ -1163,6 +1214,27 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(';');
                     ExitNode(importEquals);
                     _writer.WriteLine();
+                }
+
+                break;
+            case ExportAssignmentSyntax assignment:
+                if (!assignment.IsExportEquals)
+                {
+                    if (!IsTypeOnlyDefaultExport(assignment, _sourceFile))
+                    {
+                        _writer.Write("export default ");
+                        WriteExpression(assignment.Expression);
+                        _writer.Write(';');
+                        ExitNode(assignment);
+                        _writer.WriteLine();
+                        _emittedEsmModuleIndicator = true;
+                    }
+                }
+                else if (!_isCommonJs)
+                {
+                    // Preserve the legacy raw fallback for invalid ESM `export =` forms;
+                    // CommonJS external modules lower this assignment in EmitCommonJsTopLevelStatement.
+                    _writer.WriteLine(assignment.Text);
                 }
 
                 break;
@@ -3036,7 +3108,6 @@ public sealed partial class JavaScriptEmitter
                     conditional.WhenFalse.Span.Start,
                     ":");
                 var lineBreakBeforeQuestion = questionPos >= 0 &&
-                    !ConditionEmitsLoweredConditional(conditional.Condition) &&
                     HasLineBreakBetween(conditional.Source, conditionEnd, questionPos);
                 var lineBreakAfterQuestion = questionPos >= 0 &&
                     HasLineBreakBetween(conditional.Source, questionPos + 1, conditional.WhenTrue.Span.Start);
@@ -4169,27 +4240,90 @@ public sealed partial class JavaScriptEmitter
     {
         if (binary.OperatorToken == SyntaxKind.CommaToken)
         {
-            if (HasLineBreakBetween(binary.Left, binary.Right))
+            var commaPosition = SourceMapRanges.FindToken(
+                binary.Source,
+                binary.Left.Span.End,
+                binary.Right.Span.Start,
+                ",");
+            if (commaPosition < 0)
             {
-                _writer.WriteLine();
-                _writer.Indent();
-                _writer.Write(',');
-                _writer.WriteLine();
-                _writer.Indent();
+                // Recovery-synthesized comma (for example adjacent JSX expressions) has no
+                // source token; keep the legacy layout tied to the line break in the span gap.
+                if (HasLineBreakBetween(binary.Left, binary.Right))
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
+                    _writer.Write(',');
+                    _writer.WriteLine();
+                    _writer.Indent();
+                    WriteExpressionForContext(
+                        binary.Right,
+                        parenthesizeLoweredConditional: false,
+                        needsValue: needsValue);
+                    _writer.Unindent();
+                    _writer.Unindent();
+                    return;
+                }
+
+                _writer.Write(", ");
                 WriteExpressionForContext(
                     binary.Right,
                     parenthesizeLoweredConditional: false,
                     needsValue: needsValue);
-                _writer.Unindent();
+                return;
+            }
+
+            var lineBreakBeforeComma = commaPosition >= 0 &&
+                HasLineBreakBetween(binary.Source, binary.Left.Span.End, commaPosition);
+            var lineBreakAfterComma = HasLineBreakBetween(binary.Source, commaPosition + 1, binary.Right.Span.Start);
+            if (lineBreakBeforeComma)
+            {
+                _writer.WriteLine();
+                _writer.Indent();
+                _writer.Write(',');
+                if (lineBreakAfterComma)
+                {
+                    _writer.WriteLine();
+                    _writer.Indent();
+                }
+                else
+                {
+                    _writer.Write(' ');
+                }
+
+                WriteExpressionForContext(
+                    binary.Right,
+                    parenthesizeLoweredConditional: false,
+                    needsValue: needsValue);
+                if (lineBreakAfterComma)
+                {
+                    _writer.Unindent();
+                }
+
                 _writer.Unindent();
                 return;
             }
 
-            _writer.Write(", ");
+            _writer.Write(',');
+            if (lineBreakAfterComma)
+            {
+                _writer.WriteLine();
+                _writer.Indent();
+            }
+            else
+            {
+                _writer.Write(' ');
+            }
+
             WriteExpressionForContext(
                 binary.Right,
                 parenthesizeLoweredConditional: false,
                 needsValue: needsValue);
+            if (lineBreakAfterComma)
+            {
+                _writer.Unindent();
+            }
+
             return;
         }
 
@@ -4484,6 +4618,11 @@ public sealed partial class JavaScriptEmitter
     {
         if ((modifiers & SyntaxModifiers.Export) != 0)
         {
+            if (!_isCommonJs && (_namespaceScopesStorage is null || _namespaceScopesStorage.Count == 0))
+            {
+                _emittedEsmModuleIndicator = true;
+            }
+
             if (_sourceMap is not null && node is not null)
             {
                 var exportPosition = SourceMapRanges.FindToken(node.Source, node.Span.Start, node.Span.End, "export");
@@ -4526,16 +4665,12 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitImportDeclaration(ImportDeclarationSyntax import)
     {
-        if (import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0)
-        {
-            _writer.Write("import ");
-            WriteEsmModuleSpecifier(import.ModuleSpecifier);
-            EmitImportAttributesSyntax(import.ImportAttributes);
-            _writer.WriteLine(";");
-            return;
-        }
-
-        var allowElision = !_jsxAutomaticMode &&
+        var bareSideEffect = import.DefaultImport is null &&
+            import.NamespaceImport is null &&
+            import.NamedImports.Count == 0 &&
+            !import.HasNamedImportsClause;
+        var allowElision = !_semanticElisionSuppressed &&
+            !_jsxAutomaticMode &&
             !HasConfiguredJsxValueReferences() &&
             !(_options.ExperimentalDecorators && _options.EmitDecoratorMetadata);
         var usedNames = allowElision ? GetValueImportUsageNames() : null;
@@ -4547,12 +4682,96 @@ public sealed partial class JavaScriptEmitter
             .Where(specifier => !specifier.IsTypeOnly &&
                 (usedNames is null || usedNames.Contains(specifier.LocalName.Value)))
             .ToArray();
-        if (!emitDefault && !emitNamespace && valueImports.Length == 0)
+        var preserveEmptyNamedClause = _semanticElisionSuppressed &&
+            valueImports.Length == 0 &&
+            (import.HasNamedImportsClause || import.NamedImports.Count > 0);
+        var emitEmptyClause = false;
+        if (!bareSideEffect && !emitDefault && !emitNamespace && valueImports.Length == 0)
         {
-            return;
+            if (!_semanticElisionSuppressed)
+            {
+                return;
+            }
+
+            // Verbatim module syntax preserves the declaration's side effect even when all
+            // named specifiers were type-only (or the source wrote `import {}`): the oracle
+            // prints an empty named clause rather than dropping the module reference.
+            emitEmptyClause = true;
+        }
+
+        var source = import.Source;
+        var modulePosition = _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindText(source, import.Span.Start, import.Span.End, import.ModuleSpecifier);
+        var searchEnd = modulePosition >= 0 ? modulePosition : import.Span.End;
+        var importKeywordPosition = _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindToken(source, import.Span.Start, searchEnd, "import");
+        var clauseStart = importKeywordPosition >= 0
+            ? SourceMapRanges.SkipTrivia(source, importKeywordPosition + 6, searchEnd)
+            : -1;
+        var openBracePosition = -1;
+        var clauseEnd = -1;
+        if (_sourceMap is not null)
+        {
+            if (import.NamedImports.Count > 0 || import.HasNamedImportsClause)
+            {
+                openBracePosition = clauseStart >= 0
+                    ? SourceMapRanges.FindByteForward(source, clauseStart, searchEnd, (byte)'{')
+                    : -1;
+                var closeBracePosition = openBracePosition >= 0
+                    ? SourceMapRanges.FindByteForward(source, openBracePosition + 1, searchEnd, (byte)'}')
+                    : -1;
+                if (closeBracePosition >= 0)
+                {
+                    clauseEnd = closeBracePosition + 1;
+                }
+            }
+            else if (import.NamespaceImport is not null)
+            {
+                clauseEnd = SourceMapRanges.GetEnd(import.NamespaceImport);
+            }
+            else if (import.DefaultImport is not null)
+            {
+                clauseEnd = SourceMapRanges.GetEnd(import.DefaultImport);
+            }
         }
 
         _writer.Write("import ");
+        if (clauseStart >= 0)
+        {
+            MapSourcePosition(clauseStart);
+        }
+
+        if (bareSideEffect)
+        {
+            WriteMappedEsmModuleSpecifier(modulePosition, import.ModuleSpecifier);
+            EmitImportAttributesSyntax(import.ImportAttributes);
+            _writer.Write(';');
+            ExitNode(import);
+            _writer.WriteLine();
+            _emittedEsmModuleIndicator = true;
+            return;
+        }
+
+        if (emitEmptyClause)
+        {
+            _writer.Write("{}");
+            if (clauseEnd >= 0)
+            {
+                MapSourcePosition(clauseEnd);
+            }
+
+            _writer.Write(" from ");
+            WriteMappedEsmModuleSpecifier(modulePosition, import.ModuleSpecifier);
+            EmitImportAttributesSyntax(import.ImportAttributes);
+            _writer.Write(';');
+            ExitNode(import);
+            _writer.WriteLine();
+            _emittedEsmModuleIndicator = true;
+            return;
+        }
+
         var hasClause = false;
         if (emitDefault)
         {
@@ -4567,47 +4786,80 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(", ");
             }
 
+            if (_sourceMap is not null)
+            {
+                var starPosition = SourceMapRanges.FindByteForward(
+                    source,
+                    Math.Max(0, clauseStart),
+                    import.NamespaceImport!.Span.Start,
+                    (byte)'*');
+                if (starPosition >= 0)
+                {
+                    MapSourcePosition(starPosition);
+                }
+            }
+
             _writer.Write("* as ");
             WriteIdentifier(import.NamespaceImport!);
             hasClause = true;
         }
 
-        if (valueImports.Length > 0)
+        if (valueImports.Length > 0 || preserveEmptyNamedClause)
         {
             if (hasClause)
             {
                 _writer.Write(", ");
             }
 
-            _writer.Write("{ ");
-            for (var i = 0; i < valueImports.Length; i++)
+            if (openBracePosition >= 0)
             {
-                if (i > 0)
-                {
-                    _writer.Write(", ");
-                }
-
-                WriteIdentifier(valueImports[i].ImportedName);
-                if (!valueImports[i].LocalName.Source.SpanEquals(valueImports[i].LocalName.Span, valueImports[i].ImportedName.Span))
-                {
-                    _writer.Write(" as ");
-                    WriteIdentifier(valueImports[i].LocalName);
-                }
+                MapSourcePosition(openBracePosition);
             }
 
-            if (import.NamedImports.Count > 0 &&
-                HasTrailingCommaAfterItem(import, import.NamedImports[^1]))
+            if (valueImports.Length == 0)
             {
-                _writer.Write(',');
+                _writer.Write("{}");
             }
+            else
+            {
+                _writer.Write("{ ");
+                for (var i = 0; i < valueImports.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        _writer.Write(", ");
+                    }
 
-            _writer.Write(" }");
+                    WriteIdentifier(valueImports[i].ImportedName);
+                    if (!valueImports[i].LocalName.Source.SpanEquals(valueImports[i].LocalName.Span, valueImports[i].ImportedName.Span))
+                    {
+                        _writer.Write(" as ");
+                        WriteIdentifier(valueImports[i].LocalName);
+                    }
+                }
+
+                if (import.NamedImports.Count > 0 &&
+                    HasTrailingCommaAfterItem(import, import.NamedImports[^1]))
+                {
+                    _writer.Write(',');
+                }
+
+                _writer.Write(" }");
+            }
+        }
+
+        if (clauseEnd >= 0)
+        {
+            MapSourcePosition(clauseEnd);
         }
 
         _writer.Write(" from ");
-        WriteEsmModuleSpecifier(import.ModuleSpecifier);
+        WriteMappedEsmModuleSpecifier(modulePosition, import.ModuleSpecifier);
         EmitImportAttributesSyntax(import.ImportAttributes);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(import);
+        _writer.WriteLine();
+        _emittedEsmModuleIndicator = true;
     }
 
     private void EmitExportDeclaration(ExportDeclarationSyntax export)
@@ -4617,52 +4869,142 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        var source = export.Source;
+        var modulePosition = export.ModuleSpecifier is null || _sourceMap is null
+            ? -1
+            : SourceMapRanges.FindText(source, export.Span.Start, export.Span.End, export.ModuleSpecifier);
+        var searchEnd = modulePosition >= 0 ? modulePosition : export.Span.End;
+
         if (export.NamespaceExport is not null)
         {
-            _writer.Write("export * as ");
+            _writer.Write("export ");
+            if (_sourceMap is not null)
+            {
+                var starPosition = SourceMapRanges.FindByteForward(source, export.Span.Start, searchEnd, (byte)'*');
+                if (starPosition >= 0)
+                {
+                    MapSourcePosition(starPosition);
+                }
+            }
+
+            _writer.Write("* as ");
             WriteIdentifier(export.NamespaceExport);
             if (export.ModuleSpecifier is not null)
             {
                 _writer.Write(" from ");
-                WriteEsmModuleSpecifier(export.ModuleSpecifier);
+                WriteMappedEsmModuleSpecifier(modulePosition, export.ModuleSpecifier);
             }
 
             EmitImportAttributesSyntax(export.ImportAttributes);
-            _writer.WriteLine(";");
+            _writer.Write(';');
+            ExitNode(export);
+            _writer.WriteLine();
+            _emittedEsmModuleIndicator = true;
             return;
         }
+
+        var openBracePosition = SourceMapRanges.FindByteForward(source, export.Span.Start, searchEnd, (byte)'{');
+        var closeBracePosition = openBracePosition >= 0
+            ? SourceMapRanges.FindLastByte(source, openBracePosition + 1, searchEnd, (byte)'}')
+            : -1;
 
         if (export.NamedExports.Count == 0)
         {
-            _writer.Write(export.ModuleSpecifier is null ? "export {}" : "export * from ");
-            if (export.ModuleSpecifier is not null)
+            if (export.ModuleSpecifier is null || IsStarExportClause(export, searchEnd))
             {
-                WriteEsmModuleSpecifier(export.ModuleSpecifier);
+                _writer.Write("export ");
+                if (openBracePosition >= 0)
+                {
+                    MapSourcePosition(openBracePosition);
+                }
+
+                if (export.ModuleSpecifier is null)
+                {
+                    _writer.Write("{}");
+                    if (closeBracePosition >= 0)
+                    {
+                        MapSourcePosition(closeBracePosition + 1);
+                    }
+                }
+                else
+                {
+                    _writer.Write("* from ");
+                    WriteMappedEsmModuleSpecifier(modulePosition, export.ModuleSpecifier);
+                }
+
+                EmitImportAttributesSyntax(export.ImportAttributes);
+                _writer.Write(';');
+                ExitNode(export);
+                _writer.WriteLine();
+                _emittedEsmModuleIndicator = true;
+                return;
             }
 
-            EmitImportAttributesSyntax(export.ImportAttributes);
-            _writer.WriteLine(";");
-            return;
-        }
-
-        var valueExports = export.NamedExports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
-        if (valueExports.Length == 0)
-        {
-            if (export.ModuleSpecifier is not null)
+            // `export {} from "x"` only survives verbatim module syntax; default elision
+            // drops the empty re-export declaration entirely.
+            if (!_semanticElisionSuppressed)
             {
                 return;
             }
 
-            _writer.WriteLine("export {};");
+            _writer.Write("export ");
+            if (openBracePosition >= 0)
+            {
+                MapSourcePosition(openBracePosition);
+            }
+
+            _writer.Write("{}");
+            if (closeBracePosition >= 0)
+            {
+                MapSourcePosition(closeBracePosition + 1);
+            }
+
+            _writer.Write(" from ");
+            WriteMappedEsmModuleSpecifier(modulePosition, export.ModuleSpecifier);
+            EmitImportAttributesSyntax(export.ImportAttributes);
+            _writer.Write(';');
+            ExitNode(export);
+            _writer.WriteLine();
+            _emittedEsmModuleIndicator = true;
             return;
         }
 
-        _writer.Write("export { ");
-        var openBracePosition = SourceMapRanges.FindToken(
-            export.Source,
-            export.Span.Start,
-            valueExports[0].LocalName.Span.Start,
-            "{");
+        var valueExports = export.NamedExports.Where(specifier => ShouldEmitExportSpecifier(export, specifier)).ToArray();
+        if (valueExports.Length == 0)
+        {
+            if (_semanticElisionSuppressed && export.ModuleSpecifier is not null)
+            {
+                _writer.Write("export ");
+                if (openBracePosition >= 0)
+                {
+                    MapSourcePosition(openBracePosition);
+                }
+
+                _writer.Write("{}");
+                if (closeBracePosition >= 0)
+                {
+                    MapSourcePosition(closeBracePosition + 1);
+                }
+
+                _writer.Write(" from ");
+                WriteMappedEsmModuleSpecifier(modulePosition, export.ModuleSpecifier);
+                EmitImportAttributesSyntax(export.ImportAttributes);
+                _writer.Write(';');
+                ExitNode(export);
+                _writer.WriteLine();
+                _emittedEsmModuleIndicator = true;
+            }
+
+            return;
+        }
+
+        _writer.Write("export ");
+        if (openBracePosition >= 0)
+        {
+            MapSourcePosition(openBracePosition);
+        }
+
+        _writer.Write("{ ");
         if (openBracePosition >= 0)
         {
             EmitCommentsInRange(export.Source, openBracePosition + 1, valueExports[0].LocalName.Span.Start);
@@ -4697,25 +5039,28 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(',');
         }
 
-        var closeBracePosition = SourceMapRanges.FindLastByte(
-            export.Source,
-            valueExports[^1].Span.End,
-            export.Span.End,
-            (byte)'}');
         if (closeBracePosition >= 0)
         {
             EmitCommentsInRange(export.Source, valueExports[^1].Span.End, closeBracePosition);
         }
 
         _writer.Write(_writer.IsAtStartOfLine ? "}" : " }");
+        if (closeBracePosition >= 0)
+        {
+            MapSourcePosition(closeBracePosition + 1);
+        }
+
         if (export.ModuleSpecifier is not null)
         {
             _writer.Write(" from ");
-            WriteEsmModuleSpecifier(export.ModuleSpecifier);
+            WriteMappedEsmModuleSpecifier(modulePosition, export.ModuleSpecifier);
         }
 
         EmitImportAttributesSyntax(export.ImportAttributes);
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        ExitNode(export);
+        _writer.WriteLine();
+        _emittedEsmModuleIndicator = true;
     }
 
     private void EmitImportAttributesSyntax(ImportAttributesSyntax? attributes)

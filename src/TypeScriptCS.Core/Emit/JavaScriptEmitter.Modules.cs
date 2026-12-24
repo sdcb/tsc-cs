@@ -1,6 +1,7 @@
 using TypeScriptCS.Syntax;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Semantic;
 using System.Text;
 
@@ -94,6 +95,8 @@ public sealed partial class JavaScriptEmitter
 
     private CjsModulePlan? _cjsPlan;
     private readonly IReadOnlySet<ExportSpecifierSyntax>? _runtimeExportSpecifiers;
+    private readonly bool _semanticElisionSuppressed;
+    private bool _emittedEsmModuleIndicator;
     private HashSet<string>? _valueImportUsageNames;
     private Stack<HashSet<string>>? _cjsShadowScopes;
     private Dictionary<string, CjsBindingRecord>? _cjsBindings;
@@ -107,6 +110,14 @@ public sealed partial class JavaScriptEmitter
     {
         ArgumentNullException.ThrowIfNull(semantics);
         _runtimeExportSpecifiers = semantics.RuntimeExportSpecifiers;
+        // Provenance: pinned typescript-go's checker leaves the runtime export set null under
+        // verbatimModuleSyntax (and when a source is unlinked, parse-only, or JavaScript).
+        // Compilation mirrors verbatimModuleSyntax (via isolatedModules) into
+        // PreserveConstEnums, so pairing the two identifies the syntactic-clause mode even when
+        // a syntax error downgraded the module to a parse-only semantic model. In that mode the
+        // emitter keeps syntactically non-type-only clauses, retaining an all-type named clause
+        // as an empty `{}` import/export so the module side effect stays observable.
+        _semanticElisionSuppressed = semantics.RuntimeExportSpecifiers is null && options.PreserveConstEnums;
     }
 
     private void PrepareCommonJsModule(SourceFileSyntax sourceFile)
@@ -529,6 +540,20 @@ public sealed partial class JavaScriptEmitter
         !specifier.IsTypeOnly &&
         (_runtimeExportSpecifiers?.Contains(specifier) ?? true);
 
+    private static bool IsStarExportClause(ExportDeclarationSyntax exportDeclaration, int searchEnd)
+    {
+        var source = exportDeclaration.Source;
+        var bytes = source.Bytes;
+        var start = Math.Clamp(exportDeclaration.Span.Start, 0, bytes.Length);
+        if (start + 6 <= bytes.Length && SourceMapRanges.Matches(source, start, bytes.Length, "export"))
+        {
+            start += 6;
+        }
+
+        var position = SourceMapRanges.SkipTrivia(source, start, searchEnd);
+        return position >= 0 && position < Math.Min(searchEnd, bytes.Length) && bytes[position] == (byte)'*';
+    }
+
     private static void AddQualifiedImportEqualsValueDependencies(
         SourceFileSyntax sourceFile,
         HashSet<string> usedNames)
@@ -587,6 +612,21 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteEsmModuleSpecifier(string specifier) =>
         _writer.Write(RewriteModuleSpecifierLiteral(specifier));
+
+    private void WriteMappedEsmModuleSpecifier(int position, string specifier)
+    {
+        if (_sourceMap is null || position < 0)
+        {
+            WriteEsmModuleSpecifier(specifier);
+            return;
+        }
+
+        // Provenance: pinned typescript-go maps the module specifier literal's opening quote
+        // and the position after its closing quote, matching DeclarationEmitter's mapped ESM form.
+        MapSourcePosition(position);
+        WriteEsmModuleSpecifier(specifier);
+        MapSourcePosition(position + SourceMapRanges.GetUtf8ByteLength(specifier));
+    }
 
     private void WriteDynamicImportArgument(ExpressionSyntax argument, bool rewriteRelativeImportLiteral)
     {

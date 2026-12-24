@@ -1905,6 +1905,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        _emittedEsmModuleIndicator = true;
         if ((modifiers & SyntaxModifiers.Default) != 0)
         {
             var exportPosition = SourceMapRanges.FindToken(plan.Node.Source, plan.Node.Span.Start, plan.Node.Span.End, "export");
