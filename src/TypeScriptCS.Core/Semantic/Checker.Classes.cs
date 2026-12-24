@@ -16,6 +16,7 @@ public sealed partial class Checker
     private void CheckClassDeclarations()
     {
         CheckInterfaceImplicitAnyDeclarations(_sourceFile.Statements);
+        CheckForInOfTypeAnnotationGrammar(_sourceFile.Statements);
 
         if (_module?.IsDeclarationFile == true ||
             _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
@@ -29,6 +30,109 @@ public sealed partial class Checker
         {
             CheckClassDeclarationStatement(statement, [], inAmbientContext: false);
         }
+    }
+
+    private void CheckForInOfTypeAnnotationGrammar(IReadOnlyList<StatementSyntax> statements)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case ForOfStatementSyntax forOf:
+                    CheckForInOfDeclarationTypeAnnotation(forOf.InitializerDeclaration, isForOf: true);
+                    CheckForInOfTypeAnnotationGrammar([forOf.Statement]);
+                    break;
+                case ForInStatementSyntax forIn:
+                    CheckForInOfDeclarationTypeAnnotation(forIn.InitializerDeclaration, isForOf: false);
+                    CheckForInOfTypeAnnotationGrammar([forIn.Statement]);
+                    break;
+                case BlockSyntax block:
+                    CheckForInOfTypeAnnotationGrammar(block.Statements);
+                    break;
+                case FunctionDeclarationSyntax { Body: { } functionBody }:
+                    CheckForInOfTypeAnnotationGrammar(functionBody.Statements);
+                    break;
+                case ClassDeclarationSyntax classDeclaration:
+                    foreach (var member in classDeclaration.Members)
+                    {
+                        switch (member)
+                        {
+                            case MethodDeclarationSyntax { Body: { } methodBody }:
+                                CheckForInOfTypeAnnotationGrammar(methodBody.Statements);
+                                break;
+                            case ConstructorDeclarationSyntax { Body: { } constructorBody }:
+                                CheckForInOfTypeAnnotationGrammar(constructorBody.Statements);
+                                break;
+                            case GetAccessorDeclarationSyntax { Body: { } getterBody }:
+                                CheckForInOfTypeAnnotationGrammar(getterBody.Statements);
+                                break;
+                            case SetAccessorDeclarationSyntax { Body: { } setterBody }:
+                                CheckForInOfTypeAnnotationGrammar(setterBody.Statements);
+                                break;
+                            case ClassStaticBlockDeclarationSyntax staticBlock:
+                                CheckForInOfTypeAnnotationGrammar(staticBlock.Body.Statements);
+                                break;
+                        }
+                    }
+
+                    break;
+                case IfStatementSyntax ifStatement:
+                    CheckForInOfTypeAnnotationGrammar([ifStatement.ThenStatement]);
+                    if (ifStatement.ElseStatement is not null)
+                    {
+                        CheckForInOfTypeAnnotationGrammar([ifStatement.ElseStatement]);
+                    }
+
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    CheckForInOfTypeAnnotationGrammar([whileStatement.Statement]);
+                    break;
+                case DoStatementSyntax doStatement:
+                    CheckForInOfTypeAnnotationGrammar([doStatement.Statement]);
+                    break;
+                case ForStatementSyntax forStatement:
+                    CheckForInOfTypeAnnotationGrammar([forStatement.Statement]);
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    foreach (var clause in switchStatement.Clauses)
+                    {
+                        CheckForInOfTypeAnnotationGrammar(clause.Statements);
+                    }
+
+                    break;
+                case TryStatementSyntax tryStatement:
+                    CheckForInOfTypeAnnotationGrammar(tryStatement.TryBlock.Statements);
+                    if (tryStatement.CatchClause is not null)
+                    {
+                        CheckForInOfTypeAnnotationGrammar(tryStatement.CatchClause.Block.Statements);
+                    }
+
+                    if (tryStatement.FinallyBlock is not null)
+                    {
+                        CheckForInOfTypeAnnotationGrammar(tryStatement.FinallyBlock.Statements);
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+                    CheckForInOfTypeAnnotationGrammar(moduleBlock.Statements);
+                    break;
+            }
+        }
+    }
+
+    private void CheckForInOfDeclarationTypeAnnotation(
+        VariableDeclarationListSyntax? declarationList,
+        bool isForOf)
+    {
+        if (declarationList is null ||
+            declarationList.Declarations.Count != 1 ||
+            declarationList.Declarations[0] is not { Initializer: null, Type: not null } declaration)
+        {
+            return;
+        }
+
+        var code = isForOf ? 2483 : 2404;
+        Report(declaration.Span, code, DiagnosticMessages.Format(code));
     }
 
     private void CheckInterfaceImplicitAnyDeclarations(IReadOnlyList<StatementSyntax> statements)

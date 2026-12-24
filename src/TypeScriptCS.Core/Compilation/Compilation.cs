@@ -101,8 +101,11 @@ public sealed class Compiler
         var resolveLibrariesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
         var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
         var syntaxErrorModules = graph.Modules
-            .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+            .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic =>
+                diagnostic.Severity == DiagnosticSeverity.Error &&
+                diagnostic.Code is not (2404 or 2483)))
             .ToHashSet();
+        var moduleResolutionCodes = new HashSet<int> { 2306, 2307, 2732, 2834, 2835, 2882 };
         phaseStarted = Stopwatch.GetTimestamp();
         if (!hasOptionErrors)
         {
@@ -162,7 +165,23 @@ public sealed class Compiler
             {
                 // tsgo does not run semantic checking after syntax errors; discard diagnostics
                 // that binding may have added and expose the partial symbol model without checking.
+                // Module resolution diagnostics are produced by the program's import linking even
+                // when parsing failed, so retain those edge diagnostics.
+                var moduleResolutionDiagnostics = module.Diagnostics.Diagnostics
+                    .Skip(parseDiagnosticCounts[module])
+                    .Where(diagnostic => moduleResolutionCodes.Contains(diagnostic.Code))
+                    .ToArray();
                 module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
+                foreach (var diagnostic in moduleResolutionDiagnostics)
+                {
+                    module.Diagnostics.Report(
+                        module.Source,
+                        diagnostic.Span,
+                        diagnostic.Severity,
+                        diagnostic.Code,
+                        diagnostic.Message);
+                }
+
                 semantics = new SemanticModel(module.Syntax, module.Types, module.Values, module.Diagnostics, module.Imports);
             }
             else if (options.SkipLibCheck && module.IsDeclarationFile)
