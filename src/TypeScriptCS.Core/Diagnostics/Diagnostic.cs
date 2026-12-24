@@ -64,6 +64,51 @@ public sealed class DiagnosticBag
         _diagnostics.AddRange(other._diagnostics);
     }
 
+    internal void RemoveSuppressedByComments(SourceText source)
+    {
+        if (_diagnostics.Count == 0 || source.LineCount == 0)
+        {
+            return;
+        }
+
+        HashSet<int>? suppressedLines = null;
+        for (var line = 0; line < source.LineCount; line++)
+        {
+            var start = source.GetLineStart(line);
+            var nextStart = line + 1 < source.LineCount ? source.GetLineStart(line + 1) : source.Length;
+            var end = nextStart;
+            while (end > start && source[end - 1] is (byte)'\r' or (byte)'\n')
+            {
+                end--;
+            }
+
+            var bytes = source.Bytes[start..end];
+            var position = 0;
+            while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
+            {
+                position++;
+            }
+
+            var isLineComment = position + 1 < bytes.Length && bytes[position] == '/' && bytes[position + 1] == '/';
+            var isBlockComment = position + 1 < bytes.Length && bytes[position] == '/' && bytes[position + 1] == '*';
+            if ((isLineComment || isBlockComment) &&
+                bytes[position..].IndexOf("@ts-ignore"u8) >= 0)
+            {
+                suppressedLines ??= [];
+                suppressedLines.Add(line + 1);
+            }
+        }
+
+        if (suppressedLines is null)
+        {
+            return;
+        }
+
+        _diagnostics.RemoveAll(diagnostic =>
+            string.Equals(diagnostic.FilePath, source.FilePath, StringComparison.OrdinalIgnoreCase) &&
+            suppressedLines.Contains(source.GetLinePosition(diagnostic.Span.Start).Line));
+    }
+
     public void SortAndDeduplicate()
     {
         _diagnostics.Sort(static (left, right) =>
