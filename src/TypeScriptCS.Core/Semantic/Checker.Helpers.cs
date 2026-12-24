@@ -7833,7 +7833,11 @@ public sealed partial class Checker
                     }
                     else
                     {
-                        propertyType = PrimitiveType.Any;
+                        // Provenance: pinned typescript-go internal/checker/checker.go
+                        // getTypeForVariableLikeDeclaration / getFlowTypeInStaticBlocks infers
+                        // unannotated static properties from reachable static-block assignments.
+                        propertyType = TryInferStaticBlockPropertyType(declaration, property, environment) ??
+                            PrimitiveType.Any;
                     }
 
                     AddOrMergeStaticProperty(properties, new TsProperty(

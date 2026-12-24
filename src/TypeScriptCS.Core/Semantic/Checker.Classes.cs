@@ -10,6 +10,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassStaticThisProperties =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _resolvingStaticBlockPropertyInference =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceFieldInitializerDiagnostics =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedStaticFieldInitializerDiagnostics =
@@ -2169,10 +2171,29 @@ public sealed partial class Checker
             return;
         }
 
-        // Provenance: pinned typescript-go internal/checker/checker.go checkPropertyDeclaration
-        // reports TS7008 for a non-ambient class field with neither a type annotation nor an
-        // initializer under noImplicitAny.
-        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getTypeForVariableLikeDeclaration / checkPropertyDeclaration and
+        // internal/checker/flow.go getFlowTypeInConstructor / getFlowTypeInStaticBlocks.
+        // An unannotated property declaration (including an auto-accessor) is auto-typed and
+        // infers its type from reachable `this` assignments in the constructor, or from static
+        // blocks for static properties. TS7008 is retained only when the resulting flow type is
+        // still auto/any (unassigned, nullable-only, or an evolving empty array).
+        var propertyDeclarations = declaration.Members.OfType<PropertyDeclarationSyntax>().ToArray();
+        if (propertyDeclarations.Length == 0)
+        {
+            return;
+        }
+
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : [];
+        Dictionary<string, ClassPropertyFlowState>? constructorExitState = null;
+        var constructorHasExitAntecedent = false;
+        var constructorAnalyzed = false;
+        List<(bool HasExitAntecedent, Dictionary<string, ClassPropertyFlowState> ExitState)>? staticBlockFlows = null;
+
+        foreach (var property in propertyDeclarations)
         {
             if (property.Type is not null ||
                 property.Initializer is not null)
@@ -2188,10 +2209,109 @@ public sealed partial class Checker
                 continue;
             }
 
-            Report(
-                property.Name.Span,
-                7008,
-                DiagnosticMessages.Format(7008, propertyName, "any"));
+            if (!TryGetClassPropertyDeclarationKey(property, out var propertyKey))
+            {
+                Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any"));
+                continue;
+            }
+
+            if ((property.Modifiers & SyntaxModifiers.Static) != 0)
+            {
+                var staticBlocks = declaration.Members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
+                if (staticBlocks.Length == 0)
+                {
+                    Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any"));
+                    continue;
+                }
+
+                if (staticBlockFlows is null)
+                {
+                    staticBlockFlows = [];
+                    foreach (var staticBlock in staticBlocks)
+                    {
+                        var flow = AnalyzeClassAssignmentFlow(staticBlock.Body.Statements, typeEnvironment, namespacePath);
+                        staticBlockFlows.Add((flow.HasExitAntecedent, flow.ExitState));
+                    }
+                }
+
+                var inferred = false;
+                var emptyArrayOnly = false;
+                foreach (var (hasExitAntecedent, exitState) in staticBlockFlows)
+                {
+                    if (!hasExitAntecedent)
+                    {
+                        // An unreachable flow converts auto to any without reporting TS7008.
+                        inferred = true;
+                        break;
+                    }
+
+                    var state = exitState.TryGetValue(propertyKey, out var foundState)
+                        ? foundState
+                        : ClassPropertyFlowState.Unassigned;
+                    if (state.Kind is ClassPropertyFlowKind.Unassigned or ClassPropertyFlowKind.Nullable)
+                    {
+                        continue;
+                    }
+
+                    inferred = true;
+                    emptyArrayOnly = state.Kind == ClassPropertyFlowKind.EmptyArray;
+                    break;
+                }
+
+                if (!inferred)
+                {
+                    Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any"));
+                }
+                else if (emptyArrayOnly)
+                {
+                    Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any[]"));
+                }
+
+                continue;
+            }
+
+            if (!constructorAnalyzed)
+            {
+                constructorAnalyzed = true;
+                var constructor = declaration.Members
+                    .OfType<ConstructorDeclarationSyntax>()
+                    .FirstOrDefault(static candidate => candidate.Body is not null);
+                if (constructor?.Body is not null)
+                {
+                    var flow = AnalyzeClassAssignmentFlow(constructor.Body.Statements, typeEnvironment, namespacePath);
+                    constructorHasExitAntecedent = flow.HasExitAntecedent;
+                    constructorExitState = flow.ExitState;
+                }
+            }
+
+            if (constructorExitState is null)
+            {
+                Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any"));
+                continue;
+            }
+
+            if (!constructorHasExitAntecedent)
+            {
+                // Every reachable path throws, so typescript-go's return flow is unreachable
+                // and converts auto to any without reporting an implicit-any diagnostic.
+                continue;
+            }
+
+            var flowState = constructorExitState.TryGetValue(propertyKey, out var foundConstructorState)
+                ? foundConstructorState
+                : ClassPropertyFlowState.Unassigned;
+            if (flowState.Kind == ClassPropertyFlowKind.Value)
+            {
+                continue;
+            }
+
+            if (flowState.Kind == ClassPropertyFlowKind.EmptyArray)
+            {
+                Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any[]"));
+                continue;
+            }
+
+            Report(property.Name.Span, 7008, DiagnosticMessages.Format(7008, propertyName, "any"));
         }
     }
 
@@ -3694,111 +3814,24 @@ public sealed partial class Checker
         return arguments.Length == 0 ? baseClass.Name : $"{baseClass.Name}<{string.Join(", ", arguments)}>";
     }
 
-    private static void CollectThisAssignments(StatementSyntax statement, HashSet<string> assigned)
-    {
-        switch (statement)
-        {
-            case BlockSyntax block:
-                foreach (var child in block.Statements)
-                {
-                    CollectThisAssignments(child, assigned);
-                }
-
-                break;
-            case ExpressionStatementSyntax expressionStatement:
-                CollectThisAssignments(expressionStatement.Expression, assigned);
-                break;
-            case IfStatementSyntax ifStatement:
-                CollectThisAssignments(ifStatement.ThenStatement, assigned);
-                if (ifStatement.ElseStatement is not null)
-                {
-                    CollectThisAssignments(ifStatement.ElseStatement, assigned);
-                }
-
-                break;
-            case WhileStatementSyntax whileStatement:
-                CollectThisAssignments(whileStatement.Statement, assigned);
-                break;
-            case DoStatementSyntax doStatement:
-                CollectThisAssignments(doStatement.Statement, assigned);
-                break;
-            case ForStatementSyntax forStatement:
-                CollectThisAssignments(forStatement.Statement, assigned);
-                break;
-            case ReturnStatementSyntax { Expression: { } expression }:
-                CollectThisAssignments(expression, assigned);
-                break;
-        }
-    }
-
-    private static void CollectThisAssignments(ExpressionSyntax expression, HashSet<string> assigned)
-    {
-        switch (expression)
-        {
-            case AssignmentExpressionSyntax assignment:
-                if (assignment.Left is PropertyAccessExpressionSyntax
-                    {
-                        Expression: ThisExpressionSyntax,
-                        Name.Value: var propertyName,
-                    })
-                {
-                    assigned.Add(propertyName);
-                }
-                else if (assignment.Left is ElementAccessExpressionSyntax
-                         {
-                             Expression: ThisExpressionSyntax,
-                             ArgumentExpression: LiteralExpressionSyntax
-                             {
-                                 Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
-                             } literal,
-                         })
-                {
-                    assigned.Add(literal.CookedValue);
-                }
-
-                CollectThisAssignments(assignment.Left, assigned);
-                CollectThisAssignments(assignment.Right, assigned);
-                break;
-            case ParenthesizedExpressionSyntax parenthesized:
-                CollectThisAssignments(parenthesized.Expression, assigned);
-                break;
-            case BinaryExpressionSyntax binary:
-                CollectThisAssignments(binary.Left, assigned);
-                CollectThisAssignments(binary.Right, assigned);
-                break;
-            case ConditionalExpressionSyntax conditional:
-                CollectThisAssignments(conditional.Condition, assigned);
-                CollectThisAssignments(conditional.WhenTrue, assigned);
-                CollectThisAssignments(conditional.WhenFalse, assigned);
-                break;
-            case CallExpressionSyntax call:
-                CollectThisAssignments(call.Expression, assigned);
-                foreach (var argument in call.Arguments)
-                {
-                    CollectThisAssignments(argument, assigned);
-                }
-
-                break;
-        }
-    }
-
     private void CheckInstancePropertyInitialization(
         ClassDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> typeEnvironment)
     {
-        var assignedInConstructor = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
-        {
-            if (constructor.Body is not null)
-            {
-                CollectThisAssignments(constructor.Body, assignedInConstructor);
-            }
-        }
-
         if (!Strict)
         {
             return;
         }
+
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : [];
+        var constructor = declaration.Members
+            .OfType<ConstructorDeclarationSyntax>()
+            .FirstOrDefault(static candidate => candidate.Body is not null);
+        var assignedInConstructor = constructor?.Body is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : AnalyzeClassAssignmentFlow(constructor.Body.Statements, typeEnvironment, namespacePath).AssignedKeys;
 
         foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
         {
@@ -3823,12 +3856,1953 @@ public sealed partial class Checker
             }
 
             var propertyName = Unquote(property.Name.Value);
-            if (assignedInConstructor.Contains(propertyName))
+            var lookupName = TryGetClassPropertyDeclarationKey(property, out var propertyKey)
+                ? propertyKey
+                : propertyName;
+            if (assignedInConstructor.Contains(lookupName))
             {
                 continue;
             }
 
             Report(property.Name.Span, 2564, DiagnosticMessages.Format(2564, propertyName));
+        }
+    }
+
+    private enum ClassPropertyFlowKind
+    {
+        Unassigned,
+        Nullable,
+        EmptyArray,
+        Value,
+    }
+
+    private readonly record struct ClassPropertyFlowState(ClassPropertyFlowKind Kind, TsType? Type)
+    {
+        public static ClassPropertyFlowState Unassigned => new(ClassPropertyFlowKind.Unassigned, null);
+
+        public static ClassPropertyFlowState Nullable(TsType type) => new(ClassPropertyFlowKind.Nullable, type);
+
+        public static ClassPropertyFlowState EmptyArray => new(ClassPropertyFlowKind.EmptyArray, null);
+
+        public static ClassPropertyFlowState Value(TsType type) => new(ClassPropertyFlowKind.Value, type);
+    }
+
+    private readonly record struct LocalConstantBinding(
+        bool IsConst,
+        TypeSyntax? Type,
+        ExpressionSyntax? Initializer,
+        VariableDeclarationSyntax Declaration);
+
+    private sealed class ClassAssignmentFlowResult(
+        bool hasExitAntecedent,
+        Dictionary<string, ClassPropertyFlowState> exitState,
+        HashSet<string> assignedKeys)
+    {
+        public bool HasExitAntecedent { get; } = hasExitAntecedent;
+
+        public Dictionary<string, ClassPropertyFlowState> ExitState { get; } = exitState;
+
+        public HashSet<string> AssignedKeys { get; } = assignedKeys;
+    }
+
+    private ClassAssignmentFlowResult AnalyzeClassAssignmentFlow(
+        IReadOnlyList<StatementSyntax> statements,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath) =>
+        new ClassAssignmentFlowAnalyzer(this, typeEnvironment, namespacePath).Analyze(statements);
+
+    private TsType? TryInferStaticBlockPropertyType(
+        ClassDeclarationSyntax declaration,
+        PropertyDeclarationSyntax property,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (!Strict || !_resolvingStaticBlockPropertyInference.Add(declaration))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!TryGetClassPropertyDeclarationKey(property, out var propertyKey))
+            {
+                return null;
+            }
+
+            var staticBlocks = declaration.Members.OfType<ClassStaticBlockDeclarationSyntax>().ToArray();
+            if (staticBlocks.Length == 0)
+            {
+                return null;
+            }
+
+            var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+                ? recordedPath
+                : [];
+            foreach (var staticBlock in staticBlocks)
+            {
+                var flow = AnalyzeClassAssignmentFlow(staticBlock.Body.Statements, environment, namespacePath);
+                if (!flow.HasExitAntecedent)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                var state = flow.ExitState.TryGetValue(propertyKey, out var foundState)
+                    ? foundState
+                    : ClassPropertyFlowState.Unassigned;
+                if (state.Kind is ClassPropertyFlowKind.Unassigned or ClassPropertyFlowKind.Nullable)
+                {
+                    continue;
+                }
+
+                if (state.Kind == ClassPropertyFlowKind.EmptyArray)
+                {
+                    return new ArrayType(PrimitiveType.Any);
+                }
+
+                return state.Type is null ? PrimitiveType.Any : WidenType(state.Type);
+            }
+
+            return null;
+        }
+        finally
+        {
+            _resolvingStaticBlockPropertyInference.Remove(declaration);
+        }
+    }
+
+    private static bool IsThisReceiver(ExpressionSyntax expression)
+    {
+        while (true)
+        {
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    expression = parenthesized.Expression;
+                    continue;
+                case NonNullExpressionSyntax nonNull:
+                    expression = nonNull.Expression;
+                    continue;
+                default:
+                    return expression is ThisExpressionSyntax;
+            }
+        }
+    }
+
+    private static bool TryGetClassPropertyDeclarationKey(PropertyDeclarationSyntax property, out string key)
+    {
+        switch (property.Name)
+        {
+            case IdentifierNameSyntax identifierName:
+                key = Unquote(identifierName.Value);
+                return true;
+            case LiteralNameSyntax literalName when literalName.Kind == SyntaxKind.NumericLiteral:
+                key = TemplateLiteralFormatting.FormatNumberLiteral(Unquote(literalName.Value));
+                return true;
+            case LiteralNameSyntax literalName:
+                key = Unquote(literalName.Value);
+                return true;
+            case ComputedPropertyNameSyntax { Expression: LiteralExpressionSyntax literal }:
+                return TryGetLiteralExpressionPropertyKey(literal, out key);
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private static bool TryGetLiteralExpressionPropertyKey(LiteralExpressionSyntax literal, out string key)
+    {
+        switch (literal.Kind)
+        {
+            case SyntaxKind.StringLiteralExpression:
+            case SyntaxKind.NoSubstitutionTemplateLiteral:
+                key = literal.CookedValue;
+                return true;
+            case SyntaxKind.NumericLiteralExpression:
+                key = TemplateLiteralFormatting.FormatNumberLiteral(literal.Text);
+                return true;
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private static bool TryGetLiteralKeyFromTypeSyntax(TypeSyntax type, out string key)
+    {
+        while (type is ParenthesizedTypeSyntax parenthesized)
+        {
+            type = parenthesized.Type;
+        }
+
+        if (type is LiteralTypeSyntax { Literal: LiteralExpressionSyntax literal })
+        {
+            return TryGetLiteralExpressionPropertyKey(literal, out key);
+        }
+
+        key = string.Empty;
+        return false;
+    }
+
+    private static bool TryNormalizeClassPropertyKey(TsType rawType, out string key)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is LiteralType literal)
+        {
+            if (literal.BaseType.DisplayName == "number")
+            {
+                key = TemplateLiteralFormatting.FormatNumberLiteral(literal.Value);
+                return true;
+            }
+
+            if (literal.BaseType.DisplayName == "string")
+            {
+                key = Unquote(literal.Value);
+                return true;
+            }
+        }
+
+        key = string.Empty;
+        return false;
+    }
+
+    private bool TryGetThisAssignmentPropertyKey(
+        ExpressionSyntax target,
+        IReadOnlyList<Dictionary<string, LocalConstantBinding>> localScopes,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath,
+        out string key)
+    {
+        target = UnwrapParentheses(target);
+        switch (target)
+        {
+            case PropertyAccessExpressionSyntax { IsOptional: false } access when IsThisReceiver(access.Expression):
+                key = access.Name.Value;
+                return true;
+            case ElementAccessExpressionSyntax { IsOptional: false } element when IsThisReceiver(element.Expression):
+                return TryResolveElementAccessPropertyKey(
+                    element.ArgumentExpression,
+                    localScopes,
+                    typeEnvironment,
+                    namespacePath,
+                    new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance),
+                    out key);
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private bool TryResolveElementAccessPropertyKey(
+        ExpressionSyntax argument,
+        IReadOnlyList<Dictionary<string, LocalConstantBinding>> localScopes,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath,
+        HashSet<SyntaxNode> activeBindings,
+        out string key)
+    {
+        switch (argument)
+        {
+            case LiteralExpressionSyntax literal:
+                return TryGetLiteralExpressionPropertyKey(literal, out key);
+            case IdentifierExpressionSyntax or PropertyAccessExpressionSyntax:
+                return TryResolveConstantEntityPropertyKey(argument, localScopes, typeEnvironment, namespacePath, activeBindings, out key);
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private bool TryResolveConstantEntityPropertyKey(
+        ExpressionSyntax expression,
+        IReadOnlyList<Dictionary<string, LocalConstantBinding>> localScopes,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath,
+        HashSet<SyntaxNode> activeBindings,
+        out string key)
+    {
+        var segments = new List<string>();
+        if (!TryCollectEntityNameSegments(expression, segments))
+        {
+            key = string.Empty;
+            return false;
+        }
+
+        segments.Reverse();
+        if (segments.Count == 1)
+        {
+            var name = segments[0];
+            for (var i = localScopes.Count - 1; i >= 0; i--)
+            {
+                if (localScopes[i].TryGetValue(name, out var binding))
+                {
+                    if (!binding.IsConst)
+                    {
+                        key = string.Empty;
+                        return false;
+                    }
+
+                    return TryResolveLocalConstantPropertyKey(binding, localScopes, typeEnvironment, namespacePath, activeBindings, out key);
+                }
+            }
+
+            if (TryLookupValueIncludingGlobals(name, out var symbol))
+            {
+                return TryResolveNamedConstantPropertyKey(symbol, out key);
+            }
+
+            key = string.Empty;
+            return false;
+        }
+
+        if (segments.Count == 2 &&
+            TryLookupValueIncludingGlobals(segments[0], out var enumContainer) &&
+            ResolveEnumSymbolFromValue(enumContainer) is { } enumSymbol &&
+            TryGetEnumMemberConstantPropertyKey(enumSymbol, segments[1], out key))
+        {
+            return true;
+        }
+
+        return TryResolveNamespaceConstantPropertyKey(segments, namespacePath, out key);
+    }
+
+    private EnumSymbol? ResolveEnumSymbolFromValue(ValueSymbol symbol)
+    {
+        var visited = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        var current = symbol;
+        while (visited.Add(current))
+        {
+            if (current.DeclarationTypeSymbol is EnumSymbol enumSymbol)
+            {
+                return enumSymbol;
+            }
+
+            if (current is ImportedValueSymbol imported && _linkContext is not null)
+            {
+                var resolution = _linkContext.ResolveImportedValue(imported);
+                if (resolution.Status == ValueResolutionStatus.Found &&
+                    resolution.Symbol is { } resolved &&
+                    !ReferenceEquals(resolved, current))
+                {
+                    current = resolved;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        return null;
+    }
+
+    private static bool TryCollectEntityNameSegments(ExpressionSyntax expression, List<string> segments)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                segments.Add(identifier.Value);
+                return true;
+            case PropertyAccessExpressionSyntax { IsOptional: false } access when access.Name.Value.Length > 0:
+                segments.Add(access.Name.Value);
+                return TryCollectEntityNameSegments(access.Expression, segments);
+            default:
+                return false;
+        }
+    }
+
+    private bool TryResolveLocalConstantPropertyKey(
+        LocalConstantBinding binding,
+        IReadOnlyList<Dictionary<string, LocalConstantBinding>> localScopes,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath,
+        HashSet<SyntaxNode> activeBindings,
+        out string key)
+    {
+        if (!activeBindings.Add(binding.Declaration))
+        {
+            key = string.Empty;
+            return false;
+        }
+
+        try
+        {
+            if (binding.Type is not null && TryGetLiteralKeyFromTypeSyntax(binding.Type, out key))
+            {
+                return true;
+            }
+
+            if (binding.Initializer is not null)
+            {
+                return TryResolveConstantKeyFromExpression(binding.Initializer, localScopes, typeEnvironment, namespacePath, activeBindings, out key);
+            }
+
+            key = string.Empty;
+            return false;
+        }
+        finally
+        {
+            activeBindings.Remove(binding.Declaration);
+        }
+    }
+
+    private bool TryResolveConstantKeyFromExpression(
+        ExpressionSyntax expression,
+        IReadOnlyList<Dictionary<string, LocalConstantBinding>> localScopes,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath,
+        HashSet<SyntaxNode> activeBindings,
+        out string key)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                return TryGetLiteralExpressionPropertyKey(literal, out key);
+            case IdentifierExpressionSyntax or PropertyAccessExpressionSyntax:
+                return TryResolveConstantEntityPropertyKey(expression, localScopes, typeEnvironment, namespacePath, activeBindings, out key);
+            case AsExpressionSyntax assertion:
+                if (assertion.Type.Text.Trim() == "const")
+                {
+                    return TryResolveConstantKeyFromExpression(assertion.Expression, localScopes, typeEnvironment, namespacePath, activeBindings, out key);
+                }
+
+                if (TryGetLiteralKeyFromTypeSyntax(assertion.Type, out key))
+                {
+                    return true;
+                }
+
+                return false;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                if (TryGetLiteralKeyFromTypeSyntax(typeAssertion.Type, out key))
+                {
+                    return true;
+                }
+
+                return false;
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private bool TryResolveNamedConstantPropertyKey(ValueSymbol symbol, out string key) =>
+        TryResolveNamedConstantPropertyKey(symbol, new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance), out key);
+
+    private bool TryResolveNamedConstantPropertyKey(
+        ValueSymbol symbol,
+        HashSet<ValueSymbol> visited,
+        out string key)
+    {
+        if (!visited.Add(symbol))
+        {
+            key = string.Empty;
+            return false;
+        }
+
+        if (symbol.IsConst && symbol.VariableDeclaration is not null)
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            return TryNormalizeClassPropertyKey(symbol.Type, out key);
+        }
+
+        if (symbol is ImportedValueSymbol imported && _linkContext is not null)
+        {
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Status == ValueResolutionStatus.Found &&
+                resolution.Owner is { } owner &&
+                resolution.Symbol is { } resolved)
+            {
+                if (resolved is ImportedValueSymbol nestedImported &&
+                    !ReferenceEquals(nestedImported, imported))
+                {
+                    if (TryResolveNamedConstantPropertyKey(nestedImported, visited, out key))
+                    {
+                        return true;
+                    }
+                }
+                else if (resolved.IsConst && resolved.VariableDeclaration is not null)
+                {
+                    owner.Module.Checker.ResolveValueSymbolType(resolved, topLevel: false);
+                    if (TryNormalizeClassPropertyKey(resolved.Type, out key))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        key = string.Empty;
+        return false;
+    }
+
+    private bool TryResolveNamespaceConstantPropertyKey(
+        IReadOnlyList<string> segments,
+        IReadOnlyList<string> namespacePath,
+        out string key)
+    {
+        for (var prefixLength = segments.Count - 1; prefixLength >= 1; prefixLength--)
+        {
+            var prefix = segments.Take(prefixLength).ToArray();
+            var scope = FindClassNamespaceScope(prefix, namespacePath);
+            if (scope is null)
+            {
+                continue;
+            }
+
+            var remaining = segments.Count - prefixLength;
+            if (remaining == 1 &&
+                scope.ExportedValues.TryGetValue(segments[^1], out var memberSymbol) &&
+                memberSymbol.IsConst &&
+                memberSymbol.VariableDeclaration is not null)
+            {
+                if (!memberSymbol.IsTypeResolved)
+                {
+                    ResolveValueSymbolType(memberSymbol, topLevel: false);
+                }
+
+                if (TryNormalizeClassPropertyKey(memberSymbol.Type, out key))
+                {
+                    return true;
+                }
+            }
+            else if (remaining == 2)
+            {
+                var enumName = segments[^2];
+                EnumSymbol? enumSymbol = null;
+                if (scope.ExportedValues.TryGetValue(enumName, out var enumValue))
+                {
+                    enumSymbol = enumValue.DeclarationTypeSymbol as EnumSymbol;
+                }
+
+                if (enumSymbol is null && scope.ExportedTypes.TryGetValue(enumName, out var enumType))
+                {
+                    enumSymbol = enumType as EnumSymbol;
+                }
+
+                if (enumSymbol is not null &&
+                    TryGetEnumMemberConstantPropertyKey(enumSymbol, segments[^1], out key))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (TryResolveModuleNamespaceEntityKey(segments, out key))
+        {
+            return true;
+        }
+
+        key = string.Empty;
+        return false;
+    }
+
+    private bool TryResolveModuleNamespaceEntityKey(IReadOnlyList<string> segments, out string key)
+    {
+        key = string.Empty;
+        if (segments.Count < 2 ||
+            _linkContext is null ||
+            !TryLookupValueIncludingGlobals(segments[0], out var root))
+        {
+            return false;
+        }
+
+        if (!root.IsTypeResolved)
+        {
+            ResolveValueSymbolType(root, topLevel: false);
+        }
+
+        var currentBinder = GetModuleNamespaceBinder(root);
+        if (currentBinder is null)
+        {
+            return false;
+        }
+
+        for (var i = 1; i < segments.Count; i++)
+        {
+            var lookup = _linkContext.LookupExport(currentBinder, segments[i]);
+            if (lookup.Status != ExportLookupStatus.Found ||
+                lookup.Binding is not { } binding ||
+                binding.Owner is not { } owner ||
+                binding.ValueSymbol is not { } valueSymbol)
+            {
+                return false;
+            }
+
+            if (i == segments.Count - 1)
+            {
+                if (binding.IsTypeOnly)
+                {
+                    return false;
+                }
+
+                return owner.Module.Checker.TryResolveNamedConstantPropertyKey(valueSymbol, out key);
+            }
+
+            if (i == segments.Count - 2 &&
+                owner.Module.Checker.ResolveEnumSymbolFromValue(valueSymbol) is { } enumSymbol)
+            {
+                return owner.Module.Checker.TryGetEnumMemberConstantPropertyKey(enumSymbol, segments[i + 1], out key);
+            }
+
+            owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+            currentBinder = GetModuleNamespaceBinder(valueSymbol);
+            if (currentBinder is null)
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static ModuleBinder? GetModuleNamespaceBinder(ValueSymbol symbol)
+    {
+        var type = TypeRelations.Materialize(symbol.Type);
+        if (type is ModuleNamespaceType namespaceType)
+        {
+            return namespaceType.Target;
+        }
+
+        return symbol is NamespaceValueSymbol { NamespaceType: { } importedNamespaceType }
+            ? importedNamespaceType.Target
+            : null;
+    }
+
+    private NamespaceScope? FindClassNamespaceScope(IReadOnlyList<string> path, IReadOnlyList<string> classNamespace)
+    {
+        var scope = _resolver.FindNamespaceScope(path);
+        if (scope is not null)
+        {
+            return scope;
+        }
+
+        if (classNamespace.Count == 0)
+        {
+            return null;
+        }
+
+        for (var length = classNamespace.Count; length > 0; length--)
+        {
+            var combined = classNamespace.Take(length).Concat(path).ToArray();
+            scope = _resolver.FindNamespaceScope(combined);
+            if (scope is not null)
+            {
+                return scope;
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryGetEnumMemberConstantPropertyKey(EnumSymbol enumSymbol, string memberName, out string key)
+    {
+        var declarations = enumSymbol.AllDeclarations
+            .Where(item => ReferenceEquals(item.Source, _sourceFile.Source))
+            .ToArray();
+        if (declarations.Length == 0)
+        {
+            declarations = enumSymbol.AllDeclarations.ToArray();
+        }
+
+        if (declarations.Length == 0)
+        {
+            key = string.Empty;
+            return false;
+        }
+
+        if (!_enumEvaluationGroups.TryGetValue(declarations[0], out var group))
+        {
+            group = new EnumEvaluationGroup(declarations);
+            foreach (var declaration in declarations)
+            {
+                _enumEvaluationGroups[declaration] = group;
+                foreach (var member in declaration.Members)
+                {
+                    group.MembersByName.TryAdd(GetEnumMemberName(member.Name), declaration);
+                }
+            }
+        }
+
+        foreach (var declaration in declarations)
+        {
+            var values = EnsureEnumDeclarationValues(group, declaration);
+            if (values.TryGetValue(memberName, out var value) && value.IsKnown)
+            {
+                key = value.IsString ? value.Text : FormatEnumNumber(value.Number);
+                return true;
+            }
+        }
+
+        key = string.Empty;
+        return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/flow.go getFlowTypeInConstructor,
+    // getFlowTypeInStaticBlocks, getTypeAtFlowAssignment and getTypeAtFlowBranchLabel. The
+    // analyzer follows the subset of control flow needed to decide whether an auto-typed
+    // property receives a non-nullable value from a reachable `this` assignment.
+    private sealed class ClassAssignmentFlowAnalyzer(
+        Checker checker,
+        IReadOnlyDictionary<string, TsType> typeEnvironment,
+        IReadOnlyList<string> namespacePath)
+    {
+        private readonly Checker _checker = checker;
+        private readonly IReadOnlyDictionary<string, TsType> _typeEnvironment = typeEnvironment;
+        private readonly IReadOnlyList<string> _namespacePath = namespacePath;
+        private readonly List<Dictionary<string, LocalConstantBinding>> _localConstants = [new(StringComparer.Ordinal)];
+        private readonly List<Dictionary<string, ClassPropertyFlowState>> _exitStates = [];
+        private readonly Stack<List<Dictionary<string, ClassPropertyFlowState>>> _breakTargets = new();
+        private readonly Stack<List<Dictionary<string, ClassPropertyFlowState>>> _continueTargets = new();
+        private readonly Stack<List<Dictionary<string, ClassPropertyFlowState>>> _exceptionTargets = new();
+        private readonly HashSet<string> _assignedKeys = new(StringComparer.Ordinal);
+        private readonly HashSet<VariableDeclarationSyntax> _activeLocalBindings = new(ReferenceEqualityComparer.Instance);
+        private Dictionary<string, ClassPropertyFlowState>? _current;
+
+        public ClassAssignmentFlowResult Analyze(IReadOnlyList<StatementSyntax> statements)
+        {
+            _current = new Dictionary<string, ClassPropertyFlowState>(StringComparer.Ordinal);
+            AnalyzeStatements(statements);
+            if (_current is not null)
+            {
+                _exitStates.Add(CloneState(_current));
+            }
+
+            var merged = new Dictionary<string, ClassPropertyFlowState>(StringComparer.Ordinal);
+            if (_exitStates.Count > 0)
+            {
+                merged = CloneState(_exitStates[0]);
+                for (var i = 1; i < _exitStates.Count; i++)
+                {
+                    merged = MergeStates(merged, _exitStates[i]);
+                }
+            }
+
+            return new ClassAssignmentFlowResult(_exitStates.Count > 0, merged, _assignedKeys);
+        }
+
+        private static Dictionary<string, ClassPropertyFlowState> CloneState(
+            Dictionary<string, ClassPropertyFlowState> state) =>
+            new(state, StringComparer.Ordinal);
+
+        private static ClassPropertyFlowState GetState(
+            Dictionary<string, ClassPropertyFlowState> state,
+            string key) => state.TryGetValue(key, out var value) ? value : ClassPropertyFlowState.Unassigned;
+
+        private static Dictionary<string, ClassPropertyFlowState> MergeStates(
+            Dictionary<string, ClassPropertyFlowState> left,
+            Dictionary<string, ClassPropertyFlowState> right)
+        {
+            var merged = new Dictionary<string, ClassPropertyFlowState>(StringComparer.Ordinal);
+            foreach (var pair in left)
+            {
+                var rightState = GetState(right, pair.Key);
+                var combined = MergeFlowStates(pair.Value, rightState);
+                if (combined.Kind != ClassPropertyFlowKind.Unassigned)
+                {
+                    merged[pair.Key] = combined;
+                }
+            }
+
+            foreach (var pair in right)
+            {
+                if (left.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                var leftState = ClassPropertyFlowState.Unassigned;
+                var combined = MergeFlowStates(leftState, pair.Value);
+                if (combined.Kind != ClassPropertyFlowKind.Unassigned)
+                {
+                    merged[pair.Key] = combined;
+                }
+            }
+
+            return merged;
+        }
+
+        private static ClassPropertyFlowState MergeFlowStates(
+            ClassPropertyFlowState left,
+            ClassPropertyFlowState right)
+        {
+            if (left.Kind == ClassPropertyFlowKind.Unassigned && right.Kind == ClassPropertyFlowKind.Unassigned)
+            {
+                return ClassPropertyFlowState.Unassigned;
+            }
+
+            if (left.Kind is ClassPropertyFlowKind.Unassigned or ClassPropertyFlowKind.Nullable &&
+                right.Kind is ClassPropertyFlowKind.Unassigned or ClassPropertyFlowKind.Nullable)
+            {
+                return ClassPropertyFlowState.Nullable(
+                    CombineRepresentativeTypes(GetRepresentativeType(left), GetRepresentativeType(right)));
+            }
+
+            if (left.Kind == ClassPropertyFlowKind.EmptyArray && right.Kind == ClassPropertyFlowKind.EmptyArray)
+            {
+                return ClassPropertyFlowState.EmptyArray;
+            }
+
+            return ClassPropertyFlowState.Value(
+                CombineRepresentativeTypes(GetRepresentativeType(left), GetRepresentativeType(right)));
+        }
+
+        private static TsType GetRepresentativeType(ClassPropertyFlowState state) => state.Kind switch
+        {
+            ClassPropertyFlowKind.Unassigned => PrimitiveType.Undefined,
+            ClassPropertyFlowKind.Nullable => state.Type ?? PrimitiveType.Undefined,
+            ClassPropertyFlowKind.EmptyArray => new ArrayType(PrimitiveType.Any),
+            _ => state.Type ?? PrimitiveType.Any,
+        };
+
+        private static TsType CombineRepresentativeTypes(TsType left, TsType right)
+        {
+            var materializedLeft = TypeRelations.Materialize(left);
+            var materializedRight = TypeRelations.Materialize(right);
+            if (ReferenceEquals(materializedLeft, materializedRight))
+            {
+                return materializedLeft;
+            }
+
+            return Checker.CreateCollapsedUnion([materializedLeft, materializedRight]);
+        }
+
+        private static Dictionary<string, ClassPropertyFlowState>? MergePaths(
+            Dictionary<string, ClassPropertyFlowState>? left,
+            Dictionary<string, ClassPropertyFlowState>? right)
+        {
+            if (left is null)
+            {
+                return right is null ? null : CloneState(right);
+            }
+
+            if (right is null)
+            {
+                return CloneState(left);
+            }
+
+            return MergeStates(left, right);
+        }
+
+        private static Dictionary<string, ClassPropertyFlowState>? MergePathList(
+            IReadOnlyList<Dictionary<string, ClassPropertyFlowState>> paths)
+        {
+            Dictionary<string, ClassPropertyFlowState>? merged = null;
+            foreach (var path in paths)
+            {
+                merged = MergePaths(merged, path);
+            }
+
+            return merged;
+        }
+
+        private void SetCurrent(Dictionary<string, ClassPropertyFlowState>? state) => _current = state;
+
+        private void PushLocalScope() => _localConstants.Add(new Dictionary<string, LocalConstantBinding>(StringComparer.Ordinal));
+
+        private void PopLocalScope() => _localConstants.RemoveAt(_localConstants.Count - 1);
+
+        private bool TryLookupLocalBinding(string name, out LocalConstantBinding binding)
+        {
+            for (var i = _localConstants.Count - 1; i >= 0; i--)
+            {
+                if (_localConstants[i].TryGetValue(name, out binding))
+                {
+                    return true;
+                }
+            }
+
+            binding = default;
+            return false;
+        }
+
+        private void AnalyzeStatements(IReadOnlyList<StatementSyntax> statements)
+        {
+            foreach (var statement in statements)
+            {
+                if (_current is null)
+                {
+                    break;
+                }
+
+                AnalyzeStatement(statement);
+                if (_exceptionTargets.Count > 0 && _current is not null)
+                {
+                    _exceptionTargets.Peek().Add(CloneState(_current));
+                }
+            }
+        }
+
+        private static bool TryGetDirectBooleanLiteral(ExpressionSyntax expression, out bool value)
+        {
+            switch (expression.Kind)
+            {
+                case SyntaxKind.TrueLiteralExpression:
+                    value = true;
+                    return true;
+                case SyntaxKind.FalseLiteralExpression:
+                    value = false;
+                    return true;
+                default:
+                    value = false;
+                    return false;
+            }
+        }
+
+        private void AnalyzeStatement(StatementSyntax statement)
+        {
+            if (_current is null)
+            {
+                return;
+            }
+
+            switch (statement)
+            {
+                case BlockSyntax block:
+                    PushLocalScope();
+                    try
+                    {
+                        AnalyzeStatements(block.Statements);
+                    }
+                    finally
+                    {
+                        PopLocalScope();
+                    }
+
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    AnalyzeVariableDeclarationList(variableStatement.DeclarationList);
+                    break;
+                case ExpressionStatementSyntax expressionStatement:
+                    AnalyzeExpression(expressionStatement.Expression);
+                    break;
+                case IfStatementSyntax ifStatement:
+                    AnalyzeIfStatement(ifStatement);
+                    break;
+                case ReturnStatementSyntax returnStatement:
+                    if (returnStatement.Expression is not null)
+                    {
+                        AnalyzeExpression(returnStatement.Expression);
+                    }
+
+                    if (_current is not null)
+                    {
+                        _exitStates.Add(CloneState(_current));
+                        SetCurrent(null);
+                    }
+
+                    break;
+                case ThrowStatementSyntax throwStatement:
+                    AnalyzeExpression(throwStatement.Expression);
+                    if (_current is not null)
+                    {
+                        if (_exceptionTargets.Count > 0)
+                        {
+                            _exceptionTargets.Peek().Add(CloneState(_current));
+                        }
+
+                        SetCurrent(null);
+                    }
+
+                    break;
+                case BreakStatementSyntax:
+                    if (_breakTargets.Count > 0 && _current is not null)
+                    {
+                        _breakTargets.Peek().Add(CloneState(_current));
+                    }
+
+                    SetCurrent(null);
+                    break;
+                case ContinueStatementSyntax:
+                    if (_continueTargets.Count > 0 && _current is not null)
+                    {
+                        _continueTargets.Peek().Add(CloneState(_current));
+                    }
+
+                    SetCurrent(null);
+                    break;
+                case WhileStatementSyntax whileStatement:
+                    AnalyzeWhileStatement(whileStatement);
+                    break;
+                case DoStatementSyntax doStatement:
+                    AnalyzeDoStatement(doStatement);
+                    break;
+                case ForStatementSyntax forStatement:
+                    AnalyzeForStatement(forStatement);
+                    break;
+                case ForInStatementSyntax forInStatement:
+                    AnalyzeExpression(forInStatement.Expression);
+                    AnalyzeForInOfStatement(
+                        forInStatement.InitializerDeclaration,
+                        forInStatement.InitializerExpression,
+                        forInStatement.Statement);
+                    break;
+                case ForOfStatementSyntax forOfStatement:
+                    AnalyzeExpression(forOfStatement.Expression);
+                    AnalyzeForInOfStatement(
+                        forOfStatement.InitializerDeclaration,
+                        forOfStatement.InitializerExpression,
+                        forOfStatement.Statement);
+                    break;
+                case SwitchStatementSyntax switchStatement:
+                    AnalyzeSwitchStatement(switchStatement);
+                    break;
+                case TryStatementSyntax tryStatement:
+                    AnalyzeTryStatement(tryStatement);
+                    break;
+                case LabeledStatementSyntax labeledStatement:
+                    AnalyzeStatement(labeledStatement.Statement);
+                    break;
+                case WithStatementSyntax withStatement:
+                    AnalyzeExpression(withStatement.Expression);
+                    AnalyzeStatement(withStatement.Statement);
+                    break;
+            }
+        }
+
+        private void AnalyzeVariableDeclarationList(VariableDeclarationListSyntax list)
+        {
+            if (_current is null)
+            {
+                return;
+            }
+
+            var isConst = list.DeclarationKind == SyntaxKind.ConstKeyword;
+            foreach (var declaration in list.Declarations)
+            {
+                if (declaration.Initializer is not null)
+                {
+                    AnalyzeExpression(declaration.Initializer);
+                }
+
+                if (declaration.Name is IdentifierNameSyntax identifier)
+                {
+                    _localConstants[^1][identifier.Value] = new LocalConstantBinding(
+                        isConst,
+                        declaration.Type,
+                        declaration.Initializer,
+                        declaration);
+                }
+            }
+        }
+
+        private void AnalyzeIfStatement(IfStatementSyntax ifStatement)
+        {
+            AnalyzeExpression(ifStatement.Condition);
+            if (_current is null)
+            {
+                return;
+            }
+
+            if (TryGetDirectBooleanLiteral(ifStatement.Condition, out var constant))
+            {
+                if (constant)
+                {
+                    AnalyzeStatement(ifStatement.ThenStatement);
+                }
+                else if (ifStatement.ElseStatement is not null)
+                {
+                    AnalyzeStatement(ifStatement.ElseStatement);
+                }
+
+                return;
+            }
+
+            var entry = CloneState(_current);
+            SetCurrent(CloneState(entry));
+            AnalyzeStatement(ifStatement.ThenStatement);
+            var thenState = _current;
+            SetCurrent(CloneState(entry));
+            if (ifStatement.ElseStatement is not null)
+            {
+                AnalyzeStatement(ifStatement.ElseStatement);
+            }
+
+            var elseState = _current;
+            SetCurrent(MergePaths(thenState, elseState));
+        }
+
+        private void AnalyzeWhileStatement(WhileStatementSyntax whileStatement)
+        {
+            AnalyzeExpression(whileStatement.Condition);
+            if (_current is null)
+            {
+                return;
+            }
+
+            if (TryGetDirectBooleanLiteral(whileStatement.Condition, out var constant))
+            {
+                if (!constant)
+                {
+                    return;
+                }
+
+                var infiniteEntry = CloneState(_current);
+                var infiniteBreaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+                var infiniteContinues = new List<Dictionary<string, ClassPropertyFlowState>>();
+                _breakTargets.Push(infiniteBreaks);
+                _continueTargets.Push(infiniteContinues);
+                try
+                {
+                    SetCurrent(CloneState(infiniteEntry));
+                    AnalyzeStatement(whileStatement.Statement);
+                }
+                finally
+                {
+                    _breakTargets.Pop();
+                    _continueTargets.Pop();
+                }
+
+                SetCurrent(MergePathList(infiniteBreaks));
+                return;
+            }
+
+            var entry = CloneState(_current);
+            var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+            var continues = new List<Dictionary<string, ClassPropertyFlowState>>();
+            _breakTargets.Push(breaks);
+            _continueTargets.Push(continues);
+            Dictionary<string, ClassPropertyFlowState>? bodyEnd;
+            try
+            {
+                SetCurrent(CloneState(entry));
+                AnalyzeStatement(whileStatement.Statement);
+                bodyEnd = _current;
+            }
+            finally
+            {
+                _breakTargets.Pop();
+                _continueTargets.Pop();
+            }
+
+            var after = MergePaths(entry, bodyEnd);
+            after = MergePaths(after, MergePathList(breaks));
+            after = MergePaths(after, MergePathList(continues));
+            SetCurrent(after);
+        }
+
+        private void AnalyzeDoStatement(DoStatementSyntax doStatement)
+        {
+            var entry = CloneState(_current!);
+            var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+            var continues = new List<Dictionary<string, ClassPropertyFlowState>>();
+            _breakTargets.Push(breaks);
+            _continueTargets.Push(continues);
+            Dictionary<string, ClassPropertyFlowState>? bodyEnd;
+            try
+            {
+                SetCurrent(CloneState(entry));
+                AnalyzeStatement(doStatement.Statement);
+                bodyEnd = _current;
+            }
+            finally
+            {
+                _breakTargets.Pop();
+                _continueTargets.Pop();
+            }
+
+            bodyEnd = MergePaths(bodyEnd, MergePathList(continues));
+            Dictionary<string, ClassPropertyFlowState>? after;
+            if (bodyEnd is null)
+            {
+                after = MergePathList(breaks);
+            }
+            else
+            {
+                SetCurrent(CloneState(bodyEnd));
+                AnalyzeExpression(doStatement.Condition);
+                var afterCondition = _current;
+                after = TryGetDirectBooleanLiteral(doStatement.Condition, out var constant) && constant
+                    ? MergePathList(breaks)
+                    : MergePaths(afterCondition, MergePathList(breaks));
+            }
+
+            SetCurrent(after);
+        }
+
+        private void AnalyzeForStatement(ForStatementSyntax forStatement)
+        {
+            PushLocalScope();
+            try
+            {
+                if (forStatement.InitializerDeclaration is not null)
+                {
+                    AnalyzeVariableDeclarationList(forStatement.InitializerDeclaration);
+                }
+
+                if (forStatement.InitializerExpression is not null)
+                {
+                    AnalyzeExpression(forStatement.InitializerExpression);
+                }
+
+                if (_current is null)
+                {
+                    return;
+                }
+
+                if (forStatement.Condition is not null)
+                {
+                    AnalyzeExpression(forStatement.Condition);
+                    if (_current is null)
+                    {
+                        return;
+                    }
+
+                    if (TryGetDirectBooleanLiteral(forStatement.Condition, out var constant) && !constant)
+                    {
+                        return;
+                    }
+                }
+
+                var entry = CloneState(_current);
+                var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+                var continues = new List<Dictionary<string, ClassPropertyFlowState>>();
+                _breakTargets.Push(breaks);
+                _continueTargets.Push(continues);
+                Dictionary<string, ClassPropertyFlowState>? bodyEnd;
+                try
+                {
+                    SetCurrent(CloneState(entry));
+                    AnalyzeStatement(forStatement.Statement);
+                    bodyEnd = _current;
+                }
+                finally
+                {
+                    _breakTargets.Pop();
+                    _continueTargets.Pop();
+                }
+
+                bodyEnd = MergePaths(bodyEnd, MergePathList(continues));
+                if (bodyEnd is not null && forStatement.Incrementor is not null)
+                {
+                    SetCurrent(CloneState(bodyEnd));
+                    AnalyzeExpression(forStatement.Incrementor);
+                    bodyEnd = _current;
+                }
+
+                var isConstantTrue = forStatement.Condition is null ||
+                    TryGetDirectBooleanLiteral(forStatement.Condition, out var conditionConstant) && conditionConstant;
+                var after = isConstantTrue
+                    ? MergePathList(breaks)
+                    : MergePaths(MergePaths(entry, bodyEnd), MergePathList(breaks));
+                SetCurrent(after);
+            }
+            finally
+            {
+                PopLocalScope();
+            }
+        }
+
+        private void AnalyzeForInOfStatement(
+            VariableDeclarationListSyntax? initializerDeclaration,
+            ExpressionSyntax? initializerExpression,
+            StatementSyntax statement)
+        {
+            if (_current is null)
+            {
+                return;
+            }
+
+            PushLocalScope();
+            try
+            {
+                if (initializerDeclaration is not null)
+                {
+                    AnalyzeVariableDeclarationList(initializerDeclaration);
+                }
+
+                if (initializerExpression is not null)
+                {
+                    AnalyzeExpression(initializerExpression);
+                }
+
+                if (_current is null)
+                {
+                    return;
+                }
+
+                var entry = CloneState(_current);
+                var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+                var continues = new List<Dictionary<string, ClassPropertyFlowState>>();
+                _breakTargets.Push(breaks);
+                _continueTargets.Push(continues);
+                Dictionary<string, ClassPropertyFlowState>? bodyEnd;
+                try
+                {
+                    SetCurrent(CloneState(entry));
+                    AnalyzeStatement(statement);
+                    bodyEnd = _current;
+                }
+                finally
+                {
+                    _breakTargets.Pop();
+                    _continueTargets.Pop();
+                }
+
+                bodyEnd = MergePaths(bodyEnd, MergePathList(continues));
+                var after = MergePaths(MergePaths(entry, bodyEnd), MergePathList(breaks));
+                SetCurrent(after);
+            }
+            finally
+            {
+                PopLocalScope();
+            }
+        }
+
+        private void AnalyzeSwitchStatement(SwitchStatementSyntax switchStatement)
+        {
+            AnalyzeExpression(switchStatement.Expression);
+            if (_current is null)
+            {
+                return;
+            }
+
+            var entry = CloneState(_current);
+            var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
+            _breakTargets.Push(breaks);
+            PushLocalScope();
+            try
+            {
+                Dictionary<string, ClassPropertyFlowState>? fallthrough = null;
+                var hasDefault = false;
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    SetCurrent(CloneState(fallthrough ?? entry));
+                    if (clause is CaseClauseSyntax caseClause)
+                    {
+                        AnalyzeExpression(caseClause.Expression);
+                    }
+                    else
+                    {
+                        hasDefault = true;
+                    }
+
+                    foreach (var statement in clause.Statements)
+                    {
+                        if (_current is null)
+                        {
+                            break;
+                        }
+
+                        AnalyzeStatement(statement);
+                    }
+
+                    fallthrough = _current;
+                }
+
+                var after = MergePathList(breaks);
+                after = MergePaths(after, fallthrough);
+                if (!hasDefault)
+                {
+                    after = MergePaths(after, entry);
+                }
+
+                SetCurrent(after);
+            }
+            finally
+            {
+                PopLocalScope();
+                _breakTargets.Pop();
+            }
+        }
+
+        private void AnalyzeTryStatement(TryStatementSyntax tryStatement)
+        {
+            var entry = CloneState(_current!);
+            var exceptions = new List<Dictionary<string, ClassPropertyFlowState>> { CloneState(entry) };
+            _exceptionTargets.Push(exceptions);
+            try
+            {
+                SetCurrent(CloneState(entry));
+                AnalyzeStatement(tryStatement.TryBlock);
+            }
+            finally
+            {
+                _exceptionTargets.Pop();
+            }
+
+            var normalTry = _current;
+            Dictionary<string, ClassPropertyFlowState>? normalCatch = null;
+            if (tryStatement.CatchClause is not null)
+            {
+                var catchStart = MergePathList(exceptions);
+                catchStart = MergePaths(catchStart, normalTry);
+                SetCurrent(catchStart);
+                PushLocalScope();
+                try
+                {
+                    if (tryStatement.CatchClause.VariableDeclaration is
+                        { Name: IdentifierNameSyntax catchName } catchDeclaration)
+                    {
+                        _localConstants[^1][catchName.Value] = new LocalConstantBinding(
+                            IsConst: false,
+                            catchDeclaration.Type,
+                            catchDeclaration.Initializer,
+                            catchDeclaration);
+                    }
+
+                    AnalyzeStatement(tryStatement.CatchClause.Block);
+                    normalCatch = _current;
+                }
+                finally
+                {
+                    PopLocalScope();
+                }
+            }
+
+            var afterTry = MergePaths(normalTry, normalCatch);
+            if (tryStatement.FinallyBlock is null)
+            {
+                SetCurrent(afterTry);
+                return;
+            }
+
+            var hadNormalPath = afterTry is not null;
+            var finallyStart = afterTry ?? MergePathList(exceptions) ?? CloneState(entry);
+            SetCurrent(CloneState(finallyStart));
+            AnalyzeStatement(tryStatement.FinallyBlock);
+            var afterFinally = _current;
+            SetCurrent(hadNormalPath ? afterFinally : null);
+        }
+
+        private void AnalyzeExpression(ExpressionSyntax expression)
+        {
+            if (_current is null)
+            {
+                return;
+            }
+
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax parenthesized:
+                    AnalyzeExpression(parenthesized.Expression);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    AnalyzeAssignment(assignment);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    AnalyzeConditionalExpression(conditional);
+                    break;
+                case BinaryExpressionSyntax binary:
+                    AnalyzeBinaryExpression(binary);
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    AnalyzePrefixUnaryExpression(prefix);
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    AnalyzePostfixUnaryExpression(postfix);
+                    break;
+                case CallExpressionSyntax call:
+                    AnalyzeExpression(call.Expression);
+                    foreach (var argument in call.Arguments)
+                    {
+                        AnalyzeExpression(argument);
+                    }
+
+                    break;
+                case NewExpressionSyntax creation:
+                    AnalyzeExpression(creation.Expression);
+                    foreach (var argument in creation.Arguments)
+                    {
+                        AnalyzeExpression(argument);
+                    }
+
+                    break;
+                case ArrayLiteralExpressionSyntax array:
+                    foreach (var element in array.Elements)
+                    {
+                        AnalyzeExpression(element);
+                    }
+
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    foreach (var property in objectLiteral.Properties)
+                    {
+                        switch (property)
+                        {
+                            case PropertyAssignmentSyntax propertyAssignment:
+                                if (propertyAssignment.Name is ComputedPropertyNameSyntax computed)
+                                {
+                                    AnalyzeExpression(computed.Expression);
+                                }
+
+                                AnalyzeExpression(propertyAssignment.Initializer);
+                                break;
+                            case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                                AnalyzeExpression(shorthandInitializer);
+                                break;
+                            case SpreadAssignmentSyntax spreadAssignment:
+                                AnalyzeExpression(spreadAssignment.Expression);
+                                break;
+                            case MethodDeclarationSyntax { Name: ComputedPropertyNameSyntax computedName }:
+                                AnalyzeExpression(computedName.Expression);
+                                break;
+                        }
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    AnalyzeExpression(spread.Expression);
+                    break;
+                case TemplateExpressionSyntax template:
+                    foreach (var span in template.Spans)
+                    {
+                        AnalyzeExpression(span.Expression);
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    AnalyzeExpression(taggedTemplate.Tag);
+                    AnalyzeExpression(taggedTemplate.Template);
+                    break;
+                case AsExpressionSyntax assertion:
+                    AnalyzeExpression(assertion.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    AnalyzeExpression(typeAssertion.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    AnalyzeExpression(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    AnalyzeExpression(instantiation.Expression);
+                    break;
+                case YieldExpressionSyntax { Expression: { } yielded }:
+                    AnalyzeExpression(yielded);
+                    break;
+                case PropertyAccessExpressionSyntax access:
+                    AnalyzeExpression(access.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    AnalyzeExpression(elementAccess.Expression);
+                    AnalyzeExpression(elementAccess.ArgumentExpression);
+                    break;
+                case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                    AnalyzeExpression(jsxExpression);
+                    break;
+            }
+        }
+
+        private void AnalyzeAssignment(AssignmentExpressionSyntax assignment)
+        {
+            switch (assignment.Left)
+            {
+                case PropertyAccessExpressionSyntax access:
+                    AnalyzeExpression(access.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    AnalyzeExpression(elementAccess.Expression);
+                    AnalyzeExpression(elementAccess.ArgumentExpression);
+                    break;
+                case ParenthesizedExpressionSyntax:
+                    AnalyzeExpression(assignment.Left);
+                    break;
+            }
+
+            if (_current is null)
+            {
+                return;
+            }
+
+            AnalyzeExpression(assignment.Right);
+            if (_current is null)
+            {
+                return;
+            }
+
+            if (!_checker.TryGetThisAssignmentPropertyKey(
+                    assignment.Left,
+                    _localConstants,
+                    _typeEnvironment,
+                    _namespacePath,
+                    out var key))
+            {
+                return;
+            }
+
+            _assignedKeys.Add(key);
+            switch (assignment.OperatorToken)
+            {
+                case SyntaxKind.EqualsToken:
+                    _current[key] = ClassifyAssignedExpression(assignment.Right);
+                    break;
+                case SyntaxKind.QuestionQuestionEqualsToken:
+                case SyntaxKind.BarBarEqualsToken:
+                case SyntaxKind.AmpersandAmpersandEqualsToken:
+                    var prior = GetState(_current, key);
+                    var assigned = ClassifyAssignedExpression(assignment.Right);
+                    var merged = MergeFlowStates(prior, assigned);
+                    if (merged.Kind == ClassPropertyFlowKind.Unassigned)
+                    {
+                        _current.Remove(key);
+                    }
+                    else
+                    {
+                        _current[key] = merged;
+                    }
+
+                    break;
+                default:
+                    // Compound assignment keeps the antecedent base type; an uninitialized
+                    // auto-typed property therefore stays auto/nullable.
+                    break;
+            }
+        }
+
+        private void AnalyzeConditionalExpression(ConditionalExpressionSyntax conditional)
+        {
+            AnalyzeExpression(conditional.Condition);
+            if (_current is null)
+            {
+                return;
+            }
+
+            if (TryGetDirectBooleanLiteral(conditional.Condition, out var constant))
+            {
+                AnalyzeExpression(constant ? conditional.WhenTrue : conditional.WhenFalse);
+                return;
+            }
+
+            var entry = CloneState(_current);
+            SetCurrent(CloneState(entry));
+            AnalyzeExpression(conditional.WhenTrue);
+            var whenTrue = _current;
+            SetCurrent(CloneState(entry));
+            AnalyzeExpression(conditional.WhenFalse);
+            var whenFalse = _current;
+            SetCurrent(MergePaths(whenTrue, whenFalse));
+        }
+
+        private void AnalyzeBinaryExpression(BinaryExpressionSyntax binary)
+        {
+            switch (binary.OperatorToken)
+            {
+                case SyntaxKind.AmpersandAmpersandToken:
+                case SyntaxKind.BarBarToken:
+                case SyntaxKind.QuestionQuestionToken:
+                    AnalyzeExpression(binary.Left);
+                    if (_current is null)
+                    {
+                        return;
+                    }
+
+                    var entry = CloneState(_current);
+                    AnalyzeExpression(binary.Right);
+                    var afterRight = _current;
+                    SetCurrent(MergePaths(entry, afterRight));
+                    break;
+                default:
+                    AnalyzeExpression(binary.Left);
+                    AnalyzeExpression(binary.Right);
+                    break;
+            }
+        }
+
+        private void AnalyzePrefixUnaryExpression(PrefixUnaryExpressionSyntax prefix)
+        {
+            if (prefix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
+            {
+                RecordMutationTarget(prefix.Operand);
+                AnalyzeExpressionOperand(prefix.Operand);
+                return;
+            }
+
+            AnalyzeExpression(prefix.Operand);
+        }
+
+        private void AnalyzePostfixUnaryExpression(PostfixUnaryExpressionSyntax postfix)
+        {
+            if (postfix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
+            {
+                RecordMutationTarget(postfix.Operand);
+                AnalyzeExpressionOperand(postfix.Operand);
+                return;
+            }
+
+            AnalyzeExpression(postfix.Operand);
+        }
+
+        private void RecordMutationTarget(ExpressionSyntax operand)
+        {
+            if (_current is null)
+            {
+                return;
+            }
+
+            if (_checker.TryGetThisAssignmentPropertyKey(
+                    operand,
+                    _localConstants,
+                    _typeEnvironment,
+                    _namespacePath,
+                    out var key))
+            {
+                _assignedKeys.Add(key);
+            }
+        }
+
+        private void AnalyzeExpressionOperand(ExpressionSyntax operand)
+        {
+            switch (operand)
+            {
+                case PropertyAccessExpressionSyntax access:
+                    AnalyzeExpression(access.Expression);
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    AnalyzeExpression(elementAccess.Expression);
+                    AnalyzeExpression(elementAccess.ArgumentExpression);
+                    break;
+                case ParenthesizedExpressionSyntax parenthesized:
+                    AnalyzeExpressionOperand(parenthesized.Expression);
+                    break;
+                default:
+                    AnalyzeExpression(operand);
+                    break;
+            }
+        }
+
+        private ClassPropertyFlowState ClassifyAssignedExpression(ExpressionSyntax expression)
+        {
+            var unwrapped = Checker.UnwrapParentheses(expression);
+            if (unwrapped is ArrayLiteralExpressionSyntax { Elements.Count: 0 })
+            {
+                return ClassPropertyFlowState.EmptyArray;
+            }
+
+            var inferredType = TypeRelations.Materialize(InferExpressionType(expression));
+            if (IsNullableOnlyType(inferredType))
+            {
+                return ClassPropertyFlowState.Nullable(inferredType);
+            }
+
+            return ClassPropertyFlowState.Value(Checker.WidenType(inferredType));
+        }
+
+        private static bool IsNullableOnlyType(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            return type switch
+            {
+                PrimitiveType { DisplayName: "null" or "undefined" } => true,
+                UnionType union => union.Types.Count > 0 && union.Types.All(static member => IsNullableOnlyType(member)),
+                _ => false,
+            };
+        }
+
+        private TsType InferExpressionType(ExpressionSyntax expression)
+        {
+            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+            }
+
+            switch (expression)
+            {
+                case LiteralExpressionSyntax literal:
+                    return Checker.ResolveLiteral(literal);
+                case TemplateExpressionSyntax:
+                    return PrimitiveType.String;
+                case IdentifierExpressionSyntax identifier:
+                    if (TryLookupLocalBinding(identifier.Value, out var binding))
+                    {
+                        return InferLocalBindingType(binding);
+                    }
+
+                    if (identifier.Value == "undefined")
+                    {
+                        return PrimitiveType.Undefined;
+                    }
+
+                    return _checker._resolver.InferSimpleExpressionReturnType(identifier, _typeEnvironment);
+                case ConditionalExpressionSyntax conditional:
+                    return CombineRepresentativeTypes(
+                        InferExpressionType(conditional.WhenTrue),
+                        InferExpressionType(conditional.WhenFalse));
+                case BinaryExpressionSyntax binary:
+                    return InferBinaryExpressionType(binary);
+                case PrefixUnaryExpressionSyntax prefix:
+                    return prefix.OperatorToken switch
+                    {
+                        SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
+                        SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
+                        SyntaxKind.TypeOfKeyword => PrimitiveType.String,
+                        SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken => PrimitiveType.Number,
+                        _ => _checker._resolver.InferSimpleExpressionReturnType(prefix, _typeEnvironment),
+                    };
+                case AsExpressionSyntax assertion:
+                    if (assertion.Type.Text.Trim() == "const")
+                    {
+                        return InferExpressionType(assertion.Expression);
+                    }
+
+                    if (TryInferSimpleTypeSyntax(assertion.Type, out var assertedType))
+                    {
+                        return assertedType;
+                    }
+
+                    return assertion.Kind == SyntaxKind.SatisfiesExpression
+                        ? InferExpressionType(assertion.Expression)
+                        : PrimitiveType.Any;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    return TryInferSimpleTypeSyntax(typeAssertion.Type, out var typeAssertedType)
+                        ? typeAssertedType
+                        : _checker._resolver.InferSimpleExpressionReturnType(typeAssertion, _typeEnvironment);
+                case NonNullExpressionSyntax nonNull:
+                    var nonNullType = TypeRelations.Materialize(InferExpressionType(nonNull.Expression));
+                    return IsNullableOnlyType(nonNullType) ? PrimitiveType.Any : nonNullType;
+                case ArrayLiteralExpressionSyntax array:
+                    if (array.Elements.Count == 0)
+                    {
+                        return new ArrayType(PrimitiveType.Never);
+                    }
+
+                    var elementTypes = new List<TsType>(array.Elements.Count);
+                    foreach (var element in array.Elements)
+                    {
+                        if (element is OmittedExpressionSyntax)
+                        {
+                            continue;
+                        }
+
+                        if (element is SpreadElementSyntax spread)
+                        {
+                            var spreadType = TypeRelations.Materialize(InferExpressionType(spread.Expression));
+                            elementTypes.Add(spreadType is ArrayType spreadArray ? spreadArray.ElementType : PrimitiveType.Any);
+                        }
+                        else
+                        {
+                            elementTypes.Add(InferExpressionType(element));
+                        }
+                    }
+
+                    var elementType = elementTypes.Count == 0
+                        ? PrimitiveType.Never
+                        : elementTypes.Count == 1
+                            ? elementTypes[0]
+                            : Checker.CreateCollapsedUnion(elementTypes);
+                    return new ArrayType(Checker.WidenType(elementType));
+                default:
+                    return _checker._resolver.InferSimpleExpressionReturnType(expression, _typeEnvironment);
+            }
+        }
+
+        private TsType InferBinaryExpressionType(BinaryExpressionSyntax binary)
+        {
+            switch (binary.OperatorToken)
+            {
+                case SyntaxKind.BarBarToken:
+                case SyntaxKind.QuestionQuestionToken:
+                    return CombineRepresentativeTypes(
+                        InferExpressionType(binary.Left),
+                        InferExpressionType(binary.Right));
+                case SyntaxKind.AmpersandAmpersandToken:
+                    return InferExpressionType(binary.Right);
+                default:
+                    var left = TypeRelations.Materialize(InferExpressionType(binary.Left));
+                    var right = TypeRelations.Materialize(InferExpressionType(binary.Right));
+                    if (binary.OperatorToken == SyntaxKind.PlusToken &&
+                        (IsStringLikeType(left) || IsStringLikeType(right)))
+                    {
+                        return PrimitiveType.String;
+                    }
+
+                    return binary.OperatorToken switch
+                    {
+                        SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.AsteriskToken or SyntaxKind.SlashToken or
+                        SyntaxKind.PercentToken or SyntaxKind.AsteriskAsteriskToken or SyntaxKind.AmpersandToken or
+                        SyntaxKind.BarToken or SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or
+                        SyntaxKind.GreaterThanGreaterThanToken or SyntaxKind.GreaterThanGreaterThanGreaterThanToken => PrimitiveType.Number,
+                        SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken or SyntaxKind.EqualsEqualsEqualsToken or
+                        SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.LessThanToken or SyntaxKind.LessThanEqualsToken or
+                        SyntaxKind.GreaterThanToken or SyntaxKind.GreaterThanEqualsToken or SyntaxKind.InKeyword or
+                        SyntaxKind.InstanceOfKeyword => PrimitiveType.Boolean,
+                        _ => _checker._resolver.InferSimpleExpressionReturnType(binary, _typeEnvironment),
+                    };
+            }
+        }
+
+        private static bool IsStringLikeType(TsType type) =>
+            type is PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" };
+
+        private TsType InferLocalBindingType(LocalConstantBinding binding)
+        {
+            if (!_activeLocalBindings.Add(binding.Declaration))
+            {
+                return PrimitiveType.Any;
+            }
+
+            try
+            {
+                if (binding.Type is not null && TryInferSimpleTypeSyntax(binding.Type, out var declaredType))
+                {
+                    return declaredType;
+                }
+
+                if (binding.Initializer is not null)
+                {
+                    return InferExpressionType(binding.Initializer);
+                }
+
+                return PrimitiveType.Any;
+            }
+            finally
+            {
+                _activeLocalBindings.Remove(binding.Declaration);
+            }
+        }
+
+        private static bool TryInferSimpleTypeSyntax(TypeSyntax type, out TsType result)
+        {
+            while (type is ParenthesizedTypeSyntax parenthesized)
+            {
+                type = parenthesized.Type;
+            }
+
+            switch (type)
+            {
+                case KeywordTypeSyntax keyword:
+                    result = keyword.Kind switch
+                    {
+                        SyntaxKind.AnyType => PrimitiveType.Any,
+                        SyntaxKind.UnknownType => PrimitiveType.Unknown,
+                        SyntaxKind.NumberType => PrimitiveType.Number,
+                        SyntaxKind.StringType => PrimitiveType.String,
+                        SyntaxKind.BooleanType => PrimitiveType.Boolean,
+                        SyntaxKind.VoidType => PrimitiveType.Void,
+                        SyntaxKind.UndefinedType => PrimitiveType.Undefined,
+                        SyntaxKind.NullType => PrimitiveType.Null,
+                        SyntaxKind.NeverType => PrimitiveType.Never,
+                        SyntaxKind.ObjectKeywordType => PrimitiveType.Object,
+                        SyntaxKind.BigIntType => PrimitiveType.BigInt,
+                        SyntaxKind.SymbolType => PrimitiveType.Symbol,
+                        _ => PrimitiveType.Any,
+                    };
+                    return true;
+                case LiteralTypeSyntax { Literal: LiteralExpressionSyntax literal }:
+                    result = Checker.ResolveLiteral(literal);
+                    return true;
+                case UnionTypeSyntax union:
+                    var members = new List<TsType>(union.Types.Count);
+                    foreach (var member in union.Types)
+                    {
+                        if (!TryInferSimpleTypeSyntax(member, out var memberType))
+                        {
+                            result = PrimitiveType.Any;
+                            return false;
+                        }
+
+                        members.Add(memberType);
+                    }
+
+                    result = members.Count == 0 ? PrimitiveType.Never : Checker.CreateCollapsedUnion(members);
+                    return true;
+                default:
+                    result = PrimitiveType.Any;
+                    return false;
+            }
         }
     }
 
