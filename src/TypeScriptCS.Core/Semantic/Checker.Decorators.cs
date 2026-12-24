@@ -439,6 +439,7 @@ public sealed partial class Checker
 
         if (Options?.EffectiveExperimentalDecorators == true)
         {
+            CheckLegacyClassDecorators(decorators);
             return;
         }
 
@@ -514,6 +515,676 @@ public sealed partial class Checker
         // when checking whether a callable signature can be used as a decorator.
         var effectiveArguments = Math.Min(Math.Max(parameters.Length, 1), 2);
         return (minimum, maximum, hasRest, effectiveArguments);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkDecorators /
+    // checkDecorator / resolveDecorator and getLegacyDecoratorCallSignature. In legacy mode a
+    // class decorator is invoked with a single synthetic argument whose type is the class
+    // constructor side (`typeof C`, including `prototype: C`), and must return either that
+    // constructor type or void. Signature resolution reports TS1238 (with the nested argument
+    // relation chain), TS1329 for a likely uncalled decorator, and TS1270 for an incompatible
+    // return type, matching the pinned checker's decorator call resolution.
+    private void CheckLegacyClassDecorators(IReadOnlyList<DecoratorSyntax> decorators)
+    {
+        if (decorators.Count == 0 ||
+            !TryFindLegacyDecoratedClassDeclaration(decorators, out var declaration))
+        {
+            return;
+        }
+
+        ObjectType? targetType = null;
+        ObjectType? returnTargetType = null;
+        const int runtimeArguments = 1;
+        foreach (var decorator in decorators)
+        {
+            var decoratorExpressionType = TypeRelations.Materialize(CheckExpression(decorator.Expression));
+            if (decoratorExpressionType is ErrorType ||
+                decoratorExpressionType.IsAny ||
+                decoratorExpressionType is PrimitiveType { DisplayName: "unknown" })
+            {
+                continue;
+            }
+
+            IReadOnlyList<FunctionType> signatures = decoratorExpressionType switch
+            {
+                FunctionType function => [function],
+                ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+                _ => [],
+            };
+            if (signatures.Count == 0)
+            {
+                ReportLegacyClassDecoratorNotCallable(decorator, decoratorExpressionType);
+                continue;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go resolveDecorator /
+            // isPotentiallyUncalledDecorator. A decorator whose signatures all accept zero
+            // arguments is likely meant to be called before being used as a decorator.
+            if (decorator.Expression is not ParenthesizedExpressionSyntax &&
+                signatures.All(signature => IsPotentiallyUncalledDecorator(signature, runtimeArguments)))
+            {
+                Report(
+                    decorator.Span,
+                    1329,
+                    DiagnosticMessages.Format(1329, decorator.Expression.Text));
+                continue;
+            }
+
+            if (!signatures.Any(signature => DecoratorAcceptsArguments(signature, runtimeArguments)))
+            {
+                ReportLegacyClassDecoratorArityError(
+                    decorator,
+                    signatures.Select(GetDecoratorArity).ToArray(),
+                    runtimeArguments);
+                continue;
+            }
+
+            if (targetType is null)
+            {
+                targetType = BuildLegacyClassDecoratorTargetType(declaration, out returnTargetType);
+            }
+
+            FunctionType? matchedSignature = null;
+            IReadOnlyDictionary<object, TsType>? matchedMapping = null;
+            RelationFailure? bestFailure = null;
+            TsType? bestParameterType = null;
+            foreach (var signature in signatures)
+            {
+                if (!DecoratorAcceptsArguments(signature, runtimeArguments) ||
+                    !TryMatchSignature(
+                        signature.TypeParameters,
+                        signature.Parameters,
+                        [targetType],
+                        [],
+                        inferredTypeArguments: null,
+                        out var mapping,
+                        out var substitutedParameters))
+                {
+                    continue;
+                }
+
+                if (ArgumentsAssignable(substitutedParameters, [targetType]))
+                {
+                    matchedSignature = signature;
+                    matchedMapping = mapping;
+                    break;
+                }
+
+                if (substitutedParameters.Count == 0)
+                {
+                    continue;
+                }
+
+                var parameter = substitutedParameters[0];
+                var parameterType = parameter.IsRest
+                    ? GetDecoratorRestParameterType(parameter.Type)
+                    : TypeRelations.Materialize(parameter.Type);
+                if (TypeRelations.TryCheckAssignable(targetType, parameterType, out var relationFailure))
+                {
+                    matchedSignature = signature;
+                    matchedMapping = mapping;
+                    break;
+                }
+
+                if (bestFailure is null)
+                {
+                    bestFailure = relationFailure;
+                    bestParameterType = parameterType;
+                }
+            }
+
+            if (matchedSignature is null)
+            {
+                if (bestFailure is not null && bestParameterType is not null)
+                {
+                    ReportLegacyClassDecoratorArgumentFailure(
+                        decorator,
+                        targetType,
+                        bestParameterType,
+                        bestFailure);
+                }
+
+                continue;
+            }
+
+            CheckLegacyClassDecoratorReturnType(
+                decorator,
+                matchedSignature,
+                matchedMapping,
+                returnTargetType ?? targetType);
+        }
+    }
+
+    private void ReportLegacyClassDecoratorArityError(
+        DecoratorSyntax decorator,
+        IReadOnlyList<(int Minimum, int Maximum, bool HasRest)> arities,
+        int runtimeArguments)
+    {
+        var minCount = arities.Min(static arity => arity.Minimum);
+        var maxCount = arities.Max(static arity => arity.Maximum);
+        var hasRest = arities.Any(static arity => arity.HasRest);
+        if (minCount < runtimeArguments && runtimeArguments < maxCount)
+        {
+            var maxBelow = arities
+                .Where(arity => arity.Minimum < runtimeArguments)
+                .Select(static arity => arity.Minimum)
+                .DefaultIfEmpty(int.MinValue)
+                .Max();
+            var minAbove = arities
+                .Where(arity => runtimeArguments < arity.Maximum)
+                .Select(static arity => arity.Maximum)
+                .DefaultIfEmpty(int.MaxValue)
+                .Min();
+            Report(
+                decorator.Span,
+                1238,
+                DiagnosticMessages.Format(1238) + "\n  " +
+                DiagnosticMessages.Format(2575, runtimeArguments, maxBelow, minAbove));
+            return;
+        }
+
+        var expected = hasRest
+            ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : minCount == maxCount
+                ? minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : $"{minCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}-{maxCount.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        var chainCode = hasRest ? 1279 : 1278;
+        var span = maxCount < runtimeArguments ? decorator.Expression.Span : decorator.Span;
+        Report(
+            span,
+            1238,
+            DiagnosticMessages.Format(1238) + "\n  " +
+            DiagnosticMessages.Format(chainCode, expected, runtimeArguments));
+    }
+
+    private void ReportLegacyClassDecoratorNotCallable(DecoratorSyntax decorator, TsType decoratorType)
+    {
+        var displayName = FormatLegacyDecoratorCalleeTypeName(decoratorType);
+        var message = DiagnosticMessages.Format(1238) + "\n" +
+            "  This expression is not callable.\n" +
+            $"    Type '{displayName}' has no call signatures.";
+        Report(decorator.Expression.Span, 1238, message);
+    }
+
+    private static string FormatLegacyDecoratorCalleeTypeName(TsType type)
+    {
+        var materialized = TypeRelations.Materialize(type);
+        return materialized switch
+        {
+            PrimitiveType { DisplayName: "number" } => "Number",
+            PrimitiveType { DisplayName: "string" } => "String",
+            PrimitiveType { DisplayName: "boolean" } => "Boolean",
+            PrimitiveType { DisplayName: "bigint" } => "BigInt",
+            PrimitiveType { DisplayName: "symbol" } => "Symbol",
+            _ => materialized.DisplayName,
+        };
+    }
+
+    private void ReportLegacyClassDecoratorArgumentFailure(
+        DecoratorSyntax decorator,
+        TsType targetType,
+        TsType parameterType,
+        RelationFailure failure)
+    {
+        var collapsed = CollapseLegacyDecoratorPropertySignatureFailure(failure, targetType, parameterType);
+        string inner;
+        if (collapsed.PreferredCode is int preferredCode && preferredCode is 2739 or 2740 or 2741)
+        {
+            inner = collapsed.Format();
+        }
+        else
+        {
+            inner = DiagnosticMessages.Format(2345, targetType.DisplayName, parameterType.DisplayName);
+            if (collapsed.Chain.Count > 0)
+            {
+                inner += "\n" + string.Join("\n", collapsed.Chain);
+            }
+        }
+
+        var message = DiagnosticMessages.Format(1238) + "\n  " +
+            inner.Replace("\n", "\n  ", StringComparison.Ordinal);
+        Report(decorator.Expression.Span, 1238, message);
+    }
+
+    private static RelationFailure CollapseLegacyDecoratorPropertySignatureFailure(
+        RelationFailure failure,
+        TsType sourceType,
+        TsType targetType)
+    {
+        const string propertyPrefix = "  Types of property '";
+        if (failure.Chain.Count < 3 ||
+            !failure.Chain[0].StartsWith(propertyPrefix, StringComparison.Ordinal) ||
+            !failure.Chain[1].StartsWith("    Type '", StringComparison.Ordinal) ||
+            !failure.Chain[2].StartsWith("      Type '", StringComparison.Ordinal))
+        {
+            return failure;
+        }
+
+        var firstLine = failure.Chain[0];
+        var nameEnd = firstLine.IndexOf('\'', propertyPrefix.Length);
+        if (nameEnd <= propertyPrefix.Length)
+        {
+            return failure;
+        }
+
+        var propertyName = firstLine[propertyPrefix.Length..nameEnd];
+        var sourceProperty = TypeRelations.Materialize(sourceType) is ObjectType sourceObject
+            ? sourceObject.Properties.FirstOrDefault(property => property.Name == propertyName)
+            : null;
+        var targetProperty = TypeRelations.Materialize(targetType) is ObjectType targetObject
+            ? targetObject.Properties.FirstOrDefault(property => property.Name == propertyName)
+            : null;
+        var sourcePropertyType = sourceProperty is null ? null : TypeRelations.Materialize(sourceProperty.Type);
+        var targetPropertyType = targetProperty is null ? null : TypeRelations.Materialize(targetProperty.Type);
+
+        // Provenance: pinned typescript-go internal/checker/relater.go reportError
+        // (Types_of_property_0_are_incompatible) and reportRelationError. A property
+        // incompatibility caused by a signature return-type mismatch collapses into
+        // "The types returned by 'm()' ..." when neither signature has parameters, or
+        // "'m(...)'" otherwise.
+        string? signatureLabel = null;
+        if (sourcePropertyType is FunctionType sourceFunction &&
+            targetPropertyType is FunctionType targetFunction)
+        {
+            signatureLabel = sourceFunction.Parameters.Count == 0 && targetFunction.Parameters.Count == 0
+                ? propertyName + "()"
+                : propertyName + "(...)";
+        }
+        else if (sourcePropertyType is ConstructorType sourceConstructor &&
+                 targetPropertyType is ConstructorType targetConstructor)
+        {
+            signatureLabel = sourceConstructor.Parameters.Count == 0 && targetConstructor.Parameters.Count == 0
+                ? "new " + propertyName + "()"
+                : "new " + propertyName + "(...)";
+        }
+
+        if (signatureLabel is null)
+        {
+            return failure;
+        }
+
+        var lines = new List<string>(failure.Chain.Count - 1)
+        {
+            $"  The types returned by '{signatureLabel}' are incompatible between these types.",
+        };
+        for (var i = 2; i < failure.Chain.Count; i++)
+        {
+            var line = failure.Chain[i];
+            lines.Add(line.Length >= 2 ? line[2..] : line);
+        }
+
+        return new RelationFailure(failure.Message, lines, failure.PreferredCode);
+    }
+
+    private void CheckLegacyClassDecoratorReturnType(
+        DecoratorSyntax decorator,
+        FunctionType signature,
+        IReadOnlyDictionary<object, TsType>? mapping,
+        TsType expectedClassType)
+    {
+        var returnType = TypeRelations.Materialize(SubstituteFunctionResultType(signature.ReturnType, mapping));
+        if (returnType.IsAny || returnType is ErrorType)
+        {
+            return;
+        }
+
+        var expectedReturnType = new UnionType([PrimitiveType.Void, expectedClassType]);
+        if (TypeRelations.TryCheckAssignable(returnType, expectedReturnType, out var failure))
+        {
+            return;
+        }
+
+        var message = DiagnosticMessages.Format(1270, returnType.DisplayName, expectedReturnType.DisplayName);
+        if (failure.Chain.Count > 0)
+        {
+            message += "\n" + string.Join("\n", failure.Chain);
+        }
+
+        Report(decorator.Expression.Span, 1270, message);
+    }
+
+    private bool TryFindLegacyDecoratedClassDeclaration(
+        IReadOnlyList<DecoratorSyntax> decorators,
+        out ClassDeclarationSyntax declaration)
+    {
+        var first = decorators[0];
+        foreach (var candidate in _classDeclarationNamespacePaths.Keys)
+        {
+            if (IsDecoratedClassDeclaration(candidate, decorators, first))
+            {
+                declaration = candidate;
+                return true;
+            }
+        }
+
+        foreach (var value in _values.Values)
+        {
+            if (IsDecoratedClassDeclaration(value.ClassDeclaration, decorators, first))
+            {
+                declaration = value.ClassDeclaration!;
+                return true;
+            }
+        }
+
+        foreach (var scope in _localScopes)
+        {
+            foreach (var value in scope.Values)
+            {
+                if (IsDecoratedClassDeclaration(value.ClassDeclaration, decorators, first))
+                {
+                    declaration = value.ClassDeclaration!;
+                    return true;
+                }
+            }
+        }
+
+        foreach (var typeSymbol in _types.Values)
+        {
+            if (typeSymbol is ClassSymbol classSymbol &&
+                IsDecoratedClassDeclaration(classSymbol.Declaration, decorators, first))
+            {
+                declaration = classSymbol.Declaration;
+                return true;
+            }
+        }
+
+        declaration = null!;
+        return false;
+    }
+
+    private static bool IsDecoratedClassDeclaration(
+        ClassDeclarationSyntax? candidate,
+        IReadOnlyList<DecoratorSyntax> decorators,
+        DecoratorSyntax first)
+    {
+        return candidate is not null &&
+            (ReferenceEquals(candidate.Decorators, decorators) ||
+             candidate.Decorators.Count > 0 && ReferenceEquals(candidate.Decorators[0], first));
+    }
+
+    private ValueSymbol? FindLegacyClassValueSymbol(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (declaration.Name is { } name)
+        {
+            if (TryResolveClassValueSymbol(namespacePath, name.Value, out var scopedValue) &&
+                IsClassValueForDeclaration(scopedValue, declaration))
+            {
+                return scopedValue;
+            }
+
+            if (TryLookupValueIncludingGlobals(name.Value, out var lookedUp) &&
+                IsClassValueForDeclaration(lookedUp, declaration))
+            {
+                return lookedUp;
+            }
+
+            foreach (var scope in _localScopes)
+            {
+                if (scope.TryGetValue(name.Value, out var localValue) &&
+                    IsClassValueForDeclaration(localValue, declaration))
+                {
+                    return localValue;
+                }
+            }
+        }
+
+        foreach (var value in _values.Values)
+        {
+            if (IsClassValueForDeclaration(value, declaration))
+            {
+                return value;
+            }
+        }
+
+        foreach (var scope in _localScopes)
+        {
+            foreach (var value in scope.Values)
+            {
+                if (IsClassValueForDeclaration(value, declaration))
+                {
+                    return value;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private ObjectType BuildLegacyClassDecoratorTargetType(
+        ClassDeclarationSyntax declaration,
+        out ObjectType? returnTargetType)
+    {
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : [];
+        var value = FindLegacyClassValueSymbol(declaration, namespacePath);
+        if (value is not null && !value.IsTypeResolved)
+        {
+            ResolveValueSymbolType(value, topLevel: false);
+        }
+
+        var classSymbol = value?.DeclarationTypeSymbol as ClassSymbol ??
+            ResolveClassSymbol(namespacePath, declaration);
+        if (classSymbol is not null && !ReferenceEquals(classSymbol.Declaration, declaration))
+        {
+            classSymbol = null;
+        }
+
+        var className = classSymbol?.Name ?? declaration.Name?.Value ?? "default";
+        var instanceType = classSymbol?.Type ??
+            value?.DeclarationTypeSymbol?.Type ??
+            (TsType)new ClassSymbol(className, declaration, _resolver).Type;
+        var environment = instanceType is ObjectType { TypeArguments: { } instanceEnvironment }
+            ? instanceEnvironment
+            : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+
+        var resolvedValueType = value?.Type;
+        var baseStaticType = resolvedValueType is null
+            ? null
+            : TypeRelations.Materialize(resolvedValueType) as ObjectType;
+        returnTargetType = baseStaticType;
+        IReadOnlyList<TsProperty> staticProperties;
+        IReadOnlyList<ConstructorType> constructSignatures;
+        IReadOnlyList<FunctionType> callSignatures;
+        IReadOnlyList<IndexSignatureType> indexSignatures;
+        if (baseStaticType is not null)
+        {
+            staticProperties = baseStaticType.Properties;
+            constructSignatures = baseStaticType.ConstructSignatures;
+            callSignatures = baseStaticType.CallSignatures;
+            indexSignatures = baseStaticType.IndexSignatures;
+        }
+        else
+        {
+            staticProperties = ResolveClassStaticProperties(declaration, environment);
+            var constructorSignature = new ConstructorType(
+                ResolveClassConstructorParameters(declaration, environment, null),
+                instanceType,
+                className,
+                TypeResolver.GetTypeParameters(environment, declaration.TypeParameters));
+            constructSignatures = [constructorSignature];
+            callSignatures = [];
+            indexSignatures = ResolveClassStaticIndexSignatures(declaration, environment);
+        }
+
+        var properties = new List<TsProperty>(staticProperties.Count + 1);
+        if (!staticProperties.Any(static property => property.Name == "prototype"))
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go getTypeOfSymbol for
+            // the class constructor side includes the instance `prototype` property.
+            properties.Add(new TsProperty("prototype", instanceType, false, false));
+        }
+
+        foreach (var property in staticProperties)
+        {
+            properties.Add(AdjustLegacyClassDecoratorStaticProperty(property, declaration, environment));
+        }
+
+        return new ObjectType(
+            baseStaticType?.Name ?? $"typeof {className}",
+            () => properties,
+            baseStaticType?.TypeArguments ?? environment,
+            baseStaticType?.IndexValueType,
+            constructSignatures,
+            callSignatures,
+            baseStaticType?.ArrayElementType,
+            baseStaticType?.IsArrayDerived ?? false,
+            baseStaticType?.AliasDisplayName,
+            indexSignatures);
+    }
+
+    private TsProperty AdjustLegacyClassDecoratorStaticProperty(
+        TsProperty property,
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (property.Type is not FunctionType function)
+        {
+            return property;
+        }
+
+        var method = declaration.Members
+            .OfType<MethodDeclarationSyntax>()
+            .FirstOrDefault(candidate =>
+                (candidate.Modifiers & SyntaxModifiers.Static) != 0 &&
+                Unquote(candidate.Name.Value) == property.Name &&
+                candidate.ReturnType is null &&
+                candidate.Body is not null);
+        if (method is null)
+        {
+            return property;
+        }
+
+        var returnType = InferLegacyClassDecoratorMethodReturnType(method, environment);
+        return property with
+        {
+            Type = new FunctionType(
+                function.Parameters,
+                returnType,
+                function.Name,
+                function.TypeParameterNames,
+                function.TypeParameters,
+                function.TypePredicate,
+                function.AliasDisplayName),
+        };
+    }
+
+    private TsType InferLegacyClassDecoratorMethodReturnType(
+        MethodDeclarationSyntax method,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (method.Body is not { } body)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var returnExpressions = new List<ExpressionSyntax>();
+        var sawBareReturn = false;
+        CollectLegacyDecoratorReturnStatements(body, returnExpressions, ref sawBareReturn);
+        if (returnExpressions.Count == 0)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkAndAggregateReturnExpressionTypes: a body with no return expressions
+            // infers void (unlike ResolveClassStaticProperties' default of any).
+            return PrimitiveType.Void;
+        }
+
+        TsType? inferred = null;
+        foreach (var expression in returnExpressions)
+        {
+            var returnType = TypeRelations.Materialize(
+                WidenType(_resolver.InferSimpleExpressionReturnType(expression, environment)));
+            if (returnType.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
+        }
+
+        if (sawBareReturn)
+        {
+            inferred = new UnionType([inferred!, PrimitiveType.Undefined]);
+        }
+
+        return inferred ?? PrimitiveType.Void;
+    }
+
+    private static void CollectLegacyDecoratorReturnStatements(
+        StatementSyntax statement,
+        List<ExpressionSyntax> returnExpressions,
+        ref bool sawBareReturn)
+    {
+        switch (statement)
+        {
+            case ReturnStatementSyntax { Expression: { } expression }:
+                returnExpressions.Add(expression);
+                break;
+            case ReturnStatementSyntax:
+                sawBareReturn = true;
+                break;
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    CollectLegacyDecoratorReturnStatements(child, returnExpressions, ref sawBareReturn);
+                }
+
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectLegacyDecoratorReturnStatements(ifStatement.ThenStatement, returnExpressions, ref sawBareReturn);
+                if (ifStatement.ElseStatement is { } elseStatement)
+                {
+                    CollectLegacyDecoratorReturnStatements(elseStatement, returnExpressions, ref sawBareReturn);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectLegacyDecoratorReturnStatements(whileStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectLegacyDecoratorReturnStatements(doStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case ForStatementSyntax forStatement:
+                CollectLegacyDecoratorReturnStatements(forStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case ForInStatementSyntax forInStatement:
+                CollectLegacyDecoratorReturnStatements(forInStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                CollectLegacyDecoratorReturnStatements(forOfStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CollectLegacyDecoratorReturnStatements(labeledStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case WithStatementSyntax withStatement:
+                CollectLegacyDecoratorReturnStatements(withStatement.Statement, returnExpressions, ref sawBareReturn);
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectLegacyDecoratorReturnStatements(tryStatement.TryBlock, returnExpressions, ref sawBareReturn);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    CollectLegacyDecoratorReturnStatements(catchClause.Block, returnExpressions, ref sawBareReturn);
+                }
+
+                if (tryStatement.FinallyBlock is { } finallyBlock)
+                {
+                    CollectLegacyDecoratorReturnStatements(finallyBlock, returnExpressions, ref sawBareReturn);
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        CollectLegacyDecoratorReturnStatements(child, returnExpressions, ref sawBareReturn);
+                    }
+                }
+
+                break;
+        }
     }
 
     private void CheckLegacyConstructorParameterDecorators(ClassDeclarationSyntax declaration)

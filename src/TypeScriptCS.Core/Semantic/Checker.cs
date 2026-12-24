@@ -4798,11 +4798,45 @@ public sealed partial class Checker
             SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
             SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
 
+    // Provenance: pinned typescript-go internal/checker/checker.go checkBinaryLikeExpression.
+    // In the pinned AST compound assignments are binary expressions, so arithmetic and bitwise
+    // compound assignments share the same operand checks as their binary counterparts.
+    private static bool IsArithmeticCompoundAssignmentOperator(SyntaxKind operatorToken) =>
+        operatorToken is SyntaxKind.MinusEqualsToken or SyntaxKind.AsteriskEqualsToken or SyntaxKind.AsteriskAsteriskEqualsToken or
+            SyntaxKind.SlashEqualsToken or SyntaxKind.PercentEqualsToken or SyntaxKind.AmpersandEqualsToken or SyntaxKind.BarEqualsToken or
+            SyntaxKind.CaretEqualsToken or SyntaxKind.LessThanLessThanEqualsToken or SyntaxKind.GreaterThanGreaterThanEqualsToken or
+            SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken;
+
+    private void CheckArithmeticCompoundAssignmentOperands(
+        AssignmentExpressionSyntax assignment,
+        TsType? rawLeftType,
+        TsType rawRightType)
+    {
+        var leftType = rawLeftType is null ? ErrorType.Instance : TypeRelations.Materialize(rawLeftType);
+        var rightType = TypeRelations.Materialize(rawRightType);
+        leftType = CheckNonNullishBinaryOperand(assignment.Left, leftType);
+        rightType = CheckNonNullishBinaryOperand(assignment.Right, rightType);
+        if (!IsArithmeticOperandTypeAllowed(leftType))
+        {
+            Report(assignment.Left.Span, 2362, DiagnosticMessages.Format(2362));
+        }
+
+        if (!IsArithmeticOperandTypeAllowed(rightType))
+        {
+            Report(assignment.Right.Span, 2363, DiagnosticMessages.Format(2363));
+        }
+    }
+
     private bool IsArithmeticOperandTypeAllowed(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
         return type switch
         {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // checkArithmeticOperandType uses isTypeAssignableTo(t, numberOrBigIntType).
+            // The error type is assignable to every type, so unresolved operands do not produce
+            // a cascading TS2362/TS2363.
+            ErrorType => true,
             PrimitiveType { IsAny: true } or PrimitiveType { IsNever: true } => true,
             PrimitiveType { DisplayName: "number" or "bigint" } => true,
             PrimitiveType { DisplayName: "null" or "undefined" } => !StrictNullChecks,
@@ -14645,20 +14679,36 @@ public sealed partial class Checker
             if (UnwrapParentheses(assignment.Left) is PropertyAccessExpressionSyntax compoundAccess)
             {
                 var compoundTarget = ResolveAssignmentTarget(compoundAccess);
+                var compoundLeftType = compoundTarget.Type;
                 if (compoundTarget.IsReadonlyProperty)
                 {
                     Report(compoundTarget.ReadonlyNameSpan, 2540, DiagnosticMessages.Format(2540, compoundTarget.ReadonlyName!));
                 }
 
-                return contextualType is null
+                var compoundRightType = contextualType is null
                     ? CheckExpression(assignment.Right)
                     : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
+                if (IsArithmeticCompoundAssignmentOperator(assignment.OperatorToken))
+                {
+                    CheckArithmeticCompoundAssignmentOperands(assignment, compoundLeftType, compoundRightType);
+                }
+
+                return compoundRightType;
             }
 
-            CheckExpression(assignment.Left);
-            return contextualType is null
+            var compoundLeftExpressionType = CheckExpression(assignment.Left);
+            var compoundRightExpressionType = contextualType is null
                 ? CheckExpression(assignment.Right)
                 : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
+            if (IsArithmeticCompoundAssignmentOperator(assignment.OperatorToken))
+            {
+                CheckArithmeticCompoundAssignmentOperands(
+                    assignment,
+                    compoundLeftExpressionType,
+                    compoundRightExpressionType);
+            }
+
+            return compoundRightExpressionType;
         }
 
         var leftExpression = assignment.Left;
