@@ -1083,7 +1083,7 @@ public sealed partial class DeclarationEmitter
 
     private string? GetPreferredModuleSpecifier(SourceFileSyntax fromFile, SourceFileSyntax targetFile)
     {
-        var resolvedTargetPath = NormalizeProjectPath(targetFile.Source.FilePath);
+        var resolvedTargetPath = NormalizeProjectPathCached(targetFile.Source.FilePath);
         var relative = GetRelativeModuleSpecifier(fromFile, targetFile);
         if (relative is null)
         {
@@ -1102,7 +1102,7 @@ public sealed partial class DeclarationEmitter
                 var extensionlessRelative = unquoted[..^3];
                 var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, extensionlessRelative);
                 if (resolved is not null &&
-                    string.Equals(NormalizeProjectPath(resolved.FilePath), NormalizeProjectPath(targetFile.Source.FilePath), StringComparison.OrdinalIgnoreCase))
+                    string.Equals(NormalizeProjectPathCached(resolved.FilePath), NormalizeProjectPathCached(targetFile.Source.FilePath), StringComparison.OrdinalIgnoreCase))
                 {
                     return "\"" + extensionlessRelative + "\"";
                 }
@@ -1148,7 +1148,7 @@ public sealed partial class DeclarationEmitter
 
             var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, candidate);
             if (resolved is not null &&
-                string.Equals(NormalizeProjectPath(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
+                string.Equals(NormalizeProjectPathCached(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
             {
                 return "\"" + candidate + "\"";
             }
@@ -1159,7 +1159,7 @@ public sealed partial class DeclarationEmitter
             var extensionlessRelative = unquoted[..^3];
             var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, extensionlessRelative);
             if (resolved is not null &&
-                string.Equals(NormalizeProjectPath(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
+                string.Equals(NormalizeProjectPathCached(resolved.FilePath), targetPath, StringComparison.OrdinalIgnoreCase))
             {
                 return "\"" + extensionlessRelative + "\"";
             }
@@ -1288,7 +1288,7 @@ public sealed partial class DeclarationEmitter
             return _sourceFile;
         }
 
-        return _projectFilesByPath.TryGetValue(NormalizeProjectPath(node.Source.FilePath), out var file) ? file : null;
+        return _projectFilesByPath.TryGetValue(NormalizeProjectPathCached(node.Source.FilePath), out var file) ? file : null;
     }
 
     private SourceFileSyntax CurrentFile(InferenceScope? scope) => scope?.SourceFile ?? _sourceFile;
@@ -1494,7 +1494,7 @@ public sealed partial class DeclarationEmitter
 
         var resolved = _moduleResolver.Resolve(containingFile.Source.FilePath, literal.CookedValue);
         if (resolved is null ||
-            !_projectFilesByPath.TryGetValue(NormalizeProjectPath(resolved.FilePath), out var targetFile))
+            !_projectFilesByPath.TryGetValue(NormalizeProjectPathCached(resolved.FilePath), out var targetFile))
         {
             return new KeywordDeclaredType("any");
         }
@@ -2474,7 +2474,7 @@ public sealed partial class DeclarationEmitter
         {
             var resolved = _moduleResolver.Resolve(fromFile.Source.FilePath, specifier);
             if (resolved is not null &&
-                _projectFilesByPath.TryGetValue(NormalizeProjectPath(resolved.FilePath), out var resolvedFile))
+                _projectFilesByPath.TryGetValue(NormalizeProjectPathCached(resolved.FilePath), out var resolvedFile))
             {
                 return resolvedFile;
             }
@@ -2537,7 +2537,7 @@ public sealed partial class DeclarationEmitter
 
         foreach (var candidate in candidates)
         {
-            if (_projectFilesByPath.TryGetValue(NormalizeProjectPath(candidate), out var file))
+            if (_projectFilesByPath.TryGetValue(NormalizeProjectPathCached(candidate), out var file))
             {
                 return file;
             }
@@ -2650,7 +2650,7 @@ public sealed partial class DeclarationEmitter
 
     private JsonModuleShape? GetJsonModuleShape(string jsonPath)
     {
-        var key = NormalizeProjectPath(jsonPath);
+        var key = NormalizeProjectPathCached(jsonPath);
         if (_jsonModuleShapeCache.TryGetValue(key, out var cached))
         {
             return cached;

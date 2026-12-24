@@ -150,20 +150,21 @@ public static class ModuleFormatHelpers
 
     private static string? GetEffectivePackageJsonType(CompilerOptions options, string filePath)
     {
-        var type = GetPackageScopeType(filePath);
-        if (type is null || HasExtension(filePath, ".mts", ".cts", ".mjs", ".cjs"))
+        var resolutionKind = options.EffectiveModuleResolutionKind;
+        var inNodeModules = filePath.Contains(
+            $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}",
+            StringComparison.OrdinalIgnoreCase);
+        if (resolutionKind is not ("node16" or "nodenext") && !inNodeModules)
         {
             return null;
         }
 
-        var resolutionKind = options.EffectiveModuleResolutionKind;
-        if (resolutionKind is "node16" or "nodenext" ||
-            filePath.Contains($"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+        if (HasExtension(filePath, ".mts", ".cts", ".mjs", ".cjs"))
         {
-            return type;
+            return null;
         }
 
-        return null;
+        return GetPackageScopeType(filePath);
     }
 
     public static bool IsNodeModuleKind(string moduleKind) =>

@@ -45,6 +45,7 @@ public sealed partial class DeclarationEmitter
     private readonly Dictionary<(SourceFileSyntax File, string Name), DeclaredType> _topLevelTypes = [];
     private readonly HashSet<(SourceFileSyntax File, string Name)> _inferringTopLevel = [];
     private readonly Dictionary<string, SourceFileSyntax> _projectFilesByPath;
+    private readonly Dictionary<string, string> _normalizedProjectPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<SourceFileSyntax, FileDeclarationIndex> _fileIndexCache = [];
     private bool _sawNonExportedDeclaration;
     private bool _hasExternalModuleIndicator;
@@ -115,10 +116,21 @@ public sealed partial class DeclarationEmitter
         return index;
     }
 
+    private string NormalizeProjectPathCached(string path)
+    {
+        if (!_normalizedProjectPathCache.TryGetValue(path, out var normalized))
+        {
+            normalized = NormalizeProjectPath(path);
+            _normalizedProjectPathCache[path] = normalized;
+        }
+
+        return normalized;
+    }
+
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
-        var normalizedSourcePath = NormalizeProjectPath(sourceFile.Source.FilePath);
+        var normalizedSourcePath = NormalizeProjectPathCached(sourceFile.Source.FilePath);
         if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
         {
             _projectFilesByPath[normalizedSourcePath] = sourceFile;
