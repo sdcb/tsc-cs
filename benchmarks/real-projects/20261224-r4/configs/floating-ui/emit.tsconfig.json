@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "lib": ["dom", "es2021"],
+    "target": "es2018",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "jsx": "react-jsx",
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "rootDir": ".",
+    "outDir": "out",
+    "paths": {
+      "@floating-ui/core": ["./packages/core/src/index.ts"],
+      "@floating-ui/core/*": ["./packages/core/src/*"],
+      "@floating-ui/utils": ["./packages/utils/src/index.ts"],
+      "@floating-ui/utils/*": ["./packages/utils/src/*"],
+      "@floating-ui/dom": ["./packages/dom/src/index.ts"],
+      "@floating-ui/dom/*": ["./packages/dom/src/*"],
+      "@floating-ui/react-dom": ["./packages/react-dom/src/index.ts"],
+      "@floating-ui/react-dom/*": ["./packages/react-dom/src/*"],
+      "@floating-ui/react": ["./packages/react/src/index.ts"],
+      "@floating-ui/react/*": ["./packages/react/src/*"]
+    }
+  },
+  "include": ["config/env.d.ts", "packages/react/src"]
+}

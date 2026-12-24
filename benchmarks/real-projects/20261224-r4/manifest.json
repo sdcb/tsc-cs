@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "name": "ten-hour-real-projects-20261224-r4",
+  "frozenAtUtc": "2026-12-24T03:10:53.6196690+00:00",
+  "toolchain": {
+    "dotnetSdk": "11.0.101",
+    "dotnetRuntime": "Microsoft.NETCore.App 11.0.1 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]",
+    "typescriptGoCommit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "typescriptSubmoduleCommit": "5848bc5157b22ff7f4e3369f4645a514a433b15f",
+    "goOracleToolchain": "go1.26.3 (from upstream.lock.json)"
+  },
+  "projects": [
+    {
+      "id": "valtio",
+      "repoUrl": "https://github.com/pmndrs/valtio.git",
+      "tag": "pinned-main-26d8ca8",
+      "commit": "26d8ca8cb6e5bb3b9516d429e50bc5aab1f42e0d",
+      "checkoutDirectory": "valtio",
+      "rationale": "Strict, type-heavy proxy state library: source-only exactOptionalPropertyTypes, noUncheckedIndexedAccess, .ts import specifiers, and path aliases.",
+      "materializedDirectory": "artifacts/real-projects/valtio",
+      "sourceManifest": "sources/valtio.json",
+      "sourceManifestSha256": "3A7D790D6C0FD5149FC85790E8E53F2DF7B7AF3D19371A322332882AF411558B",
+      "fileCount": 116,
+      "totalBytes": 2378178,
+      "treeDigest": "73A95BDBFD93FF26E1F2244A49ACEAEF536E6A8E885ABC9151AAC702A6C0EA70",
+      "configs": {
+        "check": {
+          "path": "configs/valtio/check.tsconfig.json",
+          "sha256": "83B67583C22428B49DECBF0658690528D1595AC6E627D76EFA1BF782790AB595"
+        },
+        "emit": {
+          "path": "configs/valtio/emit.tsconfig.json",
+          "sha256": "2752AC027C62974DEB7B2D472335E30F9EBAB8B19E004C7D879477F7D1B72A47"
+        }
+      },
+      "externalDependencies": {
+        "proxy-compare": "3.0.1",
+        "react": "19.2.5",
+        "@types/react": "19.2.14",
+        "csstype": "3.2.4",
+        "@redux-devtools/extension": "4.0.1",
+        "redux": "5.0.1"
+      }
+    },
+    {
+      "id": "is",
+      "repoUrl": "https://github.com/sindresorhus/is.git",
+      "tag": "pinned-main-e9c026c",
+      "commit": "e9c026c611c1160eaad50da00be4e676b626018f",
+      "checkoutDirectory": "is",
+      "rationale": "Small strict NodeNext ESM type-guard library: relative .ts imports, rewriteRelativeImportExtensions, rich conditional return types, and isolated declarations.",
+      "materializedDirectory": "artifacts/real-projects/is",
+      "sourceManifest": "sources/is.json",
+      "sourceManifestSha256": "595EB7094B3E47DC1599A03B838EBEF21CBE7691E490426FE12FDC2771F2B19F",
+      "fileCount": 185,
+      "totalBytes": 4153859,
+      "treeDigest": "9563D274105E9B12A768A2412AA47F6FD5E392E7A6093A88AD636D1BED904C34",
+      "configs": {
+        "check": {
+          "path": "configs/is/check.tsconfig.json",
+          "sha256": "BBCAC4038A56D7F2EA2531AF0215D73E581FD3F9554272A2866EEB4536CDBC17"
+        },
+        "emit": {
+          "path": "configs/is/emit.tsconfig.json",
+          "sha256": "6A925ADC7058060FEE6C32C5AA7C1D93B7ADFB9B367702D1674E243D8E43B8D6"
+        }
+      },
+      "externalDependencies": {
+        "@types/node": "20.8.5",
+        "undici-types": "5.25.3"
+      }
+    },
+    {
+      "id": "cmdk",
+      "repoUrl": "https://github.com/pacocoursey/cmdk.git",
+      "tag": "pinned-main-dd2250e",
+      "commit": "dd2250ed608443e8f32bafc5fa2d1d07a3746aa3",
+      "checkoutDirectory": "cmdk",
+      "rationale": "Dense single-package React TSX component: classic JSX emit, polymorphic asChild/Radix declarations, DOM refs, and layered overlay behavior.",
+      "materializedDirectory": "artifacts/real-projects/cmdk",
+      "sourceManifest": "sources/cmdk.json",
+      "sourceManifestSha256": "A58C3C999526044311BF66E398AAB218225B5F3A9ADBE0F46FF2445D467E3929",
+      "fileCount": 593,
+      "totalBytes": 6639618,
+      "treeDigest": "9838ED87AC9FBADCC0F7BF5E4C3A1C569CBA8416A236714BCA5EA4E6BD73D0F7",
+      "configs": {
+        "check": {
+          "path": "configs/cmdk/check.tsconfig.json",
+          "sha256": "224D1A76A288EB5583D86C4E0B6CDDB55FE7FDF1C5CBA2CF0F514CE5BA225E9F"
+        },
+        "emit": {
+          "path": "configs/cmdk/emit.tsconfig.json",
+          "sha256": "23CEB3BB7F163C461168E843839EF9BE4B85158C13A986436D834EA982ED0F04"
+        }
+      },
+      "externalDependencies": {
+        "@radix-ui/react-dialog": "1.1.6",
+        "@radix-ui/react-primitive": "2.0.2",
+        "@radix-ui/react-id": "1.1.0",
+        "@radix-ui/react-compose-refs": "1.1.1",
+        "@types/react": "18.3.3",
+        "@types/react-dom": "18.3.0",
+        "@types/prop-types": "15.7.15",
+        "csstype": "3.2.4",
+        "@types/node": "20.8.5",
+        "undici-types": "5.25.3"
+      }
+    },
+    {
+      "id": "floating-ui",
+      "repoUrl": "https://github.com/floating-ui/floating-ui.git",
+      "tag": "pinned-main-799dfa3",
+      "commit": "799dfa3c01a50f6e777ea5bf543e5d9865f4cc9c",
+      "checkoutDirectory": "floating-ui",
+      "rationale": "Monorepo React package with multi-tsconfig project references: automatic react-jsx runtime, cross-package path aliases, strict exactOptionalPropertyTypes, and TSX hooks/components.",
+      "materializedDirectory": "artifacts/real-projects/floating-ui",
+      "sourceManifest": "sources/floating-ui.json",
+      "sourceManifestSha256": "93382E7E84611BF02F601A949864E992FA771D120F277262FC79B656E0233159",
+      "fileCount": 401,
+      "totalBytes": 11595538,
+      "treeDigest": "71864BABBBD8FA060B20219D360C3908D8F05C6528F31CAB05DE7FF07A53CF9B",
+      "configs": {
+        "check": {
+          "path": "configs/floating-ui/check.tsconfig.json",
+          "sha256": "6117F8004390C28957B620051C42BD2D4CE7E99E53E50C87AF386AC43E675048"
+        },
+        "emit": {
+          "path": "configs/floating-ui/emit.tsconfig.json",
+          "sha256": "F599F393C1710ED920B365DB883978BC4D952DB7724163EFD17F0C80335AD058"
+        }
+      },
+      "externalDependencies": {
+        "react": "18.3.1",
+        "react-dom": "18.3.1",
+        "@types/react": "18.3.19",
+        "@types/react-dom": "18.3.1",
+        "@types/prop-types": "15.7.15",
+        "csstype": "3.2.4",
+        "scheduler": "0.23.2",
+        "js-tokens": "4.0.0",
+        "loose-envify": "1.4.0",
+        "tabbable": "6.2.0",
+        "use-isomorphic-layout-effect": "1.2.1",
+        "@types/node": "20.8.5",
+        "undici-types": "5.25.3"
+      }
+    }
+  ]
+}

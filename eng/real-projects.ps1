@@ -2,7 +2,7 @@
 param(
     [ValidateSet('freeze', 'verify', 'run')]
     [string]$Mode = 'verify',
-    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3')]
+    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4')]
     [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
     [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
@@ -55,6 +55,98 @@ function Get-TreeDigest([object[]]$Entries) {
 }
 
 function Get-FrozenProjectSpecs {
+    if ($Batch -eq '20261224-r4') {
+        return @(
+            [ordered]@{
+                id = 'valtio'
+                repoUrl = 'https://github.com/pmndrs/valtio.git'
+                tag = 'pinned-main-26d8ca8'
+                commit = '26d8ca8cb6e5bb3b9516d429e50bc5aab1f42e0d'
+                checkoutDirectory = 'valtio'
+                rationale = 'Strict, type-heavy proxy state library: source-only exactOptionalPropertyTypes, noUncheckedIndexedAccess, .ts import specifiers, and path aliases.'
+                externalDependencies = [ordered]@{
+                    'proxy-compare' = '3.0.1'
+                    react = '19.2.5'
+                    '@types/react' = '19.2.14'
+                    csstype = '3.2.4'
+                    '@redux-devtools/extension' = '4.0.1'
+                    redux = '5.0.1'
+                }
+                configs = [ordered]@{
+                    check = 'configs/valtio/check.tsconfig.json'
+                    emit = 'configs/valtio/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'is'
+                repoUrl = 'https://github.com/sindresorhus/is.git'
+                tag = 'pinned-main-e9c026c'
+                commit = 'e9c026c611c1160eaad50da00be4e676b626018f'
+                checkoutDirectory = 'is'
+                rationale = 'Small strict NodeNext ESM type-guard library: relative .ts imports, rewriteRelativeImportExtensions, rich conditional return types, and isolated declarations.'
+                externalDependencies = [ordered]@{
+                    '@types/node' = '20.8.5'
+                    'undici-types' = '5.25.3'
+                }
+                configs = [ordered]@{
+                    check = 'configs/is/check.tsconfig.json'
+                    emit = 'configs/is/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'cmdk'
+                repoUrl = 'https://github.com/pacocoursey/cmdk.git'
+                tag = 'pinned-main-dd2250e'
+                commit = 'dd2250ed608443e8f32bafc5fa2d1d07a3746aa3'
+                checkoutDirectory = 'cmdk'
+                rationale = 'Dense single-package React TSX component: classic JSX emit, polymorphic asChild/Radix declarations, DOM refs, and layered overlay behavior.'
+                externalDependencies = [ordered]@{
+                    '@radix-ui/react-dialog' = '1.1.6'
+                    '@radix-ui/react-primitive' = '2.0.2'
+                    '@radix-ui/react-id' = '1.1.0'
+                    '@radix-ui/react-compose-refs' = '1.1.1'
+                    '@types/react' = '18.3.3'
+                    '@types/react-dom' = '18.3.0'
+                    '@types/prop-types' = '15.7.15'
+                    csstype = '3.2.4'
+                    '@types/node' = '20.8.5'
+                    'undici-types' = '5.25.3'
+                }
+                configs = [ordered]@{
+                    check = 'configs/cmdk/check.tsconfig.json'
+                    emit = 'configs/cmdk/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'floating-ui'
+                repoUrl = 'https://github.com/floating-ui/floating-ui.git'
+                tag = 'pinned-main-799dfa3'
+                commit = '799dfa3c01a50f6e777ea5bf543e5d9865f4cc9c'
+                checkoutDirectory = 'floating-ui'
+                rationale = 'Monorepo React package with multi-tsconfig project references: automatic react-jsx runtime, cross-package path aliases, strict exactOptionalPropertyTypes, and TSX hooks/components.'
+                externalDependencies = [ordered]@{
+                    react = '18.3.1'
+                    'react-dom' = '18.3.1'
+                    '@types/react' = '18.3.19'
+                    '@types/react-dom' = '18.3.1'
+                    '@types/prop-types' = '15.7.15'
+                    csstype = '3.2.4'
+                    scheduler = '0.23.2'
+                    'js-tokens' = '4.0.0'
+                    'loose-envify' = '1.4.0'
+                    tabbable = '6.2.0'
+                    'use-isomorphic-layout-effect' = '1.2.1'
+                    '@types/node' = '20.8.5'
+                    'undici-types' = '5.25.3'
+                }
+                configs = [ordered]@{
+                    check = 'configs/floating-ui/check.tsconfig.json'
+                    emit = 'configs/floating-ui/emit.tsconfig.json'
+                }
+            }
+        )
+    }
+
     if ($Batch -in @('20261224', '20261224-r2', '20261224-r3')) {
         $specs = @(
             [ordered]@{
@@ -280,6 +372,58 @@ function Get-SelectedSourcePaths([string]$CheckoutRoot, [string]$ProjectId) {
                 $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
                 if ($relative -notmatch '(^|/)__tests__/') {
                     $paths.Add($relative)
+                }
+            }
+        }
+        'valtio' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            foreach ($packageDirectory in @(
+                'node_modules\proxy-compare',
+                'node_modules\react',
+                'node_modules\@types\react',
+                'node_modules\csstype',
+                'node_modules\@redux-devtools\extension',
+                'node_modules\redux')) {
+                Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot $packageDirectory) -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'is' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'source') -Recurse -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            foreach ($packageDirectory in @('node_modules\@types\node', 'node_modules\undici-types')) {
+                Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot $packageDirectory) -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'cmdk' {
+            $paths.Add('cmdk/package.json')
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'cmdk\src') -Recurse -File -Include '*.ts', '*.tsx' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'cmdk\node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'floating-ui' {
+            $paths.Add('config/env.d.ts')
+            foreach ($packageName in @('core', 'utils', 'dom', 'react-dom', 'react')) {
+                $packageRoot = Join-Path $CheckoutRoot "packages\$packageName"
+                $paths.Add("packages/$packageName/package.json")
+                Get-ChildItem -LiteralPath (Join-Path $packageRoot 'src') -Recurse -File -Include '*.ts', '*.tsx' | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
                 }
             }
         }

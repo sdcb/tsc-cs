@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "es2018",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "jsx": "react",
+    "esModuleInterop": true,
+    "strict": false,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "typeRoots": ["./cmdk/node_modules/@types"],
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": ["cmdk/src/**/*.ts", "cmdk/src/**/*.tsx"]
+}

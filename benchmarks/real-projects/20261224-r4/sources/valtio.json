@@ -1,0 +1,590 @@
+{
+  "schemaVersion": 1,
+  "projectId": "valtio",
+  "commit": "26d8ca8cb6e5bb3b9516d429e50bc5aab1f42e0d",
+  "fileCount": 116,
+  "totalBytes": 2378178,
+  "treeDigest": "73A95BDBFD93FF26E1F2244A49ACEAEF536E6A8E885ABC9151AAC702A6C0EA70",
+  "files": [
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/developmentOnly.d.ts",
+      "bytes": 284,
+      "sha256": "0F516858C3E004D66ECE799A776E3AF80BE394195FB74E9305EBC206D0A74072"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/developmentOnly.js",
+      "bytes": 750,
+      "sha256": "3BAC5915773D2DF23B8125B9E55492F1A79549DF0EC0F5E8448EE067541A632D"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/index.d.ts",
+      "bytes": 11345,
+      "sha256": "F0B23C065D728D5BC37D0521D5D086E2857C3D923A4B3BF1104D81445FE6D2CB"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/index.js",
+      "bytes": 1096,
+      "sha256": "1BFF80FFEB8C7C1B712CABA47F3D3DBFFEE6AEFE904682E14CC01CF91BCF3780"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/logOnly.d.ts",
+      "bytes": 579,
+      "sha256": "05FC162C02E4E8EEAFB25DC3822574CF27BB58F62671767D73381AFBCA3A8F5D"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/logOnly.js",
+      "bytes": 1776,
+      "sha256": "1E28968E7B3609ABAFCF7B8D01C8DC6476C11AE52021EDCBD7E3BCBF0190DA95"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/logOnlyInProduction.d.ts",
+      "bytes": 284,
+      "sha256": "0F516858C3E004D66ECE799A776E3AF80BE394195FB74E9305EBC206D0A74072"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/lib/logOnlyInProduction.js",
+      "bytes": 886,
+      "sha256": "BD79A264C53555F2B79F1A2F9AAA9BF7ADD3F77F6B126C94BE1840C370E5E7F9"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/LICENSE.md",
+      "bytes": 1086,
+      "sha256": "F2DA73C752C6B87624755EDACF927CBD915FA76555D383E74494BAD4A5155AB3"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/package.json",
+      "bytes": 817,
+      "sha256": "81224D46CEC1795E043FDBA8FA37E0A2E0D2EE80BAFE73C5E83E096B81EEDBF9"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/README.md",
+      "bytes": 1486,
+      "sha256": "0422E1E0F2E8E8345D8B9267F07D3A5E22DBC2D3EA34D52963FD5ACE76979EF4"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/src/developmentOnly.ts",
+      "bytes": 1437,
+      "sha256": "571ABB6833F1AB51725C05451723FE67E58B0AF0750524BAE4CB659872C1A08F"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/src/index.ts",
+      "bytes": 11980,
+      "sha256": "5215BF89416C7866FAB79DD36FA0C68CAABB11E1E1496E57EF24AFDAA10E0837"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/src/logOnly.ts",
+      "bytes": 2473,
+      "sha256": "3ABE7A87E3C4EE50D0180BF761BD46A6543BF39876D006F9D8B448EE4FB475F4"
+    },
+    {
+      "path": "node_modules/@redux-devtools/extension/src/logOnlyInProduction.ts",
+      "bytes": 1565,
+      "sha256": "774E3F6F98B091AA8CC0B897B316079EEB73270C8C4E911FCF9307D62017F511"
+    },
+    {
+      "path": "node_modules/@types/react/canary.d.ts",
+      "bytes": 6278,
+      "sha256": "2BEFF543F6E9A9701DF88DAEEE3CDD70A34B4A1C11CB4C734472195A5CB2AF54"
+    },
+    {
+      "path": "node_modules/@types/react/compiler-runtime.d.ts",
+      "bytes": 116,
+      "sha256": "20FA37B636FDCC1746EA0738F733D0AED17890D1CD7CB1B2F37010222C23F13E"
+    },
+    {
+      "path": "node_modules/@types/react/experimental.d.ts",
+      "bytes": 7255,
+      "sha256": "2E07ABF27AA06353D46F4448C0BBAC73431F6065EEF7113128A5CD804D0C384D"
+    },
+    {
+      "path": "node_modules/@types/react/global.d.ts",
+      "bytes": 7520,
+      "sha256": "7E29F41B158DE217F94CB9676BF9CBD0CD9B5A46E1985141ED36E075C52BF6AD"
+    },
+    {
+      "path": "node_modules/@types/react/index.d.ts",
+      "bytes": 177532,
+      "sha256": "DC0A7F107690EE5CD8AFC8DBF05C4DF78085471CE16BDD9881642EC738BC81FE"
+    },
+    {
+      "path": "node_modules/@types/react/jsx-dev-runtime.d.ts",
+      "bytes": 1412,
+      "sha256": "56CCB49443BFB72E5952F7012F0DE1A8679F9F75FC93A5C1AC0BAFB28725FC5F"
+    },
+    {
+      "path": "node_modules/@types/react/jsx-runtime.d.ts",
+      "bytes": 1204,
+      "sha256": "42C169FB8C2D42F4F668C624A9A11E719D5D07DACBEBB63CBCF7EF365B0A75B3"
+    },
+    {
+      "path": "node_modules/@types/react/LICENSE",
+      "bytes": 1141,
+      "sha256": "C2CFCCB812FE482101A8F04597DFC5A9991A6B2748266C47AC91B6A5AAE15383"
+    },
+    {
+      "path": "node_modules/@types/react/package.json",
+      "bytes": 6109,
+      "sha256": "E8BEFF67B2575112EFF5757DC8E9310A78FC6E7D2D44D9D7A8204026F4AB81B7"
+    },
+    {
+      "path": "node_modules/@types/react/README.md",
+      "bytes": 1750,
+      "sha256": "3D67FAB1A05D1EC87F99AE586C553E4696A016F841775677A0792BB50D947A7D"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/canary.d.ts",
+      "bytes": 6278,
+      "sha256": "2BEFF543F6E9A9701DF88DAEEE3CDD70A34B4A1C11CB4C734472195A5CB2AF54"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/experimental.d.ts",
+      "bytes": 7255,
+      "sha256": "2E07ABF27AA06353D46F4448C0BBAC73431F6065EEF7113128A5CD804D0C384D"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/global.d.ts",
+      "bytes": 7520,
+      "sha256": "7E29F41B158DE217F94CB9676BF9CBD0CD9B5A46E1985141ED36E075C52BF6AD"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/index.d.ts",
+      "bytes": 176505,
+      "sha256": "D99A2F95AF497A6FD9EF08D566365B7737C69724C7C7AA7A8986602C2F765D8D"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/jsx-dev-runtime.d.ts",
+      "bytes": 1366,
+      "sha256": "512A95A23E912BD68CDD9C4189962AB1B9B4DD6EA2F410E3FB1BF6E3E1E051BF"
+    },
+    {
+      "path": "node_modules/@types/react/ts5.0/jsx-runtime.d.ts",
+      "bytes": 1158,
+      "sha256": "016FE1E807DFDB88E8773616DDE55BD04C087675662A393F20B1EC213B4A2B74"
+    },
+    {
+      "path": "node_modules/csstype/index.d.ts",
+      "bytes": 961799,
+      "sha256": "D6FDD3074BA01FC8AFF89A11055A33516AFF7A42A3599FC0E7DCE64047A5E3FD"
+    },
+    {
+      "path": "node_modules/csstype/index.js.flow",
+      "bytes": 370907,
+      "sha256": "2C78567C7176A77671B2E311F32DC9B0F4709C068B43C9D07303EA81F270E34B"
+    },
+    {
+      "path": "node_modules/csstype/LICENSE",
+      "bytes": 1062,
+      "sha256": "11D55BD4541C75EE7879547AC49089C489163DAE49551389713C3D026CAB383E"
+    },
+    {
+      "path": "node_modules/csstype/package.json",
+      "bytes": 1975,
+      "sha256": "37CC471A78EE0C3605071D308B7F124632AFD134BF053D01F6151A51F2B63EB6"
+    },
+    {
+      "path": "node_modules/csstype/README.md",
+      "bytes": 10534,
+      "sha256": "923C05DAFD4E6C6FCCDCDBEE1756BDE173D19C6777364B40343A0CB8721E2139"
+    },
+    {
+      "path": "node_modules/proxy-compare/dist/cjs/index.d.ts",
+      "bytes": 5626,
+      "sha256": "57201B6D2068F3B3A18B074B05E6ACC00F91FED06CF508BF0AFDDC0A88A2E672"
+    },
+    {
+      "path": "node_modules/proxy-compare/dist/cjs/index.js",
+      "bytes": 14475,
+      "sha256": "8C08FA2B2D2F73CF5B122172BFA6F34863EE56C004FE72557748CA2E99ACF039"
+    },
+    {
+      "path": "node_modules/proxy-compare/dist/cjs/package.json",
+      "bytes": 20,
+      "sha256": "DBF8353F77358BC12169B7BB7301E1978D5B503E002EE927229A8993672818FC"
+    },
+    {
+      "path": "node_modules/proxy-compare/dist/index.d.ts",
+      "bytes": 5626,
+      "sha256": "57201B6D2068F3B3A18B074B05E6ACC00F91FED06CF508BF0AFDDC0A88A2E672"
+    },
+    {
+      "path": "node_modules/proxy-compare/dist/index.js",
+      "bytes": 13990,
+      "sha256": "E0C33788A8003AE37CDD1B82A4349F71DF8CAB15DAC47F07E6D6954B510F02C0"
+    },
+    {
+      "path": "node_modules/proxy-compare/LICENSE",
+      "bytes": 1078,
+      "sha256": "9DD70D748CEAC21BCC34056812068BF8B577899647B7C60A6F9953FF153B3E55"
+    },
+    {
+      "path": "node_modules/proxy-compare/package.json",
+      "bytes": 1885,
+      "sha256": "C60A9F5EFFECB04DDFE54449D13F246AD0F832F5EA6F24F3FF17467D72138770"
+    },
+    {
+      "path": "node_modules/proxy-compare/README.md",
+      "bytes": 8987,
+      "sha256": "3EC23FBB9C6907DC4E6B9B97D8F74B2271D1FB29CB99C60CD588C2C786833196"
+    },
+    {
+      "path": "node_modules/proxy-compare/src/index.ts",
+      "bytes": 15161,
+      "sha256": "66CFD52DD707ECF34CDAA44B525C82C374445574FD9627F3B6E9DF8E10893BCD"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.development.js",
+      "bytes": 1090,
+      "sha256": "7AE8FA77A54C404572CBA7065E14FE599A3D8CC0B68D34D649D8ACC776E4E096"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.production.js",
+      "bytes": 463,
+      "sha256": "F7D518F5C043CD008514B4FD8C665A9D2FA5686BD36C6E7D44D78187C0438700"
+    },
+    {
+      "path": "node_modules/react/cjs/react-compiler-runtime.profiling.js",
+      "bytes": 462,
+      "sha256": "821FC2969277B5BC7814965E0AC07F815AAFB3880D8BCA31BCB53CE5D875EDD3"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.development.js",
+      "bytes": 12056,
+      "sha256": "5A36D0FBB3554BE840E6367736F88EBAFDB1873A4F40C13F499C3969FA918DD6"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.production.js",
+      "bytes": 387,
+      "sha256": "BA9B367119971ED746925A600256D342EB4CC3F2389DE013F61E36FF1F3594A5"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.profiling.js",
+      "bytes": 386,
+      "sha256": "C89FE850B7E66B6E1A10496321EA9D778A64512960D01DCCF49FF0FD5D256B20"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.react-server.development.js",
+      "bytes": 13213,
+      "sha256": "020946778A8DC16D04209BD6AB003BBFB929C96C2D195BF689BF60D7BAEABE8B"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-dev-runtime.react-server.production.js",
+      "bytes": 1316,
+      "sha256": "C56F744270C8CD4D733575757EAF48DE91EDFA04D0F5E01EF5043BF9848263B3"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.development.js",
+      "bytes": 12452,
+      "sha256": "DD50FD0DB2FBA44E0EEE66243A45C81CFA3774CF41E4E6C0C080A601815C694D"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.production.js",
+      "bytes": 976,
+      "sha256": "1E46F15002696985E80C61D47AAA30DABB03C954270A690F5F7DFBBACFA9002B"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.profiling.js",
+      "bytes": 975,
+      "sha256": "27B2FB3D04F9878687AB58717172592650E256DE727E910366340BE87E0F8352"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.react-server.development.js",
+      "bytes": 13209,
+      "sha256": "2338D052C495176D4E996090CB07BFF4831F2FAF95B89AD116E4E31769A5CA78"
+    },
+    {
+      "path": "node_modules/react/cjs/react-jsx-runtime.react-server.production.js",
+      "bytes": 1312,
+      "sha256": "44BDD0DBBF51D5D49AC46ECE12E919151C7F27B7F5B174790C4CA6AEF0B6A1EB"
+    },
+    {
+      "path": "node_modules/react/cjs/react.development.js",
+      "bytes": 47219,
+      "sha256": "4325E6263375459503858C0982D50BBC25BC33E66676954698C67221D2EE8B72"
+    },
+    {
+      "path": "node_modules/react/cjs/react.production.js",
+      "bytes": 17217,
+      "sha256": "DF8D0A7AC222A8A9500DC9737D547EF827372B57C0E71C9A67D91DFF22FD4661"
+    },
+    {
+      "path": "node_modules/react/cjs/react.react-server.development.js",
+      "bytes": 30389,
+      "sha256": "B0A7A0B055684F11D45EB0D2137DF65092921CB2274654D3EB337D86D58AA3D5"
+    },
+    {
+      "path": "node_modules/react/cjs/react.react-server.production.js",
+      "bytes": 13270,
+      "sha256": "DDDFAB67CB982553F791854AA8EC836FA61DE2814405D653F122791B61A4E0B8"
+    },
+    {
+      "path": "node_modules/react/compiler-runtime.js",
+      "bytes": 412,
+      "sha256": "5C00456A0180B7B6B2366348F7218B0EA2C3A85C7FEFE24C18533ED54126F601"
+    },
+    {
+      "path": "node_modules/react/index.js",
+      "bytes": 186,
+      "sha256": "60CAFFDECBDC5DB3BC4EC4E83DF9488345CCB271D07533B9210BF5750918D97E"
+    },
+    {
+      "path": "node_modules/react/jsx-dev-runtime.js",
+      "bytes": 218,
+      "sha256": "486589120A962721C8281B5ACEC2F6D49E60CE5F9D908CC814DDFE71C6163ACE"
+    },
+    {
+      "path": "node_modules/react/jsx-dev-runtime.react-server.js",
+      "bytes": 244,
+      "sha256": "29CBE21640848ED3E8AEBFDC47AF7FF24EDDCAEA57B29F98958DC2C3E8FD279D"
+    },
+    {
+      "path": "node_modules/react/jsx-runtime.js",
+      "bytes": 210,
+      "sha256": "B392951A77D0A2E6A6BD017E49D768481AE5B63C4109C6C31F622CF7B2433EDC"
+    },
+    {
+      "path": "node_modules/react/jsx-runtime.react-server.js",
+      "bytes": 236,
+      "sha256": "47346212FA0EC5C7F3A9AB36C658CDCE7BB02D4F66F00AA5E11CADC0EE258853"
+    },
+    {
+      "path": "node_modules/react/LICENSE",
+      "bytes": 1088,
+      "sha256": "DA6D3703ED11CBE42BD212C725957C98DA23CBFF1998C05FA4B3D976D1A58E93"
+    },
+    {
+      "path": "node_modules/react/package.json",
+      "bytes": 1248,
+      "sha256": "CE01A280A6109D1A837E88CE99784F318785079DBFFDA086A870AAD61ADC94E1"
+    },
+    {
+      "path": "node_modules/react/react.react-server.js",
+      "bytes": 212,
+      "sha256": "CED6F228807A193B8A0EC436304B96CA44492BAE8899C3E84C2A88162843DC14"
+    },
+    {
+      "path": "node_modules/react/README.md",
+      "bytes": 1158,
+      "sha256": "FAF7A5814BEDADB9ECABCB8CF727A3477696BB0D3A5B57D5433110AA6094B85E"
+    },
+    {
+      "path": "node_modules/redux/dist/cjs/redux.cjs",
+      "bytes": 18093,
+      "sha256": "8AE851D683F75019909B043AF90D55312EF8EAA870902779A2512193FB2717B2"
+    },
+    {
+      "path": "node_modules/redux/dist/cjs/redux.cjs.map",
+      "bytes": 49307,
+      "sha256": "7344181AB9BB5C1E998962BA2699CB53FB8A5C31EA3BDCAF9C1F83A47C269CCF"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.browser.mjs",
+      "bytes": 3366,
+      "sha256": "74D4F330FCF7A7FECB7A83CC4B4B65D685CF99F189BD4EECF50E07EE5897E58C"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.browser.mjs.map",
+      "bytes": 43506,
+      "sha256": "567680D887CE443B4675E79DF85E5333111560AE21C1B3EA1CCD40A62A80D03D"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.d.ts",
+      "bytes": 28523,
+      "sha256": "F734B58EA162765FF4D4A36F671EE06DA898921E985A2064510F4925EC1ED062"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.legacy-esm.js",
+      "bytes": 16765,
+      "sha256": "B26E875F0FD94E379996F23CCD99FC500268C739DD9C462AA794234001E30A91"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.mjs",
+      "bytes": 16765,
+      "sha256": "B26E875F0FD94E379996F23CCD99FC500268C739DD9C462AA794234001E30A91"
+    },
+    {
+      "path": "node_modules/redux/dist/redux.mjs.map",
+      "bytes": 47933,
+      "sha256": "661B8DE250E9299D9F30AD2F6432BEB37C5A07C8BF701BD82F5073CF966916B0"
+    },
+    {
+      "path": "node_modules/redux/LICENSE.md",
+      "bytes": 1086,
+      "sha256": "F2DA73C752C6B87624755EDACF927CBD915FA76555D383E74494BAD4A5155AB3"
+    },
+    {
+      "path": "node_modules/redux/package.json",
+      "bytes": 2597,
+      "sha256": "90578EB24FB0205ED82405282ECB69322A95B11D1E3CE6A7A6FD9E9FD9CE9ACA"
+    },
+    {
+      "path": "node_modules/redux/README.md",
+      "bytes": 8041,
+      "sha256": "571AA84B4FA65EE9871C6DE458C60AE10A702AF389B9AA55C1F36AAF2EEAACC7"
+    },
+    {
+      "path": "node_modules/redux/src/applyMiddleware.ts",
+      "bytes": 3071,
+      "sha256": "48352EDD2E45E01C2C06BC7B1C9EBCF380BD4F4CB56315A30351E77EB400C647"
+    },
+    {
+      "path": "node_modules/redux/src/bindActionCreators.ts",
+      "bytes": 2758,
+      "sha256": "9A7A1EF3D6877F49D8AFA74EC926F1B4FB604BF5B88CEC04187BD33398EB88E9"
+    },
+    {
+      "path": "node_modules/redux/src/combineReducers.ts",
+      "bytes": 6905,
+      "sha256": "2AC32695F6408165BD713D6267183240BE02014C2A5F882014D8BCA25C63BBF5"
+    },
+    {
+      "path": "node_modules/redux/src/compose.ts",
+      "bytes": 1564,
+      "sha256": "26DBCB584C805AF6DDD3B600DF251AFA19650048C4108AC86E0193332A5303EF"
+    },
+    {
+      "path": "node_modules/redux/src/createStore.ts",
+      "bytes": 17536,
+      "sha256": "111599111AB544567D25E464E985C795E9F4CFFC4BE03786C624B47E7F6C01B7"
+    },
+    {
+      "path": "node_modules/redux/src/index.ts",
+      "bytes": 1243,
+      "sha256": "3DDCCD7D7C48398ADE88D3700966ABD07ED8171EC38C665F5F60193BD3CDED3A"
+    },
+    {
+      "path": "node_modules/redux/src/types/actions.ts",
+      "bytes": 2775,
+      "sha256": "56F3957BB099D32CE663B5B36E16B825B289763F46742CFA5279FFFBD61EF82F"
+    },
+    {
+      "path": "node_modules/redux/src/types/middleware.ts",
+      "bytes": 1082,
+      "sha256": "579F6446469BCFA10E619E179062636F31F08F606FE320E4AD0AFCABEF0761DC"
+    },
+    {
+      "path": "node_modules/redux/src/types/reducers.ts",
+      "bytes": 3484,
+      "sha256": "81A7E6B9146F3E4BF1D981FE070D570A633326C34D7AB605569B824C0E9316E3"
+    },
+    {
+      "path": "node_modules/redux/src/types/store.ts",
+      "bytes": 9162,
+      "sha256": "D2B7EA25B30703EA2B9553DEF79389541FEB1C688C8E714629ED9610E7BB28B8"
+    },
+    {
+      "path": "node_modules/redux/src/utils/actionTypes.ts",
+      "bytes": 600,
+      "sha256": "450B7A9F3127576ABEC41F1504C064DDD48EB0EBD91679F3636C102B19BCCF5C"
+    },
+    {
+      "path": "node_modules/redux/src/utils/formatProdErrorMessage.ts",
+      "bytes": 526,
+      "sha256": "CE0F119D3B3C44083F81F1EEBC2CBEE41421321A4F1A0D9BE9F1F8E266E93E50"
+    },
+    {
+      "path": "node_modules/redux/src/utils/isAction.ts",
+      "bytes": 300,
+      "sha256": "FB7F19E3CE8A237FE4F1577FAA07F6F740EE303E76905B10049E4875BC3F6ECF"
+    },
+    {
+      "path": "node_modules/redux/src/utils/isPlainObject.ts",
+      "bytes": 445,
+      "sha256": "30153DAE9FD245B8574F96CF9C08CF33E7D12881B0AD4E4E458646BEF5B32793"
+    },
+    {
+      "path": "node_modules/redux/src/utils/kindOf.ts",
+      "bytes": 1546,
+      "sha256": "B294E740D5B72819CE5C994B6C2704DE2C7ECD908347BC3D21A6B3B70DFD927F"
+    },
+    {
+      "path": "node_modules/redux/src/utils/symbol-observable.ts",
+      "bytes": 236,
+      "sha256": "BC16D220FEECDCDBE939DBDB8156796C3235F172CCCC31009CE8171F3BC150D4"
+    },
+    {
+      "path": "node_modules/redux/src/utils/warning.ts",
+      "bytes": 589,
+      "sha256": "54618A91C05F3819F7600030405AAE58FD1B098F69B49992F17B8ACB0304605C"
+    },
+    {
+      "path": "package.json",
+      "bytes": 5736,
+      "sha256": "76016B4234BE6B2E6200567EB6B5791654A7A5704787641DE4A70FBC61BD4C87"
+    },
+    {
+      "path": "src/index.ts",
+      "bytes": 58,
+      "sha256": "A06CF5D99F60BCB6C5069227CEBEEF644FD5715A706E22D22C94E5C1B40C85DD"
+    },
+    {
+      "path": "src/react.ts",
+      "bytes": 5179,
+      "sha256": "A3AE06FF8CEC4AD42B9F2A5173864652480B3AD2F34E15B6B3FA2EC14837E965"
+    },
+    {
+      "path": "src/react/utils.ts",
+      "bytes": 48,
+      "sha256": "ADCC832F09B2A51CADB2A8AC6896DD23AA63D44A0A744AD6ABE6E7FE991B5EC2"
+    },
+    {
+      "path": "src/react/utils/useProxy.ts",
+      "bytes": 1667,
+      "sha256": "43317C20EC6DAFB69BDEDE692D85AF76674D273B40CC8567662363EB3C3485CE"
+    },
+    {
+      "path": "src/types.d.ts",
+      "bytes": 69,
+      "sha256": "7AED9DB664F4099C08976B01F1CE7D9C1D7D2FFE31F249E87A65CD74B7D45A33"
+    },
+    {
+      "path": "src/utils.ts",
+      "bytes": 70,
+      "sha256": "209A18ED1F234DEB2313C40AD1D452844DA6CC97519C92AD4C125295FAC44563"
+    },
+    {
+      "path": "src/vanilla.ts",
+      "bytes": 13813,
+      "sha256": "00FE73EA6CE4B5A6EDDEA318063C32333BBA5A71385A9626C9DEE855AEC677C8"
+    },
+    {
+      "path": "src/vanilla/utils.ts",
+      "bytes": 375,
+      "sha256": "EF1470D07B96B1CA62BF6C86BB55D15F0C1332361660889A4A9937582FFE7F80"
+    },
+    {
+      "path": "src/vanilla/utils/deepClone.ts",
+      "bytes": 892,
+      "sha256": "F218AE55905FBE35B271109EACB4E1C7894D5635D9F5E34B142F50F84BBB2486"
+    },
+    {
+      "path": "src/vanilla/utils/deepProxy.ts",
+      "bytes": 2571,
+      "sha256": "CF70197CCB03C9299CE24BB51D59F8317C5C5886ECFA9069CEA7B2028C7A3907"
+    },
+    {
+      "path": "src/vanilla/utils/devtools.ts",
+      "bytes": 4223,
+      "sha256": "918C0379776E4B4F71FAC5EF47FB7D099138452DFE7AA794AE5F141EC429BF3B"
+    },
+    {
+      "path": "src/vanilla/utils/proxyMap.ts",
+      "bytes": 5802,
+      "sha256": "B2BEC964B5F1D35B37BD0F2F7D8627EB198E2D9A28B0BDAC3514CB60F873453E"
+    },
+    {
+      "path": "src/vanilla/utils/proxySet.ts",
+      "bytes": 9390,
+      "sha256": "C6CDBDB294001BD1EEDB40EAD59839239875B8C9112F91E609FCA4104D0B0534"
+    },
+    {
+      "path": "src/vanilla/utils/subscribeKey.ts",
+      "bytes": 966,
+      "sha256": "81F7B1AB477820F3FDE72B8AD3068B2BDBE758B698ADD5CA5B0B708069405FE9"
+    },
+    {
+      "path": "src/vanilla/utils/watch.ts",
+      "bytes": 4543,
+      "sha256": "F214B202ED01D848A842604C2ADD021B2B6D0315FEE5CE5899959C5F3A70E1D8"
+    }
+  ]
+}
