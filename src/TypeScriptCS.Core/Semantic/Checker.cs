@@ -3524,11 +3524,13 @@ public sealed partial class Checker
 
     private FlowResult CheckLocalVariableStatement(VariableStatementSyntax statement)
     {
-        CheckLocalVariableDeclarationList(statement.DeclarationList);
+        CheckLocalVariableDeclarationList(statement.DeclarationList, statement.Modifiers);
         return FlowResult.FallThrough(_flow.Clone());
     }
 
-    private void CheckLocalVariableDeclarationList(VariableDeclarationListSyntax list)
+    private void CheckLocalVariableDeclarationList(
+        VariableDeclarationListSyntax list,
+        SyntaxModifiers modifiers = SyntaxModifiers.None)
     {
         ReportRestrictedLexicalBindingNames(list);
         foreach (var declaration in list.Declarations)
@@ -3736,7 +3738,8 @@ public sealed partial class Checker
             }
             else
             {
-                _flow.Assigned[symbol] = declaration.HasExclamation;
+                _flow.Assigned[symbol] = declaration.HasExclamation ||
+                    (modifiers & SyntaxModifiers.Declare) != 0;
                 _flow.Narrowed.Remove(symbol);
             }
         }
@@ -12955,6 +12958,11 @@ public sealed partial class Checker
                     return true;
                 }
 
+                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                {
+                    return true;
+                }
+
                 if (_libraries is null)
                 {
                     propertyType = propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
@@ -12985,6 +12993,11 @@ public sealed partial class Checker
                         ? tupleElements[0]
                         : new UnionType(tupleElements);
                 if (TryGetArrayLikePropertyType(tupleElementType, tupleType.IsReadonly, propertyName, out propertyType))
+                {
+                    return true;
+                }
+
+                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
                 {
                     return true;
                 }

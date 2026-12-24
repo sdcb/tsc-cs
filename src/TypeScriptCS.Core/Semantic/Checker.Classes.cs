@@ -3063,9 +3063,18 @@ public sealed partial class Checker
                 Report(parameter.Span, 2371, DiagnosticMessages.Format(2371));
             }
 
+            // A mapped type over an infer-scoped tuple parameter cannot be resolved from the
+            // outer type environment during this early grammar pass; leave its relation check
+            // to the normal conditional-type resolution path.
+            var isUnresolvedInferMappedRest =
+                parameter.Type is MappedTypeSyntax mappedType &&
+                mappedType.Constraint is KeyOfTypeSyntax keyOfType &&
+                keyOfType.Type is TypeReferenceSyntax { TypeName: IdentifierNameSyntax mappedTarget } &&
+                !environment.ContainsKey(mappedTarget.Value);
             if (parameter.IsRest &&
                 parameter.Name is not (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax) &&
-                parameter.Type is not null)
+                parameter.Type is not null &&
+                !isUnresolvedInferMappedRest)
             {
                 var parameterType = _resolver.ResolveTypeForGrammarCheck(parameter.Type, environment);
                 if (!TypeRelations.IsAssignableTo(

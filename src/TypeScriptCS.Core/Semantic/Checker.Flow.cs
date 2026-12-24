@@ -1826,6 +1826,11 @@ public sealed partial class Checker
     {
         var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
         var equal = conditionTrue == isEquality;
+        if (TryApplyConstructorNarrowing(state, binary, isEquality, conditionTrue))
+        {
+            return;
+        }
+
         if (TryUnwrapTypeof(binary.Left, out var typeofOperand))
         {
             if (TryGetTypeofLiteral(binary.Right, out var kind))
@@ -1891,6 +1896,178 @@ public sealed partial class Checker
         {
             ApplyNarrowingToPath(state, binary.Right, (type, _) => RemoveNullish(type), truthy: true);
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/flow.go
+    // isMatchingConstructorReference / narrowTypeByConstructor / isConstructedBy.
+    // Comparing `value.constructor` with a constructor narrows the value in the branch where
+    // the comparison is definitely true; an inequality does not exclude the constructor.
+    private bool TryApplyConstructorNarrowing(
+        FlowState state,
+        BinaryExpressionSyntax binary,
+        bool isEquality,
+        bool conditionTrue)
+    {
+        if (conditionTrue != isEquality)
+        {
+            return false;
+        }
+
+        ExpressionSyntax? target = null;
+        ExpressionSyntax? constructorExpression = null;
+        if (TryGetConstructorAccessTarget(binary.Left, out var leftTarget))
+        {
+            target = leftTarget;
+            constructorExpression = binary.Right;
+        }
+        else if (TryGetConstructorAccessTarget(binary.Right, out var rightTarget))
+        {
+            target = rightTarget;
+            constructorExpression = binary.Left;
+        }
+
+        if (target is null ||
+            constructorExpression is null ||
+            !TryGetStructuralFlowPath(target, out var path) ||
+            path.Root is null ||
+            !TryGetConstructorPrototypeType(state, constructorExpression, out var candidate))
+        {
+            return false;
+        }
+
+        var current = GetFlowType(state, path.Root);
+        var narrowed = FilterConstructedBy(current, candidate);
+        SetFlowType(state, path.Root, narrowed);
+        if (StrictNullChecks &&
+            !ContainsUndefined(narrowed) &&
+            state.Assigned.TryGetValue(path.Root, out var rootAssigned) &&
+            !rootAssigned)
+        {
+            state.Assigned[path.Root] = true;
+        }
+
+        return true;
+    }
+
+    private static bool TryGetConstructorAccessTarget(ExpressionSyntax expression, out ExpressionSyntax target)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is PropertyAccessExpressionSyntax propertyAccess &&
+            propertyAccess.Name.Value == "constructor")
+        {
+            target = propertyAccess.Expression;
+            return true;
+        }
+
+        if (expression is ElementAccessExpressionSyntax elementAccess &&
+            elementAccess.ArgumentExpression is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } literal &&
+            literal.CookedValue == "constructor")
+        {
+            target = elementAccess.Expression;
+            return true;
+        }
+
+        target = expression;
+        return false;
+    }
+
+    private bool TryGetConstructorPrototypeType(
+        FlowState state,
+        ExpressionSyntax constructorExpression,
+        out TsType candidateType)
+    {
+        candidateType = PrimitiveType.Any;
+        var previousFlow = _flow;
+        _flow = state.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var constructorType = TypeRelations.Materialize(CheckExpression(constructorExpression));
+            if (constructorType is PrimitiveType { DisplayName: "any" or "unknown" } or ErrorType)
+            {
+                return false;
+            }
+
+            if (!TryGetPropertyType(constructorType, "prototype", out var prototypeType))
+            {
+                return false;
+            }
+
+            candidateType = TypeRelations.Materialize(prototypeType);
+            return !candidateType.IsAny &&
+                candidateType is not PrimitiveType { DisplayName: "object" } &&
+                candidateType.DisplayName is not ("Object" or "Function");
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private static TsType FilterConstructedBy(TsType rawType, TsType candidateType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            return candidateType;
+        }
+
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>();
+            foreach (var member in FlattenUnionMembers(union))
+            {
+                if (IsConstructedBy(member, candidateType))
+                {
+                    kept.Add(member);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => new UnionType(kept),
+            };
+        }
+
+        return IsConstructedBy(type, candidateType) ? type : PrimitiveType.Never;
+    }
+
+    private static bool IsConstructedBy(TsType rawType, TsType candidateType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny)
+        {
+            return true;
+        }
+
+        if (TypeRelations.IsAssignableTo(type, candidateType))
+        {
+            return true;
+        }
+
+        var wrapperName = type is PrimitiveType { DisplayName: "string" or "number" or "boolean" or "symbol" or "bigint" or "object" } primitive
+            ? primitive.DisplayName switch
+            {
+                "string" => "String",
+                "number" => "Number",
+                "boolean" => "Boolean",
+                "symbol" => "Symbol",
+                "bigint" => "BigInt",
+                _ => "Object",
+            }
+            : null;
+        return wrapperName is not null &&
+            (candidateType.DisplayName == wrapperName || candidateType.DisplayName.StartsWith(wrapperName + "<", StringComparison.Ordinal));
     }
 
     private bool IsExpressionDefinitelyNonNull(FlowState state, ExpressionSyntax expression)
@@ -2721,6 +2898,18 @@ public sealed partial class Checker
                 _ => new UnionType(kept),
             };
             SetFlowType(state, path.Root, result);
+            // A property-driven union narrowing that removes undefined also proves the root
+            // binding is initialized along this branch (matching flow narrowing in
+            // checkIdentifier). Keep the separate Assigned bit in sync so later reads in the
+            // branch do not repeat TS2454.
+            if (StrictNullChecks &&
+                !ContainsUndefined(result) &&
+                state.Assigned.TryGetValue(path.Root, out var rootAssigned) &&
+                !rootAssigned)
+            {
+                state.Assigned[path.Root] = true;
+            }
+
             if (narrowedPaths.Count > 0)
             {
                 state.Paths[path] = narrowedPaths.Count == 1

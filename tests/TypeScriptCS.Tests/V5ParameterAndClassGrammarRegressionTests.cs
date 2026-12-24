@@ -177,6 +177,18 @@ public sealed class V5ParameterAndClassGrammarRegressionTests
     }
 
     [Fact]
+    public void AcceptsMappedTupleRestParameterInsideConditionalInfer()
+    {
+        var diagnostics = CompileCheck("""
+            type Replace<Meta, S> = Meta extends (...args: infer P) => infer R
+                ? (...args: { [K in keyof P]: Replace<P[K], S> }) => Replace<R, S>
+                : Meta;
+            """, strict: true);
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
     public void ReportsReservedPrimitiveTypeDeclarationNames()
     {
         var diagnostics = CompileCheck("""
