@@ -337,6 +337,19 @@ internal sealed class ModuleLinkContext
         {
             if (script.Module.Syntax.IsExternalModule)
             {
+                // External modules can refer to UMD namespace types without importing the
+                // runtime binding. Keep this in a type-only map so unsupported value access
+                // still follows the normal module lookup and TS2686 behavior.
+                foreach (var pair in umdNamespaces)
+                {
+                    if (script.Module.Types.ContainsKey(pair.Key) || script.Module.Values.ContainsKey(pair.Key))
+                    {
+                        continue;
+                    }
+
+                    script.Module.UmdNamespaceTargets[pair.Key] = pair.Value.Target;
+                }
+
                 continue;
             }
 

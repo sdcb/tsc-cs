@@ -107,6 +107,13 @@ internal sealed class SourceModule(
 
     public Dictionary<string, ValueSymbol> Values { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// UMD globals declared with <c>export as namespace X</c>. External modules may use
+    /// these names in qualified type positions, while value access remains a module-scope
+    /// lookup (so the checker can still report TS2686 unless UMD access is enabled).
+    /// </summary>
+    public Dictionary<string, ModuleBinder> UmdNamespaceTargets { get; } = new(StringComparer.Ordinal);
+
     public Dictionary<StatementSyntax, ModuleEdge> Edges { get; } = new();
 
     public List<ModuleImport> Imports { get; } = [];

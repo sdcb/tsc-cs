@@ -144,7 +144,14 @@ public sealed partial class Checker
         _libraries = libraries;
         _types = module.Types;
         _values = module.Values;
-        _resolver = new TypeResolver(module.Source, module.Diagnostics, _types, _values, ResolveValueForTypeQuery, libraries);
+        _resolver = new TypeResolver(
+            module.Source,
+            module.Diagnostics,
+            _types,
+            _values,
+            ResolveValueForTypeQuery,
+            libraries,
+            module.UmdNamespaceTargets);
         _resolver.LocalValueLookup = LookupLocalValue;
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
@@ -3784,6 +3791,13 @@ public sealed partial class Checker
                 return PrimitiveType.Number;
             case "globalThis":
                 return PrimitiveType.Any;
+        }
+
+        if (_module is { Syntax.IsExternalModule: true } &&
+            _module.UmdNamespaceTargets.TryGetValue(identifier.Value, out var umdTarget))
+        {
+            Report(identifier.Span, 2686, DiagnosticMessages.Format(2686, identifier.Value));
+            return new ModuleNamespaceType(umdTarget, isTypeOnlyImport: false);
         }
 
         var missingNameCode = identifier.Value is "console" or "document" ? 2584 : 2304;
@@ -7473,7 +7487,8 @@ public sealed partial class Checker
                 _types,
                 _values,
                 resolveValueType: null,
-                libraries: _libraries);
+                libraries: _libraries,
+                umdNamespaceTargets: _module?.UmdNamespaceTargets);
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;

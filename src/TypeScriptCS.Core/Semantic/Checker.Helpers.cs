@@ -3471,6 +3471,13 @@ public sealed partial class Checker
             return GetFlowType(symbol);
         }
 
+        if (_module is { Syntax.IsExternalModule: true } &&
+            _module.UmdNamespaceTargets.TryGetValue(name.Value, out var umdTarget))
+        {
+            Report(name.Span, 2686, DiagnosticMessages.Format(2686, name.Value));
+            return new ModuleNamespaceType(umdTarget, isTypeOnlyImport: false);
+        }
+
         Report(name.Span, 2304, DiagnosticMessages.Format(2304, name.Value));
         return ErrorType.Instance;
     }

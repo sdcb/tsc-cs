@@ -1716,6 +1716,7 @@ public sealed class TypeResolver
     private readonly IReadOnlyDictionary<string, ValueSymbol> _values;
     private readonly Func<ValueSymbol, TsType>? _resolveValueType;
     private readonly BundledLibraryLoader? _libraries;
+    private readonly IReadOnlyDictionary<string, ModuleBinder>? _umdNamespaceTargets;
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(ReferenceEqualityComparer.Instance);
@@ -1755,7 +1756,8 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TypeSymbol> types,
         IReadOnlyDictionary<string, ValueSymbol> values,
         Func<ValueSymbol, TsType>? resolveValueType,
-        BundledLibraryLoader? libraries)
+        BundledLibraryLoader? libraries,
+        IReadOnlyDictionary<string, ModuleBinder>? umdNamespaceTargets = null)
     {
         _source = source;
         _diagnostics = diagnostics;
@@ -1763,6 +1765,7 @@ public sealed class TypeResolver
         _values = values;
         _resolveValueType = resolveValueType;
         _libraries = libraries;
+        _umdNamespaceTargets = umdNamespaceTargets;
     }
 
     public TsType ResolveType(TypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)
@@ -5192,7 +5195,7 @@ public sealed class TypeResolver
             }
         }
 
-        if (!TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
+        if (!TryGetNamespaceType(root, out var namespaceType, out var alreadyReported, allowUmdNamespaceType: true))
         {
             if (TryGetRootEnumSymbol(root, referenceSpan, out var rootEnum))
             {
@@ -6426,13 +6429,25 @@ public sealed class TypeResolver
         return symbol.Type;
     }
 
-    private bool TryGetNamespaceType(string rootName, out ModuleNamespaceType namespaceType, out bool alreadyReported)
+    private bool TryGetNamespaceType(
+        string rootName,
+        out ModuleNamespaceType namespaceType,
+        out bool alreadyReported,
+        bool allowUmdNamespaceType = false)
     {
         namespaceType = null!;
         alreadyReported = false;
         if (!_values.TryGetValue(rootName, out var valueSymbol) &&
             !(_libraries is not null && _libraries.TryGetValue(rootName, out valueSymbol!)))
         {
+            if (allowUmdNamespaceType &&
+                _umdNamespaceTargets is not null &&
+                _umdNamespaceTargets.TryGetValue(rootName, out var umdTarget))
+            {
+                namespaceType = new ModuleNamespaceType(umdTarget, isTypeOnlyImport: false);
+                return true;
+            }
+
             alreadyReported = _types.GetValueOrDefault(rootName) is ErrorTypeSymbol;
             return false;
         }
