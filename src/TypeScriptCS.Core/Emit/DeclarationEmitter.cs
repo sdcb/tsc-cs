@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit.SourceMap;
@@ -36,11 +37,10 @@ public sealed partial class DeclarationEmitter
         public List<MappingFrame> Children { get; } = [];
     }
 
-    private readonly Dictionary<string, DeclarationEntry> _declarationsByName = new(StringComparer.Ordinal);
+    private Dictionary<string, DeclarationEntry>? _declarationsByNameStorage;
     private Dictionary<string, ImportBinding>? _importBindingsByNameStorage;
-    private readonly HashSet<string> _exportedNames = new(StringComparer.Ordinal);
     private HashSet<string>? _localExportNamesStorage;
-    private readonly HashSet<StatementSyntax> _selectedStatements = [];
+    private HashSet<StatementSyntax>? _selectedStatementsStorage;
     private HashSet<string>? _usedImportLocalsStorage;
     private HashSet<string>? _statementReferencesStorage;
     private Dictionary<FunctionDeclarationSyntax, DeclaredType>? _functionReturnCacheStorage;
@@ -50,8 +50,10 @@ public sealed partial class DeclarationEmitter
     private string? _lastNormalizedProjectPathInput;
     private string? _lastNormalizedProjectPathResult;
     private Dictionary<SourceFileSyntax, FileDeclarationIndex>? _fileIndexCacheStorage;
+    private Dictionary<string, DeclarationEntry> _declarationsByName => _declarationsByNameStorage ??= new(StringComparer.Ordinal);
     private Dictionary<string, ImportBinding> _importBindingsByName => _importBindingsByNameStorage ??= new(StringComparer.Ordinal);
     private HashSet<string> _localExportNames => _localExportNamesStorage ??= new(StringComparer.Ordinal);
+    private HashSet<StatementSyntax> _selectedStatements => _selectedStatementsStorage ??= [];
     private HashSet<string> _usedImportLocals => _usedImportLocalsStorage ??= new(StringComparer.Ordinal);
     private HashSet<string> _statementReferences => _statementReferencesStorage ??= new(StringComparer.Ordinal);
     private Dictionary<FunctionDeclarationSyntax, DeclaredType> _functionReturnCache => _functionReturnCacheStorage ??= [];
@@ -154,7 +156,7 @@ public sealed partial class DeclarationEmitter
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
-    private sealed record DeclarationDiagnosticContext(string Name, TextSpan Span);
+    private readonly record struct DeclarationDiagnosticContext(string Name, TextSpan Span);
 
     private static readonly Regex TripleSlashReferencePattern = new(
         @"^///\s*<reference\s+(?<attributes>[^>]*)>",
@@ -234,7 +236,6 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
-        _selectedStatements.EnsureCapacity(Math.Max(16, sourceFile.Statements.Count));
         var normalizedSourcePath = NormalizeProjectPathCached(sourceFile.Source.FilePath);
         if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
         {
@@ -248,7 +249,15 @@ public sealed partial class DeclarationEmitter
             return _writer.ToString();
         }
 
-        EmitExternalModule(sourceFile);
+        if (CanEmitExternalModuleDirectly(sourceFile))
+        {
+            EmitExternalModuleDirectly(sourceFile);
+        }
+        else
+        {
+            EmitExternalModule(sourceFile);
+        }
+
         return _writer.ToString();
     }
 
@@ -340,8 +349,136 @@ public sealed partial class DeclarationEmitter
         }
     }
 
+    private static bool CanEmitExternalModuleDirectly(SourceFileSyntax sourceFile)
+    {
+        var statements = sourceFile.Statements;
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
+        {
+            switch (statements[statementIndex])
+            {
+                case ImportDeclarationSyntax import:
+                    if (!IsSideEffectImport(import))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ExportDeclarationSyntax:
+                case ExportAssignmentSyntax:
+                    return false;
+                case InterfaceDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case TypeAliasDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ClassDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case EnumDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case VariableStatementSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax declaration:
+                    if ((declaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) == 0 &&
+                        !IsAmbientModuleDeclaration(declaration))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ImportEqualsDeclarationSyntax:
+                case NamespaceExportDeclarationSyntax:
+                    break;
+                default:
+                    // Unrecognized or irrelevant statement kinds keep the full selection path.
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void EmitExternalModuleDirectly(SourceFileSyntax sourceFile)
+    {
+        var statements = sourceFile.Statements;
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
+        {
+            var statement = statements[statementIndex];
+            switch (statement)
+            {
+                case ImportDeclarationSyntax import:
+                    EmitImport(import);
+                    _hasExternalModuleIndicator = true;
+                    break;
+                case ImportEqualsDeclarationSyntax importEquals:
+                    EmitImportEquals(importEquals);
+                    _hasExternalModuleIndicator = true;
+                    break;
+                case NamespaceExportDeclarationSyntax namespaceExport:
+                    _writer.Write("export as namespace ");
+                    WriteIdentifier(namespaceExport.Name);
+                    _writer.WriteLine(";");
+                    _hasExternalModuleIndicator = true;
+                    break;
+                case InterfaceDeclarationSyntax:
+                case TypeAliasDeclarationSyntax:
+                case VariableStatementSyntax:
+                case FunctionDeclarationSyntax:
+                case ClassDeclarationSyntax:
+                case EnumDeclarationSyntax:
+                    _hasExternalModuleIndicator = true;
+                    EmitDeclarationStatement(statement, inNamespace: false, keepExport: false, parentContext: null, inheritedAmbient: false);
+                    break;
+                case ModuleDeclarationSyntax moduleDeclaration:
+                    if ((moduleDeclaration.Modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) != 0)
+                    {
+                        _hasExternalModuleIndicator = true;
+                    }
+
+                    EmitDeclarationStatement(statement, inNamespace: false, keepExport: false, parentContext: null, inheritedAmbient: false);
+                    break;
+            }
+        }
+
+        if (!_hasExternalModuleIndicator)
+        {
+            _writer.WriteLine("export {};");
+        }
+    }
+
     private void EmitExternalModule(SourceFileSyntax sourceFile)
     {
+        _selectedStatements.EnsureCapacity(Math.Max(16, sourceFile.Statements.Count));
         BuildDeclarationIndex(sourceFile);
 
         foreach (var statement in sourceFile.Statements)
@@ -387,19 +524,22 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        foreach (var selected in _selectedStatements.ToArray())
+        if (_hasScopeMarker)
         {
-            if (selected is ExportAssignmentSyntax assignment &&
-                !(assignment.Expression is PropertyAccessExpressionSyntax &&
-                  ShouldExpandDefaultExport(assignment.Expression, out _)))
+            foreach (var selected in _selectedStatements.ToArray())
             {
-                SelectNames(CollectExpressionReferences(assignment.Expression));
-            }
-            else if (selected is ExportDeclarationSyntax exportDeclaration && exportDeclaration.ModuleSpecifier is null)
-            {
-                foreach (var specifier in exportDeclaration.NamedExports)
+                if (selected is ExportAssignmentSyntax assignment &&
+                    !(assignment.Expression is PropertyAccessExpressionSyntax &&
+                      ShouldExpandDefaultExport(assignment.Expression, out _)))
                 {
-                    SelectName(specifier.LocalName.Value);
+                    SelectNames(CollectExpressionReferences(assignment.Expression));
+                }
+                else if (selected is ExportDeclarationSyntax exportDeclaration && exportDeclaration.ModuleSpecifier is null)
+                {
+                    foreach (var specifier in exportDeclaration.NamedExports)
+                    {
+                        SelectName(specifier.LocalName.Value);
+                    }
                 }
             }
         }
@@ -524,7 +664,6 @@ public sealed partial class DeclarationEmitter
     {
         var statementCount = sourceFile.Statements.Count;
         _declarationsByName.EnsureCapacity(statementCount);
-        _exportedNames.EnsureCapacity(statementCount);
         _importBindingsByNameStorage?.EnsureCapacity(Math.Max(4, statementCount / 4));
         _localExportNamesStorage?.EnsureCapacity(Math.Max(4, statementCount / 4));
         for (var statementIndex = 0; statementIndex < statementCount; statementIndex++)
@@ -597,46 +736,8 @@ public sealed partial class DeclarationEmitter
                         var specifier = exportDeclaration.NamedExports[specifierIndex];
                         var localName = specifier.LocalName.Value;
                         _localExportNames.Add(localName);
-                        _exportedNames.Add(localName);
                     }
 
-                    break;
-            }
-
-            switch (statement)
-            {
-                case InterfaceDeclarationSyntax interfaceDeclaration when (interfaceDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
-                    _exportedNames.Add(interfaceDeclaration.Name.Value);
-                    break;
-                case TypeAliasDeclarationSyntax alias when (alias.Modifiers & SyntaxModifiers.Export) != 0:
-                    _exportedNames.Add(alias.Name.Value);
-                    break;
-                case ClassDeclarationSyntax classDeclaration when (classDeclaration.Modifiers & SyntaxModifiers.Export) != 0 && classDeclaration.Name is not null:
-                    _exportedNames.Add(classDeclaration.Name.Value);
-                    break;
-                case FunctionDeclarationSyntax functionDeclaration when (functionDeclaration.Modifiers & SyntaxModifiers.Export) != 0 && functionDeclaration.Name.Span.Length > 0:
-                    _exportedNames.Add(functionDeclaration.Name.Value);
-                    break;
-                case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
-                    _exportedNames.Add(enumDeclaration.Name.Value);
-                    break;
-                case ModuleDeclarationSyntax moduleDeclaration when (moduleDeclaration.Modifiers & SyntaxModifiers.Export) != 0 && moduleDeclaration.Name is IdentifierNameSyntax identifier:
-                    _exportedNames.Add(identifier.Value);
-                    break;
-                case VariableStatementSyntax variableStatement when (variableStatement.Modifiers & SyntaxModifiers.Export) != 0:
-                    var exportedDeclarations = variableStatement.DeclarationList.Declarations;
-                    for (var declarationIndex = 0; declarationIndex < exportedDeclarations.Count; declarationIndex++)
-                    {
-                        var declaration = exportedDeclarations[declarationIndex];
-                        if (declaration.Name is IdentifierNameSyntax identifier)
-                        {
-                            _exportedNames.Add(identifier.Value);
-                        }
-                    }
-
-                    break;
-                case ImportEqualsDeclarationSyntax importEquals when (importEquals.Modifiers & SyntaxModifiers.Export) != 0:
-                    _exportedNames.Add(importEquals.Name.Value);
                     break;
             }
         }
@@ -644,14 +745,14 @@ public sealed partial class DeclarationEmitter
 
     private void AddDeclaration(string name, StatementSyntax statement)
     {
-        if (!_declarationsByName.TryGetValue(name, out var entry))
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_declarationsByName, name, out var exists);
+        if (!exists)
         {
-            _declarationsByName[name] = new DeclarationEntry(statement);
+            entry = new DeclarationEntry(statement);
             return;
         }
 
         entry.Add(statement);
-        _declarationsByName[name] = entry;
     }
 
     private void SelectStatement(StatementSyntax statement)
@@ -717,17 +818,6 @@ public sealed partial class DeclarationEmitter
     private static bool IsAmbientModuleDeclaration(StatementSyntax statement) =>
         statement is ModuleDeclarationSyntax moduleDeclaration &&
         (moduleDeclaration.Keyword == SyntaxKind.GlobalKeyword || moduleDeclaration.Name is not IdentifierNameSyntax);
-
-    private bool IsExportedStatement(StatementSyntax statement)
-    {
-        var modifiers = GetModifiers(statement);
-        if (modifiers is not null && (modifiers & (SyntaxModifiers.Export | SyntaxModifiers.Default)) != 0)
-        {
-            return true;
-        }
-
-        return GetDeclarationNames(statement).Any(_exportedNames.Contains);
-    }
 
     private static SyntaxModifiers? GetModifiers(StatementSyntax statement) => statement switch
     {
@@ -1164,9 +1254,15 @@ public sealed partial class DeclarationEmitter
             }
 
             var explicitType = declaration.Type;
-            var inferred = explicitType is null
-                ? InferVariableDeclarationType(declaration, scope: null)
-                : null;
+            if (explicitType is not null)
+            {
+                _writer.Write(": ");
+                _declaredTypePrinter.Print(explicitType, parentContext);
+                ExitNode(declaration);
+                continue;
+            }
+
+            var inferred = InferVariableDeclarationType(declaration, scope: null);
             _writer.Write(": ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext(
@@ -1174,14 +1270,7 @@ public sealed partial class DeclarationEmitter
                 declaration.Name.Span);
             try
             {
-                if (explicitType is not null)
-                {
-                    _declaredTypePrinter.Print(explicitType, parentContext);
-                }
-                else
-                {
-                    _declaredTypePrinter.Print(inferred!, parentContext);
-                }
+                _declaredTypePrinter.Print(inferred, parentContext);
             }
             finally
             {
@@ -1230,12 +1319,12 @@ public sealed partial class DeclarationEmitter
     }
 
     private bool TryGetConstantLiteralText(ExpressionSyntax expression, InferenceScope? scope, out string text) =>
-        TryGetConstantLiteralText(expression, scope, new HashSet<VariableDeclarationSyntax>(ReferenceEqualityComparer.Instance), out text);
+        TryGetConstantLiteralText(expression, scope, active: null, out text);
 
     private bool TryGetConstantLiteralText(
         ExpressionSyntax expression,
         InferenceScope? scope,
-        HashSet<VariableDeclarationSyntax> active,
+        HashSet<VariableDeclarationSyntax>? active,
         out string text)
     {
         switch (expression)
@@ -1268,8 +1357,14 @@ public sealed partial class DeclarationEmitter
                     variableStatement.DeclarationList.DeclarationKind != SyntaxKind.ConstKeyword ||
                     resolved.Declaration.VariableDeclaration is not { } variableDeclaration ||
                     variableDeclaration.Type is not null ||
-                    variableDeclaration.Initializer is not { } initializer ||
-                    !active.Add(variableDeclaration))
+                    variableDeclaration.Initializer is not { } initializer)
+                {
+                    text = string.Empty;
+                    return false;
+                }
+
+                active ??= new HashSet<VariableDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(variableDeclaration))
                 {
                     text = string.Empty;
                     return false;

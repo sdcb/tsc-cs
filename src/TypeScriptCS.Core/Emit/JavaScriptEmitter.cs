@@ -16,6 +16,7 @@ public sealed partial class JavaScriptEmitter
     private readonly string _jsxMode;
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
+    private bool _sourceMayHaveComments;
     private int _sourceIndex;
     private HashSet<int>? _emittedLeadingCommentsStorage;
     private HashSet<string>? _emittedNamespaceDeclarationsStorage;
@@ -1368,7 +1369,8 @@ public sealed partial class JavaScriptEmitter
     {
         WriteObjectLiteralPropertyName(property.Name);
         _writer.Write(": ");
-        if (!RangeContainsSlash(property.Source, property.Name.Span.End, property.Initializer.Span.Start))
+        if (!_sourceMayHaveComments ||
+            !RangeContainsSlash(property.Source, property.Name.Span.End, property.Initializer.Span.Start))
         {
             WriteExpression(property.Initializer);
             return;
@@ -1381,27 +1383,13 @@ public sealed partial class JavaScriptEmitter
             ":");
         if (colonPosition >= 0 && property.Initializer.Span.Start > colonPosition + 1)
         {
-            var hasComment = false;
-            foreach (var comment in ScanCommentsInRange(
-                         property.Source,
-                         colonPosition + 1,
-                         property.Initializer.Span.Start))
-            {
-                if (!_emittedLeadingComments.Contains(comment.Start))
-                {
-                    hasComment = true;
-                    break;
-                }
-            }
-
-            if (hasComment)
-            {
-                EmitCommentsInRange(
+            if (EmitCommentsInRange(
                     property.Source,
                     colonPosition + 1,
                     property.Initializer.Span.Start,
                     pendingBlockSpace: false,
-                    spaceBeforeInlineComment: false);
+                    spaceBeforeInlineComment: false))
+            {
                 if (!_writer.IsAtStartOfLine)
                 {
                     _writer.Write(' ');
@@ -1625,11 +1613,14 @@ public sealed partial class JavaScriptEmitter
 
     private void PrepareEnumDeclarationFeatures(IReadOnlyList<StatementSyntax> statements)
     {
-        var allMemberNames = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var statement in statements)
+        Dictionary<string, HashSet<string>>? allMemberNames = null;
+        var hasNestedStatements = false;
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            var statement = statements[statementIndex];
             if (statement is EnumDeclarationSyntax enumDeclaration)
             {
+                allMemberNames ??= new(StringComparer.Ordinal);
                 var name = enumDeclaration.Name.Value;
                 if (!allMemberNames.TryGetValue(name, out var members))
                 {
@@ -1642,11 +1633,39 @@ public sealed partial class JavaScriptEmitter
                     members.Add(GetEnumMemberName(member.Name));
                 }
             }
+            else if (statement is ModuleDeclarationSyntax { ModuleBlock: not null } or BlockSyntax)
+            {
+                hasNestedStatements = true;
+            }
+        }
+
+        if (allMemberNames is null)
+        {
+            if (!hasNestedStatements)
+            {
+                return;
+            }
+
+            for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
+            {
+                switch (statements[statementIndex])
+                {
+                    case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+                        PrepareEnumDeclarationFeatures(moduleBlock.Statements);
+                        break;
+                    case BlockSyntax block:
+                        PrepareEnumDeclarationFeatures(block.Statements);
+                        break;
+                }
+            }
+
+            return;
         }
 
         var state = new Dictionary<string, (Dictionary<string, EnumConstantValue> Values, EnumConstantValue Previous, bool HasPrevious)>(StringComparer.Ordinal);
-        foreach (var statement in statements)
+        for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
         {
+            var statement = statements[statementIndex];
             switch (statement)
             {
                 case EnumDeclarationSyntax enumDeclaration:
@@ -2866,11 +2885,13 @@ public sealed partial class JavaScriptEmitter
                     _writer.Indent();
                 }
 
-                var closeBracketPosition = SourceMapRanges.FindLastByte(
-                    arrayLiteral.Source,
-                    arrayLiteral.Span.Start,
-                    arrayLiteral.Span.End,
-                    (byte)']');
+                var closeBracketPosition = multilineArray
+                    ? SourceMapRanges.FindLastByte(
+                        arrayLiteral.Source,
+                        arrayLiteral.Span.Start,
+                        arrayLiteral.Span.End,
+                        (byte)']')
+                    : -1;
                 for (var i = 0; i < arrayLiteral.Elements.Count; i++)
                 {
                     if (multilineArray)
@@ -4904,6 +4925,11 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitBlockComments(BlockSyntax block)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return;
+        }
+
         var bytes = block.Source.Bytes;
         var start = Math.Clamp(block.Span.Start + 1, 0, bytes.Length);
         var end = FindCloseBracePosition(block);
@@ -4920,6 +4946,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteTrailingLineComment(SyntaxNode statement, bool skipSemicolon = false)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return;
+        }
+
         while (statement is LabeledStatementSyntax labeled)
         {
             statement = labeled.Statement;
@@ -4988,6 +5019,11 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteLeadingLineComments(SyntaxNode node, bool referenceDirectivesOnly = false)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return;
+        }
+
         var bytes = node.Source.Bytes;
         var cursor = Math.Clamp(node.Span.Start, 0, bytes.Length);
         List<(int Start, int End)>? comments = null;

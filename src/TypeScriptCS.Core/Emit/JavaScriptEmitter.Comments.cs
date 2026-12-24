@@ -7,6 +7,7 @@ public sealed partial class JavaScriptEmitter
 {
     private readonly record struct SourceComment(int Start, int End, bool IsLine);
 
+    private static readonly IReadOnlyList<SourceComment> EmptySourceComments = Array.Empty<SourceComment>();
     private SourceText? _allCommentsSource;
     private Dictionary<int, int>? _blockCommentStartByEnd;
     private Stack<HashSet<string>>? _syntheticCatchScopes;
@@ -66,7 +67,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EnsureSourceCommentIndex(SourceText source)
     {
-        if (ReferenceEquals(_allCommentsSource, source))
+        if (!_sourceMayHaveComments || ReferenceEquals(_allCommentsSource, source))
         {
             return;
         }
@@ -84,6 +85,12 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryFindBlockCommentStart(SourceText source, int commentEnd, out int commentStart)
     {
+        if (!_sourceMayHaveComments)
+        {
+            commentStart = -1;
+            return false;
+        }
+
         EnsureSourceCommentIndex(source);
         if (_blockCommentStartByEnd is not null &&
             _blockCommentStartByEnd.TryGetValue(commentEnd, out commentStart))
@@ -97,12 +104,12 @@ public sealed partial class JavaScriptEmitter
 
     // Scan comments in a range bounded by adjacent AST nodes or container tokens.
     // Strings are skipped so parameter/type-argument ranges cannot be mistaken for comments.
-    private static List<SourceComment> ScanCommentsInRange(SourceText source, int start, int end)
+    private static IReadOnlyList<SourceComment> ScanCommentsInRange(SourceText source, int start, int end)
     {
         var bytes = source.Bytes;
         var lower = Math.Clamp(start, 0, bytes.Length);
         var upper = Math.Clamp(end, lower, bytes.Length);
-        var comments = new List<SourceComment>();
+        List<SourceComment>? comments = null;
         var position = lower;
         while (position + 1 < upper)
         {
@@ -141,7 +148,7 @@ public sealed partial class JavaScriptEmitter
                     position++;
                 }
 
-                comments.Add(new SourceComment(commentStart, position, IsLine: true));
+                (comments ??= []).Add(new SourceComment(commentStart, position, IsLine: true));
                 continue;
             }
 
@@ -152,10 +159,10 @@ public sealed partial class JavaScriptEmitter
             }
 
             position = Math.Min(upper, position + 2);
-            comments.Add(new SourceComment(commentStart, position, IsLine: false));
+            (comments ??= []).Add(new SourceComment(commentStart, position, IsLine: false));
         }
 
-        return comments;
+        return comments ?? EmptySourceComments;
     }
 
     // Mirrors Printer.writeCommentRangeWorker for multiline comments: continuation
@@ -271,6 +278,11 @@ public sealed partial class JavaScriptEmitter
         bool pendingBlockSpace = true,
         bool spaceBeforeInlineComment = true)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return false;
+        }
+
         var comments = ScanCommentsInRange(source, start, end);
         if (comments.Count == 0)
         {
@@ -333,6 +345,11 @@ public sealed partial class JavaScriptEmitter
     // oracle preserves that space before the forced line break.
     private bool EmitCommentsInSiblingGap(SourceText source, int start, int end)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return false;
+        }
+
         SourceComment? firstComment = null;
         foreach (var comment in ScanCommentsInRange(source, start, end))
         {
@@ -355,6 +372,11 @@ public sealed partial class JavaScriptEmitter
 
     private bool EmitInlineCommentsInRange(SourceText source, int start, int end)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return false;
+        }
+
         var wroteAny = false;
         foreach (var comment in ScanCommentsInRange(source, start, end))
         {
@@ -377,7 +399,7 @@ public sealed partial class JavaScriptEmitter
         return wroteAny;
     }
 
-    private static bool IsInsideComment(List<SourceComment> comments, int position)
+    private static bool IsInsideComment(IReadOnlyList<SourceComment> comments, int position)
     {
         foreach (var comment in comments)
         {

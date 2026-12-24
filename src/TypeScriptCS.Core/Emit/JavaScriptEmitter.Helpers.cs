@@ -40,11 +40,12 @@ public sealed partial class JavaScriptEmitter
         bool HasNullishCoalescingSyntax,
         bool HasLogicalAssignmentSyntax,
         bool HasNamespaceDeclaration,
-        bool NeedsReservedIdentifiers);
+        bool NeedsReservedIdentifiers,
+        bool HasCommentSyntax);
 
     private static readonly List<EmitHelperKind> EmptyRequestedHelpers = [];
     private static readonly SearchValues<byte> PreAnalyzeTriggerBytes =
-        SearchValues.Create("@<&|?cnuaim"u8);
+        SearchValues.Create("@<&|?cnuaim/"u8);
     private List<EmitHelperKind>? _requestedHelpersStorage;
     private ulong _requestedHelperMask;
     private bool _usesExternalHelpers;
@@ -339,9 +340,11 @@ public sealed partial class JavaScriptEmitter
         _reservedLiteralValues = null;
         _emittedLeadingCommentsStorage?.Clear();
         _emittedNamespaceDeclarationsStorage?.Clear();
+        _sourceMayHaveComments = false;
         _sourceFile = sourceFile;
 
         var features = ScanPreAnalyzeFeatures(sourceFile);
+        _sourceMayHaveComments = features.HasCommentSyntax;
         features = PrepareObjectRestFeatures(sourceFile, features);
         if (features.HasNamespaceDeclaration)
         {
@@ -426,6 +429,7 @@ public sealed partial class JavaScriptEmitter
         var hasNullishCoalescing = false;
         var hasLogicalAssignment = false;
         var mayHaveNamespace = false;
+        var hasCommentSyntax = false;
 
         var offset = 0;
         while (offset < bytes.Length)
@@ -524,6 +528,13 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     break;
+                case (byte)'/':
+                    if (index + 1 < bytes.Length && bytes[index + 1] is (byte)'/' or (byte)'*')
+                    {
+                        hasCommentSyntax = true;
+                    }
+
+                    break;
             }
 
             offset = index + 1;
@@ -551,7 +562,8 @@ public sealed partial class JavaScriptEmitter
             hasNullishCoalescing,
             hasLogicalAssignment,
             hasNamespace,
-            needsReservedIdentifiers);
+            needsReservedIdentifiers,
+            hasCommentSyntax);
     }
 
     private static bool StartsWithAscii(ReadOnlySpan<byte> bytes, int start, ReadOnlySpan<byte> text) =>
@@ -674,7 +686,7 @@ public sealed partial class JavaScriptEmitter
     // printed here.
     private void EmitDetachedLeadingFileComments()
     {
-        if (_sourceFile is null || _sourceFile.Statements.Count == 0)
+        if (!_sourceMayHaveComments || _sourceFile is null || _sourceFile.Statements.Count == 0)
         {
             return;
         }

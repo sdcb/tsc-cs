@@ -966,16 +966,16 @@ public sealed partial class DeclarationEmitter
         var specifier = GetPreferredModuleSpecifier(current, named.SourceFile) ?? GetRelativeModuleSpecifier(current, named.SourceFile);
         if (specifier is not null &&
             _diagnostics is not null &&
-            _diagnosticContext is not null)
+            _diagnosticContext is { } diagnosticContext)
         {
             var unquoted = UnquoteModuleSpecifier(specifier);
             if (unquoted.Contains("/node_modules/", StringComparison.Ordinal))
             {
                 _diagnostics.ReportError(
                     _sourceFile.Source,
-                    _diagnosticContext.Span,
+                    diagnosticContext.Span,
                     2883,
-                    DiagnosticMessages.Format(2883, _diagnosticContext.Name, unquoted, named.Name));
+                    DiagnosticMessages.Format(2883, diagnosticContext.Name, unquoted, named.Name));
             }
         }
 
