@@ -884,6 +884,11 @@ public sealed class EnumSymbol : TypeSymbol
     }
 }
 
+internal sealed class LocalEnumMemberTypeSymbol(string name, TextSpan span, TsType type) : TypeSymbol(name, span)
+{
+    public override TsType Type { get; } = type;
+}
+
 public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
 {
     private List<FunctionDeclarationSyntax>? _functionDeclarations;

@@ -60,6 +60,8 @@ public sealed partial class Checker
     private readonly Dictionary<string, ValueSymbol> _values;
     private readonly Stack<Dictionary<string, ValueSymbol>> _localScopes = new();
     private readonly Stack<Dictionary<string, TypeSymbol>> _localTypeScopes = new();
+    private readonly HashSet<Dictionary<string, ValueSymbol>> _functionBodyValueScopes =
+        new(ReferenceEqualityComparer.Instance);
     private readonly TypeResolver _resolver;
     private readonly SourceModule? _module;
     private readonly ModuleLinkContext? _linkContext;
@@ -1319,7 +1321,8 @@ public sealed partial class Checker
         ValueSymbol? inferredFunctionSymbol = null;
         if (collectInferredReturns && declaration.Name.Value.Length > 0)
         {
-            if (TryLookupLocalValue(declaration.Name.Value, out var localFunction))
+            if (TryLookupLocalValue(declaration.Name.Value, out var localFunction) &&
+                !IsLocalEnumValueSymbol(localFunction))
             {
                 inferredFunctionSymbol = localFunction;
             }
@@ -1339,7 +1342,21 @@ public sealed partial class Checker
             BindParameterPattern(parameterSyntax.Name, parameter.Type, functionScope, functionFlow);
         }
 
-        var hoisted = HoistFunctionScope(declaration.Body, functionScope, environment);
+        PushBlockScopes(declaration.Body, isFunctionBody: true);
+        Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
+        try
+        {
+            hoisted = HoistFunctionScope(declaration.Body, functionScope, environment);
+        }
+        catch
+        {
+            PopBlockScopes();
+            _localScopes.Pop();
+            throw;
+        }
+
+        ReportFunctionBodyEnumScopeConflicts(declaration.Body, functionScope);
+
         // Every non-arrow function has a runtime `arguments` binding. Arrow functions keep
         // looking it up through the enclosing function scope because they do not own one.
         functionScope.TryAdd(
@@ -1386,7 +1403,7 @@ public sealed partial class Checker
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         try
         {
-            var bodyResult = CheckStatement(declaration.Body);
+            var bodyResult = CheckBlockContents(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
             if (collectedReturnTypes is { Count: > 0 })
             {
@@ -1447,6 +1464,7 @@ public sealed partial class Checker
             _currentGeneratorHasReturnType = previousGeneratorHasReturnType;
             _typeEnvironments.Pop();
             _hoistedDeclarationScopes.Pop();
+            PopBlockScopes();
             _localScopes.Pop();
         }
     }
@@ -1550,9 +1568,37 @@ public sealed partial class Checker
 
                     break;
                 case BlockSyntax block:
+                    var hasLocalTypeDeclarations = false;
                     foreach (var child in block.Statements)
                     {
-                        Visit(child);
+                        if (child is InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax or EnumDeclarationSyntax)
+                        {
+                            hasLocalTypeDeclarations = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasLocalTypeDeclarations)
+                    {
+                        foreach (var child in block.Statements)
+                        {
+                            Visit(child);
+                        }
+
+                        break;
+                    }
+
+                    PushBlockScopes(block, reportConflicts: false, recordEnumSymbols: false);
+                    try
+                    {
+                        foreach (var child in block.Statements)
+                        {
+                            Visit(child);
+                        }
+                    }
+                    finally
+                    {
+                        PopBlockScopes();
                     }
 
                     break;
@@ -1622,6 +1668,33 @@ public sealed partial class Checker
             case VariableStatementSyntax variableStatement:
                 return CheckLocalVariableStatement(variableStatement);
             case FunctionDeclarationSyntax nestedFunction:
+                if (_localScopes.Count > 0 &&
+                    _localScopes.Peek().TryGetValue(nestedFunction.Name.Value, out var conflictingFunctionEnum) &&
+                    IsLocalEnumValueSymbol(conflictingFunctionEnum))
+                {
+                    if (!_functionBodyValueScopes.Contains(_localScopes.Peek()))
+                    {
+                        var functionSymbol = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
+                        {
+                            Type = ResolveFunctionSignature(nestedFunction, out _, CurrentTypeEnvironment),
+                            IsTypeResolved = true,
+                            FunctionDeclaration = nestedFunction,
+                            IsFunction = true,
+                            Modifiers = nestedFunction.Modifiers,
+                        };
+                        NamespaceValueMerger.ReportConflict(
+                            _diagnostics,
+                            _sourceFile.Source,
+                            conflictingFunctionEnum,
+                            functionSymbol,
+                            nestedFunction.Name.Span,
+                            2567);
+                    }
+
+                    CheckFunctionDeclaration(nestedFunction, CurrentTypeEnvironment);
+                    return FlowResult.FallThrough(_flow.Clone());
+                }
+
                 if (!TryLookupLocalValue(nestedFunction.Name.Value, out var symbol))
                 {
                     symbol = new ValueSymbol(nestedFunction.Name.Value, nestedFunction.Name.Span)
@@ -1665,19 +1738,41 @@ public sealed partial class Checker
 
                 return FlowResult.FallThrough(_flow.Clone());
             case EnumDeclarationSyntax enumDeclaration:
-                CheckEnumDeclaration(enumDeclaration, null);
+                _ = _localEnumSymbols.TryGetValue(enumDeclaration, out var localEnumSymbol);
+                CheckEnumDeclaration(enumDeclaration, localEnumSymbol);
                 return FlowResult.FallThrough(_flow.Clone());
             case ClassDeclarationSyntax nestedClass:
-                if (nestedClass.Name is { } nestedClassName && !TryLookupLocalValue(nestedClassName.Value, out _))
+                if (nestedClass.Name is { } nestedClassName)
                 {
-                    var classValue = new ValueSymbol(nestedClassName.Value, nestedClassName.Span)
+                    if (_localScopes.Count > 0 &&
+                        _localScopes.Peek().TryGetValue(nestedClassName.Value, out var conflictingClassEnum) &&
+                        IsLocalEnumValueSymbol(conflictingClassEnum))
                     {
-                        Type = PrimitiveType.Any,
-                        IsTypeResolved = true,
-                        ClassDeclaration = nestedClass,
-                    };
-                    DeclareLocal(classValue);
-                    _flow.Assigned[classValue] = true;
+                        var classValue = new ValueSymbol(nestedClassName.Value, nestedClassName.Span)
+                        {
+                            Type = PrimitiveType.Any,
+                            IsTypeResolved = true,
+                            ClassDeclaration = nestedClass,
+                        };
+                        NamespaceValueMerger.ReportConflict(
+                            _diagnostics,
+                            _sourceFile.Source,
+                            conflictingClassEnum,
+                            classValue,
+                            nestedClassName.Span,
+                            2567);
+                    }
+                    else if (!TryLookupLocalValue(nestedClassName.Value, out _))
+                    {
+                        var classValue = new ValueSymbol(nestedClassName.Value, nestedClassName.Span)
+                        {
+                            Type = PrimitiveType.Any,
+                            IsTypeResolved = true,
+                            ClassDeclaration = nestedClass,
+                        };
+                        DeclareLocal(classValue);
+                        _flow.Assigned[classValue] = true;
+                    }
                 }
 
                 CheckLegacyClassMemberDecorators(nestedClass.Members);
@@ -1720,65 +1815,222 @@ public sealed partial class Checker
 
     private FlowResult CheckBlock(BlockSyntax block)
     {
-        _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
+        PushBlockScopes(block);
+        try
+        {
+            return CheckBlockContents(block);
+        }
+        finally
+        {
+            PopBlockScopes();
+        }
+    }
+
+    private void PushBlockScopes(
+        BlockSyntax block,
+        bool reportConflicts = true,
+        bool recordEnumSymbols = true,
+        bool isFunctionBody = false)
+    {
+        var valueScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        _localScopes.Push(valueScope);
+        _localTypeScopes.Push(typeScope);
+        if (isFunctionBody)
+        {
+            _functionBodyValueScopes.Add(valueScope);
+        }
+
+        try
+        {
+            PredeclareBlockDeclarations(block, valueScope, typeScope, reportConflicts, recordEnumSymbols);
+        }
+        catch
+        {
+            _functionBodyValueScopes.Remove(valueScope);
+            _localTypeScopes.Pop();
+            _localScopes.Pop();
+            throw;
+        }
+    }
+
+    private void PopBlockScopes()
+    {
+        _localTypeScopes.Pop();
+        var valueScope = _localScopes.Pop();
+        _functionBodyValueScopes.Remove(valueScope);
+    }
+
+    private void ReportFunctionBodyEnumScopeConflicts(
+        BlockSyntax body,
+        Dictionary<string, ValueSymbol> functionScope)
+    {
+        if (_localScopes.Count == 0)
+        {
+            return;
+        }
+
+        var bodyScope = _localScopes.Peek();
+        if (!_functionBodyValueScopes.Contains(bodyScope))
+        {
+            return;
+        }
+
+        foreach (var pair in bodyScope)
+        {
+            if (!IsLocalEnumValueSymbol(pair.Value) ||
+                !functionScope.TryGetValue(pair.Key, out var conflictingSymbol))
+            {
+                continue;
+            }
+
+            var isDirectFunction = conflictingSymbol.FunctionDeclarations.Any(
+                declaration => body.Statements.Any(statement => ReferenceEquals(statement, declaration)));
+            var isHoistedVar = conflictingSymbol.VariableDeclaration is not null;
+            var isParameter = conflictingSymbol.VariableDeclaration is null &&
+                              conflictingSymbol.FunctionDeclaration is null &&
+                              conflictingSymbol.ClassDeclaration is null &&
+                              conflictingSymbol.ExportExpressionDeclaration is null &&
+                              !IsLocalEnumValueSymbol(conflictingSymbol);
+            if (!isDirectFunction && !isHoistedVar && !isParameter)
+            {
+                continue;
+            }
+
+            NamespaceValueMerger.ReportConflict(
+                _diagnostics,
+                _sourceFile.Source,
+                pair.Value,
+                conflictingSymbol,
+                conflictingSymbol.Span,
+                2567);
+        }
+    }
+
+    private void PredeclareBlockDeclarations(
+        BlockSyntax block,
+        Dictionary<string, ValueSymbol> valueScope,
+        Dictionary<string, TypeSymbol> typeScope,
+        bool reportConflicts,
+        bool recordEnumSymbols)
+    {
         foreach (var statement in block.Statements)
         {
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
-                    if (typeScope.TryGetValue(interfaceDeclaration.Name.Value, out var existing) &&
-                        existing is InterfaceSymbol existingInterface)
-                    {
-                        existingInterface.AddMergedDeclaration(interfaceDeclaration, _resolver);
-                    }
-                    else
-                    {
-                        typeScope[interfaceDeclaration.Name.Value] = new InterfaceSymbol(interfaceDeclaration, _resolver);
-                    }
-
+                    RegisterBlockInterfaceDeclaration(interfaceDeclaration, typeScope, reportConflicts);
                     break;
                 case TypeAliasDeclarationSyntax typeAlias:
-                    typeScope[typeAlias.Name.Value] = new TypeAliasSymbol(typeAlias, _resolver);
+                    RegisterBlockTypeAliasDeclaration(typeAlias, typeScope, reportConflicts);
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    RegisterBlockEnumDeclaration(
+                        enumDeclaration,
+                        valueScope,
+                        typeScope,
+                        reportConflicts,
+                        recordEnumSymbols);
                     break;
             }
         }
 
-        _localTypeScopes.Push(typeScope);
-        try
+        foreach (var symbol in valueScope.Values)
         {
-            var result = new FlowResult();
-            var currentNormals = new List<FlowState> { _flow.Clone() };
-            foreach (var child in block.Statements)
+            if (!symbol.IsTypeResolved)
             {
-                var childResult = new FlowResult();
-                foreach (var state in currentNormals)
-                {
-                    _flow = state.Clone();
-                    var branch = CheckStatement(child);
-                    result.Breaks.AddRange(branch.Breaks);
-                    result.Continues.AddRange(branch.Continues);
-                    result.Terminating.AddRange(branch.Terminating);
-                    childResult.Normals.AddRange(branch.Normals);
-                }
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+        }
+    }
 
-                var merged = MergeStates(childResult.Normals);
-                currentNormals = merged is null ? [] : [merged];
-                if (currentNormals.Count == 0)
-                {
-                    break;
-                }
+    private void RegisterBlockInterfaceDeclaration(
+        InterfaceDeclarationSyntax interfaceDeclaration,
+        Dictionary<string, TypeSymbol> typeScope,
+        bool reportConflicts)
+    {
+        var name = interfaceDeclaration.Name.Value;
+        if (typeScope.TryGetValue(name, out var existing))
+        {
+            if (existing is InterfaceSymbol existingInterface)
+            {
+                existingInterface.AddMergedDeclaration(interfaceDeclaration, _resolver);
+                return;
             }
 
-            result.Normals.AddRange(currentNormals);
-            _flow = currentNormals.FirstOrDefault() ?? new FlowState { IsUnreachable = true };
-            return result;
+            if (existing is EnumSymbol existingEnum)
+            {
+                if (reportConflicts)
+                {
+                    NamespaceTypeConflictReporter.ReportConflict(
+                        _diagnostics,
+                        _sourceFile.Source,
+                        existingEnum,
+                        new InterfaceSymbol(interfaceDeclaration, _resolver),
+                        interfaceDeclaration.Name.Span,
+                        2567);
+                }
+
+                return;
+            }
         }
-        finally
+
+        typeScope[name] = new InterfaceSymbol(interfaceDeclaration, _resolver);
+    }
+
+    private void RegisterBlockTypeAliasDeclaration(
+        TypeAliasDeclarationSyntax typeAlias,
+        Dictionary<string, TypeSymbol> typeScope,
+        bool reportConflicts)
+    {
+        var name = typeAlias.Name.Value;
+        if (typeScope.TryGetValue(name, out var existing) && existing is EnumSymbol existingEnum)
         {
-            _localTypeScopes.Pop();
-            _localScopes.Pop();
+            if (reportConflicts)
+            {
+                NamespaceTypeConflictReporter.ReportConflict(
+                    _diagnostics,
+                    _sourceFile.Source,
+                    existingEnum,
+                    new TypeAliasSymbol(typeAlias, _resolver),
+                    typeAlias.Name.Span,
+                    2567);
+            }
+
+            return;
         }
+
+        typeScope[name] = new TypeAliasSymbol(typeAlias, _resolver);
+    }
+
+    private FlowResult CheckBlockContents(BlockSyntax block)
+    {
+        var result = new FlowResult();
+        var currentNormals = new List<FlowState> { _flow.Clone() };
+        foreach (var child in block.Statements)
+        {
+            var childResult = new FlowResult();
+            foreach (var state in currentNormals)
+            {
+                _flow = state.Clone();
+                var branch = CheckStatement(child);
+                result.Breaks.AddRange(branch.Breaks);
+                result.Continues.AddRange(branch.Continues);
+                result.Terminating.AddRange(branch.Terminating);
+                childResult.Normals.AddRange(branch.Normals);
+            }
+
+            var merged = MergeStates(childResult.Normals);
+            currentNormals = merged is null ? [] : [merged];
+            if (currentNormals.Count == 0)
+            {
+                break;
+            }
+        }
+
+        result.Normals.AddRange(currentNormals);
+        _flow = currentNormals.FirstOrDefault() ?? new FlowState { IsUnreachable = true };
+        return result;
     }
 
     private TypeSymbol? LookupLocalType(string name)
@@ -1789,6 +2041,32 @@ public sealed partial class Checker
             {
                 return symbol;
             }
+        }
+
+        var separator = name.IndexOf('.');
+        if (separator <= 0 || separator == name.Length - 1)
+        {
+            return null;
+        }
+
+        var rootName = name[..separator];
+        var memberName = name[(separator + 1)..];
+        foreach (var scope in _localTypeScopes)
+        {
+            if (!scope.TryGetValue(rootName, out var rootSymbol))
+            {
+                continue;
+            }
+
+            if (rootSymbol is EnumSymbol enumSymbol && HasEnumMember(enumSymbol, memberName))
+            {
+                return new LocalEnumMemberTypeSymbol(
+                    name,
+                    enumSymbol.Span,
+                    _resolver.GetEnumMemberType(enumSymbol, memberName));
+            }
+
+            return null;
         }
 
         return null;
@@ -2202,14 +2480,41 @@ public sealed partial class Checker
                     }
                     else
                     {
-                        predeclaredSymbol = new ValueSymbol(predeclaredName.Value, predeclaredName.Span)
+                        var variableSymbol = new ValueSymbol(predeclaredName.Value, predeclaredName.Span)
                         {
                             Type = PrimitiveType.Any,
                             IsTypeResolved = true,
                             IsConst = list.DeclarationKind == SyntaxKind.ConstKeyword,
                             VariableDeclaration = declaration,
                         };
-                        DeclareLocal(predeclaredSymbol);
+                        if (currentScope.TryGetValue(predeclaredName.Value, out var existingBlockValue) &&
+                            IsLocalEnumValueSymbol(existingBlockValue))
+                        {
+                            NamespaceValueMerger.ReportConflict(
+                                _diagnostics,
+                                _sourceFile.Source,
+                                existingBlockValue,
+                                variableSymbol,
+                                predeclaredName.Span,
+                                2567);
+                            predeclaredSymbol = variableSymbol;
+                            if (predeclaredName.Span.Start < existingBlockValue.Span.Start)
+                            {
+                                currentScope[predeclaredName.Value] = variableSymbol;
+                                if (_localTypeScopes.Count > 0 &&
+                                    _localTypeScopes.Peek().TryGetValue(predeclaredName.Value, out var blockType) &&
+                                    blockType is EnumSymbol enumSymbol &&
+                                    ReferenceEquals(existingBlockValue.DeclarationTypeSymbol, enumSymbol))
+                                {
+                                    _localTypeScopes.Peek().Remove(predeclaredName.Value);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            predeclaredSymbol = variableSymbol;
+                            DeclareLocal(predeclaredSymbol);
+                        }
                     }
                 }
             }
@@ -9831,18 +10136,32 @@ public sealed partial class Checker
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
             {
-                var hoisted = HoistFunctionScope(bodyBlock, arrowScope, environment);
+                PushBlockScopes(bodyBlock, isFunctionBody: true);
+                Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
+                try
+                {
+                    hoisted = HoistFunctionScope(bodyBlock, arrowScope, environment);
+                }
+                catch
+                {
+                    PopBlockScopes();
+                    throw;
+                }
+
+                ReportFunctionBodyEnumScopeConflicts(bodyBlock, arrowScope);
+
                 _hoistedDeclarationScopes.Push(hoisted);
                 FlowResult? bodyResult = null;
                 try
                 {
-                    bodyResult = CheckStatement(bodyBlock);
+                    bodyResult = CheckBlockContents(bodyBlock);
                     _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
                     propagationFlow = MergeStates(bodyResult.Normals.Concat(bodyResult.Terminating)) ?? _flow;
                 }
                 finally
                 {
                     _hoistedDeclarationScopes.Pop();
+                    PopBlockScopes();
                 }
 
                 if ((explicitReturnType is not null || isAsync && contextualType?.ReturnType is not null) &&

@@ -46,6 +46,134 @@ public sealed partial class Checker
     private readonly Dictionary<EnumDeclarationSyntax, EnumEvaluationGroup> _enumEvaluationGroups =
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<EnumSymbol> _checkedMergedEnumSymbols = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<EnumDeclarationSyntax, EnumSymbol> _localEnumSymbols =
+        new(ReferenceEqualityComparer.Instance);
+
+    private void RegisterBlockEnumDeclaration(
+        EnumDeclarationSyntax declaration,
+        Dictionary<string, ValueSymbol> valueScope,
+        Dictionary<string, TypeSymbol> typeScope,
+        bool reportConflicts,
+        bool recordEnumSymbols)
+    {
+        var name = declaration.Name.Value;
+        var incomingEnum = new EnumSymbol(declaration);
+        var registeredEnum = incomingEnum;
+        var registerValue = true;
+
+        if (typeScope.TryGetValue(name, out var existingType))
+        {
+            if (existingType is EnumSymbol existingEnum)
+            {
+                if (SymbolFlagsAdapter.CanMerge(existingEnum, incomingEnum))
+                {
+                    existingEnum.AddMergedDeclaration(declaration);
+                    registeredEnum = existingEnum;
+                }
+                else
+                {
+                    if (reportConflicts)
+                    {
+                        NamespaceTypeConflictReporter.ReportConflict(
+                            _diagnostics,
+                            _sourceFile.Source,
+                            existingEnum,
+                            incomingEnum,
+                            declaration.Name.Span,
+                            2567);
+                    }
+
+                    registerValue = false;
+                }
+            }
+            else
+            {
+                if (reportConflicts)
+                {
+                    NamespaceTypeConflictReporter.ReportConflict(
+                        _diagnostics,
+                        _sourceFile.Source,
+                        existingType,
+                        incomingEnum,
+                        declaration.Name.Span,
+                        2567);
+                }
+
+                registerValue = false;
+            }
+        }
+        else
+        {
+            typeScope[name] = incomingEnum;
+        }
+
+        if (recordEnumSymbols)
+        {
+            _localEnumSymbols[declaration] = registeredEnum;
+        }
+
+        if (!registerValue)
+        {
+            return;
+        }
+
+        var incomingValue = new ValueSymbol(name, declaration.Name.Span)
+        {
+            Modifiers = declaration.Modifiers,
+            EnumDeclaration = declaration,
+            DeclarationTypeSymbol = registeredEnum,
+        };
+
+        if (valueScope.TryGetValue(name, out var existingValue))
+        {
+            var merge = NamespaceValueMerger.Merge(
+                existingValue,
+                incomingValue,
+                declaration.Name.Span,
+                ValueSymbol.IsNamespaceValueSymbol(existingValue),
+                ValueSymbol.IsNamespaceValueSymbol(incomingValue));
+            if (merge.IsConflict && reportConflicts)
+            {
+                NamespaceValueMerger.ReportConflict(
+                    _diagnostics,
+                    _sourceFile.Source,
+                    existingValue,
+                    incomingValue,
+                    declaration.Name.Span,
+                    merge.ConflictCode);
+            }
+
+            if (merge.ReplaceExisting)
+            {
+                valueScope[name] = incomingValue;
+            }
+        }
+        else
+        {
+            valueScope[name] = incomingValue;
+        }
+    }
+
+    private static bool HasEnumMember(EnumSymbol symbol, string memberName)
+    {
+        foreach (var declaration in symbol.AllDeclarations)
+        {
+            foreach (var member in declaration.Members)
+            {
+                if (string.Equals(GetEnumMemberName(member.Name), memberName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsLocalEnumValueSymbol(ValueSymbol symbol) =>
+        symbol.EnumDeclaration is not null ||
+        symbol.EnumDeclarations.Count > 0 ||
+        symbol.DeclarationTypeSymbol is EnumSymbol;
 
     private void CheckEnumDeclaration(EnumDeclarationSyntax declaration, EnumSymbol? symbol)
     {
