@@ -639,6 +639,7 @@ public sealed partial class Checker
     private void CheckClassDeclaration(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
     {
         CheckClassDecorators(declaration.Decorators);
+        CheckLegacyConstructorParameterDecorators(declaration);
         if ((declaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
         {
             return;
