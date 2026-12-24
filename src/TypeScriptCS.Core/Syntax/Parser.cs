@@ -7,6 +7,7 @@ namespace TypeScriptCS.Syntax;
 public sealed class Parser
 {
     private readonly SourceText _source;
+    private readonly DiagnosticBag _diagnosticBag;
     private readonly DiagnosticSink _diagnostics;
     private readonly Scanner _scanner;
     private readonly bool _isJsx;
@@ -22,6 +23,7 @@ public sealed class Parser
     private bool _currentClassIsAbstract;
     private int _diagnosticCountAtStart;
     private List<TextSpan>? _pendingReservedWordDiagnostics;
+    private List<TextSpan>? _pendingReturnOutsideFunctionDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
@@ -35,6 +37,7 @@ public sealed class Parser
     {
         _source = source;
         _diagnosticCountAtStart = diagnostics.Count;
+        _diagnosticBag = diagnostics;
         _diagnostics = new DiagnosticSink(diagnostics);
         _isJsx = isJsx;
         _scanner = new Scanner(source, diagnostics, isJsx: isJsx);
@@ -130,16 +133,45 @@ public sealed class Parser
 
     private void FlushReservedWordDiagnostics()
     {
-        if (_pendingReservedWordDiagnostics is not { Count: > 0 } pending ||
-            _diagnostics.Count != _diagnosticCountAtStart)
+        if (HasBlockingParseDiagnostic())
         {
             return;
         }
 
-        foreach (var span in pending)
+        if (_pendingReservedWordDiagnostics is { Count: > 0 } pending)
         {
-            _diagnostics.ReportError(_source, span, 1359, DiagnosticMessages.Format(1359, "await"));
+            foreach (var span in pending)
+            {
+                _diagnostics.ReportError(_source, span, 1359, DiagnosticMessages.Format(1359, "await"));
+            }
         }
+
+        if (_pendingReturnOutsideFunctionDiagnostics is { Count: > 0 } returnSpans)
+        {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go checkReturnStatement reports TS1108 from the checker,
+            // and Compilation skips the checker when a module has parse diagnostics.
+            foreach (var span in returnSpans)
+            {
+                _diagnostics.ReportError(_source, span, 1108, DiagnosticMessages.Format(1108));
+            }
+        }
+    }
+
+    private bool HasBlockingParseDiagnostic()
+    {
+        // Pinned typescript-go reports these grammar-only diagnostics from the checker
+        // (for example TS1009 from checkGrammarForDisallowedTrailingComma), so they do not
+        // prevent the checker from also reporting deferred diagnostics such as TS1108.
+        for (var index = _diagnosticCountAtStart; index < _diagnosticBag.Diagnostics.Count; index++)
+        {
+            if (_diagnosticBag.Diagnostics[index].Code is not (1009 or 1071 or 1319 or 2404 or 2483))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private StatementSyntax ParseStatement()
@@ -1226,16 +1258,37 @@ public sealed class Parser
             returnType = ParseReturnType();
         }
 
-        var body = ParseFunctionBlock(isGenerator, isAsync);
+        var body = ParseFunctionBlock(isGenerator, isAsync, reportBraceOrSemicolon: true);
 
         return new FunctionDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, name, typeParameters, parameters, returnType, body);
     }
 
-    private BlockSyntax? ParseFunctionBlock(bool isGenerator, bool isAsync = false)
+    private BlockSyntax? ParseFunctionBlock(
+        bool isGenerator,
+        bool isAsync = false,
+        bool reportBraceOrSemicolon = false)
     {
         if (!At(SyntaxKind.OpenBraceToken))
         {
-            MatchSemicolon();
+            // Mirrors parseFunctionBlockOrSemicolon in pinned typescript-go
+            // 89d5d5b2849a0db0957065889ca58536fa6d2e4a: ASI/missing-body cases consume a
+            // semicolon when present, otherwise the missing-brace diagnostic is emitted at
+            // the current token without consuming it so the enclosing list can recover.
+            if (CanParseSemicolon())
+            {
+                ParseSemicolon();
+                return null;
+            }
+
+            if (reportBraceOrSemicolon)
+            {
+                _diagnostics.ReportError(_source, _current.Span, 1144, DiagnosticMessages.Format(1144));
+            }
+            else
+            {
+                Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
+            }
+
             return null;
         }
 
@@ -1697,7 +1750,7 @@ public sealed class Parser
                 returnType = ParseReturnType();
             }
 
-            var body = ParseClassFunctionBody(isGenerator: false);
+            var body = ParseClassFunctionBody(isGenerator: false, reportBraceOrSemicolon: false);
             ClassElementSyntax accessor = accessorKind == SyntaxKind.GetKeyword
                 ? new GetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body)
                 : new SetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body);
@@ -1722,7 +1775,7 @@ public sealed class Parser
                 returnType = ParseReturnType();
             }
 
-            var body = ParseClassFunctionBody(isGenerator: false);
+            var body = ParseClassFunctionBody(isGenerator: false, reportBraceOrSemicolon: true);
             var constructor = new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body);
             ValidateMemberModifiers(
                 SyntaxKind.Constructor,
@@ -1771,7 +1824,7 @@ public sealed class Parser
                 returnType = ParseReturnType();
             }
 
-            var body = ParseClassFunctionBody(isGenerator, isAsync);
+            var body = ParseClassFunctionBody(isGenerator, isAsync, reportBraceOrSemicolon: true);
             var method = new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body);
             ValidateMemberModifiers(
                 SyntaxKind.MethodDeclaration,
@@ -1832,9 +1885,12 @@ public sealed class Parser
         return WithDecorators(property, decorators);
     }
 
-    private BlockSyntax? ParseClassFunctionBody(bool isGenerator, bool isAsync = false)
+    private BlockSyntax? ParseClassFunctionBody(
+        bool isGenerator,
+        bool isAsync = false,
+        bool reportBraceOrSemicolon = false)
     {
-        return ParseFunctionBlock(isGenerator, isAsync);
+        return ParseFunctionBlock(isGenerator, isAsync, reportBraceOrSemicolon);
     }
 
     private void ConsumeMemberTerminator()
@@ -2546,7 +2602,7 @@ public sealed class Parser
         var keyword = Expect(SyntaxKind.ReturnKeyword, 1005, "'return' expected.");
         if (_functionBodyDepth == 0 && keyword.Span.Length > 0)
         {
-            _diagnostics.ReportError(_source, keyword.Span, 1108, DiagnosticMessages.Format(1108));
+            (_pendingReturnOutsideFunctionDiagnostics ??= []).Add(keyword.Span);
         }
 
         ExpressionSyntax? expression = null;
@@ -3904,6 +3960,28 @@ public sealed class Parser
                 continue;
             }
 
+            if (!LooksLikeTypeMemberStart())
+            {
+                // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+                // internal/parser/parser.go scanTypeMemberStart and
+                // abortParsingListOrMoveToNextToken(PCTypeMembers). Stop at a token that can
+                // resume an enclosing statement list so function/interface recovery sees it.
+                _diagnostics.ReportError(_source, _current.Span, 1131, DiagnosticMessages.Format(1131));
+                if (IsStartOfStatement())
+                {
+                    break;
+                }
+
+                var skipped = _current.Start;
+                NextToken();
+                if (_current.Start == skipped && !At(SyntaxKind.EndOfFileToken))
+                {
+                    NextToken();
+                }
+
+                continue;
+            }
+
             var start = _current.Start;
             var parsedModifiers = ParseClassMemberModifiers(out var modifierNodes);
             var modifiers = parsedModifiers.Modifiers;
@@ -4064,6 +4142,48 @@ public sealed class Parser
 
         Expect(closeToken, 1005, closeToken == SyntaxKind.CloseBraceToken ? "'}' expected." : "Unterminated type declaration.");
         return members.ToList();
+    }
+
+    private bool LooksLikeTypeMemberStart()
+    {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/parser/parser.go scanTypeMemberStart.
+        if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) ||
+            At(SyntaxKind.GetKeyword) || At(SyntaxKind.SetKeyword))
+        {
+            return true;
+        }
+
+        var state = CaptureState();
+        try
+        {
+            var idToken = false;
+            while (IsModifierKind(_current.Kind))
+            {
+                idToken = true;
+                NextToken();
+            }
+
+            if (At(SyntaxKind.OpenBracketToken))
+            {
+                return true;
+            }
+
+            if (IsLiteralPropertyName(_current.Kind))
+            {
+                idToken = true;
+                NextToken();
+            }
+
+            return idToken &&
+                (_current.Kind is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken or
+                    SyntaxKind.QuestionToken or SyntaxKind.ColonToken or SyntaxKind.CommaToken ||
+                 CanParseSemicolon());
+        }
+        finally
+        {
+            RestoreState(state);
+        }
     }
 
     private void ConsumeTypeMemberTerminator(SyntaxKind closeToken)
