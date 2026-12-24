@@ -6630,36 +6630,11 @@ public static class TypeRelations
                 }
             }
 
-            foreach (var parameter in source.TypeParameters)
-            {
-                if (!mapping.TryGetValue(parameter.Identity, out var inferred) ||
-                    inferred is TypeParameterType ||
-                    parameter.ActualConstraint is null)
-                {
-                    continue;
-                }
-
-                var mappedConstraint = Substitute(parameter.ActualConstraint, mapping);
-                if (mappedConstraint is PrimitiveType { DisplayName: "any" or "unknown" })
-                {
-                    continue;
-                }
-
-                if (!IsAssignableTo(inferred, mappedConstraint, active, out _))
-                {
-                    mapping.Remove(parameter.Identity);
-                }
-            }
-
-            foreach (var parameter in source.TypeParameters)
-            {
-                if (!mapping.ContainsKey(parameter.Identity))
-                {
-                    mapping[parameter.Identity] = parameter.ActualConstraint is null
-                        ? PrimitiveType.Unknown
-                        : Substitute(parameter.ActualConstraint, mapping);
-                }
-            }
+            ResolveSignatureTypeParameterConstraints(
+                source.TypeParameters,
+                mapping,
+                active,
+                PrimitiveType.Unknown);
 
             sourceParameters = source.Parameters
                 .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
@@ -6826,15 +6801,11 @@ public static class TypeRelations
                 }
             }
 
-            foreach (var parameter in source.TypeParameters)
-            {
-                if (!mapping.ContainsKey(parameter.Identity))
-                {
-                    mapping[parameter.Identity] = parameter.ActualConstraint is null
-                        ? PrimitiveType.Any
-                        : Substitute(parameter.ActualConstraint, mapping);
-                }
-            }
+            ResolveSignatureTypeParameterConstraints(
+                source.TypeParameters,
+                mapping,
+                active,
+                PrimitiveType.Any);
 
             for (var i = 0; i < source.TypeParameters.Count && !sameMethodDeclaration; i++)
             {
@@ -7650,6 +7621,93 @@ public static class TypeRelations
                 continuation,
                 0);
         }
+    }
+
+    /// <summary>
+    /// Resolves the type arguments inferred for a generic signature in the context of a target
+    /// signature. Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/inference.go getInferredType and instantiateSignatureInContextOf. When an
+    /// inferred type argument does not satisfy its type parameter constraint, the constraint is
+    /// used instead; constraints are re-evaluated to a fixed point so parameters such as
+    /// U extends T observe the resolved argument for T.
+    /// </summary>
+    private static void ResolveSignatureTypeParameterConstraints(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        Dictionary<object, TsType> mapping,
+        HashSet<ComparisonPair> active,
+        TsType unconstrainedFallback)
+    {
+        var maxPasses = typeParameters.Count + 1;
+        for (var pass = 0; pass < maxPasses; pass++)
+        {
+            var changed = false;
+            for (var i = 0; i < typeParameters.Count; i++)
+            {
+                var parameter = typeParameters[i];
+                if (!mapping.TryGetValue(parameter.Identity, out var inferred))
+                {
+                    var fallback = parameter.DefaultType is not null
+                        ? Substitute(parameter.DefaultType, mapping)
+                        : parameter.ActualConstraint is not null
+                            ? Substitute(parameter.ActualConstraint, mapping)
+                            : unconstrainedFallback;
+                    mapping[parameter.Identity] = fallback;
+                    changed = true;
+                    continue;
+                }
+
+                var resolved = ResolveMappedSignatureTypeParameter(inferred, mapping);
+                if (!ReferenceEquals(resolved, inferred))
+                {
+                    mapping[parameter.Identity] = resolved;
+                    inferred = resolved;
+                    changed = true;
+                }
+
+                if (inferred is TypeParameterType || parameter.ActualConstraint is null)
+                {
+                    continue;
+                }
+
+                var mappedConstraint = Substitute(parameter.ActualConstraint, mapping);
+                if (mappedConstraint is PrimitiveType { DisplayName: "any" or "unknown" })
+                {
+                    continue;
+                }
+
+                if (!IsAssignableTo(inferred, mappedConstraint, active, out _))
+                {
+                    mapping[parameter.Identity] = mappedConstraint;
+                    changed = true;
+                }
+            }
+
+            if (!changed)
+            {
+                return;
+            }
+        }
+    }
+
+    private static TsType ResolveMappedSignatureTypeParameter(
+        TsType inferred,
+        IReadOnlyDictionary<object, TsType> mapping)
+    {
+        HashSet<object>? visited = null;
+        while (inferred is TypeParameterType parameter &&
+               mapping.TryGetValue(parameter.Identity, out var replacement) &&
+               !ReferenceEquals(replacement, inferred))
+        {
+            visited ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+            if (!visited.Add(parameter.Identity))
+            {
+                break;
+            }
+
+            inferred = replacement;
+        }
+
+        return inferred;
     }
 
     private sealed class InferenceContinuation
