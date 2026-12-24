@@ -861,7 +861,35 @@ internal sealed class ModuleBinder
                             DeclarationKind = variableStatement.DeclarationList.DeclarationKind,
                             VariableDeclaration = declaration,
                         };
-                        if (RegisterValue(symbol) &&
+                        var registeredPattern = RegisterValue(symbol);
+                        if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                        {
+                            var boundNames = new List<IdentifierNameSyntax>();
+                            CollectBoundIdentifierNames(declaration.Name, boundNames);
+                            foreach (var boundName in boundNames)
+                            {
+                                var boundSymbol = new ValueSymbol(boundName.Value, boundName.Span)
+                                {
+                                    Modifiers = variableStatement.Modifiers,
+                                    IsConst = isConst,
+                                    DeclarationKind = variableStatement.DeclarationList.DeclarationKind,
+                                    VariableDeclaration = declaration,
+                                };
+                                if (RegisterValue(boundSymbol) &&
+                                    (IsExported(variableStatement.Modifiers) || _module.IsImplicitlyExported(variableStatement)) &&
+                                    !isDefaultVariable)
+                                {
+                                    AddDirectExport(
+                                        boundName.Value,
+                                        typeSymbol: null,
+                                        _module.Values.GetValueOrDefault(boundName.Value) ?? boundSymbol);
+                                }
+                            }
+
+                            continue;
+                        }
+
+                        if (registeredPattern &&
                             (IsExported(variableStatement.Modifiers) || _module.IsImplicitlyExported(variableStatement)) &&
                             (!isDefaultVariable || index == 0))
                         {
@@ -2657,6 +2685,34 @@ internal sealed class ModuleBinder
         ReferenceEquals(left.TypeSymbol, right.TypeSymbol) &&
         ReferenceEquals(left.ValueSymbol, right.ValueSymbol) &&
         left.IsTypeOnly == right.IsTypeOnly;
+
+    private static void CollectBoundIdentifierNames(NameSyntax name, List<IdentifierNameSyntax> names)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                if (!string.IsNullOrEmpty(identifier.Value))
+                {
+                    names.Add(identifier);
+                }
+
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CollectBoundIdentifierNames(element.Name, names);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CollectBoundIdentifierNames(element.Name, names);
+                }
+
+                break;
+        }
+    }
 
     internal ExportLookupResult ResolveExportCore(string exportName, HashSet<ExportLookupKey> active)
     {

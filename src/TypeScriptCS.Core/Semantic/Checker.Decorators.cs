@@ -5,6 +5,33 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private void CheckStandardParameterDecorators(IReadOnlyList<ClassElementSyntax> members)
+    {
+        foreach (var member in members)
+        {
+            IReadOnlyList<ParameterSyntax>? parameters = member switch
+            {
+                ConstructorDeclarationSyntax constructor => constructor.Parameters,
+                MethodDeclarationSyntax method => method.Parameters,
+                GetAccessorDeclarationSyntax getter => getter.Parameters,
+                SetAccessorDeclarationSyntax setter => setter.Parameters,
+                _ => null,
+            };
+            if (parameters is null)
+            {
+                continue;
+            }
+
+            foreach (var parameter in parameters)
+            {
+                foreach (var decorator in parameter.Decorators)
+                {
+                    Report(decorator.Span, 1206, DiagnosticMessages.Format(1206));
+                }
+            }
+        }
+    }
+
     private void CheckLegacyAccessorDecoratorConflicts(ClassDeclarationSyntax declaration)
     {
         if (Options?.EffectiveExperimentalDecorators != true)

@@ -338,6 +338,45 @@ public sealed partial class Checker
         }
     }
 
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getWidenedLiteralLikeTypeForContextualType / getWidenedLiteralType. Mutable
+    // literal locations widen fresh literal-like values at this node only; object,
+    // array and tuple types are widened by their own element/property checks and
+    // must not be recursively flattened here.
+    private static TsType WidenMutableLiteralType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType => WidenType(type),
+            UnionType union => CreateCollapsedUnion(union.Types.Select(WidenMutableLiteralType)),
+            _ => type,
+        };
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getWidenedLiteralTypeForInitializer / getWidenedTypeOfObjectLiteral. A
+    // top-level const object initializer widens fresh mutable properties (including
+    // nested object literals) while `as const` and asserted/freshness-preserved
+    // members keep their literal types.
+    private TsType WidenInferredVariableType(
+        ExpressionSyntax? initializer,
+        TsType initializerType,
+        bool isConst)
+    {
+        if (!isConst)
+        {
+            return WidenType(initializerType);
+        }
+
+        if (initializer is null || UnwrapParentheses(initializer) is not ObjectLiteralExpressionSyntax)
+        {
+            return initializerType;
+        }
+
+        return GetFreshLiteralRelationDisplayType(initializerType, rawTarget: null, initializer);
+    }
+
     private static TsType WidenObjectPropertyType(TsType type)
     {
         var materialized = TypeRelations.Materialize(type);
@@ -606,6 +645,16 @@ public sealed partial class Checker
                 return new ContextCheckResult(new TupleType(elementTypes, tupleContext.IsReadonly), hadError);
             }
 
+            if (expression is ArrayLiteralExpressionSyntax tupleUnionLiteral &&
+                materializedContext is UnionType &&
+                IsTupleContextualType(materializedContext, 0))
+            {
+                return CheckContextualTupleUnionArrayLiteral(
+                    tupleUnionLiteral,
+                    materializedContext,
+                    reportContextualMismatches);
+            }
+
             if (expression is ArrayLiteralExpressionSyntax arrayLiteral &&
                 TryGetContextualArrayType(materializedContext, out var arrayContext))
             {
@@ -643,6 +692,427 @@ public sealed partial class Checker
         }
 
         return new ContextCheckResult(CheckExpression(expression), false);
+    }
+
+    private sealed class ContextualTupleDraft
+    {
+        public List<TsType> Elements { get; } = [];
+
+        public List<bool> Optional { get; } = [];
+
+        public int RestIndex { get; private set; } = -1;
+
+        public ContextualTupleDraft Clone()
+        {
+            var clone = new ContextualTupleDraft();
+            clone.Elements.AddRange(Elements);
+            clone.Optional.AddRange(Optional);
+            clone.RestIndex = RestIndex;
+            return clone;
+        }
+
+        public void AppendRequired(TsType type) => Append(type, isOptional: false);
+
+        public void AppendOptional(TsType type) => Append(type, isOptional: true);
+
+        public void AppendRest(TsType elementType)
+        {
+            if (TryMergeRest(elementType))
+            {
+                return;
+            }
+
+            var rest = new ArrayType(elementType);
+            Elements.Add(rest);
+            Optional.Add(false);
+            RestIndex = Elements.Count - 1;
+        }
+
+        public void AppendTuple(ContextualTupleDraft other)
+        {
+            for (var i = 0; i < other.Elements.Count; i++)
+            {
+                if (i == other.RestIndex && other.Elements[i] is ArrayType otherRest)
+                {
+                    AppendRest(otherRest.ElementType);
+                }
+                else if (other.Optional[i])
+                {
+                    AppendOptional(other.Elements[i]);
+                }
+                else
+                {
+                    AppendRequired(other.Elements[i]);
+                }
+            }
+        }
+
+        public TupleType ToTupleType(bool isReadonly)
+        {
+            // Provenance: pinned internal/checker/checker.go TupleNormalizer.normalize
+            // turns optional elements before the last required element into required elements.
+            var lastRequired = -1;
+            for (var i = 0; i < Elements.Count; i++)
+            {
+                if (i != RestIndex && !Optional[i])
+                {
+                    lastRequired = i;
+                }
+            }
+
+            for (var i = 0; i < lastRequired; i++)
+            {
+                if (Optional[i])
+                {
+                    Optional[i] = false;
+                }
+            }
+
+            var hasOptional = Optional.Any(static optional => optional);
+            return new TupleType(
+                Elements.ToArray(),
+                isReadonly,
+                hasOptional ? Optional.ToArray() : null,
+                null);
+        }
+
+        private void Append(TsType type, bool isOptional)
+        {
+            if (TryMergeRest(type))
+            {
+                return;
+            }
+
+            Elements.Add(type);
+            Optional.Add(isOptional);
+        }
+
+        private bool TryMergeRest(TsType type)
+        {
+            if (RestIndex < 0 || Elements[RestIndex] is not ArrayType rest)
+            {
+                return false;
+            }
+
+            Elements[RestIndex] = new ArrayType(new UnionType([rest.ElementType, type]));
+            Optional[RestIndex] = false;
+            return true;
+        }
+    }
+
+    // Provenance: pinned internal/checker/checker.go checkArrayLiteral and
+    // createNormalizedTupleTypeEx. In a tuple-like contextual type, array literal spreads
+    // are variadic tuple elements. Union spreads distribute across their array-like members
+    // (`[...(X | Y)]` becomes `[...X] | [...Y]`) and array-like tuple members are flattened
+    // into the surrounding tuple before assignability is checked.
+    private ContextCheckResult CheckContextualTupleUnionArrayLiteral(
+        ArrayLiteralExpressionSyntax literal,
+        TsType materializedContext,
+        bool reportContextualMismatches)
+    {
+        var firstSpreadIndex = -1;
+        var lastSpreadIndex = -1;
+        for (var i = 0; i < literal.Elements.Count; i++)
+        {
+            if (literal.Elements[i] is SpreadElementSyntax)
+            {
+                firstSpreadIndex = firstSpreadIndex < 0 ? i : firstSpreadIndex;
+                lastSpreadIndex = i;
+            }
+        }
+
+        var drafts = new List<ContextualTupleDraft> { new() };
+        var hadError = false;
+        for (var i = 0; i < literal.Elements.Count; i++)
+        {
+            var element = literal.Elements[i];
+            if (element is SpreadElementSyntax spread)
+            {
+                // Upstream checks the spread operand without passing the surrounding tuple
+                // element context, then normalizes its array-like/tuple type as variadic.
+                var spreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                var expansions = ExpandContextualTupleSpread(spreadType);
+                if ((long)drafts.Count * expansions.Count >= 100_000)
+                {
+                    if (reportContextualMismatches)
+                    {
+                        Report(literal.Span, 2590, DiagnosticMessages.Format(2590));
+                    }
+
+                    hadError = true;
+                    continue;
+                }
+
+                var combined = new List<ContextualTupleDraft>(drafts.Count * expansions.Count);
+                foreach (var draft in drafts)
+                {
+                    foreach (var expansion in expansions)
+                    {
+                        var next = draft.Clone();
+                        next.AppendTuple(expansion);
+                        combined.Add(next);
+                    }
+                }
+
+                drafts = combined;
+                continue;
+            }
+
+            var elementContext = GetContextualTupleUnionElementType(
+                materializedContext,
+                i,
+                literal.Elements.Count,
+                firstSpreadIndex,
+                lastSpreadIndex);
+            var elementResult = CheckExpressionWithContextResult(
+                element,
+                elementContext,
+                reportContextualMismatches);
+            var elementType = elementResult.Type;
+            if (elementType is LiteralType && !ShouldPreserveLiteral(elementContext))
+            {
+                elementType = WidenType(elementType);
+            }
+
+            if (elementResult.HadError)
+            {
+                hadError = true;
+            }
+            else if (elementContext is not null && !TypeRelations.IsAssignableTo(elementResult.Type, elementContext))
+            {
+                if (reportContextualMismatches)
+                {
+                    ReportRelationFailure(elementType, elementContext, element.Span, 2322);
+                    hadError = true;
+                }
+            }
+
+            foreach (var draft in drafts)
+            {
+                draft.AppendRequired(elementType);
+            }
+        }
+
+        var isReadonly = IsContextualTupleReadonly(materializedContext);
+        var candidates = drafts
+            .Select(draft => (TsType)draft.ToTupleType(isReadonly))
+            .ToList();
+        TsType resultType = candidates.Count == 1
+            ? candidates[0]
+            : new UnionType(candidates);
+        return new ContextCheckResult(resultType, hadError);
+    }
+
+    private List<ContextualTupleDraft> ExpandContextualTupleSpread(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case TupleType tuple:
+            {
+                var draft = new ContextualTupleDraft();
+                var hasOptional = tuple.OptionalElements is not null && tuple.OptionalElements.Any(static optional => optional);
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    var isRest = i == tuple.ElementTypes.Count - 1 && tuple.ElementTypes[i] is ArrayType;
+                    if (isRest)
+                    {
+                        draft.AppendRest(((ArrayType)tuple.ElementTypes[i]).ElementType);
+                    }
+                    else if (hasOptional && tuple.IsOptionalElement(i))
+                    {
+                        draft.AppendOptional(tuple.ElementTypes[i]);
+                    }
+                    else
+                    {
+                        draft.AppendRequired(tuple.ElementTypes[i]);
+                    }
+                }
+
+                return [draft];
+            }
+            case ArrayType array:
+            {
+                var draft = new ContextualTupleDraft();
+                draft.AppendRest(array.ElementType);
+                return [draft];
+            }
+            case ObjectType { ArrayElementType: { } elementType }:
+            {
+                var draft = new ContextualTupleDraft();
+                draft.AppendRest(elementType);
+                return [draft];
+            }
+            case UnionType union when union.Types.Count > 0 &&
+                union.Types.All(static member => IsContextualTupleSpreadArrayLike(member)):
+            {
+                var expanded = new List<ContextualTupleDraft>();
+                foreach (var member in union.Types)
+                {
+                    expanded.AddRange(ExpandContextualTupleSpread(member));
+                }
+
+                return expanded;
+            }
+            default:
+            {
+                var elementType = TryGetIterableElementType(type, out var iterableElement)
+                    ? iterableElement
+                    : type;
+                var draft = new ContextualTupleDraft();
+                draft.AppendRest(elementType);
+                return [draft];
+            }
+        }
+    }
+
+    private static bool IsContextualTupleSpreadArrayLike(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ArrayType or TupleType => true,
+            ObjectType { ArrayElementType: not null } => true,
+            UnionType union when union.Types.Count > 0 =>
+                union.Types.All(static member => IsContextualTupleSpreadArrayLike(member)),
+            IntersectionType intersection when intersection.Types.Count > 0 =>
+                intersection.Types.Any(static member => IsContextualTupleSpreadArrayLike(member)),
+            _ => false,
+        };
+    }
+
+    private TsType? GetContextualTupleUnionElementType(
+        TsType rawContext,
+        int index,
+        int length,
+        int firstSpreadIndex,
+        int lastSpreadIndex)
+    {
+        var parts = new List<TsType>();
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        Collect(rawContext);
+        if (parts.Count == 0)
+        {
+            return null;
+        }
+
+        return parts.Count == 1 ? parts[0] : UnionType.CreateFromResolvedTypes(parts.ToArray());
+
+        void Collect(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case UnionType union:
+                        foreach (var member in union.Types)
+                        {
+                            Collect(member);
+                        }
+
+                        return;
+                    case IntersectionType intersection:
+                        foreach (var member in intersection.Types)
+                        {
+                            Collect(member);
+                        }
+
+                        return;
+                    case TupleType tuple:
+                    {
+                        if ((firstSpreadIndex < 0 || index < firstSpreadIndex) &&
+                            index < tuple.ElementTypes.Count)
+                        {
+                            parts.Add(GetContextualTupleElementType(tuple, index));
+                            return;
+                        }
+
+                        if (index > lastSpreadIndex && lastSpreadIndex >= 0 && length >= 0)
+                        {
+                            var offset = length - index;
+                            var fixedEndLength = 0;
+                            for (var i = tuple.ElementTypes.Count - 1; i >= 0 && tuple.ElementTypes[i] is not ArrayType; i--)
+                            {
+                                fixedEndLength++;
+                            }
+
+                            if (offset > 0 && offset <= fixedEndLength)
+                            {
+                                parts.Add(GetContextualTupleElementType(tuple, tuple.ElementTypes.Count - offset));
+                                return;
+                            }
+                        }
+
+                        if (tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType rest)
+                        {
+                            parts.Add(rest.ElementType);
+                            return;
+                        }
+
+                        foreach (var elementType in tuple.ElementTypes)
+                        {
+                            parts.Add(elementType);
+                        }
+
+                        return;
+                    }
+                    case ArrayType array:
+                        parts.Add(array.ElementType);
+                        return;
+                    case ObjectType { ArrayElementType: { } elementType }:
+                        parts.Add(elementType);
+                        return;
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
+    }
+
+    private static bool IsContextualTupleReadonly(TsType rawContext)
+    {
+        var sawReadonly = false;
+        var allReadonly = true;
+        Collect(rawContext);
+        return sawReadonly && allReadonly;
+
+        void Collect(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            switch (type)
+            {
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        Collect(member);
+                    }
+
+                    return;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        Collect(member);
+                    }
+
+                    return;
+                case TupleType tuple:
+                    sawReadonly = true;
+                    allReadonly &= tuple.IsReadonly;
+                    return;
+                case ArrayType array:
+                    sawReadonly = true;
+                    allReadonly &= array.IsReadonly;
+                    return;
+            }
+        }
     }
 
     private ContextCheckResult CheckReturnExpressionAgainstType(ExpressionSyntax expression, TsType returnType)
@@ -2623,7 +3093,8 @@ public sealed partial class Checker
     private ContextCheckResult CheckObjectLiteralWithContext(
         ObjectLiteralExpressionSyntax literal,
         ObjectType? context,
-        bool reportMemberErrors = true)
+        bool reportMemberErrors = true,
+        bool inConstContext = false)
     {
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
@@ -2674,16 +3145,31 @@ public sealed partial class Checker
                     _resolver.ResolveClassExpressionConstructor(classExpression, CurrentTypeEnvironment, name),
                     false);
             }
+            else if (inConstContext && UnwrapParentheses(valueExpression) is ObjectLiteralExpressionSyntax nestedObject)
+            {
+                var nestedContext = targetType is not null &&
+                    context is not null &&
+                    TryGetContextualObjectType(targetType, out var nestedObjectContext)
+                        ? nestedObjectContext
+                        : null;
+                valueResult = CheckObjectLiteralWithContext(
+                    nestedObject,
+                    nestedContext,
+                    reportMemberErrors,
+                    inConstContext: true);
+            }
             else
             {
                 valueResult = targetType is not null && context is not null
                     ? CheckExpressionWithContextResult(valueExpression, targetType, reportMemberErrors)
                     : new ContextCheckResult(CheckExpression(valueExpression), false);
             }
-            var effectiveValueType = targetType is not null && !ShouldPreserveLiteral(targetType) &&
-                valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
-                ? WidenType(valueResult.Type)
-                : valueResult.Type;
+            var effectiveValueType = inConstContext
+                ? valueResult.Type
+                : targetType is not null && !ShouldPreserveLiteral(targetType) &&
+                    valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
+                    ? WidenType(valueResult.Type)
+                    : valueResult.Type;
             var overwritten = WillBeOverwritten(index, name);
 
             if (overwritten)
@@ -2732,7 +3218,7 @@ public sealed partial class Checker
                 }
             }
 
-            SetProperty(new TsProperty(name, effectiveValueType, false, false));
+            SetProperty(new TsProperty(name, effectiveValueType, false, inConstContext));
             propertySpans[name] = nameSpan;
         }
 
@@ -2753,9 +3239,12 @@ public sealed partial class Checker
                     var validationType = targetProperty is not null
                         ? GetAssignablePropertyType(targetProperty)
                         : targetType;
-                    var effectiveShorthandType = targetType is not null && !ShouldPreserveLiteral(targetType)
-                        ? WidenType(shorthandType)
-                        : shorthandType;
+                    var effectiveShorthandType = inConstContext ||
+                        targetType is not null && ShouldPreserveLiteral(targetType)
+                        ? shorthandType
+                        : targetType is not null
+                            ? WidenType(shorthandType)
+                            : shorthandType;
                     var shorthandOverwritten = WillBeOverwritten(elementIndex, shorthand.Name.Value);
                     if (shorthandOverwritten)
                     {
@@ -2791,7 +3280,7 @@ public sealed partial class Checker
                         }
                     }
 
-                    SetProperty(new TsProperty(shorthand.Name.Value, effectiveShorthandType, false, false));
+                    SetProperty(new TsProperty(shorthand.Name.Value, effectiveShorthandType, false, inConstContext));
                     propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
                     break;
                 case MethodDeclarationSyntax method:
@@ -2890,7 +3379,7 @@ public sealed partial class Checker
                             methodName,
                             methodFunctionType,
                             method.IsOptional,
-                            false));
+                            inConstContext));
                         propertySpans[methodName] = method.Name.Span;
                         break;
                     }
@@ -4073,7 +4562,7 @@ public sealed partial class Checker
                         !IsJsxUnconstrainedProps(effectiveProps) &&
                         TryFindJsxProperty(effectiveProps, name, out var targetProperty))
                     {
-                        attributeContext = GetFunctionAttributeContextType(targetProperty.Type);
+                        attributeContext = targetProperty.Type;
                     }
 
                     var deferredCallback = deferCallbackDiagnostics &&
@@ -4111,8 +4600,7 @@ public sealed partial class Checker
 
                     if (rawSpreadType is ObjectType spreadObject)
                     {
-                        var widenedSpread = WidenType(spreadObject) as ObjectType ?? spreadObject;
-                        foreach (var spreadProperty in widenedSpread.Properties)
+                        foreach (var spreadProperty in spreadObject.Properties)
                         {
                             SetJsxAttributeProperty(result.RawProperties, spreadProperty);
                         }
@@ -4124,11 +4612,6 @@ public sealed partial class Checker
 
         result.RawType = new ObjectType(null, () => result.RawProperties);
         return result;
-    }
-
-    private static TsType? GetFunctionAttributeContextType(TsType rawType)
-    {
-        return FindContextualFunctionType(rawType);
     }
 
     private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute, TsType? contextualType = null)
@@ -4152,7 +4635,23 @@ public sealed partial class Checker
                 return CheckExpressionWithContextResult(expression.Expression, contextualType).Type;
             }
 
+            if (contextualType is not null)
+            {
+                return CheckExpressionWithContextResult(
+                    expression.Expression,
+                    contextualType,
+                    reportContextualMismatches: false).Type;
+            }
+
             return CheckExpression(expression.Expression);
+        }
+
+        if (contextualType is not null)
+        {
+            return CheckExpressionWithContextResult(
+                attribute.Initializer,
+                contextualType,
+                reportContextualMismatches: false).Type;
         }
 
         return CheckExpression(attribute.Initializer);
@@ -4243,7 +4742,7 @@ public sealed partial class Checker
                 !IsJsxUnconstrainedProps(effectiveProps) &&
                 TryFindJsxProperty(effectiveProps, property.Name, out targetProperty);
             var preserveLiteral = hasTarget && ShouldPreserveJsxLiteral(targetProperty!.Type);
-            var valueType = preserveLiteral ? property.Type : WidenType(property.Type);
+            var valueType = preserveLiteral ? property.Type : WidenMutableLiteralType(property.Type);
             final.Properties.Add(property with { Type = valueType });
         }
 

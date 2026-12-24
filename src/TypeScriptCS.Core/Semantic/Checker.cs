@@ -751,7 +751,7 @@ public sealed partial class Checker
                 IsNullishFlowInitializer(declaration.Initializer);
             symbol.Type = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
                 ? PrimitiveType.Any
-                : symbol.IsConst ? initializerType : WidenType(initializerType));
+                : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (declaration.Initializer is null || nullishInitializedEvolvingAny))
             {
@@ -955,7 +955,13 @@ public sealed partial class Checker
         switch (resolution.Status)
         {
             case ValueResolutionStatus.Found when resolution.Owner is not null && resolution.Symbol is not null:
-                resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
+                var ownerChecker = resolution.Owner.Module.Checker;
+                if (resolution.Symbol.VariableDeclaration?.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                {
+                    ownerChecker.EnsureTopLevelBindingPatternValuesRegistered();
+                }
+
+                ownerChecker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
                 imported.Type = resolution.Symbol.Type;
                 if (IsOpaqueExportEqualsNamespaceProperty(resolution.Symbol) &&
                     TryResolveExportEqualsNamespaceMember(resolution.Owner, imported.ExportName) is { } member)
@@ -2355,7 +2361,7 @@ public sealed partial class Checker
             }
 
             var initializerType = CheckExpression(initializer);
-            return isConst ? initializerType : WidenType(initializerType);
+            return WidenInferredVariableType(initializer, initializerType, isConst);
         }
         finally
         {
@@ -3348,7 +3354,7 @@ public sealed partial class Checker
                 IsNullishFlowInitializer(declaration.Initializer);
             symbol.Type = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
                 ? PrimitiveType.Any
-                : symbol.IsConst ? initializerType : WidenType(initializerType));
+                : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
             RecordNarrowingConditionAlias(symbol, declaration.Initializer, symbol.IsConst);
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (initializerType is null || nullishInitializedEvolvingAny))
@@ -3500,7 +3506,10 @@ public sealed partial class Checker
 
     private TsType CheckExpression(ExpressionSyntax expression) => CheckExpression(expression, contextualType: null);
 
-    private TsType CheckExpression(ExpressionSyntax expression, TsType? contextualType)
+    private TsType CheckExpression(
+        ExpressionSyntax expression,
+        TsType? contextualType,
+        bool inConstContext = false)
     {
         // Unwrap arbitrarily deep parenthesized chains iteratively so malformed or generated
         // inputs cannot exhaust the checker stack. Contextual-type registration already
@@ -3532,8 +3541,8 @@ public sealed partial class Checker
             MetaPropertySyntax => PrimitiveType.Any,
             ObjectLiteralExpressionSyntax objectLiteral => contextualType is not null &&
                 TryGetContextualObjectType(contextualType, out var objectContext)
-                ? CheckObjectLiteralWithContext(objectLiteral, objectContext).Type
-                : CheckObjectLiteral(objectLiteral),
+                ? CheckObjectLiteralWithContext(objectLiteral, objectContext, inConstContext: inConstContext).Type
+                : CheckObjectLiteral(objectLiteral, inConstContext),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
             PrefixUnaryExpressionSyntax prefix => CheckPrefixUnaryOrChain(prefix),
             PostfixUnaryExpressionSyntax postfix => CheckPostfixUnary(postfix),
@@ -4027,8 +4036,8 @@ public sealed partial class Checker
         _ => PrimitiveType.Any,
     };
 
-    private TsType CheckObjectLiteral(ObjectLiteralExpressionSyntax literal) =>
-        CheckObjectLiteralWithContext(literal, null).Type;
+    private TsType CheckObjectLiteral(ObjectLiteralExpressionSyntax literal, bool inConstContext = false) =>
+        CheckObjectLiteralWithContext(literal, null, inConstContext: inConstContext).Type;
 
     private ArrayType CheckArrayLiteral(ArrayLiteralExpressionSyntax literal)
     {
@@ -4063,6 +4072,11 @@ public sealed partial class Checker
         if (invalidAwaitContext)
         {
             return ErrorType.Instance;
+        }
+
+        if (expression.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
+        {
+            _ = ValidateReferenceExpression(expression.Operand, 2357, 2777);
         }
 
         return expression.OperatorToken switch
@@ -4271,6 +4285,7 @@ public sealed partial class Checker
     private TsType CheckPostfixUnary(PostfixUnaryExpressionSyntax expression)
     {
         var operand = CheckExpression(expression.Operand);
+        _ = ValidateReferenceExpression(expression.Operand, 2357, 2777);
         return operand;
     }
 
@@ -10966,6 +10981,8 @@ public sealed partial class Checker
         expression = UnwrapParentheses(expression);
         switch (expression)
         {
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.AwaitKeyword }:
+                return false;
             case LiteralExpressionSyntax or
                 TemplateExpressionSyntax or
                 PrefixUnaryExpressionSyntax or
@@ -13474,6 +13491,16 @@ public sealed partial class Checker
 
     private TsType CheckAssignment(AssignmentExpressionSyntax assignment, TsType? contextualType = null)
     {
+        var unwrappedLeft = UnwrapParentheses(assignment.Left);
+        if (unwrappedLeft is not ArrayLiteralExpressionSyntax and not ObjectLiteralExpressionSyntax &&
+            !ValidateReferenceExpression(assignment.Left, 2364, 2779))
+        {
+            _ = CheckExpression(assignment.Left);
+            return contextualType is null
+                ? CheckExpression(assignment.Right)
+                : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
+        }
+
         if (assignment.OperatorToken != SyntaxKind.EqualsToken)
         {
             if (assignment.OperatorToken is SyntaxKind.BarBarEqualsToken or
@@ -14504,10 +14531,16 @@ public sealed partial class Checker
 
     private TsType CheckAssertion(AsExpressionSyntax assertion, TsType? contextualType = null)
     {
-        if (assertion.Type is TypeReferenceSyntax { TypeName.Value: "const" } ||
-            assertion.Type.Text.Trim() == "const")
+        if (IsConstAssertion(assertion))
         {
-            return CheckExpression(assertion.Expression);
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+            // checkAssertion and isConstContext. The operand is checked in a const
+            // context so object/array literals preserve regular literal members and
+            // readonly object properties instead of widening them at mutable locations.
+            return CheckExpression(
+                UnwrapParentheses(assertion.Expression),
+                contextualType: null,
+                inConstContext: true);
         }
 
         var targetType = _resolver.ResolveType(assertion.Type, CurrentTypeEnvironment);
@@ -14546,6 +14579,10 @@ public sealed partial class Checker
         CheckAssertionCompatibility(asSourceType, targetType, assertion.Span);
         return targetType;
     }
+
+    private static bool IsConstAssertion(AsExpressionSyntax assertion) =>
+        assertion.Type is TypeReferenceSyntax { TypeName.Value: "const" } ||
+        assertion.Type.Text.Trim() == "const";
 
     private TsType ResolveAssertionContextType(TsType targetType)
     {
@@ -14689,6 +14726,7 @@ public sealed partial class Checker
     {
         if (Options?.EffectiveExperimentalDecorators != true)
         {
+            CheckStandardParameterDecorators(members);
             return;
         }
 
@@ -15469,7 +15507,8 @@ public sealed partial class Checker
                 }
 
                 var patternSymbol = _values.Values.FirstOrDefault(symbol =>
-                    ReferenceEquals(symbol.VariableDeclaration, declaration));
+                    ReferenceEquals(symbol.VariableDeclaration, declaration) &&
+                    string.Equals(symbol.Name, declaration.Name.Value, StringComparison.Ordinal));
                 if (patternSymbol is null)
                 {
                     continue;
@@ -15576,15 +15615,28 @@ public sealed partial class Checker
             return;
         }
 
-        var symbol = new ValueSymbol(identifier.Value, identifier.Span)
+        ValueSymbol symbol;
+        if (_values.TryGetValue(identifier.Value, out var existing) &&
+            ReferenceEquals(existing.VariableDeclaration, declaration) &&
+            existing.Span == identifier.Span)
         {
-            IsConst = isConst,
-            DeclarationKind = declarationKind,
-            VariableDeclaration = declaration,
-            Type = type,
-            IsTypeResolved = true,
-        };
-        _values.TryAdd(identifier.Value, symbol);
+            symbol = existing;
+            symbol.Type = type;
+            symbol.IsTypeResolved = true;
+        }
+        else
+        {
+            symbol = new ValueSymbol(identifier.Value, identifier.Span)
+            {
+                IsConst = isConst,
+                DeclarationKind = declarationKind,
+                VariableDeclaration = declaration,
+                Type = type,
+                IsTypeResolved = true,
+            };
+            _values.TryAdd(identifier.Value, symbol);
+        }
+
         if (propertyPath is not null)
         {
             RegisterDestructuredBindingAlias(group, symbol, propertyPath, isConst);

@@ -1,9 +1,52 @@
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    private bool ValidateReferenceExpression(ExpressionSyntax expression, int invalidCode, int optionalCode)
+    {
+        // Provenance: internal/checker/checker.go checkReferenceExpression. References are
+        // identifiers, element/property accesses, and their parenthesized/asserted forms.
+        // Optional-chain accesses are rejected with the dedicated optional message.
+        var reportSpan = expression.Span;
+        var target = expression;
+        while (true)
+        {
+            target = target switch
+            {
+                ParenthesizedExpressionSyntax parenthesized => parenthesized.Expression,
+                AsExpressionSyntax assertion when assertion.Kind == SyntaxKind.AsExpression => assertion.Expression,
+                TypeAssertionExpressionSyntax assertion => assertion.Expression,
+                NonNullExpressionSyntax nonNull => nonNull.Expression,
+                _ => target,
+            };
+            if (ReferenceEquals(target, expression))
+            {
+                break;
+            }
+
+            expression = target;
+        }
+
+        if (target is not IdentifierExpressionSyntax and
+            not PropertyAccessExpressionSyntax and
+            not ElementAccessExpressionSyntax)
+        {
+            Report(reportSpan, invalidCode, DiagnosticMessages.Format(invalidCode));
+            return false;
+        }
+
+        if (IsOptionalChainParticipant(target))
+        {
+            Report(reportSpan, optionalCode, DiagnosticMessages.Format(optionalCode));
+            return false;
+        }
+
+        return true;
+    }
+
     private TsType CheckPrefixUnaryOrChain(PrefixUnaryExpressionSyntax expression)
     {
         if (!IsSimplePrefixUnaryOperator(expression.OperatorToken))
