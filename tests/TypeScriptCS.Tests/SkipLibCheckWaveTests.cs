@@ -63,6 +63,39 @@ public sealed class SkipLibCheckWaveTests
         Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2307);
     }
 
+    [Fact]
+    public void SelfReferentialExportAssignmentNamespaceDoesNotOverflow()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "skipLibCheck": true,
+                "noEmit": true,
+                "types": []
+              },
+              "files": ["src/index.ts", "src/loop.d.ts"]
+            }
+            """,
+            ("src/loop.d.ts",
+                "declare module 'loop' {\n" +
+                "  namespace loop {\n" +
+                "    const strict: Omit<typeof loop, 'value'> & { strict: typeof strict };\n" +
+                "    const value: number;\n" +
+                "  }\n" +
+                "  export = loop;\n" +
+                "}\n"),
+            ("src/index.ts", "export const ok = true;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.Empty(result.Diagnostics);
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;
