@@ -25,6 +25,29 @@ public sealed class HeldoutV6ControlFlowRegressionTests
         Assert.Equal("'x' is possibly 'null'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void ClearedNullBranchRemainsExcludedFromUnknownTypeofObjectNarrowing()
+    {
+        var diagnostics = CompileCheck("""
+            declare function recordEvery<K extends PropertyKey, T>(record: Record<K, T>): void;
+            function match(value: unknown) {
+                if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+                    return;
+                }
+                recordEvery(value);
+            }
+            function keepUndefined(value: unknown) {
+                if (value !== null) {
+                    const object: object = value;
+                }
+            }
+            """);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal((10, 15, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("Type '{} | undefined' is not assignable to type 'object'.", diagnostic.Message);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

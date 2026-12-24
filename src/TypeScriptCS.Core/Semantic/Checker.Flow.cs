@@ -4264,6 +4264,11 @@ public sealed partial class Checker
     private static readonly TsType BooleanFalseLiteral =
         new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean);
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getAdjustedTypeWithFacts replaces unknown with `{}` | null | undefined before
+    // filtering nullable facts, so excluding one nullish value leaves `{}` plus the other.
+    private static readonly ObjectType FlowEmptyObjectType = new(null);
+
     private TsType NarrowTypeForTruthy(TsType type, bool truthy)
     {
         type = TypeRelations.Materialize(type);
@@ -4367,9 +4372,33 @@ public sealed partial class Checker
     {
         type = TypeRelations.Materialize(type);
         literal = TypeRelations.Materialize(literal);
-        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } || type is DeferredType)
+        if (type is PrimitiveType { IsAny: true } || type is DeferredType)
         {
             return type;
+        }
+
+        if (type is PrimitiveType { DisplayName: "unknown" })
+        {
+            if (!StrictNullChecks || !IsNullishType(literal))
+            {
+                return type;
+            }
+
+            if (loose)
+            {
+                return equal
+                    ? new UnionType([PrimitiveType.Null, PrimitiveType.Undefined])
+                    : FlowEmptyObjectType;
+            }
+
+            if (equal)
+            {
+                return literal;
+            }
+
+            return literal is PrimitiveType { DisplayName: "null" }
+                ? new UnionType([FlowEmptyObjectType, PrimitiveType.Undefined])
+                : new UnionType([FlowEmptyObjectType, PrimitiveType.Null]);
         }
 
         if (type is UnionType union)
