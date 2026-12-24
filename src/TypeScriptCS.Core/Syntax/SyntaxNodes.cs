@@ -54,6 +54,16 @@ public abstract class SyntaxNode
 
     public TextSpan Span { get; }
 
+    public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+
+    public override int GetHashCode()
+    {
+        var hash = Source.IdentityHashCode;
+        hash = unchecked(hash * 397 ^ (int)Kind);
+        hash = unchecked(hash * 397 ^ Span.Start);
+        return unchecked(hash * 397 ^ Span.Length);
+    }
+
     public virtual string Text => Source.ToString(Span);
 
     // Decorators are kept separate from SyntaxModifiers because almost every node has

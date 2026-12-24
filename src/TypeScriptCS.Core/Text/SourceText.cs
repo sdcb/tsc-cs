@@ -7,6 +7,7 @@ public sealed class SourceText
 {
     private const int DirectUtf16ScanLength = 256;
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
+    private static int s_nextIdentityHashCode;
     private readonly byte[] _bytes;
     private int[]? _lineStarts;
     private PositionMap? _positionMap;
@@ -15,9 +16,12 @@ public sealed class SourceText
     {
         FilePath = filePath;
         _bytes = bytes;
+        IdentityHashCode = System.Threading.Interlocked.Increment(ref s_nextIdentityHashCode);
     }
 
     public string FilePath { get; }
+
+    internal int IdentityHashCode { get; }
 
     public int Length => _bytes.Length;
 
