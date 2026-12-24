@@ -2895,6 +2895,31 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(']');
                 break;
             case ParenthesizedExpressionSyntax parenthesized:
+                var parenthesisDepth = 1;
+                var deepestParenthesizedExpression = parenthesized.Expression;
+                while (deepestParenthesizedExpression is ParenthesizedExpressionSyntax nestedParenthesized)
+                {
+                    parenthesisDepth++;
+                    deepestParenthesizedExpression = nestedParenthesized.Expression;
+                }
+
+                if (parenthesisDepth > 256 &&
+                    deepestParenthesizedExpression is not (AsExpressionSyntax or TypeAssertionExpressionSyntax))
+                {
+                    for (var i = 0; i < parenthesisDepth; i++)
+                    {
+                        _writer.Write('(');
+                    }
+
+                    WriteExpression(deepestParenthesizedExpression, needsValue);
+                    for (var i = 0; i < parenthesisDepth; i++)
+                    {
+                        _writer.Write(')');
+                    }
+
+                    break;
+                }
+
                 var assertionBase = parenthesized.Expression;
                 while (assertionBase is AsExpressionSyntax asAssertion)
                 {
@@ -2920,6 +2945,11 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case PrefixUnaryExpressionSyntax prefix:
+                if (TryWriteDeepPrefixUnaryChain(prefix))
+                {
+                    break;
+                }
+
                 var downlevelAwait = prefix.OperatorToken == SyntaxKind.AwaitKeyword && ShouldDownlevelAwaitExpression();
                 _writer.Write(downlevelAwait ? "yield" : prefix.OperatorToken.GetText());
                 if (downlevelAwait ||
@@ -2935,80 +2965,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(postfix.OperatorToken.GetText());
                 break;
             case BinaryExpressionSyntax binary:
-                WriteExpressionForContext(
-                    binary.Left,
-                    parenthesizeLoweredConditional: binary.OperatorToken != SyntaxKind.CommaToken,
-                    needsValue: binary.OperatorToken == SyntaxKind.CommaToken ? false : true);
-                if (binary.OperatorToken == SyntaxKind.CommaToken)
-                {
-                    if (HasLineBreakBetween(binary.Left, binary.Right))
-                    {
-                        _writer.WriteLine();
-                        _writer.Indent();
-                        _writer.Write(',');
-                        _writer.WriteLine();
-                        _writer.Indent();
-                        WriteExpressionForContext(
-                            binary.Right,
-                            parenthesizeLoweredConditional: false,
-                            needsValue: needsValue);
-                        _writer.Unindent();
-                        _writer.Unindent();
-                        break;
-                    }
-
-                    _writer.Write(", ");
-                }
-                else if (HasLineBreakBetween(binary.Left, binary.Right))
-                {
-                    var operatorText = binary.OperatorToken.GetText();
-                    var operatorPosition = SourceMapRanges.FindToken(
-                        binary.Source,
-                        binary.Left.Span.End,
-                        binary.Right.Span.Start,
-                        operatorText);
-                    var lineBreakBeforeOperator = operatorPosition >= 0 &&
-                        HasLineBreakBetween(binary.Source, binary.Left.Span.End, operatorPosition);
-                    var lineBreakAfterOperator = operatorPosition >= 0 &&
-                        HasLineBreakBetween(binary.Source, operatorPosition + operatorText.Length, binary.Right.Span.Start);
-                    if (lineBreakBeforeOperator)
-                    {
-                        _writer.Indent();
-                        EmitCommentsInRange(binary.Source, binary.Left.Span.End, operatorPosition);
-                        if (!_writer.IsAtStartOfLine)
-                        {
-                            _writer.WriteLine();
-                        }
-
-                        _writer.Write(operatorText);
-                        WriteBinaryRightOperand(
-                            binary,
-                            operatorPosition + operatorText.Length,
-                            lineBreakAfterOperator);
-                        _writer.Unindent();
-                    }
-                    else
-                    {
-                        _writer.Write(' ');
-                        _writer.Write(operatorText);
-                        WriteBinaryRightOperand(
-                            binary,
-                            operatorPosition >= 0 ? operatorPosition + operatorText.Length : -1,
-                            lineBreakAfterOperator);
-                    }
-                    break;
-                }
-                else
-                {
-                    _writer.Write(' ');
-                    _writer.Write(binary.OperatorToken.GetText());
-                    _writer.Write(' ');
-                }
-
-                WriteExpressionForContext(
-                    binary.Right,
-                    parenthesizeLoweredConditional: binary.OperatorToken != SyntaxKind.CommaToken,
-                    needsValue: binary.OperatorToken == SyntaxKind.CommaToken ? needsValue : true);
+                WriteBinaryExpression(binary, needsValue);
                 break;
             case ConditionalExpressionSyntax conditional:
                 WriteExpressionForContext(conditional.Condition, parenthesizeLoweredConditional: true);
@@ -3120,6 +3077,11 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case CallExpressionSyntax call:
+                if (!_options.IsCommonJs && TryWriteDeepCallChain(call))
+                {
+                    break;
+                }
+
                 if (TryWriteDownleveledDynamicImport(call))
                 {
                     break;
@@ -3135,45 +3097,15 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(')');
                 break;
             case PropertyAccessExpressionSyntax access:
+                if (TryWriteDeepPropertyAccessChain(access))
+                {
+                    break;
+                }
+
                 if (!TryWritePrivateFieldAccess(access))
                 {
                     WriteExpressionForContext(access.Expression, parenthesizeLoweredConditional: true);
-                    var dotPosition = FindPropertyAccessDot(
-                        access.Source,
-                        access.Expression.Span.End,
-                        access.Name.Span.Start);
-                    var selectorStart = access.IsOptional && dotPosition > access.Expression.Span.End
-                        ? dotPosition - 1
-                        : dotPosition;
-                    var lineBreakBeforeDot = selectorStart >= 0 &&
-                        HasLineBreakBetween(access.Source, access.Expression.Span.End, selectorStart);
-                    var lineBreakAfterDot = dotPosition >= 0 &&
-                        HasLineBreakBetween(access.Source, dotPosition + 1, access.Name.Span.Start);
-                    if (lineBreakBeforeDot)
-                    {
-                        _writer.WriteLine();
-                        _writer.Indent();
-                        EmitCommentsInRange(access.Source, access.Expression.Span.End, selectorStart);
-                    }
-
-                    _writer.Write(access.IsOptional ? "?." : ".");
-                    if (lineBreakAfterDot)
-                    {
-                        _writer.WriteLine();
-                        _writer.Indent();
-                        EmitCommentsInRange(access.Source, dotPosition + 1, access.Name.Span.Start);
-                    }
-
-                    WriteIdentifier(access.Name);
-                    if (lineBreakAfterDot)
-                    {
-                        _writer.Unindent();
-                    }
-
-                    if (lineBreakBeforeDot)
-                    {
-                        _writer.Unindent();
-                    }
+                    WritePropertyAccessTail(access);
                 }
 
                 break;
@@ -3918,6 +3850,288 @@ public sealed partial class JavaScriptEmitter
             WriteExpression(span.Expression);
             _writer.WriteUtf8(span.Literal.Source.Slice(span.Literal.Span));
         }
+    }
+
+    private bool TryWriteDeepCallChain(CallExpressionSyntax call)
+    {
+        var nodeCount = 1;
+        var probe = call;
+        while (probe.Expression is CallExpressionSyntax nested)
+        {
+            nodeCount++;
+            probe = nested;
+        }
+
+        if (nodeCount <= 256)
+        {
+            return false;
+        }
+
+        var nodes = new List<CallExpressionSyntax>(nodeCount);
+        var current = call;
+        while (true)
+        {
+            nodes.Add(current);
+            if (current.Expression is CallExpressionSyntax nested)
+            {
+                current = nested;
+                continue;
+            }
+
+            break;
+        }
+
+        WriteExpressionForContext(nodes[^1].Expression, parenthesizeLoweredConditional: true);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            var node = nodes[i];
+            _writer.Write(node.IsOptional ? "?.(" : "(");
+            WriteExpressionList(
+                node.Arguments,
+                node,
+                rewriteDynamicImportLiteral: IsDynamicImportCall(node));
+            _writer.Write(')');
+        }
+
+        return true;
+    }
+
+    private bool TryWriteDeepPropertyAccessChain(PropertyAccessExpressionSyntax access)
+    {
+        if (IsPrivateName(access.Name))
+        {
+            return false;
+        }
+
+        var nodeCount = 1;
+        var probe = access;
+        while (probe.Expression is PropertyAccessExpressionSyntax nested && !IsPrivateName(nested.Name))
+        {
+            nodeCount++;
+            probe = nested;
+        }
+
+        if (nodeCount <= 256)
+        {
+            return false;
+        }
+
+        var nodes = new List<PropertyAccessExpressionSyntax>(nodeCount);
+        var current = access;
+        while (true)
+        {
+            nodes.Add(current);
+            if (current.Expression is PropertyAccessExpressionSyntax nested && !IsPrivateName(nested.Name))
+            {
+                current = nested;
+                continue;
+            }
+
+            break;
+        }
+
+        WriteExpressionForContext(nodes[^1].Expression, parenthesizeLoweredConditional: true);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            WritePropertyAccessTail(nodes[i]);
+        }
+
+        return true;
+    }
+
+    private void WritePropertyAccessTail(PropertyAccessExpressionSyntax access)
+    {
+        var dotPosition = FindPropertyAccessDot(
+            access.Source,
+            access.Expression.Span.End,
+            access.Name.Span.Start);
+        var selectorStart = access.IsOptional && dotPosition > access.Expression.Span.End
+            ? dotPosition - 1
+            : dotPosition;
+        var lineBreakBeforeDot = selectorStart >= 0 &&
+            HasLineBreakBetween(access.Source, access.Expression.Span.End, selectorStart);
+        var lineBreakAfterDot = dotPosition >= 0 &&
+            HasLineBreakBetween(access.Source, dotPosition + 1, access.Name.Span.Start);
+        if (lineBreakBeforeDot)
+        {
+            _writer.WriteLine();
+            _writer.Indent();
+            EmitCommentsInRange(access.Source, access.Expression.Span.End, selectorStart);
+        }
+
+        _writer.Write(access.IsOptional ? "?." : ".");
+        if (lineBreakAfterDot)
+        {
+            _writer.WriteLine();
+            _writer.Indent();
+            EmitCommentsInRange(access.Source, dotPosition + 1, access.Name.Span.Start);
+        }
+
+        WriteIdentifier(access.Name);
+        if (lineBreakAfterDot)
+        {
+            _writer.Unindent();
+        }
+
+        if (lineBreakBeforeDot)
+        {
+            _writer.Unindent();
+        }
+    }
+
+    private bool TryWriteDeepPrefixUnaryChain(PrefixUnaryExpressionSyntax prefix)
+    {
+        var operators = new List<SyntaxKind>();
+        ExpressionSyntax current = prefix;
+        while (current is PrefixUnaryExpressionSyntax currentPrefix &&
+               currentPrefix.OperatorToken != SyntaxKind.AwaitKeyword)
+        {
+            operators.Add(currentPrefix.OperatorToken);
+            current = currentPrefix.Operand;
+        }
+
+        if (operators.Count <= 256)
+        {
+            return false;
+        }
+
+        foreach (var operatorToken in operators)
+        {
+            _writer.Write(operatorToken.GetText());
+            if (operatorToken is SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword)
+            {
+                _writer.Write(' ');
+            }
+        }
+
+        WriteExpressionForContext(current, parenthesizeLoweredConditional: true);
+        return true;
+    }
+
+    private void WriteBinaryExpression(BinaryExpressionSyntax binary, bool needsValue)
+    {
+        var nodeCount = 1;
+        var probe = binary;
+        while (probe.Left is BinaryExpressionSyntax nested)
+        {
+            nodeCount++;
+            probe = nested;
+        }
+
+        if (nodeCount <= 256)
+        {
+            WriteExpressionForContext(
+                binary.Left,
+                parenthesizeLoweredConditional: binary.OperatorToken != SyntaxKind.CommaToken,
+                needsValue: binary.OperatorToken == SyntaxKind.CommaToken ? false : true);
+            WriteBinaryExpressionTail(binary, needsValue);
+            return;
+        }
+
+        var nodes = new List<BinaryExpressionSyntax>(nodeCount);
+        var current = binary;
+        while (true)
+        {
+            nodes.Add(current);
+            if (current.Left is BinaryExpressionSyntax nested)
+            {
+                current = nested;
+                continue;
+            }
+
+            break;
+        }
+
+        var baseNode = nodes[^1];
+        WriteExpressionForContext(
+            baseNode.Left,
+            parenthesizeLoweredConditional: baseNode.OperatorToken != SyntaxKind.CommaToken,
+            needsValue: baseNode.OperatorToken == SyntaxKind.CommaToken ? false : true);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            var nodeNeedsValue = i == 0
+                ? needsValue
+                : nodes[i - 1].OperatorToken != SyntaxKind.CommaToken;
+            WriteBinaryExpressionTail(nodes[i], nodeNeedsValue);
+        }
+    }
+
+    private void WriteBinaryExpressionTail(BinaryExpressionSyntax binary, bool needsValue)
+    {
+        if (binary.OperatorToken == SyntaxKind.CommaToken)
+        {
+            if (HasLineBreakBetween(binary.Left, binary.Right))
+            {
+                _writer.WriteLine();
+                _writer.Indent();
+                _writer.Write(',');
+                _writer.WriteLine();
+                _writer.Indent();
+                WriteExpressionForContext(
+                    binary.Right,
+                    parenthesizeLoweredConditional: false,
+                    needsValue: needsValue);
+                _writer.Unindent();
+                _writer.Unindent();
+                return;
+            }
+
+            _writer.Write(", ");
+            WriteExpressionForContext(
+                binary.Right,
+                parenthesizeLoweredConditional: false,
+                needsValue: needsValue);
+            return;
+        }
+
+        if (HasLineBreakBetween(binary.Left, binary.Right))
+        {
+            var operatorText = binary.OperatorToken.GetText();
+            var operatorPosition = SourceMapRanges.FindToken(
+                binary.Source,
+                binary.Left.Span.End,
+                binary.Right.Span.Start,
+                operatorText);
+            var lineBreakBeforeOperator = operatorPosition >= 0 &&
+                HasLineBreakBetween(binary.Source, binary.Left.Span.End, operatorPosition);
+            var lineBreakAfterOperator = operatorPosition >= 0 &&
+                HasLineBreakBetween(binary.Source, operatorPosition + operatorText.Length, binary.Right.Span.Start);
+            if (lineBreakBeforeOperator)
+            {
+                _writer.Indent();
+                EmitCommentsInRange(binary.Source, binary.Left.Span.End, operatorPosition);
+                if (!_writer.IsAtStartOfLine)
+                {
+                    _writer.WriteLine();
+                }
+
+                _writer.Write(operatorText);
+                WriteBinaryRightOperand(
+                    binary,
+                    operatorPosition + operatorText.Length,
+                    lineBreakAfterOperator);
+                _writer.Unindent();
+            }
+            else
+            {
+                _writer.Write(' ');
+                _writer.Write(operatorText);
+                WriteBinaryRightOperand(
+                    binary,
+                    operatorPosition >= 0 ? operatorPosition + operatorText.Length : -1,
+                    lineBreakAfterOperator);
+            }
+
+            return;
+        }
+
+        _writer.Write(' ');
+        _writer.Write(binary.OperatorToken.GetText());
+        _writer.Write(' ');
+        WriteExpressionForContext(
+            binary.Right,
+            parenthesizeLoweredConditional: true,
+            needsValue: true);
     }
 
     private void WriteBinaryRightOperand(
