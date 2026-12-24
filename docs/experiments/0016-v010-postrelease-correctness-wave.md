@@ -161,6 +161,9 @@ and most trended slower, so they were not merged:
   line-break scanning: 1,574 tests passed, combined A/B did not beat baseline.
 - Parser top-level statement-list pre-sizing (`sourceLength / 64`): swapped
   A/B trended slower on declarations and increased variance.
+- `CodeWriter.Write(ReadOnlySpan<char>)` short-string manual copy loop: 5-7
+  sample swapped A/B noise p95 ranged 13-37%, with no reliable medium or
+  declarations gain.
 
 Outer-loop allocation/GC and relation active-set costs remain profile targets:
 the earlier CoreCLR profile attributed large samples to
