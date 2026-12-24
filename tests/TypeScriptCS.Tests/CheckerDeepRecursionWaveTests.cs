@@ -26,6 +26,26 @@ public sealed class CheckerDeepRecursionWaveTests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void ChecksDeepLeftAssociativeBinaryChainsWithoutStackOverflow()
+    {
+        const int depth = 5000;
+        var source = "declare const value: number;\nconst result = " +
+            string.Join(" + ", Enumerable.Repeat("value", depth)) + ";\n";
+
+        Assert.Empty(CompileCheck(source));
+    }
+
+    [Fact]
+    public void ChecksLongLogicalOrChainsWithoutExponentialFlowWork()
+    {
+        const int depth = 300;
+        var source = "declare const value: any;\nconst result = " +
+            string.Join(" || ", Enumerable.Repeat("value", depth)) + ";\n";
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static (int Code, string Message)[] CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

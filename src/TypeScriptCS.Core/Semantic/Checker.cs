@@ -3519,7 +3519,37 @@ public sealed partial class Checker
                 return CheckNullishCoalesce(expression, contextualType);
         }
 
-        var left = CheckExpression(expression.Left);
+        // Flatten left-associative binary chains iteratively so extreme generated
+        // expressions cannot exhaust the checker stack.
+        var nodes = new List<BinaryExpressionSyntax>();
+        var current = expression;
+        while (true)
+        {
+            nodes.Add(current);
+            if (current.Left is BinaryExpressionSyntax leftBinary &&
+                leftBinary.OperatorToken is not (
+                    SyntaxKind.AmpersandAmpersandToken or
+                    SyntaxKind.BarBarToken or
+                    SyntaxKind.QuestionQuestionToken))
+            {
+                current = leftBinary;
+                continue;
+            }
+
+            break;
+        }
+
+        var left = CheckExpression(nodes[^1].Left);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            left = CheckNonLogicalBinaryWithLeft(nodes[i], left);
+        }
+
+        return left;
+    }
+
+    private TsType CheckNonLogicalBinaryWithLeft(BinaryExpressionSyntax expression, TsType left)
+    {
         var right = CheckExpression(expression.Right);
         if (expression.OperatorToken == SyntaxKind.CommaToken)
         {
@@ -3666,7 +3696,26 @@ public sealed partial class Checker
 
     private TsType CheckLogicalAnd(BinaryExpressionSyntax expression, TsType? contextualType = null)
     {
-        var left = CheckExpression(expression.Left);
+        var nodes = CollectLeftAssociativeBinaryChain(expression, SyntaxKind.AmpersandAmpersandToken);
+        if (nodes.Count > 256)
+        {
+            return CheckLongLogicalChain(nodes, SyntaxKind.AmpersandAmpersandToken, contextualType);
+        }
+
+        var left = CheckExpression(nodes[^1].Left);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            left = CheckLogicalAndWithLeft(nodes[i], left, i == 0 ? contextualType : null);
+        }
+
+        return left;
+    }
+
+    private TsType CheckLogicalAndWithLeft(
+        BinaryExpressionSyntax expression,
+        TsType left,
+        TsType? contextualType)
+    {
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
@@ -3701,7 +3750,26 @@ public sealed partial class Checker
 
     private TsType CheckLogicalOr(BinaryExpressionSyntax expression, TsType? contextualType = null)
     {
-        var left = CheckExpression(expression.Left);
+        var nodes = CollectLeftAssociativeBinaryChain(expression, SyntaxKind.BarBarToken);
+        if (nodes.Count > 256)
+        {
+            return CheckLongLogicalChain(nodes, SyntaxKind.BarBarToken, contextualType);
+        }
+
+        var left = CheckExpression(nodes[^1].Left);
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            left = CheckLogicalOrWithLeft(nodes[i], left, i == 0 ? contextualType : null);
+        }
+
+        return left;
+    }
+
+    private TsType CheckLogicalOrWithLeft(
+        BinaryExpressionSyntax expression,
+        TsType left,
+        TsType? contextualType)
+    {
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
@@ -3732,6 +3800,120 @@ public sealed partial class Checker
 
         _flow = MergeStates([truthyState, afterRight]) ?? new FlowState { IsUnreachable = true };
         return new UnionType([truthyLeft, right]);
+    }
+
+    private TsType CheckLongLogicalChain(
+        List<BinaryExpressionSyntax> nodes,
+        SyntaxKind operatorToken,
+        TsType? contextualType)
+    {
+        var operands = new List<ExpressionSyntax>(nodes.Count + 1) { nodes[^1].Left };
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            operands.Add(nodes[i].Right);
+        }
+
+        var continuingState = _flow;
+        var branches = new List<FlowState>(operands.Count);
+        TsType? accumulatedType = null;
+        for (var i = 0; i < operands.Count; i++)
+        {
+            _flow = continuingState;
+            var isLast = i + 1 == operands.Count;
+            var operandType = isLast && contextualType is not null
+                ? CheckExpressionWithContextPropagated(operands[i], contextualType).Type
+                : CheckExpression(operands[i]);
+            var afterOperand = _flow.Clone();
+            accumulatedType = accumulatedType is null
+                ? operandType
+                : operatorToken == SyntaxKind.AmpersandAmpersandToken
+                    ? CombineLogicalAndTypes(accumulatedType, operandType)
+                    : CombineLogicalOrTypes(accumulatedType, operandType);
+            if (!isLast)
+            {
+                if (operatorToken == SyntaxKind.AmpersandAmpersandToken)
+                {
+                    branches.Add(NarrowStateForCondition(afterOperand, operands[i], false));
+                    continuingState = NarrowStateForCondition(afterOperand, operands[i], true);
+                }
+                else
+                {
+                    branches.Add(NarrowStateForCondition(afterOperand, operands[i], true));
+                    continuingState = NarrowStateForCondition(afterOperand, operands[i], false);
+                }
+            }
+            else
+            {
+                branches.Add(afterOperand);
+            }
+        }
+
+        _flow = MergeStates(branches) ?? new FlowState { IsUnreachable = true };
+        return accumulatedType!;
+    }
+
+    private TsType CombineLogicalAndTypes(TsType left, TsType right)
+    {
+        if (left.IsAny)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var truthyLeft = NarrowTypeForTruthy(left, true);
+        var falsyLeft = NarrowTypeForTruthy(left, false);
+        if (truthyLeft is PrimitiveType { IsNever: true })
+        {
+            return falsyLeft;
+        }
+
+        if (falsyLeft is PrimitiveType { IsNever: true })
+        {
+            return right;
+        }
+
+        return new UnionType([falsyLeft, right]);
+    }
+
+    private TsType CombineLogicalOrTypes(TsType left, TsType right)
+    {
+        if (left.IsAny)
+        {
+            return PrimitiveType.Any;
+        }
+
+        var truthyLeft = NarrowTypeForTruthy(left, true);
+        var falsyLeft = NarrowTypeForTruthy(left, false);
+        if (falsyLeft is PrimitiveType { IsNever: true })
+        {
+            return truthyLeft;
+        }
+
+        if (truthyLeft is PrimitiveType { IsNever: true })
+        {
+            return right;
+        }
+
+        return new UnionType([truthyLeft, right]);
+    }
+
+    private static List<BinaryExpressionSyntax> CollectLeftAssociativeBinaryChain(
+        BinaryExpressionSyntax expression,
+        SyntaxKind operatorToken)
+    {
+        var nodes = new List<BinaryExpressionSyntax>();
+        var current = expression;
+        while (true)
+        {
+            nodes.Add(current);
+            if (current.Left is BinaryExpressionSyntax leftBinary &&
+                leftBinary.OperatorToken == operatorToken)
+            {
+                current = leftBinary;
+                continue;
+            }
+
+            return nodes;
+        }
     }
 
     private TsType CheckNullishCoalesce(BinaryExpressionSyntax expression, TsType? contextualType = null)

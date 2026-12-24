@@ -1134,42 +1134,28 @@ public sealed partial class Checker
                 case SyntaxKind.AmpersandAmpersandToken:
                     if (whenTrue)
                     {
-                        ApplyNarrowing(state, binary.Left, true);
-                        ApplyNarrowing(state, binary.Right, true);
+                        foreach (var operand in CollectLogicalOperands(binary, SyntaxKind.AmpersandAmpersandToken))
+                        {
+                            ApplyNarrowing(state, operand, true);
+                        }
                     }
                     else
                     {
-                        var leftFalse = state.Clone();
-                        ApplyNarrowing(leftFalse, binary.Left, false);
-                        var rightFalse = state.Clone();
-                        ApplyNarrowing(rightFalse, binary.Left, true);
-                        ApplyNarrowing(rightFalse, binary.Right, false);
-                        MergeLogicalAlternativeStates(state, leftFalse, rightFalse);
+                        ApplyLogicalAlternatives(state, binary, SyntaxKind.AmpersandAmpersandToken, whenTrue: false);
                     }
 
                     return;
                 case SyntaxKind.BarBarToken:
                     if (!whenTrue)
                     {
-                        ApplyNarrowing(state, binary.Left, false);
-                        ApplyNarrowing(state, binary.Right, false);
-                    }
-                    else if (IsFalseLiteral(binary.Left))
-                    {
-                        ApplyNarrowing(state, binary.Right, true);
-                    }
-                    else if (IsFalseLiteral(binary.Right))
-                    {
-                        ApplyNarrowing(state, binary.Left, true);
+                        foreach (var operand in CollectLogicalOperands(binary, SyntaxKind.BarBarToken))
+                        {
+                            ApplyNarrowing(state, operand, false);
+                        }
                     }
                     else
                     {
-                        var leftTrue = state.Clone();
-                        ApplyNarrowing(leftTrue, binary.Left, true);
-                        var rightTrue = state.Clone();
-                        ApplyNarrowing(rightTrue, binary.Left, false);
-                        ApplyNarrowing(rightTrue, binary.Right, true);
-                        MergeLogicalAlternativeStates(state, leftTrue, rightTrue);
+                        ApplyLogicalAlternatives(state, binary, SyntaxKind.BarBarToken, whenTrue: true);
                     }
 
                     return;
@@ -1232,112 +1218,214 @@ public sealed partial class Checker
     private static bool IsFalseLiteral(ExpressionSyntax expression) =>
         expression is LiteralExpressionSyntax { Kind: SyntaxKind.FalseLiteralExpression };
 
+    private static List<ExpressionSyntax> CollectLogicalOperands(
+        BinaryExpressionSyntax binary,
+        SyntaxKind operatorToken)
+    {
+        var operands = new List<ExpressionSyntax>();
+        var pending = new Stack<ExpressionSyntax>();
+        pending.Push(binary);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (current is BinaryExpressionSyntax nested &&
+                nested.OperatorToken == operatorToken)
+            {
+                pending.Push(nested.Right);
+                pending.Push(nested.Left);
+            }
+            else
+            {
+                operands.Add(current);
+            }
+        }
+
+        return operands;
+    }
+
+    private void ApplyLogicalAlternatives(
+        FlowState state,
+        BinaryExpressionSyntax binary,
+        SyntaxKind operatorToken,
+        bool whenTrue)
+    {
+        var operands = CollectLogicalOperands(binary, operatorToken);
+        var prefix = state.Clone();
+        var alternatives = new List<FlowState>(operands.Count);
+        for (var i = 0; i < operands.Count; i++)
+        {
+            var operand = operands[i];
+            var isLast = i + 1 == operands.Count;
+            if (whenTrue && operatorToken == SyntaxKind.BarBarToken && IsFalseLiteral(operand))
+            {
+                continue;
+            }
+
+            var alternative = prefix.Clone();
+            ApplyNarrowing(alternative, operand, whenTrue);
+            alternatives.Add(alternative);
+            if (!isLast)
+            {
+                ApplyNarrowing(prefix, operand, !whenTrue);
+            }
+        }
+
+        MergeLogicalAlternatives(state, alternatives);
+    }
+
+    private void MergeLogicalAlternatives(FlowState target, IReadOnlyList<FlowState> alternatives)
+    {
+        if (alternatives.Count == 0)
+        {
+            return;
+        }
+
+        var accumulated = alternatives[0];
+        for (var i = 1; i < alternatives.Count; i++)
+        {
+            var merged = new FlowState();
+            MergeLogicalAlternativeStates(merged, accumulated, alternatives[i]);
+            accumulated = merged;
+        }
+
+        target.IsUnreachable = accumulated.IsUnreachable;
+        target.JumpKind = accumulated.JumpKind;
+        target.Owner = accumulated.Owner;
+        target.OuterVariables = accumulated.OuterVariables;
+        target.Conditions.Clear();
+        target.Conditions.AddRange(accumulated.Conditions);
+        target.UnionFilteredPaths.Clear();
+        target.UnionFilteredPaths.UnionWith(accumulated.UnionFilteredPaths);
+        target.Assigned.Clear();
+        foreach (var pair in accumulated.Assigned)
+        {
+            target.Assigned[pair.Key] = pair.Value;
+        }
+
+        target.Narrowed.Clear();
+        foreach (var pair in accumulated.Narrowed)
+        {
+            target.Narrowed[pair.Key] = pair.Value;
+        }
+
+        target.Paths.Clear();
+        foreach (var pair in accumulated.Paths)
+        {
+            target.Paths[pair.Key] = pair.Value;
+        }
+    }
+
     private void MarkExecutedAssignments(FlowState state, ExpressionSyntax expression)
     {
         // A short-circuit condition checked in its true branch has evaluated its RHS.
         // Recover definite-assignment facts lost when CheckLogicalAnd/Or merged branches.
-        expression = UnwrapParentheses(expression);
-        switch (expression)
+        var pending = new Stack<ExpressionSyntax>();
+        pending.Push(expression);
+        while (pending.Count > 0)
         {
-            case AssignmentExpressionSyntax assignment:
-                if (assignment.OperatorToken == SyntaxKind.EqualsToken)
-                {
-                    MarkAssignmentTarget(state, assignment.Left);
-                }
-
-                if (UnwrapParentheses(assignment.Left) is not IdentifierExpressionSyntax)
-                {
-                    MarkExecutedAssignments(state, assignment.Left);
-                }
-
-                MarkExecutedAssignments(state, assignment.Right);
-                return;
-            case BinaryExpressionSyntax binary:
-                MarkExecutedAssignments(state, binary.Left);
-                if (binary.OperatorToken is not (
-                    SyntaxKind.AmpersandAmpersandToken or
-                    SyntaxKind.BarBarToken or
-                    SyntaxKind.QuestionQuestionToken))
-                {
-                    MarkExecutedAssignments(state, binary.Right);
-                }
-
-                return;
-            case ConditionalExpressionSyntax conditional:
-                MarkExecutedAssignments(state, conditional.Condition);
-                return;
-            case PrefixUnaryExpressionSyntax prefix:
-                MarkExecutedAssignments(state, prefix.Operand);
-                return;
-            case PostfixUnaryExpressionSyntax postfix:
-                MarkExecutedAssignments(state, postfix.Operand);
-                return;
-            case CallExpressionSyntax call:
-                MarkExecutedAssignments(state, call.Expression);
-                if (!call.IsOptional)
-                {
-                    foreach (var argument in call.Arguments)
+            var current = UnwrapParentheses(pending.Pop());
+            switch (current)
+            {
+                case AssignmentExpressionSyntax assignment:
+                    if (assignment.OperatorToken == SyntaxKind.EqualsToken)
                     {
-                        MarkExecutedAssignments(state, argument);
+                        MarkAssignmentTarget(state, assignment.Left);
                     }
-                }
 
-                return;
-            case PropertyAccessExpressionSyntax access:
-                MarkExecutedAssignments(state, access.Expression);
-                return;
-            case ElementAccessExpressionSyntax element:
-                MarkExecutedAssignments(state, element.Expression);
-                if (!element.IsOptional)
-                {
-                    MarkExecutedAssignments(state, element.ArgumentExpression);
-                }
+                    pending.Push(assignment.Right);
+                    if (UnwrapParentheses(assignment.Left) is not IdentifierExpressionSyntax)
+                    {
+                        pending.Push(assignment.Left);
+                    }
 
-                return;
-            case NewExpressionSyntax creation:
-                MarkExecutedAssignments(state, creation.Expression);
-                foreach (var argument in creation.Arguments)
-                {
-                    MarkExecutedAssignments(state, argument);
-                }
+                    break;
+                case BinaryExpressionSyntax binary:
+                    if (binary.OperatorToken is not (
+                        SyntaxKind.AmpersandAmpersandToken or
+                        SyntaxKind.BarBarToken or
+                        SyntaxKind.QuestionQuestionToken))
+                    {
+                        pending.Push(binary.Right);
+                    }
 
-                return;
-            case TemplateExpressionSyntax template:
-                foreach (var span in template.Spans)
-                {
-                    MarkExecutedAssignments(state, span.Expression);
-                }
+                    pending.Push(binary.Left);
+                    break;
+                case ConditionalExpressionSyntax conditional:
+                    pending.Push(conditional.Condition);
+                    break;
+                case PrefixUnaryExpressionSyntax prefix:
+                    pending.Push(prefix.Operand);
+                    break;
+                case PostfixUnaryExpressionSyntax postfix:
+                    pending.Push(postfix.Operand);
+                    break;
+                case CallExpressionSyntax call:
+                    if (!call.IsOptional)
+                    {
+                        for (var i = call.Arguments.Count - 1; i >= 0; i--)
+                        {
+                            pending.Push(call.Arguments[i]);
+                        }
+                    }
 
-                return;
-            case TaggedTemplateExpressionSyntax taggedTemplate:
-                MarkExecutedAssignments(state, taggedTemplate.Tag);
-                MarkExecutedAssignments(state, taggedTemplate.Template);
-                return;
-            case ArrayLiteralExpressionSyntax array:
-                foreach (var element in array.Elements)
-                {
-                    MarkExecutedAssignments(state, element);
-                }
+                    pending.Push(call.Expression);
+                    break;
+                case PropertyAccessExpressionSyntax access:
+                    pending.Push(access.Expression);
+                    break;
+                case ElementAccessExpressionSyntax element:
+                    if (!element.IsOptional)
+                    {
+                        pending.Push(element.ArgumentExpression);
+                    }
 
-                return;
-            case SpreadElementSyntax spread:
-                MarkExecutedAssignments(state, spread.Expression);
-                return;
-            case AsExpressionSyntax assertion:
-                MarkExecutedAssignments(state, assertion.Expression);
-                return;
-            case TypeAssertionExpressionSyntax typeAssertion:
-                MarkExecutedAssignments(state, typeAssertion.Expression);
-                return;
-            case NonNullExpressionSyntax nonNull:
-                MarkExecutedAssignments(state, nonNull.Expression);
-                return;
-            case InstantiationExpressionSyntax instantiation:
-                MarkExecutedAssignments(state, instantiation.Expression);
-                return;
-            case YieldExpressionSyntax { Expression: { } yielded }:
-                MarkExecutedAssignments(state, yielded);
-                return;
+                    pending.Push(element.Expression);
+                    break;
+                case NewExpressionSyntax creation:
+                    for (var i = creation.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(creation.Arguments[i]);
+                    }
+
+                    pending.Push(creation.Expression);
+                    break;
+                case TemplateExpressionSyntax template:
+                    for (var i = template.Spans.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(template.Spans[i].Expression);
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    pending.Push(taggedTemplate.Template);
+                    pending.Push(taggedTemplate.Tag);
+                    break;
+                case ArrayLiteralExpressionSyntax array:
+                    for (var i = array.Elements.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(array.Elements[i]);
+                    }
+
+                    break;
+                case SpreadElementSyntax spread:
+                    pending.Push(spread.Expression);
+                    break;
+                case AsExpressionSyntax assertion:
+                    pending.Push(assertion.Expression);
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    pending.Push(typeAssertion.Expression);
+                    break;
+                case NonNullExpressionSyntax nonNull:
+                    pending.Push(nonNull.Expression);
+                    break;
+                case InstantiationExpressionSyntax instantiation:
+                    pending.Push(instantiation.Expression);
+                    break;
+                case YieldExpressionSyntax { Expression: { } yielded }:
+                    pending.Push(yielded);
+                    break;
+            }
         }
     }
 

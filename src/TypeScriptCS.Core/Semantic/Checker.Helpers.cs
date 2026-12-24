@@ -1535,42 +1535,53 @@ public sealed partial class Checker
         return narrowed;
     }
 
-    private bool ConditionContainsTypeofCondition(ExpressionSyntax condition, int depth = 0)
+    private bool ConditionContainsTypeofCondition(ExpressionSyntax condition)
     {
-        if (depth > 16)
+        var pending = new Stack<ExpressionSyntax>();
+        pending.Push(condition);
+        var visitedAliases = new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance);
+        while (pending.Count > 0)
         {
-            return false;
+            var current = pending.Pop();
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+            {
+                current = parenthesized.Expression;
+            }
+
+            if (current is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+            {
+                pending.Push(negated.Operand);
+                continue;
+            }
+
+            if (current is IdentifierExpressionSyntax identifier &&
+                TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
+                _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition) &&
+                visitedAliases.Add(aliasSymbol))
+            {
+                pending.Push(aliasedCondition);
+                continue;
+            }
+
+            if (current is not BinaryExpressionSyntax binary)
+            {
+                continue;
+            }
+
+            if (binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken)
+            {
+                pending.Push(binary.Right);
+                pending.Push(binary.Left);
+                continue;
+            }
+
+            if (ContainsTypeofExpression(binary.Left) || ContainsTypeofExpression(binary.Right))
+            {
+                return true;
+            }
         }
 
-        while (condition is ParenthesizedExpressionSyntax parenthesized)
-        {
-            condition = parenthesized.Expression;
-        }
-
-        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
-        {
-            return ConditionContainsTypeofCondition(negated.Operand, depth + 1);
-        }
-
-        if (condition is IdentifierExpressionSyntax identifier &&
-            TryLookupValueIncludingGlobals(identifier.Value, out var aliasSymbol) &&
-            _narrowingConditionAliases.TryGetValue(aliasSymbol, out var aliasedCondition))
-        {
-            return ConditionContainsTypeofCondition(aliasedCondition, depth + 1);
-        }
-
-        if (condition is not BinaryExpressionSyntax binary)
-        {
-            return false;
-        }
-
-        if (binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken)
-        {
-            return ConditionContainsTypeofCondition(binary.Left, depth + 1) ||
-                ConditionContainsTypeofCondition(binary.Right, depth + 1);
-        }
-
-        return ContainsTypeofExpression(binary.Left) || ContainsTypeofExpression(binary.Right);
+        return false;
     }
 
     private static bool ContainsTypeofExpression(ExpressionSyntax expression)
@@ -1628,18 +1639,32 @@ public sealed partial class Checker
             MarkExecutedAssignments(state, binary);
             if (whenTrue)
             {
-                var leftApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Left, true);
-                var rightApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Right, true);
-                return leftApplied || rightApplied;
+                var applied = false;
+                foreach (var logicalOperand in CollectLogicalOperands(binary, SyntaxKind.AmpersandAmpersandToken))
+                {
+                    applied |= ApplyIntrinsicFunctionNarrowing(state, logicalOperand, true);
+                }
+
+                return applied;
             }
 
-            var leftFalse = state.Clone();
-            var leftFalseApplied = ApplyIntrinsicFunctionNarrowing(leftFalse, binary.Left, false);
-            var rightFalse = state.Clone();
-            var leftTrueApplied = ApplyIntrinsicFunctionNarrowing(rightFalse, binary.Left, true);
-            var rightFalseApplied = ApplyIntrinsicFunctionNarrowing(rightFalse, binary.Right, false);
-            MergeLogicalAlternativeStatesWithoutEpoch(state, leftFalse, rightFalse);
-            return leftFalseApplied || leftTrueApplied || rightFalseApplied;
+            var operands = CollectLogicalOperands(binary, SyntaxKind.AmpersandAmpersandToken);
+            var prefix = state.Clone();
+            var alternatives = new List<FlowState>(operands.Count);
+            var anyApplied = false;
+            for (var i = 0; i < operands.Count; i++)
+            {
+                var alternative = prefix.Clone();
+                anyApplied |= ApplyIntrinsicFunctionNarrowing(alternative, operands[i], false);
+                alternatives.Add(alternative);
+                if (i + 1 < operands.Count)
+                {
+                    anyApplied |= ApplyIntrinsicFunctionNarrowing(prefix, operands[i], true);
+                }
+            }
+
+            MergeLogicalAlternatives(state, alternatives);
+            return anyApplied;
         }
 
         if (binary.OperatorToken == SyntaxKind.BarBarToken)
@@ -1647,28 +1672,37 @@ public sealed partial class Checker
             MarkExecutedAssignments(state, binary);
             if (!whenTrue)
             {
-                var leftApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Left, false);
-                var rightApplied = ApplyIntrinsicFunctionNarrowing(state, binary.Right, false);
-                return leftApplied || rightApplied;
+                var applied = false;
+                foreach (var logicalOperand in CollectLogicalOperands(binary, SyntaxKind.BarBarToken))
+                {
+                    applied |= ApplyIntrinsicFunctionNarrowing(state, logicalOperand, false);
+                }
+
+                return applied;
             }
 
-            if (IsFalseLiteral(binary.Left))
+            var operands = CollectLogicalOperands(binary, SyntaxKind.BarBarToken);
+            var prefix = state.Clone();
+            var alternatives = new List<FlowState>(operands.Count);
+            var anyApplied = false;
+            for (var i = 0; i < operands.Count; i++)
             {
-                return ApplyIntrinsicFunctionNarrowing(state, binary.Right, true);
+                if (IsFalseLiteral(operands[i]))
+                {
+                    continue;
+                }
+
+                var alternative = prefix.Clone();
+                anyApplied |= ApplyIntrinsicFunctionNarrowing(alternative, operands[i], true);
+                alternatives.Add(alternative);
+                if (i + 1 < operands.Count)
+                {
+                    anyApplied |= ApplyIntrinsicFunctionNarrowing(prefix, operands[i], false);
+                }
             }
 
-            if (IsFalseLiteral(binary.Right))
-            {
-                return ApplyIntrinsicFunctionNarrowing(state, binary.Left, true);
-            }
-
-            var leftTrue = state.Clone();
-            var leftTrueApplied = ApplyIntrinsicFunctionNarrowing(leftTrue, binary.Left, true);
-            var rightTrue = state.Clone();
-            var leftFalseApplied = ApplyIntrinsicFunctionNarrowing(rightTrue, binary.Left, false);
-            var rightTrueApplied = ApplyIntrinsicFunctionNarrowing(rightTrue, binary.Right, true);
-            MergeLogicalAlternativeStatesWithoutEpoch(state, leftTrue, rightTrue);
-            return leftTrueApplied || leftFalseApplied || rightTrueApplied;
+            MergeLogicalAlternatives(state, alternatives);
+            return anyApplied;
         }
 
         var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
@@ -1907,6 +1941,11 @@ public sealed partial class Checker
 
     private void NarrowUnknownTypeofCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
+        if (!ConditionContainsTypeofCondition(condition))
+        {
+            return;
+        }
+
         while (condition is ParenthesizedExpressionSyntax parenthesized)
         {
             condition = parenthesized.Expression;
@@ -1995,8 +2034,55 @@ public sealed partial class Checker
         }
     }
 
+    private bool ConditionContainsTupleLengthComparison(ExpressionSyntax condition)
+    {
+        var pending = new Stack<ExpressionSyntax>();
+        pending.Push(condition);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            while (current is ParenthesizedExpressionSyntax parenthesized)
+            {
+                current = parenthesized.Expression;
+            }
+
+            if (current is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+            {
+                pending.Push(negated.Operand);
+                continue;
+            }
+
+            if (current is not BinaryExpressionSyntax binary)
+            {
+                continue;
+            }
+
+            if (binary.OperatorToken is SyntaxKind.AmpersandAmpersandToken or SyntaxKind.BarBarToken)
+            {
+                pending.Push(binary.Right);
+                pending.Push(binary.Left);
+                continue;
+            }
+
+            var isComparison = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken or
+                SyntaxKind.ExclamationEqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+            if (isComparison &&
+                (TryGetTupleLengthReceiver(binary.Left, out _) || TryGetTupleLengthReceiver(binary.Right, out _)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private void NarrowTupleLengthCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
     {
+        if (!ConditionContainsTupleLengthComparison(condition))
+        {
+            return;
+        }
+
         while (condition is ParenthesizedExpressionSyntax parenthesized)
         {
             condition = parenthesized.Expression;
