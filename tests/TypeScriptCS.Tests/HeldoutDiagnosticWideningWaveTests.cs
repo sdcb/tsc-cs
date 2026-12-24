@@ -41,11 +41,11 @@ public sealed class HeldoutDiagnosticWideningWaveTests
             """;
 
         var diagnostics = CompileCheck(source);
-        Assert.Equal([2322, 2769, 2345, 2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal([2322, 2769, 2741, 2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
         Assert.Equal("Type '\"actual\"' is not assignable to type '\"expected\"'.", diagnostics[0].Message);
         Assert.Contains("Argument of type 'string' is not assignable to parameter of type 'number'.", diagnostics[1].Message);
         Assert.Equal(
-            "Argument of type '{ a: \"good\"; }' is not assignable to parameter of type '{ a: \"good\"; b: number; }'.",
+            "Property 'b' is missing in type '{ a: \"good\"; }' but required in type '{ a: \"good\"; b: number; }'.",
             diagnostics[2].Message);
         Assert.Equal("Type '{ a: number; b: number; }' is not assignable to type 'never'.", diagnostics[3].Message);
         Assert.Equal("Type '{ a: number; b: number; }' is not assignable to type 'never'.", diagnostics[4].Message);

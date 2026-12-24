@@ -10649,6 +10649,16 @@ public sealed partial class Checker
 
         if (mismatchCode == 2345)
         {
+            // Provenance: internal/checker/relater.go reportRelationError suppresses the
+            // outer argument head message when the immediate chain is a missing-property
+            // diagnostic for the same source and target pair. Surface the inner diagnostic
+            // directly (for example TS2741) as the pinned checker does.
+            if (relationFailure.PreferredCode is 2739 or 2740 or 2741)
+            {
+                Report(span, relationFailure.PreferredCode.Value, relationFailure.Format());
+                return;
+            }
+
             var message = DiagnosticMessages.Format(2345, displayedSource.DisplayName, target.DisplayName);
             if (relationFailure.Chain.Count > 0)
             {
