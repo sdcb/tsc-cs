@@ -71,6 +71,8 @@ public sealed partial class JavaScriptEmitter
 
         public Dictionary<ClassDeclarationSyntax, string> GeneratedClassNames { get; } = [];
 
+        public HashSet<ClassDeclarationSyntax> EmittedLegacyClassExports { get; } = [];
+
         public Dictionary<FunctionDeclarationSyntax, string> GeneratedFunctionNames { get; } = [];
 
         public Dictionary<StatementSyntax, CjsReexportInfo> Reexports { get; } = [];
@@ -110,6 +112,7 @@ public sealed partial class JavaScriptEmitter
     {
         ArgumentNullException.ThrowIfNull(semantics);
         _runtimeExportSpecifiers = semantics.RuntimeExportSpecifiers;
+        _semanticTypes = semantics.Types;
         // Provenance: pinned typescript-go's checker leaves the runtime export set null under
         // verbatimModuleSyntax (and when a source is unlinked, parse-only, or JavaScript).
         // Compilation mirrors verbatimModuleSyntax (via isolatedModules) into
@@ -1246,6 +1249,12 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitAttachedExports(CjsModulePlan plan, SyntaxNode statement)
     {
+        if (statement is ClassDeclarationSyntax legacyClass &&
+            plan.EmittedLegacyClassExports.Contains(legacyClass))
+        {
+            return;
+        }
+
         if (!plan.AttachedExports.TryGetValue(statement, out var exports))
         {
             return;
@@ -1267,6 +1276,27 @@ public sealed partial class JavaScriptEmitter
             }
         }
     }
+
+    private CjsAttachedExport? GetDirectCjsClassExport(
+        ClassDeclarationSyntax declaration,
+        string localName)
+    {
+        if (_cjsPlan?.IsActive != true ||
+            !_cjsPlan.AttachedExports.TryGetValue(declaration, out var exports) ||
+            exports.Count != 1)
+        {
+            return null;
+        }
+
+        var export = exports[0];
+        return export.GetterExpression is null &&
+               string.Equals(export.SimpleExpression, localName, StringComparison.Ordinal)
+            ? export
+            : null;
+    }
+
+    private static string GetCjsExportAccess(CjsAttachedExport export) =>
+        GetExportAccess(new CjsExportName(export.ExportName, export.ExportNameIsStringLiteral));
 
     private static bool TryGetDirectCommonJsEnumExport(
         CjsModulePlan plan,

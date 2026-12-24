@@ -2977,7 +2977,7 @@ public sealed partial class JavaScriptEmitter
         IdentifierExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or LiteralExpressionSyntax or
         PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax or CallExpressionSyntax or NewExpressionSyntax or
         ParenthesizedExpressionSyntax or ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax or
-        PrefixUnaryExpressionSyntax;
+        PrefixUnaryExpressionSyntax or TemplateExpressionSyntax;
 
     private void WriteExpression(ExpressionSyntax expression, bool needsValue = true)
     {

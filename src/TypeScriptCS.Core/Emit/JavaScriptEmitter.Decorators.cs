@@ -1,4 +1,5 @@
 using TypeScriptCS.Emit.SourceMap;
+using TypeScriptCS.Semantic;
 using TypeScriptCS.Syntax;
 
 namespace TypeScriptCS.Emit;
@@ -9,6 +10,7 @@ public sealed partial class JavaScriptEmitter
     private bool _preserveDecorators;
     private bool _standardDecoratorsTransform;
     private int _legacyDefaultCounter;
+    private IReadOnlyDictionary<string, TypeSymbol>? _semanticTypes;
 
     private void PrepareDecoratorFeatures(SourceFileSyntax sourceFile)
     {
@@ -31,7 +33,7 @@ public sealed partial class JavaScriptEmitter
                 RequestHelper(EmitHelperKind.Param);
             }
 
-            if (_options.EmitDecoratorMetadata)
+            if (_options.EmitDecoratorMetadata && NeedsLegacyDecoratorMetadata(sourceFile))
             {
                 RequestHelper(EmitHelperKind.Metadata);
             }
@@ -143,6 +145,158 @@ public sealed partial class JavaScriptEmitter
             default:
                 return false;
         }
+    }
+
+    private static bool NeedsLegacyDecoratorMetadata(SyntaxNode node)
+    {
+        switch (node)
+        {
+            case SourceFileSyntax sourceFile:
+                return sourceFile.Statements.Any(NeedsLegacyDecoratorMetadata);
+            case ModuleDeclarationSyntax { Body: not null } module:
+                return NeedsLegacyDecoratorMetadata(module.Body);
+            case ModuleBlockSyntax block:
+                return block.Statements.Any(NeedsLegacyDecoratorMetadata);
+            case ClassDeclarationSyntax classDeclaration:
+                return ClassNeedsLegacyDecoratorMetadata(classDeclaration.HasDecorators, classDeclaration.Members) ||
+                    classDeclaration.Members.Any(NeedsLegacyDecoratorMetadata);
+            case ClassExpressionSyntax classExpression:
+                return ClassNeedsLegacyDecoratorMetadata(classExpression.HasDecorators, classExpression.Members) ||
+                    classExpression.Members.Any(NeedsLegacyDecoratorMetadata);
+            case PropertyDeclarationSyntax property:
+                return property.Initializer is not null && NeedsLegacyDecoratorMetadata(property.Initializer);
+            case MethodDeclarationSyntax method:
+                return method.Parameters.Any(NeedsLegacyDecoratorMetadata) ||
+                    (method.Body is not null && NeedsLegacyDecoratorMetadata(method.Body));
+            case GetAccessorDeclarationSyntax getter:
+                return getter.Parameters.Any(NeedsLegacyDecoratorMetadata) ||
+                    (getter.Body is not null && NeedsLegacyDecoratorMetadata(getter.Body));
+            case SetAccessorDeclarationSyntax setter:
+                return setter.Parameters.Any(NeedsLegacyDecoratorMetadata) ||
+                    (setter.Body is not null && NeedsLegacyDecoratorMetadata(setter.Body));
+            case ConstructorDeclarationSyntax constructor:
+                return constructor.Parameters.Any(NeedsLegacyDecoratorMetadata) ||
+                    (constructor.Body is not null && NeedsLegacyDecoratorMetadata(constructor.Body));
+            case BlockSyntax block:
+                return block.Statements.Any(NeedsLegacyDecoratorMetadata);
+            case FunctionDeclarationSyntax function:
+                return function.Parameters.Any(NeedsLegacyDecoratorMetadata) ||
+                    (function.Body is not null && NeedsLegacyDecoratorMetadata(function.Body));
+            case VariableStatementSyntax variable:
+                return variable.DeclarationList.Declarations.Any(static declaration =>
+                    declaration.Initializer is not null &&
+                    NeedsLegacyDecoratorMetadata(declaration.Initializer));
+            case ParameterSyntax parameter:
+                return parameter.Initializer is not null &&
+                    NeedsLegacyDecoratorMetadata(parameter.Initializer);
+            case ExpressionStatementSyntax expression:
+                return NeedsLegacyDecoratorMetadata(expression.Expression);
+            case CallExpressionSyntax call:
+                return NeedsLegacyDecoratorMetadata(call.Expression) ||
+                    call.Arguments.Any(NeedsLegacyDecoratorMetadata);
+            case NewExpressionSyntax newExpression:
+                return NeedsLegacyDecoratorMetadata(newExpression.Expression) ||
+                    newExpression.Arguments.Any(NeedsLegacyDecoratorMetadata);
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                return objectLiteral.Properties.Any(NeedsLegacyDecoratorMetadata);
+            case PropertyAssignmentSyntax assignment:
+                return NeedsLegacyDecoratorMetadata(assignment.Initializer);
+            case ArrayLiteralExpressionSyntax array:
+                return array.Elements.Any(NeedsLegacyDecoratorMetadata);
+            case ParenthesizedExpressionSyntax parenthesized:
+                return NeedsLegacyDecoratorMetadata(parenthesized.Expression);
+            case BinaryExpressionSyntax binary:
+                return NeedsLegacyDecoratorMetadata(binary.Left) ||
+                    NeedsLegacyDecoratorMetadata(binary.Right);
+            case AssignmentExpressionSyntax assignment:
+                return NeedsLegacyDecoratorMetadata(assignment.Left) ||
+                    NeedsLegacyDecoratorMetadata(assignment.Right);
+            case ConditionalExpressionSyntax conditional:
+                return NeedsLegacyDecoratorMetadata(conditional.Condition) ||
+                    NeedsLegacyDecoratorMetadata(conditional.WhenTrue) ||
+                    NeedsLegacyDecoratorMetadata(conditional.WhenFalse);
+            case ReturnStatementSyntax returnStatement:
+                return returnStatement.Expression is not null &&
+                    NeedsLegacyDecoratorMetadata(returnStatement.Expression);
+            case IfStatementSyntax ifStatement:
+                return NeedsLegacyDecoratorMetadata(ifStatement.ThenStatement) ||
+                    (ifStatement.ElseStatement is not null &&
+                     NeedsLegacyDecoratorMetadata(ifStatement.ElseStatement));
+            case ForStatementSyntax forStatement:
+                return NeedsLegacyDecoratorMetadata(forStatement.Statement);
+            case ForOfStatementSyntax forOf:
+                return NeedsLegacyDecoratorMetadata(forOf.Statement);
+            case ForInStatementSyntax forIn:
+                return NeedsLegacyDecoratorMetadata(forIn.Statement);
+            case WhileStatementSyntax whileStatement:
+                return NeedsLegacyDecoratorMetadata(whileStatement.Statement);
+            case DoStatementSyntax doStatement:
+                return NeedsLegacyDecoratorMetadata(doStatement.Statement);
+            case TryStatementSyntax tryStatement:
+                return NeedsLegacyDecoratorMetadata(tryStatement.TryBlock) ||
+                    (tryStatement.CatchClause is not null &&
+                     NeedsLegacyDecoratorMetadata(tryStatement.CatchClause.Block)) ||
+                    (tryStatement.FinallyBlock is not null &&
+                     NeedsLegacyDecoratorMetadata(tryStatement.FinallyBlock));
+            case ArrowFunctionSyntax arrow:
+                return NeedsLegacyDecoratorMetadata(arrow.Body);
+            case FunctionExpressionSyntax function:
+                return NeedsLegacyDecoratorMetadata(function.Declaration);
+            case SpreadElementSyntax spread:
+                return NeedsLegacyDecoratorMetadata(spread.Expression);
+            case SpreadAssignmentSyntax spreadAssignment:
+                return NeedsLegacyDecoratorMetadata(spreadAssignment.Expression);
+            case AsExpressionSyntax asExpression:
+                return NeedsLegacyDecoratorMetadata(asExpression.Expression);
+            case TypeAssertionExpressionSyntax assertion:
+                return NeedsLegacyDecoratorMetadata(assertion.Expression);
+            case NonNullExpressionSyntax nonNull:
+                return NeedsLegacyDecoratorMetadata(nonNull.Expression);
+            case PrefixUnaryExpressionSyntax prefix:
+                return NeedsLegacyDecoratorMetadata(prefix.Operand);
+            case PostfixUnaryExpressionSyntax postfix:
+                return NeedsLegacyDecoratorMetadata(postfix.Operand);
+            case PropertyAccessExpressionSyntax access:
+                return NeedsLegacyDecoratorMetadata(access.Expression);
+            case ElementAccessExpressionSyntax element:
+                return NeedsLegacyDecoratorMetadata(element.Expression) ||
+                    NeedsLegacyDecoratorMetadata(element.ArgumentExpression);
+            default:
+                return false;
+        }
+    }
+
+    private static bool ClassNeedsLegacyDecoratorMetadata(
+        bool hasClassDecorators,
+        IReadOnlyList<ClassElementSyntax> members)
+    {
+        var hasBodyConstructor = false;
+        var hasDecoratedConstructorParameter = false;
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property when property.HasDecorators:
+                    return true;
+                case MethodDeclarationSyntax method when
+                    method.HasDecorators ||
+                    method.Parameters.Any(static parameter => parameter.HasDecorators):
+                    return true;
+                case GetAccessorDeclarationSyntax getter when getter.HasDecorators:
+                    return true;
+                case SetAccessorDeclarationSyntax setter when
+                    setter.HasDecorators ||
+                    setter.Parameters.Any(static parameter => parameter.HasDecorators):
+                    return true;
+                case ConstructorDeclarationSyntax constructor when constructor.Body is not null:
+                    hasBodyConstructor = true;
+                    hasDecoratedConstructorParameter |=
+                        constructor.Parameters.Any(static parameter => parameter.HasDecorators);
+                    break;
+            }
+        }
+
+        return hasBodyConstructor && (hasClassDecorators || hasDecoratedConstructorParameter);
     }
 
     private static bool ContainsParameterDecorators(SyntaxNode node)
@@ -369,6 +523,19 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        var memberNameForMap = member switch
+        {
+            PropertyDeclarationSyntax property => property.Name,
+            MethodDeclarationSyntax method => method.Name,
+            GetAccessorDeclarationSyntax getter => getter.Name,
+            SetAccessorDeclarationSyntax setter => setter.Name,
+            _ => null,
+        };
+        if (memberNameForMap is not null)
+        {
+            MapSourcePosition(SourceMapRanges.GetStart(memberNameForMap));
+        }
+
         WriteHelperReference(EmitHelperKind.Decorate);
         _writer.WriteLine("([");
         _writer.Indent();
@@ -420,10 +587,15 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Write(", ");
         _writer.Write(member is PropertyDeclarationSyntax ? "void 0" : "null");
-        _writer.WriteLine(");");
+        _writer.Write(')');
+        MapSourcePosition(SourceMapRanges.GetEnd(member));
+        _writer.WriteLine(";");
     }
 
-    private void EmitLegacyClassDecorators(ClassDeclarationSyntax declaration, string localName)
+    private void EmitLegacyClassDecorators(
+        ClassDeclarationSyntax declaration,
+        string localName,
+        CjsAttachedExport? cjsExport = null)
     {
         var expressions = new List<Action>();
         foreach (var decorator in declaration.Decorators)
@@ -432,7 +604,9 @@ public sealed partial class JavaScriptEmitter
             expressions.Add(() => WriteExpression(expression));
         }
 
-        var constructor = declaration.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
+        var constructor = declaration.Members
+            .OfType<ConstructorDeclarationSyntax>()
+            .FirstOrDefault(static candidate => candidate.Body is not null);
         if (constructor is not null)
         {
             for (var i = 0; i < constructor.Parameters.Count; i++)
@@ -455,7 +629,9 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        if (_options.EmitDecoratorMetadata && declaration.HasDecorators)
+        if (_options.EmitDecoratorMetadata &&
+            declaration.HasDecorators &&
+            constructor is not null)
         {
             expressions.Add(() =>
             {
@@ -476,7 +652,23 @@ public sealed partial class JavaScriptEmitter
 
         if (expressions.Count > 0)
         {
+            if (cjsExport is not null)
+            {
+                _writer.Write(GetCjsExportAccess(cjsExport));
+                _writer.Write(" = ");
+            }
+
+            if (declaration.Name is { } declarationName)
+            {
+                MapSourcePosition(declarationName.Span.Start);
+            }
+
             _writer.Write(localName);
+            if (declaration.Name is { } declarationNameEnd)
+            {
+                MapSourcePosition(declarationNameEnd.Span.End);
+            }
+
             _writer.Write(" = ");
             WriteHelperReference(EmitHelperKind.Decorate);
             _writer.WriteLine("([");
@@ -490,8 +682,20 @@ public sealed partial class JavaScriptEmitter
 
             _writer.Unindent();
             _writer.Write("], ");
+            if (declaration.Name is { } trailingName)
+            {
+                MapSourcePosition(trailingName.Span.Start);
+            }
+
             _writer.Write(localName);
-            _writer.WriteLine(");");
+            if (declaration.Name is { } trailingNameEnd)
+            {
+                MapSourcePosition(trailingNameEnd.Span.End);
+            }
+
+            _writer.Write(')');
+            MapSourcePosition(SourceMapRanges.GetEnd(declaration));
+            _writer.WriteLine(";");
         }
     }
 
@@ -590,12 +794,19 @@ public sealed partial class JavaScriptEmitter
                 });
                 break;
             case TypeReferenceSyntax reference:
+                if (TryWriteEnumDecoratorMetadataType(reference))
+                {
+                    break;
+                }
+
                 if (reference.TypeName is IdentifierNameSyntax identifier && TryWriteCjsMappedIdentifier(identifier.Value))
                 {
                     break;
                 }
 
+                MapSourcePosition(SourceMapRanges.GetStart(reference.TypeName));
                 _writer.WriteUtf8(reference.TypeName.Source.Slice(reference.TypeName.Span));
+                MapSourcePosition(SourceMapRanges.GetEnd(reference.TypeName));
                 break;
             case ArrayTypeSyntax or TupleTypeSyntax:
                 _writer.Write("Array");
@@ -625,6 +836,30 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write("Object");
                 break;
         }
+    }
+
+    private bool TryWriteEnumDecoratorMetadataType(TypeReferenceSyntax reference)
+    {
+        if (_semanticTypes is null ||
+            reference.TypeName is not IdentifierNameSyntax identifier ||
+            !_semanticTypes.TryGetValue(identifier.Value, out var symbol))
+        {
+            return false;
+        }
+
+        var type = symbol switch
+        {
+            EnumSymbol enumSymbol => enumSymbol.Type,
+            TypeAliasSymbol alias => TypeRelations.Materialize(alias.Type),
+            _ => null,
+        };
+        if (type is not EnumType enumType)
+        {
+            return false;
+        }
+
+        _writer.Write(enumType.IsNumeric ? "Number" : "String");
+        return true;
     }
 
     private void WriteDecoratorMetadataLiteralType(LiteralExpressionSyntax literal)

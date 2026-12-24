@@ -1383,9 +1383,34 @@ public sealed partial class JavaScriptEmitter
                 legacyLocalName = nameOverride ?? classDeclaration!.Name?.Value ?? AllocateLegacyDefaultName();
                 if (legacyClassAlias)
                 {
+                    var declarationName = classDeclaration!.Name;
+                    var classKeywordStart = declarationName is not null
+                        ? SourceMapRanges.FindToken(
+                            classDeclaration.Source,
+                            classDeclaration.Span.Start,
+                            declarationName.Span.Start,
+                            "class")
+                        : -1;
+                    if (classKeywordStart < 0)
+                    {
+                        classKeywordStart = classDeclaration.Span.Start;
+                    }
+
+                    MapSourcePosition(classKeywordStart);
                     _writer.Write("let ");
+                    if (declarationName is not null)
+                    {
+                        MapSourcePosition(declarationName.Span.Start);
+                    }
+
                     _writer.Write(legacyLocalName);
+                    if (declarationName is not null)
+                    {
+                        MapSourcePosition(declarationName.Span.End);
+                    }
+
                     _writer.Write(" = ");
+                    MapSourcePosition(classKeywordStart);
                 }
             }
             else if (_preserveDecorators && !isExpression && node.HasDecorators)
@@ -1421,18 +1446,37 @@ public sealed partial class JavaScriptEmitter
             }
 
             _writer.Write("class");
+            var legacyClassNameSpan = legacyClassAlias ? classDeclaration?.Name?.Span : null;
             if (legacyDecorated && classDeclaration!.Name is null)
             {
             }
             else if (nameOverride is not null)
             {
                 _writer.Write(' ');
+                if (legacyClassNameSpan is { } mappedOverrideName)
+                {
+                    MapSourcePosition(mappedOverrideName.Start);
+                }
+
                 _writer.Write(nameOverride);
+                if (legacyClassNameSpan is { } mappedOverrideNameEnd)
+                {
+                    MapSourcePosition(mappedOverrideNameEnd.End);
+                }
             }
             else if (name is not null)
             {
                 _writer.Write(' ');
+                if (legacyClassNameSpan is { } mappedName)
+                {
+                    MapSourcePosition(mappedName.Start);
+                }
+
                 WriteIdentifier(name);
+                if (legacyClassNameSpan is { } mappedNameEnd)
+                {
+                    MapSourcePosition(mappedNameEnd.End);
+                }
             }
 
             _suppressClassAliasSubstitution = true;
@@ -1465,7 +1509,9 @@ public sealed partial class JavaScriptEmitter
             {
                 if (legacyClassAlias)
                 {
-                    _writer.WriteLine(";");
+                    _writer.Write(';');
+                    MapSourcePosition(SourceMapRanges.GetEnd(classDeclaration!));
+                    _writer.WriteLine();
                 }
                 else
                 {
@@ -1491,13 +1537,27 @@ public sealed partial class JavaScriptEmitter
 
                 if (legacyDecorated)
                 {
-                    foreach (var member in members)
-                    {
-                        EmitLegacyMemberDecorators(member, legacyLocalName!);
-                    }
+                var cjsClassExport = _cjsPlan?.IsActive == true && classDeclaration is not null
+                    ? GetDirectCjsClassExport(classDeclaration, legacyLocalName!)
+                    : null;
+                if (cjsClassExport is not null && classDeclaration is not null)
+                {
+                    _writer.Write(GetCjsExportAccess(cjsClassExport));
+                    _writer.Write(" = ");
+                    _writer.Write(legacyLocalName!);
+                    _writer.WriteLine(";");
+                    _cjsPlan!.EmittedLegacyClassExports.Add(classDeclaration);
+                }
 
-                    EmitLegacyClassDecorators(classDeclaration!, legacyLocalName!);
-                    if (legacyClassAlias && (modifiers & SyntaxModifiers.Export) != 0)
+                foreach (var member in members)
+                {
+                    EmitLegacyMemberDecorators(member, legacyLocalName!);
+                }
+
+                EmitLegacyClassDecorators(classDeclaration!, legacyLocalName!, cjsClassExport);
+                if (legacyClassAlias &&
+                    (modifiers & SyntaxModifiers.Export) != 0 &&
+                    _cjsPlan?.IsActive != true)
                     {
                         _emittedEsmModuleIndicator = true;
                         if ((modifiers & SyntaxModifiers.Default) != 0)
@@ -2133,6 +2193,7 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(';');
                     MapSourcePosition(SourceMapRanges.GetEnd(property));
                     _writer.WriteLine();
+                    WriteTrailingLineComment(property, skipSemicolon: true);
                 }
             }
         }
