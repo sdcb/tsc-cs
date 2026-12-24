@@ -1202,7 +1202,9 @@ public sealed partial class JavaScriptEmitter
         else
         {
             _writer.Write("{ children: ");
+            _writer.Indent();
             WriteJsxChildrenPropValue(childWriters);
+            _writer.Unindent();
             _writer.Write(" }");
         }
 
@@ -1237,12 +1239,16 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write('[');
+        // LFArrayLiteralExpressionElements carries LFIndented in the oracle printer, even
+        // when the array itself is emitted on a single line.
+        _writer.Indent();
         for (var i = 0; i < childWriters.Count; i++)
         {
             if (i > 0) _writer.Write(", ");
             childWriters[i].Write();
         }
 
+        _writer.Unindent();
         _writer.Write(']');
     }
 
@@ -1264,7 +1270,11 @@ public sealed partial class JavaScriptEmitter
                 if (hasChildren)
                 {
                     _writer.Write("{ children: ");
+                    // LFObjectLiteralExpressionProperties carries LFIndented in the oracle
+                    // printer, so nested multiline values see one extra level.
+                    _writer.Indent();
                     WriteJsxChildrenPropValue(childWriters);
+                    _writer.Unindent();
                     _writer.Write(" }");
                 }
                 else
@@ -1290,6 +1300,9 @@ public sealed partial class JavaScriptEmitter
 
             var first = true;
             _writer.Write("{ ");
+            // LFObjectLiteralExpressionProperties carries LFIndented in the oracle printer,
+            // even when the synthesized JSX props object is emitted on a single line.
+            _writer.Indent();
             foreach (var property in properties)
             {
                 if (property is JsxSpreadAttributeSyntax spread)
@@ -1327,6 +1340,7 @@ public sealed partial class JavaScriptEmitter
                 first = false;
             }
 
+            _writer.Unindent();
             _writer.Write(first ? "}" : " }");
             return;
         }
@@ -1448,12 +1462,14 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write("{ ");
+        _writer.Indent();
         for (var i = 0; i < properties.Count; i++)
         {
             if (i > 0) _writer.Write(", ");
             properties[i]();
         }
 
+        _writer.Unindent();
         _writer.Write(" }");
     }
 

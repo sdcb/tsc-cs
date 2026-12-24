@@ -2481,6 +2481,9 @@ public sealed partial class JavaScriptEmitter
             if (elseStatement is IfStatementSyntax elseIf)
             {
                 _writer.Write("else ");
+                // Recursive else-if emission bypasses EmitStatement, so anchor the nested
+                // statement at the generated if token before emitting its condition.
+                EnterNode(elseIf);
                 EmitIfStatement(elseIf);
             }
             else
