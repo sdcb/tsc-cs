@@ -66,7 +66,7 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   reduced component allocations by 63.6-73.7% but showed no end-to-end gain in A/B
   and was rejected. The other delivered fixes were merged after review and testing;
   using parallel implementation here was worthwhile.
-- **07:00-08:00:** 2 subagents completed and both were useful. Harvey fixed Lit
+- **07:00-08:00:** 4 subagents completed and all were useful. Harvey fixed Lit
   conditional-library/globalThis inference and the floating-ui hang path, touching
   checker/resolver/type files and adding
   `LitConditionalLibraryRegressionTests.cs`. Hooke delivered DOM contextual typing,
@@ -74,7 +74,12 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   resolved the duplicate helper, added the final lazy-cache return fix and
   `MethodLazyCacheReturnTypeRegressionTests.cs`, ran the full 2,093-test suite, and
   merged/pushed `da5afa7`. Both tasks were worthwhile and stayed inside disjoint file
-  boundaries.
+  boundaries. Faraday then implemented a pooled open-addressed `ActivePairSet` in
+  `TsType.cs` (2,096 tests and curated gate passed), and Jason removed a duplicate
+  relation in `Checker.cs` (2,093 tests and curated gate passed). Both performance
+  patches were reviewed and A/B-tested against `da5afa7`; their movement was inside
+  paired noise, so neither was merged. The implementation tasks were still
+  worthwhile because they converted the profile hypotheses into measured rejections.
 - **08:00-09:00:** no new subagent implementation tasks were opened during final
   freeze; main thread completed full gates, quiet benchmarks, artifact audit, and
   history delivery so the verified snapshot stayed fixed.

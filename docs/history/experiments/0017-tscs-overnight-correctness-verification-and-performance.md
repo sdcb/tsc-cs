@@ -255,6 +255,20 @@ Honest position:
   approximately 63.6-73.6%, but direct A/B against `ad74a89` measured
   `version 1.0224x`, `medium 1.0073x`, `declarations 1.0045x`, `huge-file 0.9967x`.
   No end-to-end gain survived noise, so the change was reverted.
+- **ActivePairSet probe (Faraday)**: replaced the pooled `HashSet<ComparisonPair>`
+  with a 128-slot open-addressed active set plus strict LIFO removal, and reused
+  one shared-symbol instantiation key. Its isolated worktree passed 2,096 tests and
+  the curated gate, but paired A/B against `da5afa7` measured `version 1.0203x`,
+  `medium 1.0035x`, `declarations 1.0034x`, `huge-file 0.9905x` (medium noise p95
+  14.5%). The check-workload gain did not survive noise and medium/declarations
+  trended slower, so the patch was not merged.
+- **Checker duplicate-relation probe (Jason)**: returned the already validated
+  object/reduced target from `WidenForAssignmentPreservingUniqueSymbols` instead of
+  calling `WidenForAssignment` and repeating the same relation. Its worktree passed
+  2,093 tests and the curated gate, but A/B measured `version 1.0320x`,
+  `medium 0.9956x`, `declarations 0.9945x`, `huge-file 0.9898x` (medium noise p95
+  7.1%). Sub-one-percent movement was not distinguishable from paired noise and was
+  not merged.
 - **Kuhn AOT probe**: gain was inside paired noise and was not retained.
 - **Broad unconstrained generic mixed-overload retention**: broke `Array.reduce`;
   replaced with narrower candidate preservation.
@@ -343,6 +357,7 @@ Artifacts from the measured run are ignored and local to the workstation:
 - `artifacts/harness-robustness-final-da5afa7/`
 - `artifacts/benchmarks/final-da5afa7/`
 - `artifacts/benchmarks/final-ab-ad74a89-da5afa7/`
+- `artifacts/benchmarks/ab-active-set/` and `artifacts/benchmarks/ab-checker-hotpath/`
 - `artifacts/competitors/results/competitors-final-da5afa7/`
 
 ## Remaining gaps
