@@ -1666,19 +1666,19 @@ public sealed partial class JavaScriptEmitter
                 WriteJsxExpressionValue(spread.Expression);
                 break;
             case MethodDeclarationSyntax method:
-                WriteMemberModifiers(method.Modifiers);
+                WriteMemberModifiers(method, method.Modifiers);
                 if (method.IsGenerator) _writer.Write('*');
                 WritePropertyName(method.Name);
                 WriteObjectMethodBody(method.Parameters, method.Body);
                 break;
             case GetAccessorDeclarationSyntax getter:
-                WriteMemberModifiers(getter.Modifiers);
+                WriteMemberModifiers(getter, getter.Modifiers);
                 _writer.Write("get ");
                 WritePropertyName(getter.Name);
                 WriteObjectMethodBody(getter.Parameters, getter.Body);
                 break;
             case SetAccessorDeclarationSyntax setter:
-                WriteMemberModifiers(setter.Modifiers);
+                WriteMemberModifiers(setter, setter.Modifiers);
                 _writer.Write("set ");
                 WritePropertyName(setter.Name);
                 WriteObjectMethodBody(setter.Parameters, setter.Body);

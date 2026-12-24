@@ -1687,26 +1687,18 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteNativeField(PropertyDeclarationSyntax field)
     {
+        var searchStart = field.Span.Start;
         if (IsStaticProperty(field))
         {
-            _writer.Write("static ");
+            searchStart = WriteMappedModifier(field, searchStart, field.Name.Span.Start, "static");
         }
 
         if ((field.Modifiers & SyntaxModifiers.Accessor) != 0)
         {
-            _writer.Write("accessor ");
+            WriteMappedModifier(field, searchStart, field.Name.Span.Start, "accessor");
         }
 
-        if (field.Name is ComputedPropertyNameSyntax computed)
-        {
-            _writer.Write('[');
-            WriteExpression(computed.Expression);
-            _writer.Write(']');
-        }
-        else
-        {
-            WriteIdentifier(field.Name);
-        }
+        WritePropertyName(field.Name);
 
         if (field.Initializer is not null)
         {
@@ -1714,7 +1706,9 @@ public sealed partial class JavaScriptEmitter
             WriteExpression(field.Initializer);
         }
 
-        _writer.WriteLine(";");
+        _writer.Write(';');
+        MapSourcePosition(SourceMapRanges.GetEnd(field));
+        _writer.WriteLine();
         WriteTrailingLineComment(field, skipSemicolon: true);
     }
 
