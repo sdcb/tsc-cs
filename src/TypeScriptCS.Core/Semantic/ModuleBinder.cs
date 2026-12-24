@@ -1380,6 +1380,8 @@ internal sealed class ModuleBinder
             var target = ResolveEdgeTarget(edge);
             var targetBinder = target?.Binder;
             var hasBinding = import.DefaultImport is not null || import.NamespaceImport is not null || import.NamedImports.Count > 0;
+            var hasEmptyImportClause = !hasBinding && HasEmptyImportClause(import, edge);
+            var hasImportClause = hasBinding || hasEmptyImportClause;
             _module.Imports.Add(new ModuleImport(edge.Specifier, target?.FilePath, import.IsTypeOnly, edge.SpecifierSpan));
 
             if (target is null)
@@ -1396,7 +1398,7 @@ internal sealed class ModuleBinder
                         Report(edge.SpecifierSpan, 2835, DiagnosticMessages.Format(2835, extensionSuggestion));
                     }
 
-                    if (hasBinding)
+                    if (hasImportClause)
                     {
                         BindMissingModuleImports(import);
                     }
@@ -1404,7 +1406,7 @@ internal sealed class ModuleBinder
                     continue;
                 }
 
-                if (!hasBinding && !import.IsTypeOnly)
+                if (!hasImportClause && !import.IsTypeOnly)
                 {
                     if (Context.Options.EffectiveNoUncheckedSideEffectImports)
                     {
@@ -1429,7 +1431,7 @@ internal sealed class ModuleBinder
                 continue;
             }
 
-            if (hasBinding && !target.Syntax.IsExternalModule)
+            if (hasImportClause && !target.Syntax.IsExternalModule)
             {
                 ReportNotAModule(edge, target);
             }
@@ -1548,6 +1550,52 @@ internal sealed class ModuleBinder
         {
             nested.BindImports();
         }
+    }
+
+    private static bool HasEmptyImportClause(ImportDeclarationSyntax import, ModuleEdge edge)
+    {
+        // `import {} from "x"` has an ImportClause with zero named bindings, unlike a
+        // side-effect import `import "x"`. The AST stores both with no default/namespace/
+        // named imports, so detect the empty clause brace in the import header trivia.
+        var bytes = import.Source.Bytes;
+        var start = Math.Clamp(import.Span.Start, 0, bytes.Length);
+        var end = Math.Clamp(edge.SpecifierSpan.Start, start, bytes.Length);
+        for (var position = start; position < end; position++)
+        {
+            if (bytes[position] == (byte)'/' && position + 1 < end)
+            {
+                if (bytes[position + 1] == (byte)'/')
+                {
+                    position += 2;
+                    while (position < end && bytes[position] is not (byte)'\r' and not (byte)'\n')
+                    {
+                        position++;
+                    }
+
+                    continue;
+                }
+
+                if (bytes[position + 1] == (byte)'*')
+                {
+                    position += 2;
+                    while (position + 1 < end &&
+                           !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+                    {
+                        position++;
+                    }
+
+                    position++;
+                    continue;
+                }
+            }
+
+            if (bytes[position] == (byte)'{')
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void BindImportEquals(ImportEqualsDeclarationSyntax importEquals)
