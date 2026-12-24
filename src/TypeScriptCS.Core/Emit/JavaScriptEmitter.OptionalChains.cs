@@ -663,6 +663,19 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    private static bool Legacy2020PlanStartsWithAssignment(Legacy2020Ir expression) =>
+        expression is ConditionalLegacy2020Ir conditional &&
+        Legacy2020ConditionStartsWithAssignment(conditional.Condition);
+
+    private static bool Legacy2020ConditionStartsWithAssignment(Legacy2020Ir expression) =>
+        expression switch
+        {
+            AssignmentLegacy2020Ir => true,
+            ParenthesizedLegacy2020Ir parenthesized => Legacy2020ConditionStartsWithAssignment(parenthesized.Inner),
+            BinaryLegacy2020Ir binary => Legacy2020ConditionStartsWithAssignment(binary.Left),
+            _ => false,
+        };
+
     private void WriteLegacy2020Arguments(
         IReadOnlyList<Legacy2020Ir> arguments,
         CallExpressionSyntax sourceCall,

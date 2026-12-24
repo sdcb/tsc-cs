@@ -2982,11 +2982,21 @@ public sealed partial class JavaScriptEmitter
     private void WriteExpression(ExpressionSyntax expression, bool needsValue = true)
     {
         TryWritePureAnnotationBefore(expression);
-        EnterNode(expression);
-        if (_legacy2020ExpressionPlansStorage is { } legacyPlans &&
-            legacyPlans.TryGetValue(expression, out var legacy2020Plan))
+        Legacy2020Ir? legacy2020Plan = null;
+        var hasLegacy2020Plan = _legacy2020ExpressionPlansStorage is { } legacyPlans &&
+            legacyPlans.TryGetValue(expression, out legacy2020Plan);
+        var suppressLegacyStartMapping = hasLegacy2020Plan &&
+            expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.QuestionQuestionToken } &&
+            legacy2020Plan is not null &&
+            Legacy2020PlanStartsWithAssignment(legacy2020Plan);
+        if (!suppressLegacyStartMapping)
         {
-            WriteLegacy2020Ir(legacy2020Plan, needsValue);
+            EnterNode(expression);
+        }
+
+        if (hasLegacy2020Plan)
+        {
+            WriteLegacy2020Ir(legacy2020Plan!, needsValue);
             ExitNode(expression);
             return;
         }
@@ -3542,9 +3552,16 @@ public sealed partial class JavaScriptEmitter
                                     _writer.Write("{ ");
                                     EmitScopeTempDeclarations(arrow, singleLine: true);
                                     EmitHoistedParameterPrologues(arrow, singleLine: true);
+                                    MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
                                     _writer.Write("return ");
                                     WriteArrowExpressionBody(arrowExpression);
-                                    _writer.Write("; }");
+                                    var expressionEnd = SourceMapRanges.GetEnd(arrowExpression);
+                                    _writer.Write(';');
+                                    MapSourcePosition(expressionEnd);
+                                    _writer.Write(' ');
+                                    MapSourcePosition(expressionEnd);
+                                    _writer.Write('}');
+                                    MapSourcePosition(expressionEnd + 1);
                                 }
                                 else
                                 {
@@ -3552,6 +3569,7 @@ public sealed partial class JavaScriptEmitter
                                     _writer.Indent();
                                     EmitScopeTempDeclarations(arrow);
                                     EmitHoistedParameterPrologues(arrow);
+                                    MapSourcePosition(SourceMapRanges.GetStart(arrowExpression));
                                     _writer.Write("return ");
                                     WriteArrowExpressionBody(arrowExpression);
                                     _writer.WriteLine(";");

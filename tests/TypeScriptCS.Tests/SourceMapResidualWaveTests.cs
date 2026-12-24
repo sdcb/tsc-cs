@@ -96,13 +96,28 @@ public sealed class SourceMapResidualWaveTests
         Assert.Equal(expectedMappings, GetMappings(source));
     }
 
-    private static string GetMappings(string source)
+    [Fact]
+    public void LoweredNullishArrowBodyMappingsMatchPinnedOracle()
+    {
+        const string source = """
+            function make(show: boolean, context: { constraints?: Record<string, unknown> }) {
+              const constraintsToString = () =>
+                (show ? Object.values : Object.keys)(context.constraints ?? {}).join(`, `);
+              return constraintsToString;
+            }
+            """;
+        const string expectedMappings = ";AAAA,SAAS,IAAI,CAAC,IAAa,EAAE,OAAkD;IAC7E,MAAM,mBAAmB,GAAG,GAAG,EAAE,WAC/B,OAAA,CAAC,IAAI,CAAC,CAAC,CAAC,MAAM,CAAC,MAAM,CAAC,CAAC,CAAC,MAAM,CAAC,IAAI,CAAC,OAAC,OAAO,CAAC,WAAW,mCAAI,EAAE,CAAC,CAAC,IAAI,CAAC,IAAI,CAAC,CAAA,CAAA,CAAC,AAAD,CAAC;IAC7E,OAAO,mBAAmB,CAAC;AAC7B,CAAC";
+
+        Assert.Equal(expectedMappings, GetMappings(source, target: "es2018"));
+    }
+
+    private static string GetMappings(string source, string target = "esnext")
     {
         var diagnostics = new DiagnosticBag();
         var syntax = Parser.ParseSourceFile(SourceText.FromString(source, "input.ts"), diagnostics);
         Assert.Empty(diagnostics.Diagnostics);
 
-        var result = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", "esnext")).EmitWithSourceMap(
+        var result = new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", target)).EmitWithSourceMap(
             syntax,
             "input.js",
             "input.ts");
