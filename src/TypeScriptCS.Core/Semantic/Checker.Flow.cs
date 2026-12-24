@@ -2715,6 +2715,12 @@ public sealed partial class Checker
                 return true;
             case IdentifierExpressionSyntax identifier when TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
                 symbol.IsConst && symbol.VariableDeclaration?.Initializer is { } initializer:
+                if (symbol.Type is LiteralType { BaseType.DisplayName: "symbol" } uniqueSymbolType)
+                {
+                    value = uniqueSymbolType;
+                    return true;
+                }
+
                 if (initializer is LiteralExpressionSyntax literalInitializer)
                 {
                     value = ResolveLiteral(literalInitializer);
@@ -4609,6 +4615,12 @@ public sealed partial class Checker
             return kept.Count == 0 ? PrimitiveType.Never : kept.Count == 1 ? kept[0] : new UnionType(kept);
         }
 
+        if (type is PrimitiveType { DisplayName: "symbol" } &&
+            literal is LiteralType { BaseType.DisplayName: "symbol" })
+        {
+            return equal ? literal : type;
+        }
+
         if (type is TypeParameterType { Constraint: not null } constrainedParameter)
         {
             var narrowedConstraint = NarrowTypeForEquality(constrainedParameter.Constraint, literal, equal, loose);
@@ -4667,6 +4679,12 @@ public sealed partial class Checker
 
         if (type is LiteralType typeLiteral)
         {
+            if (typeLiteral.BaseType.DisplayName == "symbol" &&
+                literal is PrimitiveType { DisplayName: "symbol" })
+            {
+                return type;
+            }
+
             var matches = literal is LiteralType other &&
                 LiteralTypesMatchForNarrowing(typeLiteral, other);
             return matches == equal ? type : PrimitiveType.Never;

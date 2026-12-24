@@ -1059,6 +1059,10 @@ public sealed partial class Checker
             symbol.Type = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
                 ? PrimitiveType.Any
                 : WidenInferredVariableType(declaration.Initializer, initializerType, symbol.IsConst));
+            if (TryCreateUniqueSymbolLiteral(symbol, declaration, declaredType, out var uniqueSymbolType))
+            {
+                symbol.Type = uniqueSymbolType;
+            }
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (declaration.Initializer is null || nullishInitializedEvolvingAny))
             {
@@ -1358,6 +1362,48 @@ public sealed partial class Checker
                 imported.Type = ErrorType.Instance;
                 break;
         }
+    }
+
+    private bool TryCreateUniqueSymbolLiteral(
+        ValueSymbol symbol,
+        VariableDeclarationSyntax declaration,
+        TsType? declaredType,
+        out TsType uniqueSymbolType)
+    {
+        uniqueSymbolType = null!;
+        if (!symbol.IsConst ||
+            declaration.Name is not IdentifierNameSyntax ||
+            declaration.Initializer is null ||
+            declaration.Type is not (null or TypeOperatorSyntax { OperatorToken: SyntaxKind.UniqueKeyword }) ||
+            (declaredType is not null && declaredType is not PrimitiveType { DisplayName: "symbol" }))
+        {
+            return false;
+        }
+
+        var initializer = UnwrapParentheses(declaration.Initializer);
+        if (initializer is not CallExpressionSyntax call ||
+            call.TypeArguments.Count > 0 ||
+            call.Arguments.Count > 1 ||
+            UnwrapParentheses(call.Expression) is not IdentifierExpressionSyntax { Value: "Symbol" } ||
+            !TryLookupValueIncludingGlobals("Symbol", out var symbolValue) ||
+            _libraries is null ||
+            !_libraries.TryGetValue("Symbol", out var librarySymbol))
+        {
+            return false;
+        }
+
+        var isGlobalSymbol = ReferenceEquals(symbolValue, librarySymbol) ||
+            symbolValue.FunctionDeclaration is { Source.FilePath: var sourcePath } &&
+            sourcePath.StartsWith("<bundled>/", StringComparison.Ordinal);
+        if (!isGlobalSymbol)
+        {
+            return false;
+        }
+
+        uniqueSymbolType = new LiteralType(
+            new ExpressionSyntaxValue($"typeof {symbol.Name}"),
+            PrimitiveType.Symbol);
+        return true;
     }
 
     // Export-assignment namespaces expose synthetic runtime members. The module binder creates

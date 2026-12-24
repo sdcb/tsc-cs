@@ -58,6 +58,41 @@ public sealed class FlowNarrowingWave7Tests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void NarrowsUniqueSymbolEqualityAfterEarlyReturn()
+    {
+        const string source = """
+            const timedOut = Symbol('timedOut');
+            function normalize(text: string | typeof timedOut): string | undefined {
+              if (text === timedOut) {
+                return undefined;
+              }
+              if (!text) {
+                return undefined;
+              }
+              return text.toUpperCase();
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
+    [Fact]
+    public void KeepsOtherSymbolsAfterUnequalSymbolComparison()
+    {
+        const string source = """
+            function normalize(text: string | symbol, token: symbol): string | undefined {
+              if (text === token) {
+                return undefined;
+              }
+              return text.toUpperCase();
+            }
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2339, diagnostic.Code);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source) =>
         TestCompiler.CompileDiagnostics(source, target: "es2020");
 }
