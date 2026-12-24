@@ -2890,8 +2890,29 @@ public sealed partial class Checker
     {
         expression = UnwrapParentheses(expression);
         if (expression is not IdentifierExpressionSyntax identifier ||
-            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
-            !symbol.IsConst ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            return false;
+        }
+
+        var visited = new HashSet<ImportedValueSymbol>(ReferenceEqualityComparer.Instance);
+        while (symbol is ImportedValueSymbol imported)
+        {
+            if (_linkContext is null || !visited.Add(imported))
+            {
+                return false;
+            }
+
+            var resolution = _linkContext.ResolveImportedValue(imported);
+            if (resolution.Symbol is not { } resolved)
+            {
+                return false;
+            }
+
+            symbol = resolved;
+        }
+
+        if (!symbol.IsConst ||
             symbol.VariableDeclaration?.Initializer is not { } initializer)
         {
             return false;
