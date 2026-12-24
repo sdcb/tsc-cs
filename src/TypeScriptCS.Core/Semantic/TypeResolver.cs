@@ -2735,6 +2735,13 @@ public sealed class TypeResolver
                     ? promiseInterface.Instantiate([returnType])
                     : new ObjectType($"Promise<{returnType.DisplayName}>");
         }
+        else if (declaration.IsGenerator && declaration.ReturnType is null)
+        {
+            returnType = _libraries is not null && _libraries.TryGetType("Generator", out var generatorType) &&
+                generatorType is InterfaceSymbol generatorInterface
+                    ? generatorInterface.Instantiate([PrimitiveType.Any, returnType, PrimitiveType.Unknown])
+                    : new ObjectType($"Generator<any, {returnType.DisplayName}, unknown>");
+        }
 
         return new FunctionType(
             parameters,

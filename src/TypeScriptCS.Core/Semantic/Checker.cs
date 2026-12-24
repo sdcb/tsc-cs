@@ -1426,7 +1426,11 @@ public sealed partial class Checker
         else
         {
             var inferredReturnType = _resolver.InferFunctionReturnType(declaration, resolvedEnvironment);
-            returnType = isAsync ? WrapPromiseType(inferredReturnType) : inferredReturnType;
+            returnType = isAsync
+                ? WrapPromiseType(inferredReturnType)
+                : declaration.IsGenerator
+                    ? WrapGeneratorReturnType(PrimitiveType.Any, inferredReturnType)
+                    : inferredReturnType;
         }
 
         var functionTypeParameters = TypeResolver.GetTypeParameters(resolvedEnvironment, declaration.TypeParameters);
@@ -4602,9 +4606,10 @@ public sealed partial class Checker
             Report(expression.Span, 1163, DiagnosticMessages.Format(1163));
         }
 
+        TsType? yieldOperandType = null;
         if (expression.Expression is not null)
         {
-            _ = CheckExpression(expression.Expression);
+            yieldOperandType = CheckExpression(expression.Expression);
         }
 
         if (invalidYieldContext)
@@ -4614,6 +4619,16 @@ public sealed partial class Checker
 
         if (expression.IsStar)
         {
+            if (expression.Expression is not null &&
+                yieldOperandType is not null &&
+                IsDefinitelyNonIterableYieldOperand(yieldOperandType))
+            {
+                Report(
+                    expression.Expression.Span,
+                    2488,
+                    DiagnosticMessages.Format(2488, yieldOperandType.DisplayName));
+            }
+
             return PrimitiveType.Any;
         }
 
@@ -4638,6 +4653,32 @@ public sealed partial class Checker
         return contextualType;
     }
 
+    private static bool IsDefinitelyNonIterableYieldOperand(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is ErrorType or PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" })
+        {
+            return false;
+        }
+
+        if (type is FunctionType or ConstructorType)
+        {
+            return true;
+        }
+
+        if (TryGetIterableElementType(type, out _))
+        {
+            return false;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(IsDefinitelyNonIterableYieldOperand),
+            PrimitiveType or LiteralType => IsDefinitelyNonIterableForOfType(type),
+            _ => false,
+        };
+    }
+
     private static TsType GetGeneratorNextType(TsType rawReturnType)
     {
         var returnType = TypeRelations.Materialize(rawReturnType);
@@ -4651,6 +4692,18 @@ public sealed partial class Checker
         }
 
         return PrimitiveType.Any;
+    }
+
+    private TsType WrapGeneratorReturnType(TsType yieldType, TsType returnType)
+    {
+        if (_libraries is not null &&
+            _libraries.TryGetType("Generator", out var generatorType) &&
+            generatorType is InterfaceSymbol generatorInterface)
+        {
+            return generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown]);
+        }
+
+        return new ObjectType($"Generator<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
     }
 
     private TextSpan GetKeywordSpan(TextSpan span, string keyword)
