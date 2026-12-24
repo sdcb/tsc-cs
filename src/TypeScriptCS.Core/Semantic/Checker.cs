@@ -12119,6 +12119,7 @@ public sealed partial class Checker
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var arrowScope = _localScopes.Peek();
         var arrowFlow = new FlowState();
+        CopyCapturedArrowFlow(arrowFlow);
         for (var i = 0; i < arrow.Parameters.Count; i++)
         {
             BindParameterPattern(arrow.Parameters[i].Name, parameters[i].Type, arrowScope, arrowFlow);

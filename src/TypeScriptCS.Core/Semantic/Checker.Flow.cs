@@ -97,10 +97,6 @@ public sealed partial class Checker
                 return;
             }
 
-            if (caller == nameof(CheckArrow) && t_activeFlowChecker is { } checker)
-            {
-                checker.CopyCapturedArrowFlow(this);
-            }
         }
 
         public FlowState Clone()
@@ -1284,6 +1280,7 @@ public sealed partial class Checker
         for (var i = 1; i < alternatives.Count; i++)
         {
             var merged = new FlowState();
+            merged.OuterVariables = accumulated.OuterVariables;
             MergeLogicalAlternativeStates(merged, accumulated, alternatives[i]);
             accumulated = merged;
         }
