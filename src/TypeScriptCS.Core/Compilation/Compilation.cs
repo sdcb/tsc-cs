@@ -182,7 +182,26 @@ public sealed class Compiler
                 .Where(static module => !module.Syntax.IsExternalModule)
                 .SelectMany(static module => module.Types.Keys)
                 .ToHashSet(StringComparer.Ordinal);
-            foreach (var globalType in new[] { "CallableFunction", "NewableFunction" })
+            var requiredGlobalTypes = new List<string>(3);
+            if (options.EffectiveStrict)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // initializeGlobalTypes only resolves the strict function types when
+                // strictBindCallApply is enabled (the default under strict mode).
+                requiredGlobalTypes.Add("CallableFunction");
+                requiredGlobalTypes.Add("NewableFunction");
+            }
+
+            if (options.EffectiveExperimentalDecorators &&
+                HasLegacyDecoratorDescriptorMember(graph.Modules))
+            {
+                // Provenance: pinned checker.go initializeGlobalTypes and
+                // newTypedPropertyDescriptorType resolve TypedPropertyDescriptor for legacy
+                // method/accessor decorators.
+                requiredGlobalTypes.Add("TypedPropertyDescriptor");
+            }
+
+            foreach (var globalType in requiredGlobalTypes)
             {
                 if (!declaredGlobalTypes.Contains(globalType))
                 {
@@ -308,6 +327,92 @@ public sealed class Compiler
             result.LoadedLibraryFiles.Count,
             result.EmittedFiles.Count);
         return result;
+    }
+
+    private static bool HasLegacyDecoratorDescriptorMember(IReadOnlyList<SourceModule> modules)
+    {
+        foreach (var module in modules)
+        {
+            if (StatementsContainLegacyDecoratorDescriptorMember(module.Syntax.Statements))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool StatementsContainLegacyDecoratorDescriptorMember(IReadOnlyList<StatementSyntax> statements)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case ClassDeclarationSyntax declaration:
+                    if (ClassContainsLegacyDecoratorDescriptorMember(declaration))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax { ModuleBlock: { } block }:
+                    if (StatementsContainLegacyDecoratorDescriptorMember(block.Statements))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case BlockSyntax block:
+                    if (StatementsContainLegacyDecoratorDescriptorMember(block.Statements))
+                    {
+                        return true;
+                    }
+
+                    break;
+                case FunctionDeclarationSyntax { Body: { } body }:
+                    if (StatementsContainLegacyDecoratorDescriptorMember(body.Statements))
+                    {
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ClassContainsLegacyDecoratorDescriptorMember(ClassDeclarationSyntax declaration)
+    {
+        foreach (var member in declaration.Members)
+        {
+            if (member.HasDecorators &&
+                member is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+            {
+                return true;
+            }
+
+            switch (member)
+            {
+                case MethodDeclarationSyntax { Body: { } body } when
+                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
+                    return true;
+                case ConstructorDeclarationSyntax { Body: { } body } when
+                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
+                    return true;
+                case GetAccessorDeclarationSyntax { Body: { } body } when
+                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
+                    return true;
+                case SetAccessorDeclarationSyntax { Body: { } body } when
+                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
+                    return true;
+                case ClassStaticBlockDeclarationSyntax { Body: { } body } when
+                    StatementsContainLegacyDecoratorDescriptorMember(body.Statements):
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
