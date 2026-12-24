@@ -5505,7 +5505,8 @@ public static class TypeRelations
             }
 
             sourceProperties ??= source.Properties;
-            if (!HasPropertyNamed(sourceProperties, targetProperty.Name))
+            if (!HasPropertyNamed(sourceProperties, targetProperty.Name) &&
+                !TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
             {
                 missingCount++;
             }
@@ -5518,7 +5519,9 @@ public static class TypeRelations
             for (var i = 0; i < targetProperties.Count; i++)
             {
                 var targetProperty = targetProperties[i];
-                if (targetProperty.IsOptional || HasPropertyNamed(sourceProperties!, targetProperty.Name))
+                if (targetProperty.IsOptional ||
+                    HasPropertyNamed(sourceProperties!, targetProperty.Name) ||
+                    TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out _))
                 {
                     continue;
                 }
@@ -5621,13 +5624,22 @@ public static class TypeRelations
         {
             var targetProperty = targetProperties[targetPropertyIndex];
             var sourceProperty = FindPropertyByName(sourceProperties!, targetProperty.Name);
+            TsType sourcePropertyTypeBound;
             if (sourceProperty is null)
             {
-                continue;
+                if (!TryGetFunctionLikeSyntheticPropertyType(source, targetProperty.Name, out var syntheticPropertyType))
+                {
+                    continue;
+                }
+
+                sourcePropertyTypeBound = syntheticPropertyType;
+            }
+            else
+            {
+                sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             }
 
             var methodLikePair = IsMethodLikeProperty(targetProperty);
-            var sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
@@ -6155,6 +6167,38 @@ public static class TypeRelations
         }
 
         return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getTypeOfPropertyOfType / apparent type of function and constructor objects. Callable and
+    // constructable object types satisfy the intrinsic Function name/length/prototype members
+    // even when those members are not listed in the object's own property table.
+    private static bool TryGetFunctionLikeSyntheticPropertyType(
+        ObjectType source,
+        string propertyName,
+        out TsType propertyType)
+    {
+        if (source.CallSignatures.Count == 0 && source.ConstructSignatures.Count == 0)
+        {
+            propertyType = PrimitiveType.Any;
+            return false;
+        }
+
+        switch (propertyName)
+        {
+            case "name":
+                propertyType = PrimitiveType.String;
+                return true;
+            case "length":
+                propertyType = PrimitiveType.Number;
+                return true;
+            case "prototype" when source.ConstructSignatures.Count > 0:
+                propertyType = source.ConstructSignatures[0].InstanceType;
+                return true;
+            default:
+                propertyType = PrimitiveType.Any;
+                return false;
+        }
     }
 
     private static TsProperty? FindPropertyByName(IReadOnlyList<TsProperty> properties, string name)
