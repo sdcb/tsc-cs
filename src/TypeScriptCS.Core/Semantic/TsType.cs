@@ -143,7 +143,8 @@ public sealed class TupleType(
     IReadOnlyList<TsType> elementTypes,
     bool isReadonly = false,
     IReadOnlyList<bool>? optionalElements = null,
-    IReadOnlyList<TsType>? declaredElementTypes = null) : TsType
+    IReadOnlyList<TsType>? declaredElementTypes = null,
+    IReadOnlyList<bool>? restElements = null) : TsType
 {
     public IReadOnlyList<TsType> ElementTypes { get; } = elementTypes;
 
@@ -155,11 +156,17 @@ public sealed class TupleType(
     /// <summary>Element types before the implicit <c>| undefined</c> added to optional elements.</summary>
     public IReadOnlyList<TsType>? DeclaredElementTypes { get; } = declaredElementTypes;
 
+    /// <summary>Per-element rest markers from tuple syntax such as <c>[string, ...number[]]</c>.</summary>
+    public IReadOnlyList<bool>? RestElements { get; } = restElements;
+
     public bool IsOptionalElement(int index) =>
         OptionalElements is not null && index >= 0 && index < OptionalElements.Count && OptionalElements[index];
 
+    public bool IsRestElement(int index) =>
+        RestElements is not null && index >= 0 && index < RestElements.Count && RestElements[index];
+
     public TupleType WithReadonly(bool isReadonly) =>
-        new(ElementTypes, isReadonly, OptionalElements, DeclaredElementTypes)
+        new(ElementTypes, isReadonly, OptionalElements, DeclaredElementTypes, RestElements)
         {
             AliasDisplayName = AliasDisplayName,
         };
@@ -1015,7 +1022,8 @@ public sealed record TsProperty(
     TextSpan? NameSpan = null,
     TextSpan? TypeSpan = null,
     CheckFlags CheckFlags = CheckFlags.None,
-    SyntaxNode? Declaration = null);
+    SyntaxNode? Declaration = null,
+    bool IsObjectLiteralDirectProperty = false);
 
 public sealed record IndexSignatureType(TsType KeyType, TsType ValueType, bool IsReadonly = false);
 
@@ -1041,6 +1049,9 @@ public sealed class ObjectType : TsType
     /// Its name is the property name and it is not a receiver for polymorphic <c>this</c>.
     /// </summary>
     internal bool IsSyntheticOverloadHolder { get; init; }
+
+    /// <summary>True for an object type produced directly from an object literal expression.</summary>
+    internal bool IsFreshLiteral { get; init; }
 
     public ObjectType(
         string? name,
@@ -1472,7 +1483,37 @@ public sealed class ObjectType : TsType
     }
 }
 
-public sealed record TypePredicateInfo(string ParameterName, TsType AssertedType);
+public enum TypePredicateKind
+{
+    This,
+    Identifier,
+    AssertsThis,
+    AssertsIdentifier,
+}
+
+public sealed record TypePredicateInfo(
+    string ParameterName,
+    TsType AssertedType,
+    TypePredicateKind Kind = TypePredicateKind.Identifier,
+    bool HasAssertedType = true)
+{
+    public bool IsAsserts => Kind is TypePredicateKind.AssertsThis or TypePredicateKind.AssertsIdentifier;
+
+    public bool IsAssertionCondition => IsAsserts && !HasAssertedType;
+
+    public static TypePredicateInfo FromSyntax(TypePredicateSyntax predicate, TsType? assertedType)
+    {
+        var isThis = predicate.ParameterName.Value == "this";
+        var kind = predicate.IsAsserts
+            ? isThis ? TypePredicateKind.AssertsThis : TypePredicateKind.AssertsIdentifier
+            : isThis ? TypePredicateKind.This : TypePredicateKind.Identifier;
+        return new TypePredicateInfo(
+            predicate.ParameterName.Value,
+            assertedType ?? PrimitiveType.Unknown,
+            kind,
+            HasAssertedType: assertedType is not null);
+    }
+}
 
 public sealed class FunctionType(
     IReadOnlyList<ParameterType> parameters,
@@ -1920,6 +1961,52 @@ public static class TypeRelations
             else
             {
                 counts[key] = remaining;
+            }
+        }
+    }
+
+    private sealed record ExpandedTupleInfo(
+        IReadOnlyList<TsType> Elements,
+        IReadOnlyList<bool> Optional,
+        int RestArrayIndex);
+
+    private static ExpandedTupleInfo ExpandTupleRestElements(TupleType tuple, int depth = 0)
+    {
+        var elements = new List<TsType>();
+        var optional = new List<bool>();
+        var restArrayIndex = -1;
+        Append(tuple, depth);
+        return new ExpandedTupleInfo(elements, optional, restArrayIndex);
+
+        void Append(TupleType current, int currentDepth)
+        {
+            if (currentDepth > 16)
+            {
+                for (var i = 0; i < current.ElementTypes.Count; i++)
+                {
+                    elements.Add(current.ElementTypes[i]);
+                    optional.Add(current.IsOptionalElement(i));
+                }
+
+                return;
+            }
+
+            for (var i = 0; i < current.ElementTypes.Count; i++)
+            {
+                var element = current.ElementTypes[i];
+                if (current.IsRestElement(i) && Materialize(element) is TupleType nested)
+                {
+                    Append(nested, currentDepth + 1);
+                    continue;
+                }
+
+                if (current.IsRestElement(i) && Materialize(element) is ArrayType)
+                {
+                    restArrayIndex = elements.Count;
+                }
+
+                elements.Add(element);
+                optional.Add(current.IsOptionalElement(i));
             }
         }
     }
@@ -2788,34 +2875,89 @@ public static class TypeRelations
 
                 if (target is TupleType targetTuple)
                 {
-                    var requiredTargetCount = 0;
-                    for (var requiredIndex = 0; requiredIndex < targetTuple.ElementTypes.Count; requiredIndex++)
+                    var sourceTupleInfo = ExpandTupleRestElements(sourceTuple);
+                    var targetTupleInfo = ExpandTupleRestElements(targetTuple);
+                    if (targetTupleInfo.RestArrayIndex >= 0)
                     {
-                        if (!targetTuple.IsOptionalElement(requiredIndex))
+                        var targetRestIndex = targetTupleInfo.RestArrayIndex;
+                        if (sourceTupleInfo.Elements.Count < targetRestIndex ||
+                            targetTupleInfo.Elements[targetRestIndex] is not ArrayType targetRestArray)
+                        {
+                            failure = new RelationFailure(
+                                Mismatch(source, target).Message,
+                                [$"  Target requires {targetTuple.ElementTypes.Count} element(s) but source may have fewer."]);
+                            return false;
+                        }
+
+                        for (var i = 0; i < targetRestIndex; i++)
+                        {
+                            if (!targetTupleInfo.Optional[i] && sourceTupleInfo.Optional[i])
+                            {
+                                failure = new RelationFailure(
+                                    Mismatch(source, target).Message,
+                                    [$"  Source provides no match for required element at position {i} in target."]);
+                                return false;
+                            }
+
+                            if (!IsAssignableTo(sourceTupleInfo.Elements[i], targetTupleInfo.Elements[i], active, out var prefixFailure))
+                            {
+                                failure = prefixFailure is null
+                                    ? Mismatch(source, target)
+                                    : new RelationFailure(
+                                        Mismatch(source, target).Message,
+                                        new[] { "  " + prefixFailure.Message }.Concat(prefixFailure.Chain.Select(static line => "  " + line)).ToArray());
+                                return false;
+                            }
+                        }
+
+                        for (var i = targetRestIndex; i < sourceTupleInfo.Elements.Count; i++)
+                        {
+                            var sourceElement = i == sourceTupleInfo.RestArrayIndex &&
+                                sourceTupleInfo.Elements[i] is ArrayType sourceRest
+                                ? sourceRest.ElementType
+                                : sourceTupleInfo.Elements[i];
+                            if (!IsAssignableTo(sourceElement, targetRestArray.ElementType, active, out var restFailure))
+                            {
+                                failure = restFailure is null
+                                    ? Mismatch(source, target)
+                                    : new RelationFailure(
+                                        Mismatch(source, target).Message,
+                                        new[] { "  " + restFailure.Message }.Concat(restFailure.Chain.Select(static line => "  " + line)).ToArray());
+                                return false;
+                            }
+                        }
+
+                        return true;
+                    }
+
+                    var requiredTargetCount = 0;
+                    for (var requiredIndex = 0; requiredIndex < targetTupleInfo.Elements.Count; requiredIndex++)
+                    {
+                        if (!targetTupleInfo.Optional[requiredIndex])
                         {
                             requiredTargetCount++;
                         }
                     }
 
-                    if (sourceTuple.ElementTypes.Count < requiredTargetCount)
+                    if (sourceTupleInfo.Elements.Count < requiredTargetCount)
                     {
                         failure = new RelationFailure(
                             Mismatch(source, target).Message,
-                            [$"  Target requires {targetTuple.ElementTypes.Count} element(s) but source may have fewer."]);
+                            [$"  Target requires {targetTupleInfo.Elements.Count} element(s) but source may have fewer."]);
                         return false;
                     }
 
-                    if (sourceTuple.ElementTypes.Count > targetTuple.ElementTypes.Count)
+                    if (sourceTupleInfo.Elements.Count > targetTupleInfo.Elements.Count)
                     {
                         failure = new RelationFailure(
                             Mismatch(source, target).Message,
-                            [$"  Source has {sourceTuple.ElementTypes.Count} element(s) but target allows only {targetTuple.ElementTypes.Count}."]);
+                            [$"  Source has {sourceTupleInfo.Elements.Count} element(s) but target allows only {targetTupleInfo.Elements.Count}."]);
                         return false;
                     }
 
-                    for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
+                    for (var i = 0; i < sourceTupleInfo.Elements.Count; i++)
                     {
-                        if (!targetTuple.IsOptionalElement(i) && sourceTuple.IsOptionalElement(i))
+                        if (!targetTupleInfo.Optional[i] && sourceTupleInfo.Optional[i])
                         {
                             failure = new RelationFailure(
                                 Mismatch(source, target).Message,
@@ -2823,7 +2965,7 @@ public static class TypeRelations
                             return false;
                         }
 
-                        if (!IsAssignableTo(sourceTuple.ElementTypes[i], targetTuple.ElementTypes[i], active, out var elementFailure))
+                        if (!IsAssignableTo(sourceTupleInfo.Elements[i], targetTupleInfo.Elements[i], active, out var elementFailure))
                         {
                             failure = elementFailure is null
                                 ? Mismatch(source, target)
@@ -4679,7 +4821,7 @@ public static class TypeRelations
                 continue;
             }
 
-            var methodLikePair = IsMethodLikeProperty(sourceProperty) && IsMethodLikeProperty(targetProperty);
+            var methodLikePair = IsMethodLikeProperty(targetProperty);
             var sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
@@ -4896,7 +5038,7 @@ public static class TypeRelations
 
         var returnType = Substitute(signature.ReturnType, mapping);
         var typePredicate = signature.TypePredicate is { } predicate
-            ? new TypePredicateInfo(predicate.ParameterName, Substitute(predicate.AssertedType, mapping))
+            ? predicate with { AssertedType = Substitute(predicate.AssertedType, mapping) }
             : null;
         return new FunctionType(
             parameters,
@@ -5163,7 +5305,29 @@ public static class TypeRelations
     }
 
     private static bool IsMethodLikeProperty(TsProperty property) =>
-        property.DeclarationName is null && property.NameSpan is null;
+        property.Declaration is MethodSignatureSyntax or MethodDeclarationSyntax ||
+        (property.Declaration is null && property.DeclarationName is null && property.NameSpan is null);
+
+    internal static bool IsAssignableToPropertyValue(TsType source, TsProperty targetProperty, TsType targetType)
+    {
+        if (IsMethodLikeProperty(targetProperty) &&
+            Materialize(source) is FunctionType sourceFunction &&
+            Materialize(targetType) is FunctionType targetFunction)
+        {
+            var active = new HashSet<ComparisonPair>(16);
+            if (IsFunctionAssignableTo(
+                    sourceFunction,
+                    targetFunction,
+                    active,
+                    out _,
+                    bivariantParameters: true))
+            {
+                return true;
+            }
+        }
+
+        return IsAssignableTo(source, targetType);
+    }
 
     private static bool HasPropertyNamed(IReadOnlyList<TsProperty> properties, string name)
     {
@@ -7372,7 +7536,7 @@ public static class TypeRelations
             typeParameters: typeParameters,
             typePredicate: function.TypePredicate is null
                 ? null
-                : new TypePredicateInfo(function.TypePredicate.ParameterName, Substitute(function.TypePredicate.AssertedType, mapping)),
+                : function.TypePredicate with { AssertedType = Substitute(function.TypePredicate.AssertedType, mapping) },
             aliasDisplayName: function.AliasDisplayName);
     }
 
@@ -7663,7 +7827,8 @@ public static class TypeRelations
                         substitutedTupleElements,
                         tuple.IsReadonly,
                         tuple.OptionalElements,
-                        substitutedDeclaredElements);
+                        substitutedDeclaredElements,
+                        tuple.RestElements);
                 case UnionType union:
                     var unionChanged = false;
                     var substitutedUnionTypes = new TsType[union.Types.Count];
@@ -8123,7 +8288,7 @@ public static class TypeRelations
                 var assertedType = Apply(typePredicate.AssertedType);
                 if (!ReferenceEquals(assertedType, typePredicate.AssertedType))
                 {
-                    typePredicate = new TypePredicateInfo(typePredicate.ParameterName, assertedType);
+                    typePredicate = typePredicate with { AssertedType = assertedType };
                     changed = true;
                 }
             }

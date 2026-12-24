@@ -717,6 +717,11 @@ internal static class TypeOperations
             var results = new List<TsType>();
             foreach (var member in precheckedIntersection.Types)
             {
+                if (!IndexedAccessTargetProvidesKey(member, index, 0))
+                {
+                    continue;
+                }
+
                 var resolved = ResolveIndexedAccess(new IndexedAccessType(member, index));
                 if (resolved is not null)
                 {
@@ -784,6 +789,11 @@ internal static class TypeOperations
             var results = new List<TsType>();
             foreach (var member in objectIntersection.Types)
             {
+                if (!IndexedAccessTargetProvidesKey(member, index, 0))
+                {
+                    continue;
+                }
+
                 var resolved = ResolveIndexedAccess(new IndexedAccessType(member, index));
                 if (resolved is not null)
                 {
@@ -884,6 +894,39 @@ internal static class TypeOperations
         }
 
         return null;
+    }
+
+    private static bool IndexedAccessTargetProvidesKey(TsType rawTarget, TsType rawIndex, int depth)
+    {
+        if (depth > 16 || !TryGetLiteralKey(rawIndex, out var keyName))
+        {
+            return true;
+        }
+
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is DeferredType or TypeParameterType or InferTypePlaceholder)
+        {
+            return true;
+        }
+
+        switch (target)
+        {
+            case ObjectType obj:
+                return obj.Properties.Any(property => property.Name == keyName) ||
+                    obj.GetIndexValueType(PrimitiveType.String) is not null ||
+                    int.TryParse(keyName, out _) && obj.GetIndexValueType(PrimitiveType.Number) is not null;
+            case UnionType union:
+                return union.Types.All(member => IndexedAccessTargetProvidesKey(member, rawIndex, depth + 1));
+            case IntersectionType intersection:
+                return intersection.Types.Any(member => IndexedAccessTargetProvidesKey(member, rawIndex, depth + 1));
+            case ArrayType:
+                return keyName == "length" || int.TryParse(keyName, out _);
+            case TupleType tuple:
+                return keyName == "length" ||
+                    int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count;
+            default:
+                return true;
+        }
     }
 
     public static TsType? ResolveConditional(ConditionalType conditional)
@@ -1522,7 +1565,7 @@ internal static class TypeOperations
             }
 
             var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || tuple.IsReadonly;
-            return new TupleType(elements, isReadonly);
+            return new TupleType(elements, isReadonly, restElements: tuple.RestElements);
         }
 
         if (source is ObjectType obj)
@@ -2009,14 +2052,37 @@ internal static class TypeOperations
 
         if (pattern is TupleType patternTuple)
         {
-            if (checkType is not TupleType checkTuple || checkTuple.ElementTypes.Count != patternTuple.ElementTypes.Count)
+            if (checkType is not TupleType checkTuple)
             {
                 return false;
             }
 
-            for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
+            var restIndex = FindTupleRestIndex(patternTuple);
+            var fixedCount = restIndex < 0 ? patternTuple.ElementTypes.Count : restIndex;
+            if (restIndex < 0 && checkTuple.ElementTypes.Count != patternTuple.ElementTypes.Count ||
+                checkTuple.ElementTypes.Count < fixedCount)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < fixedCount; i++)
             {
                 if (!InferFromPattern(checkTuple.ElementTypes[i], patternTuple.ElementTypes[i], bindings, sources))
+                {
+                    return false;
+                }
+            }
+
+            if (restIndex >= 0)
+            {
+                var remaining = new TsType[checkTuple.ElementTypes.Count - fixedCount];
+                for (var i = 0; i < remaining.Length; i++)
+                {
+                    remaining[i] = checkTuple.ElementTypes[fixedCount + i];
+                }
+
+                var restValue = new TupleType(remaining, checkTuple.IsReadonly);
+                if (!InferFromPattern(restValue, patternTuple.ElementTypes[restIndex], bindings, sources))
                 {
                     return false;
                 }
@@ -2078,6 +2144,24 @@ internal static class TypeOperations
         }
 
         return true;
+    }
+
+    internal static int FindTupleRestIndex(TupleType tuple)
+    {
+        if (tuple.RestElements is null)
+        {
+            return -1;
+        }
+
+        for (var i = 0; i < tuple.RestElements.Count && i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.RestElements[i])
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     [ThreadStatic]

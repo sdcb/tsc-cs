@@ -1615,12 +1615,40 @@ internal sealed class InferenceConditionalType(
             return;
         }
 
-        if (pattern is TupleType patternTuple && check is TupleType checkTupleSame &&
-            patternTuple.ElementTypes.Count == checkTupleSame.ElementTypes.Count)
+        if (pattern is TupleType patternTuple && check is TupleType checkTupleSame)
         {
-            for (var i = 0; i < patternTuple.ElementTypes.Count; i++)
+            var restIndex = TypeOperations.FindTupleRestIndex(patternTuple);
+            var fixedCount = restIndex < 0 ? patternTuple.ElementTypes.Count : restIndex;
+            if ((restIndex < 0 && patternTuple.ElementTypes.Count != checkTupleSame.ElementTypes.Count) ||
+                checkTupleSame.ElementTypes.Count < fixedCount)
+            {
+                return;
+            }
+
+            for (var i = 0; i < fixedCount; i++)
             {
                 BindInferTypes(checkTupleSame.ElementTypes[i], patternTuple.ElementTypes[i], bindings, visited, requiredIdentities, depth + 1);
+                if (requiredIdentities.All(bindings.ContainsKey))
+                {
+                    return;
+                }
+            }
+
+            if (restIndex >= 0)
+            {
+                var remaining = new TsType[checkTupleSame.ElementTypes.Count - fixedCount];
+                for (var i = 0; i < remaining.Length; i++)
+                {
+                    remaining[i] = checkTupleSame.ElementTypes[fixedCount + i];
+                }
+
+                BindInferTypes(
+                    new TupleType(remaining, checkTupleSame.IsReadonly),
+                    patternTuple.ElementTypes[restIndex],
+                    bindings,
+                    visited,
+                    requiredIdentities,
+                    depth + 1);
             }
 
             return;
@@ -1845,7 +1873,7 @@ public sealed class TypeResolver
             NamedTupleMemberSyntax named => named.IsOptional
                 ? new UnionType([ResolveType(named.Type, environment), PrimitiveType.Undefined])
                 : ResolveType(named.Type, environment),
-            TypePredicateSyntax => PrimitiveType.Boolean,
+            TypePredicateSyntax predicate => predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean,
             TemplateLiteralTypeSyntax template => ResolveTemplateLiteralType(template, environment),
             ImportTypeSyntax => ErrorType.Instance,
             _ => new OpaqueType(type.Text),
@@ -2034,7 +2062,9 @@ public sealed class TypeResolver
         var elementTypes = new List<TsType>(tuple.Elements.Count);
         var optionalElements = new List<bool>(tuple.Elements.Count);
         var declaredElementTypes = new List<TsType>(tuple.Elements.Count);
+        var restElements = new List<bool>(tuple.Elements.Count);
         var hasOptional = false;
+        var hasRest = false;
         var reportedRequiredAfterOptional = false;
         foreach (var element in tuple.Elements)
         {
@@ -2057,6 +2087,8 @@ public sealed class TypeResolver
             }
 
             var isRestElement = element is RestTypeSyntax or NamedTupleMemberSyntax { IsRest: true };
+            restElements.Add(isRestElement);
+            hasRest |= isRestElement;
             if (hasOptional && !isOptional && !isRestElement && !reportedRequiredAfterOptional)
             {
                 reportedRequiredAfterOptional = true;
@@ -2077,7 +2109,8 @@ public sealed class TypeResolver
             elementTypes,
             isReadonly,
             hasOptional ? optionalElements : null,
-            hasOptional ? declaredElementTypes : null);
+            hasOptional ? declaredElementTypes : null,
+            hasRest ? restElements : null);
     }
 
     internal NamespaceScope GetOrCreateNamespace(string name)
@@ -2562,10 +2595,10 @@ public sealed class TypeResolver
         TsType returnType;
         if (declaration.ReturnType is TypePredicateSyntax predicate)
         {
-            typePredicate = new TypePredicateInfo(
-                predicate.ParameterName.Value,
-                predicate.Type is null ? PrimitiveType.Unknown : ResolveType(predicate.Type, environment));
-            returnType = PrimitiveType.Boolean;
+            typePredicate = TypePredicateInfo.FromSyntax(
+                predicate,
+                predicate.Type is null ? null : ResolveType(predicate.Type, environment));
+            returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else if (declaration.ReturnType is not null)
         {
@@ -3083,12 +3116,12 @@ public sealed class TypeResolver
                         TsType returnType;
                         if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
                         {
-                            methodPredicate = new TypePredicateInfo(
-                                methodTypePredicate.ParameterName.Value,
+                            methodPredicate = TypePredicateInfo.FromSyntax(
+                                methodTypePredicate,
                                 methodTypePredicate.Type is null
-                                    ? PrimitiveType.Unknown
+                                    ? null
                                     : ResolveType(methodTypePredicate.Type, methodEnvironment));
-                            returnType = PrimitiveType.Boolean;
+                            returnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                         }
                         else
                         {
@@ -4683,10 +4716,10 @@ public sealed class TypeResolver
         TsType returnType;
         if (function.ReturnType is TypePredicateSyntax predicate)
         {
-            typePredicate = new TypePredicateInfo(
-                predicate.ParameterName.Value,
-                predicate.Type is null ? PrimitiveType.Unknown : ResolveType(predicate.Type, functionEnvironment));
-            returnType = PrimitiveType.Boolean;
+            typePredicate = TypePredicateInfo.FromSyntax(
+                predicate,
+                predicate.Type is null ? null : ResolveType(predicate.Type, functionEnvironment));
+            returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else
         {
@@ -6323,10 +6356,10 @@ public sealed class TypeResolver
                     TsType methodReturnType;
                     if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
                     {
-                        methodPredicate = new TypePredicateInfo(
-                            methodTypePredicate.ParameterName.Value,
-                            methodTypePredicate.Type is null ? PrimitiveType.Unknown : ResolveType(methodTypePredicate.Type, methodEnvironment));
-                        methodReturnType = PrimitiveType.Boolean;
+                        methodPredicate = TypePredicateInfo.FromSyntax(
+                            methodTypePredicate,
+                            methodTypePredicate.Type is null ? null : ResolveType(methodTypePredicate.Type, methodEnvironment));
+                        methodReturnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {
@@ -6359,10 +6392,10 @@ public sealed class TypeResolver
                     TsType callReturnType;
                     if (callSignature.ReturnType is TypePredicateSyntax callTypePredicate)
                     {
-                        callPredicate = new TypePredicateInfo(
-                            callTypePredicate.ParameterName.Value,
-                            callTypePredicate.Type is null ? PrimitiveType.Unknown : ResolveType(callTypePredicate.Type, callEnvironment));
-                        callReturnType = PrimitiveType.Boolean;
+                        callPredicate = TypePredicateInfo.FromSyntax(
+                            callTypePredicate,
+                            callTypePredicate.Type is null ? null : ResolveType(callTypePredicate.Type, callEnvironment));
+                        callReturnType = callTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {

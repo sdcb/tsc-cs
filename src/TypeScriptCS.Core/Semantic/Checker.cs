@@ -85,6 +85,7 @@ public sealed partial class Checker
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
     private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, List<VariableDeclarationSyntax>> _secondaryTopLevelVarDeclarations = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, Dictionary<string, TsType>> _functionExpandoProperties = new(ReferenceEqualityComparer.Instance);
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -217,6 +218,7 @@ public sealed partial class Checker
             if (!isBundledLibrary)
             {
                 CollectSecondaryTopLevelVarDeclarations();
+                CollectFunctionExpandoDeclarations();
                 ResolveTopLevelTypeAliases();
                 EnsureTopLevelBindingPatternValuesRegistered();
                 ResolveTopLevelValueTypes();
@@ -659,6 +661,57 @@ public sealed partial class Checker
         }
     }
 
+    private void CollectFunctionExpandoDeclarations()
+    {
+        for (var statementIndex = 0; statementIndex < _sourceFile.Statements.Count; statementIndex++)
+        {
+            if (_sourceFile.Statements[statementIndex] is not ExpressionStatementSyntax
+                {
+                    Expression: AssignmentExpressionSyntax
+                    {
+                        OperatorToken: SyntaxKind.EqualsToken,
+                        Left: var left,
+                        Right: var right,
+                    },
+                })
+            {
+                continue;
+            }
+
+            var unwrappedLeft = UnwrapParentheses(left);
+            if (unwrappedLeft is PropertyAccessExpressionSyntax access &&
+                TryGetFunctionExpandoTarget(access, out var symbol, out var propertyName))
+            {
+                var declaredType = right switch
+                {
+                    ParenthesizedExpressionSyntax parenthesized => InferSimpleExpandoType(parenthesized.Expression),
+                    _ => InferSimpleExpandoType(right),
+                };
+                if (!_functionExpandoProperties.TryGetValue(symbol, out var properties))
+                {
+                    properties = new Dictionary<string, TsType>(StringComparer.Ordinal);
+                    _functionExpandoProperties[symbol] = properties;
+                }
+
+                properties.TryAdd(propertyName, declaredType);
+            }
+        }
+    }
+
+    private static TsType InferSimpleExpandoType(ExpressionSyntax expression) => expression switch
+    {
+        LiteralExpressionSyntax literal => literal.Kind switch
+        {
+            SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
+            SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral => PrimitiveType.String,
+            SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression => PrimitiveType.Boolean,
+            SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
+            SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
+            _ => PrimitiveType.Any,
+        },
+        _ => PrimitiveType.Any,
+    };
+
     private void ResolveTopLevelValueTypes()
     {
         foreach (var symbol in _values.Values)
@@ -939,11 +992,29 @@ public sealed partial class Checker
                 CanReusePrecheckedTopLevelInitializer(declaration.Initializer) &&
                 declaration.Name is IdentifierNameSyntax)
             {
-                var flowType = declaredType is null || initializerType.IsAny || !initializerAssignable
-                    ? declaredType ?? initializerType
-                    : declaredType is IntersectionType
-                        ? declaredType
-                        : checkedInitializerType ?? initializerType;
+                TsType flowType;
+                if (declaredType is null)
+                {
+                    flowType = WidenFlowInitializerType(initializerType, symbol.Type, preserveInitializer: false);
+                    if (TypeRelations.Materialize(initializerType).IsAny ||
+                        !TypeRelations.IsAssignableTo(initializerType, symbol.Type))
+                    {
+                        flowType = symbol.Type;
+                    }
+                }
+                else if (initializerType.IsAny || !initializerAssignable)
+                {
+                    flowType = declaredType;
+                }
+                else if (declaredType is IntersectionType)
+                {
+                    flowType = declaredType;
+                }
+                else
+                {
+                    flowType = checkedInitializerType ?? initializerType;
+                }
+
                 _precheckedTopLevelInitializerTypes[declaration] = (initializerType, flowType);
             }
 
@@ -1247,10 +1318,10 @@ public sealed partial class Checker
         TsType returnType;
         if (declaration.ReturnType is TypePredicateSyntax predicate)
         {
-            typePredicate = new TypePredicateInfo(
-                predicate.ParameterName.Value,
-                predicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(predicate.Type, resolvedEnvironment));
-            returnType = PrimitiveType.Boolean;
+            typePredicate = TypePredicateInfo.FromSyntax(
+                predicate,
+                predicate.Type is null ? null : _resolver.ResolveType(predicate.Type, resolvedEnvironment));
+            returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else if (declaration.ReturnType is not null)
         {
@@ -4009,6 +4080,26 @@ public sealed partial class Checker
             return new ModuleNamespaceType(umdTarget, isTypeOnlyImport: false);
         }
 
+        if (TryLookupTypeIncludingGlobals(identifier.Value, out _))
+        {
+            if (IsES2015OrLaterConstructorName(identifier.Value))
+            {
+                Report(identifier.Span, 2585, DiagnosticMessages.Format(2585, identifier.Value));
+            }
+            else
+            {
+                Report(identifier.Span, 2693, DiagnosticMessages.Format(2693, identifier.Value));
+            }
+
+            return ErrorType.Instance;
+        }
+
+        if (GetSuggestedLibForNonExistentName(identifier.Value) is { } suggestedLib)
+        {
+            Report(identifier.Span, 2583, DiagnosticMessages.Format(2583, identifier.Value, suggestedLib));
+            return ErrorType.Instance;
+        }
+
         var missingNameCode = identifier.Value is "console" or "document" ? 2584 : 2304;
         var suggestion = missingNameCode == 2304 ? FindIdentifierSpellingSuggestion(identifier.Value) : null;
         if (suggestion is not null)
@@ -5104,6 +5195,12 @@ public sealed partial class Checker
 
         var mismatchCode = IsImportedCallee(call.Expression) ? 2322 : 2345;
         var invocationType = CheckInvocation(callee, call.Span, GetCallErrorSpan(call.Expression), invocationArguments, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew: false);
+        ApplyAssertionCallFlowEffects(
+            callee,
+            invocationArguments,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments);
         return NarrowTruthinessFilterResult(call, invocationType);
     }
 
@@ -9556,7 +9653,7 @@ public sealed partial class Checker
                     elementTypes.Add(inferredElement);
                 }
 
-                return new TupleType(elementTypes, tuple.IsReadonly, tuple.OptionalElements, tuple.DeclaredElementTypes);
+                return new TupleType(elementTypes, tuple.IsReadonly, tuple.OptionalElements, tuple.DeclaredElementTypes, tuple.RestElements);
             }
             case ObjectType obj:
             {
@@ -9696,7 +9793,8 @@ public sealed partial class Checker
                         tuple.ElementTypes.Select(element => RewriteReverseMappedTemplate(element, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray(),
                         tuple.IsReadonly,
                         tuple.OptionalElements,
-                        tuple.DeclaredElementTypes?.Select(element => RewriteReverseMappedTemplate(element, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray());
+                        tuple.DeclaredElementTypes?.Select(element => RewriteReverseMappedTemplate(element, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray(),
+                        tuple.RestElements);
                 case UnionType union:
                     return new UnionType(union.Types.Select(member => RewriteReverseMappedTemplate(member, constraintTarget, mappedParameter, placeholder, active, depth + 1)).ToArray());
                 case IntersectionType intersection:
@@ -9713,9 +9811,10 @@ public sealed partial class Checker
                         typeParameters: function.TypeParameters,
                         typePredicate: function.TypePredicate is null
                             ? null
-                            : new TypePredicateInfo(
-                                function.TypePredicate.ParameterName,
-                                RewriteReverseMappedTemplate(function.TypePredicate.AssertedType, constraintTarget, mappedParameter, placeholder, active, depth + 1)),
+                            : function.TypePredicate with
+                            {
+                                AssertedType = RewriteReverseMappedTemplate(function.TypePredicate.AssertedType, constraintTarget, mappedParameter, placeholder, active, depth + 1),
+                            },
                         aliasDisplayName: function.AliasDisplayName);
                 case ConstructorType constructor:
                     return new ConstructorType(
@@ -10475,9 +10574,10 @@ public sealed partial class Checker
                 var contextualReturn = TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.ReturnType, state.Mapping);
                 var contextualPredicate = parameterFunction.TypePredicate is null
                     ? null
-                    : new TypePredicateInfo(
-                        parameterFunction.TypePredicate.ParameterName,
-                        TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.TypePredicate.AssertedType, state.Mapping));
+                    : parameterFunction.TypePredicate with
+                    {
+                        AssertedType = TypeSubstitutionHelpers.SubstituteIfAffected(parameterFunction.TypePredicate.AssertedType, state.Mapping),
+                    };
                 contextualFunction = new FunctionType(
                     contextualParameters,
                     contextualReturn,
@@ -10619,9 +10719,10 @@ public sealed partial class Checker
         var returnType = MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.ReturnType, mapping));
         var typePredicate = function.TypePredicate is null
             ? null
-            : new TypePredicateInfo(
-                function.TypePredicate.ParameterName,
-                MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)));
+            : function.TypePredicate with
+            {
+                AssertedType = MaterializeNestedDeferredTypes(TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)),
+            };
         return new FunctionType(
             parameters,
             returnType,
@@ -10782,9 +10883,10 @@ public sealed partial class Checker
             typeParameters: [],
             typePredicate: function.TypePredicate is null
                 ? null
-                : new TypePredicateInfo(
-                    function.TypePredicate.ParameterName,
-                    TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)));
+                : function.TypePredicate with
+                {
+                    AssertedType = TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping),
+                });
     }
 
     private static TsType SubstituteFunctionResultType(
@@ -10853,7 +10955,7 @@ public sealed partial class Checker
                     }
 
                     return changed
-                        ? new TupleType(elements, tuple.IsReadonly, tuple.OptionalElements, declared)
+                        ? new TupleType(elements, tuple.IsReadonly, tuple.OptionalElements, declared, tuple.RestElements)
                         : tuple;
                 }
                 case UnionType union:
@@ -10917,7 +11019,7 @@ public sealed partial class Checker
                         changed |= !ReferenceEquals(assertedType, typePredicate.AssertedType);
                         predicate = ReferenceEquals(assertedType, typePredicate.AssertedType)
                             ? typePredicate
-                            : new TypePredicateInfo(typePredicate.ParameterName, assertedType);
+                            : typePredicate with { AssertedType = assertedType };
                     }
 
                     return changed
@@ -11449,6 +11551,123 @@ public sealed partial class Checker
             rawTarget is null ? null : TypeRelations.Materialize(rawTarget),
             0,
             sourceExpression);
+    }
+
+    // Provenance: internal/checker/relater.go hasExcessProperties. A fresh object literal
+    // keeps its freshness through assignment expressions, so outer assignments, initializers
+    // and return statements perform the same excess-property check as the inner literal.
+    private bool ReportFreshObjectLiteralExcessProperties(
+        TsType rawSource,
+        TsType rawTarget,
+        ExpressionSyntax? sourceExpression = null)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is ErrorType || target.IsAny ||
+            !TryGetContextualObjectType(target, out var targetObject, GetFreshObjectLiteralExpression(sourceExpression)))
+        {
+            return false;
+        }
+
+        var freshObjects = new List<ObjectType>();
+        CollectFreshObjectLiteralTypes(source, freshObjects, 0);
+        foreach (var obj in freshObjects)
+        {
+            foreach (var property in obj.Properties)
+            {
+                if (!property.IsObjectLiteralDirectProperty || property.NameSpan is not { } nameSpan)
+                {
+                    continue;
+                }
+
+                if (targetObject.Properties.Any(candidate => candidate.Name == property.Name) ||
+                    targetObject.GetIndexValueType(PrimitiveType.String) is not null ||
+                    IsNumericPropertyName(property.Name) && targetObject.GetIndexValueType(PrimitiveType.Number) is not null)
+                {
+                    continue;
+                }
+
+                if (!_diagnostics.Diagnostics.Any(diagnostic => diagnostic.Code == 2353 && diagnostic.Span == nameSpan))
+                {
+                    Report(nameSpan, 2353, DiagnosticMessages.Format(2353, property.Name, targetObject.DisplayName));
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void CollectFreshObjectLiteralTypes(
+        TsType rawType,
+        List<ObjectType> objects,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        switch (TypeRelations.Materialize(rawType))
+        {
+            case ObjectType { IsFreshLiteral: true } obj:
+                objects.Add(obj);
+                break;
+            case UnionType union:
+                foreach (var member in union.Types)
+                {
+                    CollectFreshObjectLiteralTypes(member, objects, depth + 1);
+                }
+
+                break;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectFreshObjectLiteralTypes(member, objects, depth + 1);
+                }
+
+                break;
+        }
+    }
+
+    private static ObjectLiteralExpressionSyntax? GetFreshObjectLiteralExpression(ExpressionSyntax? expression)
+    {
+        while (true)
+        {
+            expression = expression is null ? null : UnwrapParentheses(expression);
+            if (expression is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignment)
+            {
+                expression = assignment.Right;
+                continue;
+            }
+
+            return expression as ObjectLiteralExpressionSyntax;
+        }
+    }
+
+    private static bool IsNumericPropertyName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        var start = name[0] == '-' ? 1 : 0;
+        if (start == name.Length)
+        {
+            return false;
+        }
+
+        for (var i = start; i < name.Length; i++)
+        {
+            if (!char.IsDigit(name[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private bool IsFreshLiteralSourceExpression(
@@ -12158,6 +12377,13 @@ public sealed partial class Checker
             return narrowedPathType;
         }
 
+        if (_functionExpandoProperties.Count != 0 &&
+            TryGetFunctionExpandoTarget(access, out var expandoSymbol, out var expandoName) &&
+            TryGetFunctionExpandoProperty(expandoSymbol, expandoName, out var expandoType))
+        {
+            return expandoType;
+        }
+
         var propertyType = ResolvePropertyAccess(
             expressionType,
             access.Name.Value,
@@ -12649,6 +12875,18 @@ public sealed partial class Checker
                 return TryGetPrimitiveWrapperPropertyType("Object", PrimitiveType.Object, propertyName, out propertyType);
             case FunctionType:
             case ConstructorType:
+                if (TryGetFunctionLikePropertyType(propertyName, out propertyType))
+                {
+                    return true;
+                }
+
+                if (TryGetObjectPrototypePropertyType(propertyName, out propertyType))
+                {
+                    return true;
+                }
+
+                propertyType = PrimitiveType.Any;
+                return false;
             case EnumType:
                 propertyType = PrimitiveType.Any;
                 return true;
@@ -12843,12 +13081,12 @@ public sealed partial class Checker
             TsType returnType;
             if (method.ReturnType is TypePredicateSyntax typePredicate)
             {
-                predicate = new TypePredicateInfo(
-                    typePredicate.ParameterName.Value,
+                predicate = TypePredicateInfo.FromSyntax(
+                    typePredicate,
                     typePredicate.Type is null
-                        ? PrimitiveType.Unknown
+                        ? null
                         : resolver.ResolveType(typePredicate.Type, methodEnvironment));
-                returnType = PrimitiveType.Boolean;
+                returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
             }
             else
             {
@@ -13164,12 +13402,12 @@ public sealed partial class Checker
                 TsType returnType;
                 if (method.ReturnType is TypePredicateSyntax typePredicate)
                 {
-                    predicate = new TypePredicateInfo(
-                        typePredicate.ParameterName.Value,
+                    predicate = TypePredicateInfo.FromSyntax(
+                        typePredicate,
                         typePredicate.Type is null
-                            ? PrimitiveType.Unknown
+                            ? null
                             : methodResolver.ResolveType(typePredicate.Type, methodEnvironment));
-                    returnType = PrimitiveType.Boolean;
+                    returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                 }
                 else
                 {
@@ -13342,12 +13580,6 @@ public sealed partial class Checker
         if (propertyName == "length")
         {
             propertyType = PrimitiveType.Number;
-            return true;
-        }
-
-        if (propertyName == "name")
-        {
-            propertyType = PrimitiveType.String;
             return true;
         }
 
@@ -14403,6 +14635,11 @@ public sealed partial class Checker
 
         var checkedRightType = target.Type is not null ? WidenForAssignment(rightType, target.Type) : rightType;
         var relationFailed = target.Type is not null && !TypeRelations.IsAssignableTo(checkedRightType, target.Type);
+        if (!relationFailed && !hadContextualError && target.Type is not null)
+        {
+            hadContextualError = ReportFreshObjectLiteralExcessProperties(rightType, target.Type, assignment.Right);
+        }
+
         if (relationFailed && !hadContextualError)
         {
             var displayedRightType = GetFreshLiteralRelationDisplayType(
@@ -14429,6 +14666,12 @@ public sealed partial class Checker
             {
                 _flow.Paths[path] = WidenForAssignment(rightType, target.Type);
             }
+        }
+
+        if (leftExpression is PropertyAccessExpressionSyntax expandoAccess &&
+            TryGetFunctionExpandoTarget(expandoAccess, out var expandoSymbol, out var expandoName))
+        {
+            RecordFunctionExpandoProperty(expandoSymbol, expandoName, rightType);
         }
 
         return rightType;
@@ -14468,13 +14711,27 @@ public sealed partial class Checker
         if (expression is PropertyAccessExpressionSyntax access)
         {
             var baseType = CheckExpression(access.Expression);
-            var targetType = ResolvePropertyAccess(
-                baseType,
-                access.Name.Value,
-                access.Name.Span,
-                access.Expression.Span,
-                GetExpressionDisplayName(access.Expression));
             var hasExplicitProperty = TryGetPropertyMetadataForWrite(baseType, access.Name.Value, out _);
+            TsType targetType;
+            if (!hasExplicitProperty &&
+                TryGetFunctionExpandoTarget(access, out var expandoSymbol, out var expandoName))
+            {
+                if (!TryGetPropertyType(baseType, expandoName, out targetType) &&
+                    !TryGetFunctionExpandoProperty(expandoSymbol, expandoName, out targetType))
+                {
+                    targetType = PrimitiveType.Any;
+                }
+            }
+            else
+            {
+                targetType = ResolvePropertyAccess(
+                    baseType,
+                    access.Name.Value,
+                    access.Name.Span,
+                    access.Expression.Span,
+                    GetExpressionDisplayName(access.Expression));
+            }
+
             var isReadonlyProperty = hasExplicitProperty && IsReadonlyPropertyWriteTarget(access, baseType, access.Name.Value);
             if (!hasExplicitProperty &&
                 TryGetReadonlyIndexSignatureForPropertyWrite(baseType, access.Name.Value, out var readonlyIndexOwner))
@@ -14502,6 +14759,47 @@ public sealed partial class Checker
 
         var fallbackType = CheckExpression(expression);
         return (fallbackType, null, null, false, default, null);
+    }
+
+    private bool TryGetFunctionExpandoTarget(
+        PropertyAccessExpressionSyntax access,
+        out ValueSymbol symbol,
+        out string propertyName)
+    {
+        propertyName = access.Name.Value;
+        if (UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var candidate) &&
+            candidate.FunctionDeclaration is not null)
+        {
+            symbol = candidate;
+            return true;
+        }
+
+        symbol = null!;
+        return false;
+    }
+
+    private bool TryGetFunctionExpandoProperty(ValueSymbol symbol, string propertyName, out TsType type)
+    {
+        if (_functionExpandoProperties.TryGetValue(symbol, out var properties) &&
+            properties.TryGetValue(propertyName, out type!))
+        {
+            return true;
+        }
+
+        type = null!;
+        return false;
+    }
+
+    private void RecordFunctionExpandoProperty(ValueSymbol symbol, string propertyName, TsType type)
+    {
+        if (!_functionExpandoProperties.TryGetValue(symbol, out var properties))
+        {
+            properties = new Dictionary<string, TsType>(StringComparer.Ordinal);
+            _functionExpandoProperties[symbol] = properties;
+        }
+
+        properties[propertyName] = WidenForAssignment(type, PrimitiveType.Any);
     }
 
     // Provenance: internal/checker/checker.go isAssignmentToReadonlyEntity. Property writes
@@ -14710,9 +15008,10 @@ public sealed partial class Checker
             var mappedReturnType = TypeRelations.Materialize(TypeRelations.Substitute(contextualType.ReturnType, contextualMapping));
             var mappedPredicate = contextualType.TypePredicate is null
                 ? null
-                : new TypePredicateInfo(
-                    contextualType.TypePredicate.ParameterName,
-                    TypeRelations.Materialize(TypeRelations.Substitute(contextualType.TypePredicate.AssertedType, contextualMapping)));
+                : contextualType.TypePredicate with
+                {
+                    AssertedType = TypeRelations.Materialize(TypeRelations.Substitute(contextualType.TypePredicate.AssertedType, contextualMapping)),
+                };
             contextualType = new FunctionType(
                 mappedParameters,
                 mappedReturnType,
@@ -14771,9 +15070,9 @@ public sealed partial class Checker
         TypePredicateInfo? typePredicate = null;
         if (arrow.ReturnType is TypePredicateSyntax predicate)
         {
-            typePredicate = new TypePredicateInfo(
-                predicate.ParameterName.Value,
-                predicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(predicate.Type, environment));
+            typePredicate = TypePredicateInfo.FromSyntax(
+                predicate,
+                predicate.Type is null ? null : _resolver.ResolveType(predicate.Type, environment));
         }
 
         var previousReturn = _currentReturnType;
@@ -16070,6 +16369,33 @@ public sealed partial class Checker
         if (TryLookupProgramGlobalValue(name, out var programGlobal))
         {
             symbol = programGlobal;
+            return true;
+        }
+
+        symbol = null!;
+        return false;
+    }
+
+    private bool TryLookupTypeIncludingGlobals(string name, out TypeSymbol symbol)
+    {
+        if (LookupLocalType(name) is { } localType)
+        {
+            symbol = localType;
+            return true;
+        }
+
+        if (_types.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
+        if (_libraries is not null && _libraries.TryGetType(name, out symbol!))
+        {
+            return true;
+        }
+
+        if (_linkContext is not null && GetProgramGlobalScope().Types.TryGetValue(name, out symbol!))
+        {
             return true;
         }
 

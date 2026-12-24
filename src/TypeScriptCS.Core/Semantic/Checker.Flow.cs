@@ -3165,6 +3165,11 @@ public sealed partial class Checker
             return false;
         }
 
+        if (!predicate.HasAssertedType)
+        {
+            return false;
+        }
+
         argument = call.Arguments[0];
         var asserted = predicate.AssertedType;
         if (function.TypeParameters.Count > 0)
@@ -3175,7 +3180,10 @@ public sealed partial class Checker
             var argumentTypes = new TsType[call.Arguments.Count];
             for (var i = 0; i < call.Arguments.Count; i++)
             {
-                argumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i]);
+                var preserveConstInference = i < function.Parameters.Count &&
+                    function.Parameters[i].Type is TypeParameterType { Identity: TypeParameterSyntax syntax } &&
+                    (syntax.Modifiers & SyntaxModifiers.Const) != 0;
+                argumentTypes[i] = ResolveFlowExpressionType(state, call.Arguments[i], preserveConstInference);
             }
 
             var mapping = BindGenericParameters(function.TypeParameters, explicitTypeArguments, function.Parameters, argumentTypes);
@@ -3186,7 +3194,152 @@ public sealed partial class Checker
         return true;
     }
 
-    private TsType ResolveFlowExpressionType(FlowState state, ExpressionSyntax expression)
+    private void ApplyAssertionCallFlowEffects(
+        TsType rawCallee,
+        IReadOnlyList<ExpressionSyntax> invocationArguments,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments)
+    {
+        if (_diagnosticSuppressionDepth > 0 ||
+            invocationArguments.Count == 0 ||
+            !TryGetAssertionSignature(
+                rawCallee,
+                argumentTypes,
+                explicitTypeArguments,
+                inferredTypeArguments,
+                out var function,
+                out var predicate))
+        {
+            return;
+        }
+
+        var parameterIndex = -1;
+        for (var i = 0; i < function.Parameters.Count; i++)
+        {
+            if (function.Parameters[i].Name == predicate.ParameterName)
+            {
+                parameterIndex = i;
+                break;
+            }
+        }
+
+        if (parameterIndex < 0 || parameterIndex >= invocationArguments.Count)
+        {
+            return;
+        }
+
+        var argumentExpression = invocationArguments[parameterIndex];
+        if (predicate.IsAssertionCondition)
+        {
+            // `asserts condition` invokes the current flow checker on the asserted expression.
+            ApplyNarrowing(_flow, argumentExpression, whenTrue: true);
+            return;
+        }
+
+        if (TryGetStructuralFlowPath(argumentExpression, out var path) && path.Root is not null)
+        {
+            NarrowFlowPath(
+                _flow,
+                path,
+                type => NarrowTypeForTypePredicate(type, predicate.AssertedType, whenTrue: true));
+        }
+    }
+
+    private bool TryGetAssertionSignature(
+        TsType rawCallee,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        out FunctionType function,
+        out TypePredicateInfo predicate)
+    {
+        foreach (var candidate in EnumerateCallSignatures(TypeRelations.Materialize(rawCallee)))
+        {
+            if (candidate.TypePredicate is not { IsAsserts: true } candidatePredicate)
+            {
+                continue;
+            }
+
+            if (candidate.TypeParameters.Count == 0)
+            {
+                if (!ArgumentsAssignable(candidate.Parameters, argumentTypes))
+                {
+                    continue;
+                }
+
+                function = candidate;
+                predicate = candidatePredicate;
+                return true;
+            }
+
+            if (!TryMatchSignature(
+                    candidate.TypeParameters,
+                    candidate.Parameters,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    out var mapping,
+                    out var substitutedParameters) ||
+                !ArgumentsAssignable(substitutedParameters, argumentTypes))
+            {
+                continue;
+            }
+
+            function = candidate;
+            predicate = mapping is null
+                ? candidatePredicate
+                : candidatePredicate with
+                {
+                    AssertedType = TypeRelations.Materialize(
+                        TypeRelations.Substitute(candidatePredicate.AssertedType, mapping)),
+                };
+            return true;
+        }
+
+        function = null!;
+        predicate = null!;
+        return false;
+
+        static IEnumerable<FunctionType> EnumerateCallSignatures(TsType rawType)
+        {
+            switch (TypeRelations.Materialize(rawType))
+            {
+                case FunctionType direct:
+                    yield return direct;
+                    break;
+                case ObjectType { CallSignatures.Count: > 0 } callable:
+                    foreach (var signature in callable.CallSignatures)
+                    {
+                        yield return signature;
+                    }
+
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        foreach (var signature in EnumerateCallSignatures(member))
+                        {
+                            yield return signature;
+                        }
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        foreach (var signature in EnumerateCallSignatures(member))
+                        {
+                            yield return signature;
+                        }
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private TsType ResolveFlowExpressionType(FlowState state, ExpressionSyntax expression, bool preserveConstInference = false)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -3205,7 +3358,40 @@ public sealed partial class Checker
             return exists ? propertyType : PrimitiveType.Any;
         }
 
-        return PrimitiveType.Any;
+        if (expression is LiteralExpressionSyntax literal)
+        {
+            return ResolveLiteral(literal);
+        }
+
+        if (expression is ArrayLiteralExpressionSyntax array &&
+            array.Elements.All(static element => element is not SpreadElementSyntax and not OmittedExpressionSyntax))
+        {
+            var elementTypes = array.Elements
+                .Select(element => ResolveFlowExpressionType(state, element, preserveConstInference))
+                .ToArray();
+            if (preserveConstInference)
+            {
+                return new TupleType(elementTypes);
+            }
+
+            var elementType = elementTypes.Length == 0
+                ? PrimitiveType.Any
+                : CreateCollapsedUnion(elementTypes.Select(WidenType));
+            return new ArrayType(elementType);
+        }
+
+        var previousFlow = _flow;
+        _flow = state.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            return CheckExpression(expression);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
     }
 
     private static TsType NarrowTypeForTypePredicate(

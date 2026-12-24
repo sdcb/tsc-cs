@@ -196,6 +196,14 @@ public sealed partial class Checker
         return null;
     }
 
+    private static string? GetSuggestedLibForNonExistentName(string name) =>
+        PropertyFeatureMap.TryGetValue(name, out var entries) && entries.Length > 0
+            ? entries[0].Lib
+            : null;
+
+    private static bool IsES2015OrLaterConstructorName(string name) =>
+        name is "Promise" or "Symbol" or "Map" or "WeakMap" or "Set" or "WeakSet";
+
     private static string? GetFeatureMapTypeName(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
@@ -321,7 +329,8 @@ public sealed partial class Checker
                     tuple.ElementTypes.Select(WidenType).ToArray(),
                     tuple.IsReadonly,
                     tuple.OptionalElements,
-                    tuple.DeclaredElementTypes?.Select(WidenType).ToArray());
+                    tuple.DeclaredElementTypes?.Select(WidenType).ToArray(),
+                    tuple.RestElements);
             case UnionType union:
                 if (!union.Types.Any(RequiresWidening))
                 {
@@ -545,6 +554,14 @@ public sealed partial class Checker
             {
                 var callType = CheckCall(call, materializedContext);
                 return new ContextCheckResult(callType, false);
+            }
+
+            if (expression is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignment)
+            {
+                var assignmentType = CheckExpression(assignment, materializedContext);
+                var excessError = TypeRelations.IsAssignableTo(assignmentType, materializedContext) &&
+                    ReportFreshObjectLiteralExcessProperties(assignmentType, materializedContext, assignment);
+                return new ContextCheckResult(assignmentType, excessError);
             }
 
             if (expression is TemplateExpressionSyntax templateExpression)
@@ -1781,7 +1798,7 @@ public sealed partial class Checker
             var assertedType = isUnion
                 ? CreateContextualUnionType([leftAssertedType, rightAssertedType])
                 : CreateContextualIntersectionType([leftAssertedType, rightAssertedType]);
-            typePredicate = new TypePredicateInfo(leftPredicate.ParameterName, assertedType);
+            typePredicate = leftPredicate with { AssertedType = assertedType };
         }
 
         return new FunctionType(
@@ -3266,7 +3283,8 @@ public sealed partial class Checker
                 {
                     hadError = true;
                 }
-                else if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveValueType, validationType))
+                else if (validationType is not null &&
+                    !TypeRelations.IsAssignableToPropertyValue(effectiveValueType, targetProperty, validationType))
                 {
                     if (effectiveReportMemberErrors)
                     {
@@ -3298,7 +3316,13 @@ public sealed partial class Checker
                 }
             }
 
-            SetProperty(new TsProperty(name, effectiveValueType, false, inConstContext));
+            SetProperty(new TsProperty(
+                name,
+                effectiveValueType,
+                false,
+                inConstContext,
+                NameSpan: nameSpan,
+                IsObjectLiteralDirectProperty: true));
             propertySpans[name] = nameSpan;
         }
 
@@ -3308,6 +3332,7 @@ public sealed partial class Checker
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
+                    CheckComputedPropertyName(property.Name);
                     CheckProperty(elementIndex, property.Name, property.Initializer, property.Name.Span);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
@@ -3331,7 +3356,8 @@ public sealed partial class Checker
                     }
                     else if (targetProperty is not null)
                     {
-                        if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveShorthandType, validationType))
+                        if (validationType is not null &&
+                            !TypeRelations.IsAssignableToPropertyValue(effectiveShorthandType, targetProperty, validationType))
                         {
                             if (effectiveReportMemberErrors)
                             {
@@ -3359,11 +3385,18 @@ public sealed partial class Checker
                         }
                     }
 
-                    SetProperty(new TsProperty(shorthand.Name.Value, effectiveShorthandType, false, inConstContext));
+                    SetProperty(new TsProperty(
+                        shorthand.Name.Value,
+                        effectiveShorthandType,
+                        false,
+                        inConstContext,
+                        NameSpan: shorthand.Name.Span,
+                        IsObjectLiteralDirectProperty: true));
                     propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
                     break;
                 case MethodDeclarationSyntax method:
                     {
+                        CheckComputedPropertyName(method.Name);
                         var methodName = GetPropertyName(method.Name);
                         var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
                         var contextualMethodType = contextualMethodProperty is not null
@@ -3392,10 +3425,10 @@ public sealed partial class Checker
                         TsType? explicitReturnType = null;
                         if (method.ReturnType is TypePredicateSyntax typePredicate)
                         {
-                            methodTypePredicate = new TypePredicateInfo(
-                                typePredicate.ParameterName.Value,
-                                typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
-                            explicitReturnType = PrimitiveType.Boolean;
+                            methodTypePredicate = TypePredicateInfo.FromSyntax(
+                                typePredicate,
+                                typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                            explicitReturnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                         }
                         else if (method.ReturnType is not null)
                         {
@@ -3457,11 +3490,14 @@ public sealed partial class Checker
                             methodName,
                             methodFunctionType,
                             method.IsOptional,
-                            inConstContext));
+                            inConstContext,
+                            NameSpan: method.Name.Span,
+                            IsObjectLiteralDirectProperty: true));
                         propertySpans[methodName] = method.Name.Span;
                         break;
                     }
                 case GetAccessorDeclarationSyntax getter:
+                    CheckComputedPropertyName(getter.Name);
                     var getterName = GetPropertyName(getter.Name);
                     if (_checkedObjectLiteralGetters.Add(getter))
                     {
@@ -3471,14 +3507,27 @@ public sealed partial class Checker
                     var getterType = getter.ReturnType is null
                         ? PrimitiveType.Any
                         : _resolver.ResolveType(getter.ReturnType, CurrentTypeEnvironment);
-                    SetProperty(new TsProperty(getterName, getterType, false, true));
+                    SetProperty(new TsProperty(
+                        getterName,
+                        getterType,
+                        false,
+                        true,
+                        NameSpan: getter.Name.Span,
+                        IsObjectLiteralDirectProperty: true));
                     propertySpans[getterName] = getter.Name.Span;
                     break;
                 case SetAccessorDeclarationSyntax setter:
+                    CheckComputedPropertyName(setter.Name);
                     var setterName = GetPropertyName(setter.Name);
                     if (!properties.Any(existing => existing.Name == setterName))
                     {
-                        SetProperty(new TsProperty(setterName, PrimitiveType.Undefined, false, false));
+                        SetProperty(new TsProperty(
+                            setterName,
+                            PrimitiveType.Undefined,
+                            false,
+                            false,
+                            NameSpan: setter.Name.Span,
+                            IsObjectLiteralDirectProperty: true));
                     }
 
                     propertySpans[setterName] = setter.Name.Span;
@@ -3503,7 +3552,7 @@ public sealed partial class Checker
                             }
 
                             directExcessSpans.Remove(spreadProperty.Name);
-                            SetProperty(spreadProperty);
+                            SetProperty(spreadProperty with { IsObjectLiteralDirectProperty = false });
                         }
                     }
                     else if (!hasSpreadAny &&
@@ -3534,7 +3583,7 @@ public sealed partial class Checker
         TsType resultType;
         if (spreadUnionMembers is null)
         {
-            resultType = new ObjectType(null, () => properties);
+            resultType = new ObjectType(null, () => properties) { IsFreshLiteral = true };
         }
         else
         {
@@ -3557,11 +3606,11 @@ public sealed partial class Checker
                     }
                 }
 
-                variants.Add(new ObjectType(null, () => variantProperties));
+                variants.Add(new ObjectType(null, () => variantProperties) { IsFreshLiteral = true });
             }
 
             resultType = variants.Count == 0
-                ? new ObjectType(null, () => properties)
+                ? new ObjectType(null, () => properties) { IsFreshLiteral = true }
                 : variants.Count == 1
                     ? variants[0]
                     : new UnionType(variants);
@@ -4128,16 +4177,19 @@ public sealed partial class Checker
         _ => Unquote(name.Value),
     };
 
+    private void CheckComputedPropertyName(NameSyntax name)
+    {
+        if (name is ComputedPropertyNameSyntax computed)
+        {
+            _ = CheckExpression(computed.Expression);
+        }
+    }
+
     // Provenance: pinned typescript-go internal/checker/grammarchecks.go
     // checkGrammarObjectLiteralExpression and checker.go checkAccessorDeclaration.
     private void CheckObjectLiteralGetterDiagnostics(GetAccessorDeclarationSyntax getter)
     {
         ReportInvalidObjectLiteralGetterModifiers(getter);
-
-        if (getter.Name is ComputedPropertyNameSyntax computed)
-        {
-            _ = CheckExpression(computed.Expression);
-        }
 
         if (getter.Body is not null &&
             !BlockContainsExplicitReturn(getter.Body) &&
@@ -6066,10 +6118,10 @@ public sealed partial class Checker
                     TsType returnType;
                     if (method.ReturnType is TypePredicateSyntax typePredicate)
                     {
-                        methodPredicate = new TypePredicateInfo(
-                            typePredicate.ParameterName.Value,
-                            typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
-                        returnType = PrimitiveType.Boolean;
+                        methodPredicate = TypePredicateInfo.FromSyntax(
+                            typePredicate,
+                            typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                        returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {
@@ -6143,10 +6195,10 @@ public sealed partial class Checker
             TsType returnType;
             if (arrow.ReturnType is TypePredicateSyntax typePredicate)
             {
-                predicate = new TypePredicateInfo(
-                    typePredicate.ParameterName.Value,
-                    typePredicate.Type is null ? PrimitiveType.Unknown : _resolver.ResolveType(typePredicate.Type, arrowEnvironment));
-                returnType = PrimitiveType.Boolean;
+                predicate = TypePredicateInfo.FromSyntax(
+                    typePredicate,
+                    typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, arrowEnvironment));
+                returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
             }
             else
             {
