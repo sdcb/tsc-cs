@@ -4804,14 +4804,19 @@ public static class TypeRelations
             return true;
         }
 
+        var displayTargetSignatures = targetSignatures;
         if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
         {
             sourceSignatures = EraseCallSignatureGenerics(sourceSignatures);
             targetSignatures = EraseCallSignatureGenerics(targetSignatures);
         }
 
-        foreach (var targetSignature in targetSignatures)
+        for (var targetIndex = 0; targetIndex < targetSignatures.Count; targetIndex++)
         {
+            var targetSignature = targetSignatures[targetIndex];
+            var displayTargetSignature = targetIndex < displayTargetSignatures.Count
+                ? displayTargetSignatures[targetIndex]
+                : targetSignature;
             RelationFailure? matchFailure = null;
             var matched = false;
             foreach (var sourceSignature in sourceSignatures)
@@ -4832,7 +4837,7 @@ public static class TypeRelations
                 {
                     failure = new RelationFailure(
                         Mismatch(sourceDisplay, targetDisplay).Message,
-                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchCallSignature(targetSignature)}'."]);
+                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchCallSignature(displayTargetSignature)}'."]);
                 }
 
                 return false;
@@ -4858,14 +4863,19 @@ public static class TypeRelations
             return true;
         }
 
+        var displayTargetSignatures = targetSignatures;
         if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
         {
             sourceSignatures = EraseConstructSignatureGenerics(sourceSignatures);
             targetSignatures = EraseConstructSignatureGenerics(targetSignatures);
         }
 
-        foreach (var targetSignature in targetSignatures)
+        for (var targetIndex = 0; targetIndex < targetSignatures.Count; targetIndex++)
         {
+            var targetSignature = targetSignatures[targetIndex];
+            var displayTargetSignature = targetIndex < displayTargetSignatures.Count
+                ? displayTargetSignatures[targetIndex]
+                : targetSignature;
             RelationFailure? matchFailure = null;
             var matched = false;
             foreach (var sourceSignature in sourceSignatures)
@@ -4886,7 +4896,7 @@ public static class TypeRelations
                 {
                     failure = new RelationFailure(
                         Mismatch(sourceDisplay, targetDisplay).Message,
-                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(targetSignature)}'."]);
+                        [$"  Type '{sourceDisplay.DisplayName}' provides no match for the signature '{FormatNoMatchConstructSignature(displayTargetSignature)}'."]);
                 }
 
                 return false;

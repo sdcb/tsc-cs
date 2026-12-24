@@ -155,6 +155,22 @@ public sealed class MappedUnionCompatibilityRegressionTests
         Assert.Empty(diagnostics);
     }
 
+    [Fact]
+    public void PreservesGenericConstructSignatureInNoMatchDiagnostic()
+    {
+        var diagnostics = CompileCheck("""
+            interface Pair<T, U> { one: T; two?: U }
+            declare const value: Pair<number, string>;
+            declare let target: { new <Tnumber>(param: Tnumber): any };
+            target = value;
+            """);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Contains("provides no match for the signature 'new <Tnumber>(param: Tnumber): any'.", diagnostic.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("new (param: any): any", diagnostic.Message, StringComparison.Ordinal);
+    }
+
     private sealed record CheckedDiagnostic(int Line, int Column, int Code, string Message);
 
     private static IReadOnlyList<CheckedDiagnostic> CompileCheck(string source)
