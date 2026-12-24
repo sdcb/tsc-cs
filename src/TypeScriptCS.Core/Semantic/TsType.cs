@@ -2372,6 +2372,7 @@ public static class TypeRelations
         }
 
         if (target is MappedType targetRawMapped && sourceMapped is null &&
+            IsGenericMappedTargetOverTypeParameter(targetRawMapped) &&
             source is not TypeParameterType && !IsEmptyObjectType(source) && source is not MappedType)
         {
             return RelateSourceToGenericMappedTarget(source, targetRawMapped, active, out failure);
@@ -3607,6 +3608,9 @@ public static class TypeRelations
         failure = Mismatch(source, target);
         return false;
     }
+
+    private static bool IsGenericMappedTargetOverTypeParameter(MappedType mapped) =>
+        Materialize(mapped.Constraint) is KeyOfType { Target: TypeParameterType };
 
     private static TsType GetKeyOfTypeWithoutIndexSignatures(TsType source)
     {
