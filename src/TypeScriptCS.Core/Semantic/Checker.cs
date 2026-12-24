@@ -5890,7 +5890,9 @@ public sealed partial class Checker
             return CheckLongLogicalChain(nodes, SyntaxKind.AmpersandAmpersandToken, contextualType);
         }
 
-        var left = CheckExpression(nodes[^1].Left);
+        var left = contextualType is null
+            ? CheckExpression(nodes[^1].Left)
+            : CheckExpressionWithContextPropagated(nodes[^1].Left, contextualType).Type;
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             left = CheckLogicalAndWithLeft(nodes[i], left, i == 0 ? contextualType : null);
@@ -5945,7 +5947,9 @@ public sealed partial class Checker
             return CheckLongLogicalChain(nodes, SyntaxKind.BarBarToken, contextualType);
         }
 
-        var left = CheckExpression(nodes[^1].Left);
+        var left = contextualType is null
+            ? CheckExpression(nodes[^1].Left)
+            : CheckExpressionWithContextPropagated(nodes[^1].Left, contextualType).Type;
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             left = CheckLogicalOrWithLeft(nodes[i], left, i == 0 ? contextualType : null);
@@ -6120,7 +6124,9 @@ public sealed partial class Checker
 
     private TsType CheckNullishCoalesce(BinaryExpressionSyntax expression, TsType? contextualType = null)
     {
-        var left = CheckExpression(expression.Left);
+        var left = contextualType is null
+            ? CheckExpression(expression.Left)
+            : CheckExpressionWithContextPropagated(expression.Left, contextualType).Type;
         var nonNullishLeft = RemoveNullish(left);
         var afterLeft = _flow.Clone();
         _flow = NarrowToNullish(afterLeft, expression.Left);
@@ -6499,7 +6505,17 @@ public sealed partial class Checker
         }
 
         var mismatchCode = IsImportedCallee(call.Expression) ? 2322 : 2345;
-        var invocationType = CheckInvocation(callee, call.Span, GetCallErrorSpan(call.Expression), invocationArguments, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew: false);
+        var invocationType = CheckInvocation(
+            callee,
+            call.Span,
+            GetCallErrorSpan(call.Expression),
+            invocationArguments,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments,
+            mismatchCode,
+            isNew: false,
+            contextualReturnType);
         ApplyAssertionCallFlowEffects(
             callee,
             invocationArguments,
@@ -8598,7 +8614,8 @@ public sealed partial class Checker
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         int mismatchCode,
-        bool isNew)
+        bool isNew,
+        TsType? contextualReturnType = null)
     {
         callee = TypeRelations.Materialize(callee);
         var isTypeParameterCallee = callee is TypeParameterType;
@@ -8637,7 +8654,16 @@ public sealed partial class Checker
             case ObjectType objectType:
                 if (!isNew && objectType.CallSignatures.Count > 0)
                 {
-                    return InvokeOverloads(objectType.CallSignatures, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
+                    return InvokeOverloads(
+                        objectType.CallSignatures,
+                        callSpan,
+                        calleeSpan,
+                        argumentExpressions,
+                        argumentTypes,
+                        explicitTypeArguments,
+                        inferredTypeArguments,
+                        mismatchCode,
+                        contextualReturnType);
                 }
 
                 if (isNew && objectType.ConstructSignatures.Count > 0)
@@ -8678,10 +8704,10 @@ public sealed partial class Checker
 
                 if (callables.Length == 1)
                 {
-                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew);
+                    return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType);
                 }
 
-                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew)));
+                return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType)));
             default:
                 return PrimitiveType.Any;
         }
@@ -8916,11 +8942,21 @@ public sealed partial class Checker
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
-        int mismatchCode)
+        int mismatchCode,
+        TsType? contextualReturnType = null)
     {
         foreach (var signature in signatures)
         {
-            if (TryMatchSignature(signature.TypeParameters, signature.Parameters, argumentTypes, explicitTypeArguments, inferredTypeArguments, out var mapping, out var substitutedParameters) &&
+            if (TryMatchSignature(
+                    signature.TypeParameters,
+                    signature.Parameters,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    out var mapping,
+                    out var substitutedParameters,
+                    signature.ReturnType,
+                    contextualReturnType) &&
                 ArgumentsAssignable(substitutedParameters, argumentTypes))
             {
                 return SubstituteFunctionResultType(signature.ReturnType, mapping);

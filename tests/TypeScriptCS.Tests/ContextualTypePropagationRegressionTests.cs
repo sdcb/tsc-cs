@@ -219,4 +219,31 @@ public sealed class ContextualTypePropagationRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void LogicalOperandsForwardReturnContextToGenericOverloads()
+    {
+        const string source = """
+            interface Element { tag: string }
+            interface HtmlElement extends Element { style: object }
+            interface Queryable {
+              query<K extends 'div' | 'span'>(selector: K): { div: HtmlElement; span: HtmlElement }[K] | null;
+              query<E extends Element = Element>(selector: string): E | null;
+            }
+            declare const queryable: Queryable;
+            declare const fallback: HtmlElement;
+            export function fromOr(): HtmlElement {
+              return queryable.query(`[${'x'}]`) || fallback;
+            }
+            export function fromNullish(): HtmlElement {
+              return queryable.query(`[${'x'}]`) ?? fallback;
+            }
+            declare function id<T extends Element = Element>(): T;
+            export function fromAnd(): HtmlElement {
+              return id() && fallback;
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

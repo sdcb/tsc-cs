@@ -818,6 +818,15 @@ public sealed partial class Checker
                     whenTrue.HadError || whenFalse.HadError);
             }
 
+            if (expression is BinaryExpressionSyntax logicalBinary &&
+                logicalBinary.OperatorToken is
+                    SyntaxKind.AmpersandAmpersandToken or
+                    SyntaxKind.BarBarToken or
+                    SyntaxKind.QuestionQuestionToken)
+            {
+                return new ContextCheckResult(CheckBinary(logicalBinary, materializedContext), false);
+            }
+
             if (expression is ArrayLiteralExpressionSyntax derivedArrayLiteral &&
                 materializedContext is ObjectType arrayDerivedContext &&
                 arrayDerivedContext.ArrayElementType is { } derivedElementContext &&
