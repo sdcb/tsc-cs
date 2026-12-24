@@ -97,6 +97,7 @@ public sealed partial class Checker
     private readonly BundledLibraryLoader? _libraries;
     private TsType _currentReturnType = PrimitiveType.Any;
     private TsType? _currentAsyncReturnType;
+    private TsType? _currentAsyncReturnExpressionContext;
     private bool _currentReturnTypeIsContextual;
     private bool _currentReturnTypeWasInferred;
     private bool _hasReturnValue;
@@ -2089,6 +2090,11 @@ public sealed partial class Checker
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
         var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
+        var asyncReturnExpressionContext = isAsync &&
+            asyncReturnType is not null &&
+            (declaration.ReturnType is not null || contextualType is not null)
+            ? CreateAsyncReturnExpressionContext(bodyReturnType)
+            : null;
         // Provenance: upstream checks function expression return expressions against the
         // contextual signature return type (checkFunctionExpression -> getContextualType).
         // Arrows already propagate this context; apply the same rule to unannotated
@@ -2233,6 +2239,7 @@ public sealed partial class Checker
         var previousFlow = _flow;
         var previousReturn = _currentReturnType;
         var previousAsyncReturn = _currentAsyncReturnType;
+        var previousAsyncReturnExpressionContext = _currentAsyncReturnExpressionContext;
         var previousContextualReturn = _currentReturnTypeIsContextual;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
@@ -2247,6 +2254,7 @@ public sealed partial class Checker
         SeedCapturedParameterNarrowings(previousFlow, functionFlow, functionScope, hoisted.Values);
         _currentReturnType = isConstructor ? PrimitiveType.Any : contextualReturnType ?? bodyReturnType;
         _currentAsyncReturnType = isConstructor ? null : asyncReturnType;
+        _currentAsyncReturnExpressionContext = isConstructor ? null : asyncReturnExpressionContext;
         _currentReturnTypeIsContextual = contextualReturnType is not null;
         _currentReturnTypeWasInferred = collectInferredReturns;
         List<TsType>? collectedReturnTypes = null;
@@ -2318,6 +2326,7 @@ public sealed partial class Checker
             _flow = previousFlow;
             _currentReturnType = previousReturn;
             _currentAsyncReturnType = previousAsyncReturn;
+            _currentAsyncReturnExpressionContext = previousAsyncReturnExpressionContext;
             _currentReturnTypeIsContextual = previousContextualReturn;
             _currentReturnTypeWasInferred = previousInferredReturn;
             if (collectInferredReturns)
@@ -2373,6 +2382,28 @@ public sealed partial class Checker
             {
                 ["T"] = awaited,
             });
+    }
+
+    private TsType CreateAsyncReturnExpressionContext(TsType awaitedType)
+    {
+        TsType promiseLikeType;
+        if (_libraries is not null &&
+            _libraries.TryGetType("PromiseLike", out var libraryPromiseLike) &&
+            libraryPromiseLike is InterfaceSymbol promiseLikeInterface)
+        {
+            promiseLikeType = promiseLikeInterface.Instantiate([awaitedType]);
+        }
+        else
+        {
+            promiseLikeType = new ObjectType(
+                $"PromiseLike<{awaitedType.DisplayName}>",
+                typeArguments: new Dictionary<string, TsType>(StringComparer.Ordinal)
+                {
+                    ["T"] = awaitedType,
+                });
+        }
+
+        return new UnionType([awaitedType, promiseLikeType]);
     }
 
     private static bool IsPromiseReturnType(TsType rawType)
@@ -4163,6 +4194,7 @@ public sealed partial class Checker
         var returnTargetType = _inGeneratorFunction
             ? GetGeneratorValueReturnType(_currentReturnType)
             : _currentReturnType;
+        var returnExpressionContext = _currentAsyncReturnExpressionContext ?? returnTargetType;
         if (statement.Expression is null)
         {
             if (_currentReturnTypeWasInferred)
@@ -4215,7 +4247,7 @@ public sealed partial class Checker
         {
             var contextualResult = CheckExpressionWithContextPropagated(
                 statement.Expression,
-                returnTargetType,
+                returnExpressionContext,
                 reportContextualMismatches: !_currentReturnTypeIsContextual);
             expressionType = contextualResult.Type;
             returnCheckHadError = contextualResult.HadError;
@@ -6629,7 +6661,7 @@ public sealed partial class Checker
             {
                 foreach (var candidate in overloadedCallee.CallSignatures)
                 {
-                    var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+                    var required = GetMinimumArgumentCount(candidate.Parameters);
                     var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
                     if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
                     {
@@ -6646,7 +6678,7 @@ public sealed partial class Checker
             {
                 foreach (var candidate in overloadedCallee.ConstructSignatures)
                 {
-                    var required = candidate.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+                    var required = GetMinimumArgumentCount(candidate.Parameters);
                     var candidateHasRest = candidate.Parameters.LastOrDefault()?.IsRest == true;
                     if (arguments.Count >= required && (candidateHasRest || arguments.Count <= candidate.Parameters.Count))
                     {
@@ -9216,7 +9248,7 @@ public sealed partial class Checker
             return false;
         }
 
-        var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+        var required = GetMinimumArgumentCount(parameters);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
         {
@@ -13643,6 +13675,36 @@ public sealed partial class Checker
         return elementType;
     }
 
+    // Provenance: pinned typescript-go internal/checker/relater.go getMinArgumentCountEx.
+    // Trailing required parameters whose type includes void may be omitted at call sites.
+    private static int GetMinimumArgumentCount(IReadOnlyList<ParameterType> parameters)
+    {
+        var minimum = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+        for (var i = minimum - 1; i >= 0; i--)
+        {
+            if (!ParameterTypeIncludesVoid(parameters[i].Type))
+            {
+                break;
+            }
+
+            minimum = i;
+        }
+
+        return minimum;
+    }
+
+    private static bool ParameterTypeIncludesVoid(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "void" })
+        {
+            return true;
+        }
+
+        return type is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "void" });
+    }
+
     private bool CheckArguments(
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
@@ -13653,7 +13715,7 @@ public sealed partial class Checker
         bool elaborateArrayLiterals = true)
     {
         var hadError = false;
-        var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+        var required = GetMinimumArgumentCount(parameters);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
@@ -17827,6 +17889,7 @@ public sealed partial class Checker
 
         var previousReturn = _currentReturnType;
         var previousAsyncReturn = _currentAsyncReturnType;
+        var previousAsyncReturnExpressionContext = _currentAsyncReturnExpressionContext;
         var previousContextualReturn = _currentReturnTypeIsContextual;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
@@ -17844,9 +17907,13 @@ public sealed partial class Checker
         var bodyReturnType = isAsync && declaredReturnType is not null
             ? UnwrapAwaitType(declaredReturnType)
             : declaredReturnType ?? PrimitiveType.Any;
-        _currentReturnType = bodyReturnType;
-        _currentAsyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
+        var asyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
             ? declaredReturnType
+            : null;
+        _currentReturnType = bodyReturnType;
+        _currentAsyncReturnType = asyncReturnType;
+        _currentAsyncReturnExpressionContext = asyncReturnType is not null
+            ? CreateAsyncReturnExpressionContext(bodyReturnType)
             : null;
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         var collectInferredReturns = explicitReturnType is null &&
@@ -17873,7 +17940,9 @@ public sealed partial class Checker
         {
             if (arrow.Body is ExpressionSyntax bodyExpression)
             {
-                var expressionContext = declaredReturnType is null ? null : bodyReturnType;
+                var expressionContext = declaredReturnType is null
+                    ? null
+                    : _currentAsyncReturnExpressionContext ?? bodyReturnType;
                 var expressionType = expressionContext is null
                     ? CheckExpression(bodyExpression)
                     : CheckExpressionWithContextPropagated(
@@ -17883,7 +17952,10 @@ public sealed partial class Checker
                 propagationFlow = _flow.Clone();
                 if (explicitReturnType is not null)
                 {
-                    if (!IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType))
+                    var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType);
+                    var matchesAsyncPromiseReturn = _currentAsyncReturnType is not null &&
+                        IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, _currentAsyncReturnType);
+                    if (!matchesDeclaredReturn && !matchesAsyncPromiseReturn)
                     {
                         var displayedExpressionType = GetFreshLiteralRelationDisplayType(
                             expressionType,
@@ -17971,6 +18043,7 @@ public sealed partial class Checker
             _constructorWritablePropertyNames = previousConstructorWritablePropertyNames;
             _currentReturnType = previousReturn;
             _currentAsyncReturnType = previousAsyncReturn;
+            _currentAsyncReturnExpressionContext = previousAsyncReturnExpressionContext;
             _currentReturnTypeIsContextual = previousContextualReturn;
             _currentReturnTypeWasInferred = previousInferredReturn;
             if (collectInferredReturns)
