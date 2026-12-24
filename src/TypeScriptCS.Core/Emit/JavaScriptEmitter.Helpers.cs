@@ -36,6 +36,7 @@ public sealed partial class JavaScriptEmitter
         bool HasAsyncSyntax,
         bool HasImportSyntax,
         bool HasOptionalChainSyntax,
+        bool HasNullishCoalescingSyntax,
         bool HasLogicalAssignmentSyntax,
         bool HasNamespaceDeclaration,
         bool NeedsReservedIdentifiers);
@@ -385,6 +386,8 @@ public sealed partial class JavaScriptEmitter
             _legacyFunctionBodyDepth = 0;
         }
 
+        PrepareOptionalChainNullish(sourceFile, features);
+
         if (features.HasLogicalAssignmentSyntax && !_options.IsTargetAtLeast(2021))
         {
             PrepareLogicalAssignments(sourceFile);
@@ -410,6 +413,7 @@ public sealed partial class JavaScriptEmitter
         var hasAsync = false;
         var hasImport = false;
         var hasOptionalChain = false;
+        var hasNullishCoalescing = false;
         var hasLogicalAssignment = false;
         var mayHaveNamespace = false;
 
@@ -428,9 +432,15 @@ public sealed partial class JavaScriptEmitter
                     {
                         hasOptionalChain = true;
                     }
-                    else if (index + 2 < bytes.Length &&
-                             bytes[index + 1] == (byte)'?' &&
-                             bytes[index + 2] == (byte)'=')
+
+                    if (index + 1 < bytes.Length && bytes[index + 1] == (byte)'?')
+                    {
+                        hasNullishCoalescing = true;
+                    }
+
+                    if (index + 2 < bytes.Length &&
+                        bytes[index + 1] == (byte)'?' &&
+                        bytes[index + 2] == (byte)'=')
                     {
                         hasLogicalAssignment = true;
                     }
@@ -507,6 +517,7 @@ public sealed partial class JavaScriptEmitter
             hasUsing && !_options.IsTargetEsNext ||
             _options.IsCommonJs && sourceFile.IsExternalModule ||
             hasOptionalChain && !_options.IsTargetAtLeast(2020) ||
+            hasNullishCoalescing && !_options.IsTargetAtLeast(2020) ||
             hasLogicalAssignment && !_options.IsTargetAtLeast(2021) ||
             hasAsync && ShouldDownlevelAsyncFunctions;
         return new PreAnalyzeFeatures(
@@ -517,6 +528,7 @@ public sealed partial class JavaScriptEmitter
             hasAsync,
             hasImport,
             hasOptionalChain,
+            hasNullishCoalescing,
             hasLogicalAssignment,
             hasNamespace,
             needsReservedIdentifiers);
@@ -594,17 +606,12 @@ public sealed partial class JavaScriptEmitter
     private void ResetLogicalAssignmentFeatures()
     {
         _logicalCaptureTemps.Clear();
-        _logicalResultTemps.Clear();
         _logicalAssignmentTempDeclarations.Clear();
-        _nullishTempDeclarations.Clear();
         _pendingNullishAssignments.Clear();
         _pendingLogicalCaptures.Clear();
         _pendingLogicalCaptureSet.Clear();
         _logicalPendingScopes.Clear();
-        _scopedNullishTempDeclarations.Clear();
         _scopedLogicalTempDeclarations.Clear();
-        _scopedLogicalTempSequences.Clear();
-        _topLevelLogicalTempSequence = null;
         _logicalFunctionScope = null;
     }
 

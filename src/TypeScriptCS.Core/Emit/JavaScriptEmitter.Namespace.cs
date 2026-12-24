@@ -916,6 +916,7 @@ public sealed partial class JavaScriptEmitter
 
             _writer.WriteLine(") {");
             _writer.Indent();
+            EmitScopeTempDeclarations(block);
             var childNestedDeclarations = new HashSet<string>(StringComparer.Ordinal);
             _blockScopedStatementDepth++;
             foreach (var statement in block.Statements)

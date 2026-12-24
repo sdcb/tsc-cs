@@ -1738,6 +1738,8 @@ public sealed partial class JavaScriptEmitter
         _writer.Write("constructor(");
         _writer.WriteLine(") {");
         _writer.Indent();
+        EmitScopeTempDeclarations(classNode);
+        EmitHoistedParameterPrologues(classNode);
         if (isDerived)
         {
             _writer.WriteLine("super(...arguments);");
@@ -1815,18 +1817,19 @@ public sealed partial class JavaScriptEmitter
         _writer.WriteLine(" {");
         _writer.Indent();
         var objectRestScope = PushObjectRestScopeForBlock(body);
+        EmitScopeTempDeclarations(body);
         if (_objectRestTransformActive)
         {
             PrepareObjectRestAssignmentsForBlock(body);
             EmitObjectRestHoistedTempDeclaration(GetObjectRestHoistedTemps(body));
         }
 
+        EmitHoistedParameterPrologues(body);
         var objectRestPlan = GetObjectRestParameterPlanForBlock(body);
         if (objectRestPlan is not null)
         {
             EmitObjectRestParameterPrologues(objectRestPlan);
         }
-
         EmitDeferredClassScopeTempDeclarations(body.Statements);
         PushCjsShadowScope(constructor.Parameters);
         var firstStatement = firstBodyStatement;
@@ -2161,6 +2164,7 @@ public sealed partial class JavaScriptEmitter
         _replaceThisWith = plan.ConstructorTempName ?? plan.ClassName;
         _writer.WriteLine("(() => {");
         _writer.Indent();
+        EmitScopeTempDeclarations(staticBlock.Body);
         _classStaticBlockAwaitDepth++;
         try
         {

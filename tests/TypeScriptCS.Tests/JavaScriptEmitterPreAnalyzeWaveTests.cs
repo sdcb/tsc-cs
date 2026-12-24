@@ -241,8 +241,9 @@ public sealed class JavaScriptEmitterPreAnalyzeWaveTests
         Assert.Equal(
             Lines(
                 "\"use strict\";",
+                "var _a;",
                 "const _optionalReceiver = 0;",
-                "((_optionalReceiver_1) => _optionalReceiver_1 === null || _optionalReceiver_1 === void 0 ? void 0 : _optionalReceiver_1.x)(getObj());"),
+                "(_a = getObj()) === null || _a === void 0 ? void 0 : _a.x;"),
             Emit(source, new JavaScriptEmitOptions("esnext", "es2019")));
     }
 

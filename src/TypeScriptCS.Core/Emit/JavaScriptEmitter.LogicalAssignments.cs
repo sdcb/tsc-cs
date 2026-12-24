@@ -12,34 +12,19 @@ public sealed partial class JavaScriptEmitter
     private readonly List<ExpressionSyntax> _pendingLogicalCaptures = [];
     private readonly HashSet<SyntaxNode> _pendingLogicalCaptureSet = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<BlockSyntax, List<string>> _scopedNullishTempDeclarations = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<object, List<string>> _scopedNullishTempDeclarations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations = new(ReferenceEqualityComparer.Instance);
     private BlockSyntax? _logicalFunctionScope;
-
-    private sealed class LogicalTempScope
-    {
-        public int NextIndex;
-        public HashSet<string> GeneratedNames { get; } = new(StringComparer.Ordinal);
-    }
-
-    private readonly Dictionary<BlockSyntax, LogicalTempScope> _scopedLogicalTempSequences =
-        new(ReferenceEqualityComparer.Instance);
-    private LogicalTempScope? _topLevelLogicalTempSequence;
 
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
     {
         _logicalCaptureTemps.Clear();
-        _logicalResultTemps.Clear();
         _logicalAssignmentTempDeclarations.Clear();
-        _nullishTempDeclarations.Clear();
         _pendingNullishAssignments.Clear();
         _pendingLogicalCaptures.Clear();
         _pendingLogicalCaptureSet.Clear();
         _logicalPendingScopes.Clear();
-        _scopedNullishTempDeclarations.Clear();
         _scopedLogicalTempDeclarations.Clear();
-        _scopedLogicalTempSequences.Clear();
-        _topLevelLogicalTempSequence = null;
         _logicalFunctionScope = null;
 
         // The pinned estransforms chain applies the ES2021 logical-assignment transformer for
@@ -54,23 +39,20 @@ public sealed partial class JavaScriptEmitter
             VisitLogicalStatement(statement);
         }
 
-        // Printer-generated names for the later ES2020 nullish pass are numbered ahead of the
-        // ES2021 logical-assignment captures and emitted as a separate leading declaration group.
+        // The ES2020 nullish pass allocates names ahead of logical-assignment captures.
+        // Normal planning already populated these entries; keep a fallback for malformed or
+        // synthetic trees that bypassed the nullish pre-pass.
         if (!_options.IsTargetAtLeast(2020))
         {
             foreach (var assignment in _pendingNullishAssignments)
             {
-                var temp = AllocateLogicalTempName(_logicalPendingScopes[assignment]);
-                if (_logicalPendingScopes.TryGetValue(assignment, out var scope) && scope is not null)
+                if (!_logicalResultTemps.ContainsKey(assignment))
                 {
-                    AddScopedTemp(_scopedNullishTempDeclarations, scope, temp);
+                    var scope = _logicalPendingScopes.TryGetValue(assignment, out var pendingScope)
+                        ? pendingScope
+                        : null;
+                    _logicalResultTemps[assignment] = AllocateNullishTempNameForScope(scope);
                 }
-                else
-                {
-                    _nullishTempDeclarations.Add(temp);
-                }
-
-                _logicalResultTemps[assignment] = temp;
             }
         }
 
@@ -92,41 +74,7 @@ public sealed partial class JavaScriptEmitter
 
     private string AllocateLogicalTempName(BlockSyntax? scope)
     {
-        var state = scope is null
-            ? (_topLevelLogicalTempSequence ??= new LogicalTempScope())
-            : GetScopedLogicalTempSequence(scope);
-        while (true)
-        {
-            var index = state.NextIndex++;
-            if (IsReservedTempSlot(index))
-            {
-                continue;
-            }
-
-            var name = FormatTempVariableName(index);
-            // User identifiers and class-feature temporaries are file-level reservations.
-            // Logical-assignment temporaries are local to their function scope and may reuse
-            // the same short names in sibling/nested scopes, matching the oracle name generator.
-            if (_reservedIdentifiers.Contains(name) ||
-                (scope is null && _objectRestFileHoistedTempNames.Contains(name)) ||
-                !state.GeneratedNames.Add(name))
-            {
-                continue;
-            }
-
-            return name;
-        }
-    }
-
-    private LogicalTempScope GetScopedLogicalTempSequence(BlockSyntax scope)
-    {
-        if (!_scopedLogicalTempSequences.TryGetValue(scope, out var state))
-        {
-            state = new LogicalTempScope();
-            _scopedLogicalTempSequences[scope] = state;
-        }
-
-        return state;
+        return AllocateLegacyTempName(scope);
     }
 
     private static void AddScopedTemp(Dictionary<BlockSyntax, List<string>> scopes, BlockSyntax block, string temp)
@@ -142,44 +90,14 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitScopedLogicalTempDeclarations(BlockSyntax block)
     {
-        _scopedNullishTempDeclarations.TryGetValue(block, out var nullish);
-        _scopedLogicalTempDeclarations.TryGetValue(block, out var logical);
-        if (nullish is null && logical is null)
-        {
-            return;
-        }
-
-        var names = new List<string>((nullish?.Count ?? 0) + (logical?.Count ?? 0));
-        if (nullish is not null)
-        {
-            names.AddRange(nullish);
-        }
-
-        if (logical is not null)
-        {
-            names.AddRange(logical);
-        }
-
-        _writer.Write("var ");
-        _writer.Write(string.Join(", ", names));
-        _writer.WriteLine(";");
+        EmitScopeTempDeclarations(block);
     }
 
     private void EmitLogicalTempDeclarations()
     {
-        if (_nullishTempDeclarations.Count > 0)
-        {
-            _writer.Write("var ");
-            _writer.Write(string.Join(", ", _nullishTempDeclarations));
-            _writer.WriteLine(";");
-        }
-
-        if (_logicalAssignmentTempDeclarations.Count > 0)
-        {
-            _writer.Write("var ");
-            _writer.Write(string.Join(", ", _logicalAssignmentTempDeclarations));
-            _writer.WriteLine(";");
-        }
+        EmitOptionalChainTempDeclarations();
+        WriteTempDeclarationLine(_nullishTempDeclarations);
+        WriteTempDeclarationLine(_logicalAssignmentTempDeclarations);
     }
 
     private bool TryWriteLoweredLogicalAssignment(AssignmentExpressionSyntax assignment)

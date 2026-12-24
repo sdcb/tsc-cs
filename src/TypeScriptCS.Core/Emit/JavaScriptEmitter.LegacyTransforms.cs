@@ -287,9 +287,46 @@ public sealed partial class JavaScriptEmitter
             hoisted.Count > 0
                 ? hoisted
                 : null;
-        if (!hasObjectRestPrologues && objectRestHoistedTemps is null)
+        var hasLegacy2020Temps = HasScopeLegacyTemps(arrow);
+        if (!hasObjectRestPrologues && objectRestHoistedTemps is null && !hasLegacy2020Temps)
         {
             WriteAsyncAwaiterExpression(thisArg, body, argumentsCapture);
+            return;
+        }
+
+        var bodyStartLine = body.Source.GetLinePosition(body.Span.Start).Line;
+        var bodyEndOffset = body.Span.Length > 0 ? body.Span.End - 1 : body.Span.Start;
+        var bodyEndLine = body.Source.GetLinePosition(Math.Max(0, bodyEndOffset)).Line;
+        var arrowTokenPosition = FindArrowTokenPosition(arrow);
+        var hasLeadingComments = arrowTokenPosition >= 0 &&
+                                 FindCommentsBetween(arrow, arrowTokenPosition + 2, body.Span.Start).Count > 0;
+        if (hasLegacy2020Temps &&
+            !hasObjectRestPrologues &&
+            objectRestHoistedTemps is null &&
+            bodyStartLine == bodyEndLine &&
+            !hasLeadingComments)
+        {
+            WriteHelperReference(EmitHelperKind.Awaiter);
+            _writer.Write('(');
+            _writer.Write(thisArg);
+            _writer.Write(", void 0, void 0, function* () { ");
+            var previousCaptureCompact = _asyncArgumentsCaptureName;
+            _asyncArgumentsCaptureName = argumentsCapture;
+            _asyncAwaitDownlevelDepth++;
+            try
+            {
+                EmitScopeTempDeclarations(arrow, singleLine: true);
+                EmitHoistedParameterPrologues(arrow, singleLine: true);
+                _writer.Write("return ");
+                WriteExpression(body);
+                _writer.Write("; })");
+            }
+            finally
+            {
+                _asyncAwaitDownlevelDepth--;
+                _asyncArgumentsCaptureName = previousCaptureCompact;
+            }
+
             return;
         }
 
@@ -310,11 +347,13 @@ public sealed partial class JavaScriptEmitter
         _asyncAwaitDownlevelDepth++;
         try
         {
+            EmitScopeTempDeclarations(arrow);
             if (objectRestHoistedTemps is not null)
             {
                 EmitObjectRestHoistedTempDeclaration(objectRestHoistedTemps);
             }
 
+            EmitHoistedParameterPrologues(arrow);
             if (hasObjectRestPrologues)
             {
                 EmitObjectRestParameterPrologues(objectRestPlan);

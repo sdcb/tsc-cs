@@ -184,10 +184,12 @@ public sealed partial class JavaScriptEmitter
         if (scope.LogicalScopeBlock is { } block)
         {
             return (_scopedLogicalTempDeclarations.TryGetValue(block, out var logicalNames) && logicalNames.Contains(name)) ||
+                (_scopedOptionalChainTempDeclarations.TryGetValue(block, out var optionalNames) && optionalNames.Contains(name)) ||
                 (_scopedNullishTempDeclarations.TryGetValue(block, out var nullishNames) && nullishNames.Contains(name));
         }
 
         return _logicalAssignmentTempDeclarations.Contains(name) ||
+            _optionalChainTempDeclarations.Contains(name) ||
             _nullishTempDeclarations.Contains(name);
     }
 
