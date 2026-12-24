@@ -589,8 +589,10 @@ public sealed partial class Checker
     {
         foreach (var statement in _sourceFile.Statements)
         {
+            // Checking an interface declaration resolves its own member annotations under the
+            // interface type-parameter environment; method type parameters remain scoped to
+            // their signatures and must not leak into sibling property types.
             if (statement is InterfaceDeclarationSyntax declaration &&
-                (declaration.Extends.Count > 0 || declaration.Members.Any(static member => member is IndexSignatureSyntax)) &&
                 _types.TryGetValue(declaration.Name.Value, out var symbol) &&
                 symbol is InterfaceSymbol { Type: ObjectType interfaceType })
             {
@@ -5207,6 +5209,23 @@ public sealed partial class Checker
         bool isNew)
     {
         callee = TypeRelations.Materialize(callee);
+        var isTypeParameterCallee = callee is TypeParameterType;
+        if (callee is TypeParameterType typeParameterCallee)
+        {
+            callee = GetApparentTypeOfTypeParameter(typeParameterCallee);
+        }
+
+        if (isTypeParameterCallee &&
+            !isNew &&
+            callee is PrimitiveType { IsAny: false, DisplayName: "unknown" } unknownCallee)
+        {
+            Report(
+                calleeSpan,
+                2349,
+                $"This expression is not callable.\n  Type '{unknownCallee.DisplayName}' has no call signatures.");
+            return ErrorType.Instance;
+        }
+
         switch (callee)
         {
             case ErrorType:
@@ -5238,6 +5257,15 @@ public sealed partial class Checker
                 {
                     var displayName = objectType.Name ?? FormatConstructOnlyTypeName(objectType.ConstructSignatures[0]);
                     Report(calleeSpan, 2348, DiagnosticMessages.Format(2348, displayName));
+                    return ErrorType.Instance;
+                }
+
+                if (isTypeParameterCallee && !isNew)
+                {
+                    Report(
+                        calleeSpan,
+                        2349,
+                        $"This expression is not callable.\n  Type '{objectType.DisplayName}' has no call signatures.");
                     return ErrorType.Instance;
                 }
 
@@ -10716,7 +10744,11 @@ public sealed partial class Checker
             return classSymbol.Instantiate(instantiatedArguments);
         }
 
-        var callee = TypeRelations.Materialize(CheckExpression(expression.Expression));
+        var checkedCallee = TypeRelations.Materialize(CheckExpression(expression.Expression));
+        var isTypeParameterCallee = checkedCallee is TypeParameterType;
+        var callee = checkedCallee is TypeParameterType typeParameterCallee
+            ? GetApparentTypeOfTypeParameter(typeParameterCallee)
+            : checkedCallee;
         if (callee.IsAny)
         {
             foreach (var argument in expression.Arguments)
@@ -10805,6 +10837,19 @@ public sealed partial class Checker
 
         if (callee is ErrorType)
         {
+            return ErrorType.Instance;
+        }
+
+        if (isTypeParameterCallee &&
+            (callee is PrimitiveType { DisplayName: "unknown" } ||
+             callee is ObjectType typeParameterObject &&
+             typeParameterObject.ConstructSignatures.Count == 0 &&
+             typeParameterObject.CallSignatures.Count == 0))
+        {
+            Report(
+                expression.Expression.Span,
+                2351,
+                $"This expression is not constructable.\n  Type '{callee.DisplayName}' has no construct signatures.");
             return ErrorType.Instance;
         }
 

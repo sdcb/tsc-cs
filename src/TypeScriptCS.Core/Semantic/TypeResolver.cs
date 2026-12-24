@@ -1725,6 +1725,7 @@ public sealed class TypeResolver
     private readonly Dictionary<SyntaxNode, NamespaceScope> _declarationNamespaces = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, NamespaceScope?> _globalNamespaceScopes = new(StringComparer.Ordinal);
     private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<TypeParameterSyntax> _reportedCircularConstraints = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(ReferenceEqualityComparer.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
@@ -2429,6 +2430,8 @@ public sealed class TypeResolver
                 ? placeholder
                 : placeholder.WithDefaultMetadata(constraint, defaultType);
         }
+
+        _ = NormalizeCircularTypeParameterConstraints(parameters, builder);
 
         return builder.ToImmutable();
     }
@@ -5561,7 +5564,147 @@ public sealed class TypeResolver
                 : placeholder.WithDefaultMetadata(constraint, defaultType);
         }
 
+        _ = NormalizeCircularTypeParameterConstraints(typeParameters, builder);
+
         return builder.ToImmutable();
+    }
+
+    private HashSet<TypeParameterSyntax>? NormalizeCircularTypeParameterConstraints(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IDictionary<string, TsType> values)
+    {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // getResolvedBaseConstraint/getBaseConstraintOfType. Resolve each constraint graph
+        // through the parameter list's own identities so self and mutual cycles are detected
+        // as circular base constraints rather than treated as ordinary constrained parameters.
+        Dictionary<object, TypeParameterType>? finalized = null;
+        foreach (var parameter in parameters)
+        {
+            if (values.TryGetValue(parameter.Name.Value, out var value) &&
+                value is TypeParameterType typeParameter &&
+                ReferenceEquals(typeParameter.Identity, parameter))
+            {
+                (finalized ??= new Dictionary<object, TypeParameterType>(ReferenceEqualityComparer.Instance))[parameter] = typeParameter;
+            }
+        }
+
+        if (finalized is null)
+        {
+            return null;
+        }
+
+        HashSet<TypeParameterSyntax>? circular = null;
+        foreach (var parameter in parameters)
+        {
+            if (parameter.Constraint is null ||
+                !finalized.TryGetValue(parameter, out var typeParameter) ||
+                typeParameter.Constraint is null ||
+                !IsCircularTypeParameterConstraint(parameter, typeParameter.Constraint, finalized))
+            {
+                continue;
+            }
+
+            (circular ??= new HashSet<TypeParameterSyntax>(ReferenceEqualityComparer.Instance)).Add(parameter);
+        }
+
+        if (circular is null)
+        {
+            return null;
+        }
+
+        foreach (var parameter in circular)
+        {
+            ReportCircularTypeParameterConstraint(parameter);
+            var current = finalized[parameter];
+            values[parameter.Name.Value] = current.DefaultType is null
+                ? new TypeParameterType(parameter.Name.Value, identity: parameter)
+                : current.WithDefaultMetadata(null, current.DefaultType);
+        }
+
+        return circular;
+    }
+
+    private static bool IsCircularTypeParameterConstraint(
+        TypeParameterSyntax start,
+        TsType constraint,
+        IReadOnlyDictionary<object, TypeParameterType> finalized)
+    {
+        var path = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return Visit(constraint);
+
+        bool Visit(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            switch (type)
+            {
+                case TypeParameterType typeParameter:
+                    if (ReferenceEquals(typeParameter.Identity, start))
+                    {
+                        return true;
+                    }
+
+                    if (!path.Add(typeParameter.Identity))
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        if (typeParameter.Constraint is not null && Visit(typeParameter.Constraint))
+                        {
+                            return true;
+                        }
+
+                        return finalized.TryGetValue(typeParameter.Identity, out var finalizedParameter) &&
+                               !ReferenceEquals(finalizedParameter, typeParameter) &&
+                               finalizedParameter.Constraint is not null &&
+                               Visit(finalizedParameter.Constraint);
+                    }
+                    finally
+                    {
+                        path.Remove(typeParameter.Identity);
+                    }
+
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        if (Visit(member))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        if (Visit(member))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    private void ReportCircularTypeParameterConstraint(TypeParameterSyntax parameter)
+    {
+        if (!_reportedCircularConstraints.Add(parameter) || parameter.Constraint is null)
+        {
+            return;
+        }
+
+        // checkTypeParameter resolves the base constraint to reveal circularity, and
+        // getResolvedBaseConstraint reports TS2313 on the constraint declaration node.
+        _diagnostics.ReportError(
+            _source,
+            parameter.Constraint.Span,
+            2313,
+            DiagnosticMessages.Format(2313, parameter.Name.Value));
     }
 
     private static List<string> GetQualifiedNameSegments(QualifiedNameSyntax qualifiedName)
@@ -6157,10 +6300,12 @@ public sealed class TypeResolver
             }
         }
 
+        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, values);
+
         var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
-            if (parameter.Constraint is not null)
+            if (parameter.Constraint is not null && circularConstraints?.Contains(parameter) != true)
             {
                 declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, values);
             }
@@ -6207,10 +6352,12 @@ public sealed class TypeResolver
             }
         }
 
+        var circularConstraints = NormalizeCircularTypeParameterConstraints(parameters, values);
+
         var declaredConstraints = new Dictionary<string, TsType>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
-            if (parameter.Constraint is not null)
+            if (parameter.Constraint is not null && circularConstraints?.Contains(parameter) != true)
             {
                 declaredConstraints[parameter.Name.Value] = ResolveType(parameter.Constraint, values);
             }

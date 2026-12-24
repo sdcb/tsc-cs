@@ -2145,6 +2145,32 @@ public sealed partial class Checker
         return true;
     }
 
+    private TsType GetApparentTypeOfTypeParameter(TypeParameterType parameter)
+    {
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go getApparentType.
+        // A type parameter with no non-circular base constraint appears as unknown, which is
+        // the empty object type when strictNullChecks is disabled.
+        var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var current = parameter;
+        while (current is TypeParameterType constrained)
+        {
+            if (!active.Add(constrained.Identity) || constrained.Constraint is null)
+            {
+                return Strict ? PrimitiveType.Unknown : new ObjectType(null);
+            }
+
+            var next = TypeRelations.Materialize(constrained.Constraint);
+            if (next is not TypeParameterType nextParameter)
+            {
+                return next;
+            }
+
+            current = nextParameter;
+        }
+
+        return current;
+    }
+
     private static LiteralType NumericLiteralType(int value) =>
         new(new ExpressionSyntaxValue(value.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
 
