@@ -165,7 +165,8 @@ public sealed partial class Checker
                 LiteralType { BaseType.DisplayName: "number", Value: var numericValue } =>
                 new LiteralType(
                     new ExpressionSyntaxValue(numericValue.StartsWith('-') ? numericValue[1..] : "-" + numericValue),
-                    PrimitiveType.Number),
+                    PrimitiveType.Number,
+                    isFresh: true),
             _ => PrimitiveType.Number,
         };
 }

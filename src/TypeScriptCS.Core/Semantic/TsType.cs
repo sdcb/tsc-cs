@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -105,11 +106,22 @@ public sealed class ErrorType : TsType
     public override bool IsAny => true;
 }
 
-public sealed class LiteralType(ExpressionSyntaxValue value, PrimitiveType baseType) : TsType
+public sealed class LiteralType(
+    ExpressionSyntaxValue value,
+    PrimitiveType baseType,
+    bool isFresh = false) : TsType
 {
     public string Value { get; } = value.Value;
 
     public PrimitiveType BaseType { get; } = baseType;
+
+    /// <summary>
+    /// Provenance: pinned typescript-go internal/checker/checker.go getWidenedType /
+    /// isFreshLiteralType. Only literal types originating from literal expressions widen
+    /// through getWidenedType; literals from declared types (including string-literal unions)
+    /// remain regular literal types.
+    /// </summary>
+    public bool IsFresh { get; } = isFresh;
 
     public override string DisplayName => Value;
 }
@@ -1018,6 +1030,12 @@ public sealed class ObjectType : TsType
     internal sbyte RelationThisBindState { get; set; }
 
     internal Dictionary<string, TsType>? RelationBoundPropertyTypes { get; set; }
+
+    /// <summary>
+    /// Synthetic callable object holding an overloaded method/property's signatures.
+    /// Its name is the property name and it is not a receiver for polymorphic <c>this</c>.
+    /// </summary>
+    internal bool IsSyntheticOverloadHolder { get; init; }
 
     public ObjectType(
         string? name,
@@ -2045,7 +2063,10 @@ public static class TypeRelations
         {
             if (target is PrimitiveType { DisplayName: "unknown" or "any" } ||
                 target is UnionType targetUnknownUnion &&
-                targetUnknownUnion.Types.Any(static type => type.IsAny || type is PrimitiveType { DisplayName: "unknown" }) ||
+                targetUnknownUnion.Types.Any(type =>
+                    type.IsAny ||
+                    type is PrimitiveType { DisplayName: "unknown" } ||
+                    IsAssignableTo(source, type, active, out _)) ||
                 target is ConditionalType targetConditional && ConditionalAcceptsUnknown(targetConditional))
             {
                 return true;
@@ -2074,10 +2095,17 @@ public static class TypeRelations
         }
 
         if (source is PrimitiveType boxablePrimitive &&
-            target is ObjectType boxedTarget &&
-            IsAssignableToBoxedPrimitive(boxablePrimitive, boxedTarget))
+            target is ObjectType boxedTarget)
         {
-            return true;
+            if (IsAssignableToBoxedPrimitive(boxablePrimitive, boxedTarget) ||
+                boxedTarget.IndexSignatures.Count == 0 &&
+                boxedTarget.IndexValueType is null &&
+                TryGetPrimitiveApparentType(boxablePrimitive, out var apparentPrimitive) &&
+                !ReferenceEquals(apparentPrimitive, boxedTarget) &&
+                IsAssignableTo(apparentPrimitive, boxedTarget, active, out _))
+            {
+                return true;
+            }
         }
 
         if ((sourceFlags & TypeFlags.Union) != 0 && source is UnionType sourceUnion)
@@ -3414,9 +3442,9 @@ public static class TypeRelations
         HashSet<MappedType> active)
     {
         if (TryGetIndexedAccessParts(template, out var objectType, out var indexType) &&
-            objectType is MappedType inner &&
-            inner.NameType is null &&
             IsMappedParameterOf(indexType, mapped) &&
+            ResolveMappedTemplateObject(mapped, objectType) is MappedType inner &&
+            inner.NameType is null &&
             TryGetHomomorphicMappedBase(inner, out _))
         {
             return ExpandMappedTemplate(inner, key, depth + 1, active);
@@ -3448,13 +3476,27 @@ public static class TypeRelations
             return changed ? new UnionType(members) : union;
         }
 
-        return Substitute(
-            template,
-            new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-            {
-                [mapped.Parameter.Identity] = key,
-            });
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+        {
+            [mapped.Parameter.Identity] = key,
+        };
+        if (mapped.HomomorphicSourceParameter is { } sourceParameter &&
+            mapped.HomomorphicSource is { } source &&
+            !ReferenceEquals(sourceParameter, source))
+        {
+            mapping[sourceParameter.Identity] = source;
+        }
+
+        return Substitute(template, mapping);
     }
+
+    private static TsType ResolveMappedTemplateObject(MappedType mapped, TsType objectType) =>
+        mapped.HomomorphicSourceParameter is { } sourceParameter &&
+        mapped.HomomorphicSource is { } source &&
+        objectType is TypeParameterType candidate &&
+        ReferenceEquals(candidate.Identity, sourceParameter.Identity)
+            ? source
+            : objectType;
 
     private static bool IsSimpleMappedProjectionOf(MappedType mapped, TsType source)
     {
@@ -3464,7 +3506,7 @@ public static class TypeRelations
             return false;
         }
 
-        return AreStructurallyEquivalent(objectType, source) &&
+        return AreStructurallyEquivalent(ResolveMappedTemplateObject(mapped, objectType), source) &&
             IsMappedParameterOf(indexType, mapped);
     }
 
@@ -4156,7 +4198,9 @@ public static class TypeRelations
             return state == 2;
         }
 
-        var bind = receiver.Name is not null && !HasFreeThisTypeArgument(receiver);
+        var bind = receiver.Name is not null &&
+            !receiver.IsSyntheticOverloadHolder &&
+            !HasFreeThisTypeArgument(receiver);
         receiver.RelationThisBindState = (sbyte)(bind ? 2 : 1);
         return bind;
     }
@@ -5038,24 +5082,149 @@ public static class TypeRelations
             return false;
         }
 
+        if (TryRelateExplicitVariance(source, target, active, out var varianceFailure))
+        {
+            failure = varianceFailure;
+            return true;
+        }
+
+        // Explicit variance annotations are authoritative and reject before the fast path.
+        // Unannotated instantiations keep the argument-wise covariance shortcut; when it does not
+        // prove compatibility, fall through to the full structural relation below.
         var sourceArguments = source.TypeArguments.Values.ToArray();
         var targetArguments = target.TypeArguments.Values.ToArray();
         for (var i = 0; i < sourceArguments.Length; i++)
         {
-            if (!IsAssignableTo(sourceArguments[i], targetArguments[i], active, out var argumentFailure))
+            if (!IsAssignableTo(sourceArguments[i], targetArguments[i], active, out _))
             {
-                failure = argumentFailure is null
-                    ? Mismatch(source, target)
-                    : new RelationFailure(
-                        Mismatch(source, target).Message,
-                        new[] { "  Type argument " + (i + 1) + " is incompatible." }
-                            .Concat(argumentFailure.Chain.Select(static line => "  " + line)).ToArray(),
-                        2322);
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static bool TryRelateExplicitVariance(
+        ObjectType source,
+        ObjectType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (!TryGetGenericTypeParameters(source.GenericSymbol, out var parameters) ||
+            parameters.Count != source.TypeArguments!.Count ||
+            parameters.Count != target.TypeArguments!.Count ||
+            !parameters.Any(static parameter =>
+                (parameter.Modifiers & (SyntaxModifiers.In | SyntaxModifiers.Out)) != 0))
+        {
+            return false;
+        }
+
+        var sourceArguments = GetOrderedTypeArguments(source, parameters);
+        var targetArguments = GetOrderedTypeArguments(target, parameters);
+        if (sourceArguments is null || targetArguments is null)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var modifiers = parameters[i].Modifiers & (SyntaxModifiers.In | SyntaxModifiers.Out);
+            if (modifiers == SyntaxModifiers.None)
+            {
+                continue;
+            }
+
+            var sourceArgument = sourceArguments[i];
+            var targetArgument = targetArguments[i];
+            var requiresSourceToTarget = (modifiers & SyntaxModifiers.Out) != 0;
+            var requiresTargetToSource = (modifiers & SyntaxModifiers.In) != 0;
+            RelationFailure? argumentFailure = null;
+            if (requiresSourceToTarget &&
+                !IsAssignableTo(sourceArgument, targetArgument, active, out argumentFailure))
+            {
+                failure = CreateVarianceFailure(source, target, argumentFailure);
+                return true;
+            }
+
+            if (requiresTargetToSource &&
+                !IsAssignableTo(targetArgument, sourceArgument, active, out argumentFailure))
+            {
+                failure = CreateVarianceFailure(source, target, argumentFailure);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static RelationFailure CreateVarianceFailure(
+        ObjectType source,
+        ObjectType target,
+        RelationFailure? argumentFailure)
+    {
+        var outer = Mismatch(source, target);
+        if (argumentFailure is null)
+        {
+            return outer;
+        }
+
+        return new RelationFailure(
+            outer.Message,
+            new[] { "  " + argumentFailure.Message }
+                .Concat(argumentFailure.Chain.Select(static line => "  " + line))
+                .ToArray(),
+            2322);
+    }
+
+    private static IReadOnlyList<TsType>? GetOrderedTypeArguments(
+        ObjectType instance,
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        if (instance.GenericArguments is { Count: > 0 } genericArguments &&
+            genericArguments.Count == parameters.Count)
+        {
+            return genericArguments;
+        }
+
+        if (instance.TypeArguments is not { } typeArguments)
+        {
+            return null;
+        }
+
+        var ordered = new TsType[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (!typeArguments.TryGetValue(parameters[i].Name.Value, out var argument))
+            {
+                return null;
+            }
+
+            ordered[i] = argument;
+        }
+
+        return ordered;
+    }
+
+    private static bool TryGetGenericTypeParameters(
+        TypeSymbol? symbol,
+        out IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        switch (symbol)
+        {
+            case InterfaceSymbol interfaceSymbol:
+                parameters = interfaceSymbol.Declaration.TypeParameters;
+                return true;
+            case TypeAliasSymbol aliasSymbol:
+                parameters = aliasSymbol.Declaration.TypeParameters;
+                return true;
+            case ClassSymbol classSymbol:
+                parameters = classSymbol.Declaration.TypeParameters;
+                return true;
+            default:
+                parameters = [];
+                return false;
+        }
     }
 
     private static bool IsArrayLikeTargetAssignableTo(
@@ -5116,7 +5285,8 @@ public static class TypeRelations
             .Where(static property => TryGetNumericPropertyIndex(property.Name, out _))
             .ToArray();
         var numericIndex = target.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "number");
-        if (!isBuiltInArrayLike && !isDerivedArray && numericProperties.Length == 0 && numericIndex is null)
+        var hasStructuralLength = target.Properties.Any(static property => property.Name == "length");
+        if (!isBuiltInArrayLike && !isDerivedArray && numericProperties.Length == 0 && numericIndex is null && !hasStructuralLength)
         {
             return false;
         }
@@ -7130,6 +7300,68 @@ public static class TypeRelations
             }
 
             return substituted;
+        }
+
+        /// <summary>
+        /// Applies this substitution while replacing one source identity with an explicit
+        /// placeholder. Used when an instantiated homomorphic mapped type must keep its source
+        /// parameter rebindable per union/intersection constituent.
+        /// </summary>
+        internal TsType ApplyWithOverride(TsType type, object identity, TsType replacement) =>
+            new TypeSubstituter(new OverrideMapping(mapping, identity, replacement)).Apply(type);
+
+        private sealed class OverrideMapping(
+            IReadOnlyDictionary<object, TsType> inner,
+            object identity,
+            TsType replacement) : IReadOnlyDictionary<object, TsType>
+        {
+            public TsType this[object key] =>
+                TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
+
+            public IEnumerable<object> Keys
+            {
+                get
+                {
+                    foreach (var key in inner.Keys)
+                    {
+                        if (!ReferenceEquals(key, identity))
+                        {
+                            yield return key;
+                        }
+                    }
+
+                    yield return identity;
+                }
+            }
+
+            public IEnumerable<TsType> Values => Keys.Select(Resolve);
+
+            public int Count => inner.ContainsKey(identity) ? inner.Count : inner.Count + 1;
+
+            public bool ContainsKey(object key) => ReferenceEquals(key, identity) || inner.ContainsKey(key);
+
+            public bool TryGetValue(object key, out TsType value)
+            {
+                if (ReferenceEquals(key, identity))
+                {
+                    value = replacement;
+                    return true;
+                }
+
+                return inner.TryGetValue(key, out value!);
+            }
+
+            public IEnumerator<KeyValuePair<object, TsType>> GetEnumerator()
+            {
+                foreach (var key in Keys)
+                {
+                    yield return new KeyValuePair<object, TsType>(key, Resolve(key));
+                }
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            private TsType Resolve(object key) => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
         }
 
         public TsType Apply(TsType type)
@@ -9158,6 +9390,136 @@ public static class TypeRelations
             "Object" => source.DisplayName is "string" or "number" or "boolean" or "bigint" or "symbol" or "object",
             _ => false,
         };
+
+    private static readonly Lazy<ObjectType> t_stringApparentType = new(CreateStringApparentType);
+    private static readonly Lazy<ObjectType> t_numberApparentType = new(CreateNumberApparentType);
+    private static readonly Lazy<ObjectType> t_booleanApparentType = new(CreateBooleanApparentType);
+    private static readonly Lazy<ObjectType> t_bigIntApparentType = new(CreateBigIntApparentType);
+    private static readonly Lazy<ObjectType> t_symbolApparentType = new(CreateSymbolApparentType);
+
+    private static bool TryGetPrimitiveApparentType(PrimitiveType source, out ObjectType apparentType)
+    {
+        switch (source.DisplayName)
+        {
+            case "string":
+                apparentType = t_stringApparentType.Value;
+                return true;
+            case "number":
+                apparentType = t_numberApparentType.Value;
+                return true;
+            case "boolean":
+                apparentType = t_booleanApparentType.Value;
+                return true;
+            case "bigint":
+                apparentType = t_bigIntApparentType.Value;
+                return true;
+            case "symbol":
+                apparentType = t_symbolApparentType.Value;
+                return true;
+            default:
+                apparentType = null!;
+                return false;
+        }
+    }
+
+    private static ObjectType CreatePrimitiveApparentType(string name, params (string Name, TsType Type, bool Optional, bool Readonly)[] members)
+    {
+        var properties = new TsProperty[members.Length];
+        for (var i = 0; i < members.Length; i++)
+        {
+            properties[i] = new TsProperty(members[i].Name, members[i].Type, members[i].Optional, members[i].Readonly);
+        }
+
+        return new ObjectType(name, () => properties);
+    }
+
+    private static FunctionType PrimitiveMethod(string name, TsType returnType, params ParameterType[] parameters) =>
+        new(parameters, returnType, name);
+
+    private static ObjectType CreateStringApparentType() => CreatePrimitiveApparentType(
+        "String",
+        ("length", PrimitiveType.Number, false, true),
+        ("toString", PrimitiveMethod("toString", PrimitiveType.String), false, false),
+        ("valueOf", PrimitiveMethod("valueOf", PrimitiveType.String), false, false),
+        ("charAt", PrimitiveMethod("charAt", PrimitiveType.String, new ParameterType("pos", PrimitiveType.Number, false, false)), false, false),
+        ("charCodeAt", PrimitiveMethod("charCodeAt", PrimitiveType.Number, new ParameterType("index", PrimitiveType.Number, false, false)), false, false),
+        ("concat", PrimitiveMethod("concat", PrimitiveType.String, new ParameterType("strings", new ArrayType(PrimitiveType.String), false, true)), false, false),
+        ("indexOf", PrimitiveMethod("indexOf", PrimitiveType.Number,
+            new ParameterType("searchString", PrimitiveType.String, false, false),
+            new ParameterType("position", PrimitiveType.Number, true, false)), false, false),
+        ("lastIndexOf", PrimitiveMethod("lastIndexOf", PrimitiveType.Number,
+            new ParameterType("searchString", PrimitiveType.String, false, false),
+            new ParameterType("position", PrimitiveType.Number, true, false)), false, false),
+        ("localeCompare", PrimitiveMethod("localeCompare", PrimitiveType.Number,
+            new ParameterType("that", PrimitiveType.String, false, false)), false, false),
+        ("slice", PrimitiveMethod("slice", PrimitiveType.String,
+            new ParameterType("start", PrimitiveType.Number, true, false),
+            new ParameterType("end", PrimitiveType.Number, true, false)), false, false),
+        ("substring", PrimitiveMethod("substring", PrimitiveType.String,
+            new ParameterType("start", PrimitiveType.Number, false, false),
+            new ParameterType("end", PrimitiveType.Number, true, false)), false, false),
+        ("substr", PrimitiveMethod("substr", PrimitiveType.String,
+            new ParameterType("from", PrimitiveType.Number, false, false),
+            new ParameterType("length", PrimitiveType.Number, true, false)), false, false),
+        ("toUpperCase", PrimitiveMethod("toUpperCase", PrimitiveType.String), false, false),
+        ("toLowerCase", PrimitiveMethod("toLowerCase", PrimitiveType.String), false, false),
+        ("toLocaleUpperCase", PrimitiveMethod("toLocaleUpperCase", PrimitiveType.String), false, false),
+        ("toLocaleLowerCase", PrimitiveMethod("toLocaleLowerCase", PrimitiveType.String), false, false),
+        ("trim", PrimitiveMethod("trim", PrimitiveType.String), false, false),
+        ("trimStart", PrimitiveMethod("trimStart", PrimitiveType.String), false, false),
+        ("trimEnd", PrimitiveMethod("trimEnd", PrimitiveType.String), false, false),
+        ("repeat", PrimitiveMethod("repeat", PrimitiveType.String,
+            new ParameterType("count", PrimitiveType.Number, false, false)), false, false),
+        ("startsWith", PrimitiveMethod("startsWith", PrimitiveType.Boolean,
+            new ParameterType("searchString", PrimitiveType.String, false, false),
+            new ParameterType("position", PrimitiveType.Number, true, false)), false, false),
+        ("endsWith", PrimitiveMethod("endsWith", PrimitiveType.Boolean,
+            new ParameterType("searchString", PrimitiveType.String, false, false),
+            new ParameterType("position", PrimitiveType.Number, true, false)), false, false),
+        ("includes", PrimitiveMethod("includes", PrimitiveType.Boolean,
+            new ParameterType("searchString", PrimitiveType.String, false, false),
+            new ParameterType("position", PrimitiveType.Number, true, false)), false, false),
+        ("replace", PrimitiveMethod("replace", PrimitiveType.String,
+            new ParameterType("searchValue", PrimitiveType.String, false, false),
+            new ParameterType("replaceValue", PrimitiveType.String, false, false)), false, false),
+        ("split", PrimitiveMethod("split", new ArrayType(PrimitiveType.String),
+            new ParameterType("separator", PrimitiveType.String, false, false),
+            new ParameterType("limit", PrimitiveType.Number, true, false)), false, false),
+        ("at", PrimitiveMethod("at", new UnionType([PrimitiveType.String, PrimitiveType.Undefined]),
+            new ParameterType("index", PrimitiveType.Number, false, false)), false, false));
+
+    private static ObjectType CreateNumberApparentType() => CreatePrimitiveApparentType(
+        "Number",
+        ("toString", PrimitiveMethod("toString", PrimitiveType.String,
+            new ParameterType("radix", PrimitiveType.Number, true, false)), false, false),
+        ("toFixed", PrimitiveMethod("toFixed", PrimitiveType.String,
+            new ParameterType("fractionDigits", PrimitiveType.Number, true, false)), false, false),
+        ("toExponential", PrimitiveMethod("toExponential", PrimitiveType.String,
+            new ParameterType("fractionDigits", PrimitiveType.Number, true, false)), false, false),
+        ("toPrecision", PrimitiveMethod("toPrecision", PrimitiveType.String,
+            new ParameterType("precision", PrimitiveType.Number, true, false)), false, false),
+        ("toLocaleString", PrimitiveMethod("toLocaleString", PrimitiveType.String,
+            new ParameterType("locales", PrimitiveType.Any, true, false),
+            new ParameterType("options", PrimitiveType.Any, true, false)), false, false),
+        ("valueOf", PrimitiveMethod("valueOf", PrimitiveType.Number), false, false));
+
+    private static ObjectType CreateBooleanApparentType() => CreatePrimitiveApparentType(
+        "Boolean",
+        ("valueOf", PrimitiveMethod("valueOf", PrimitiveType.Boolean), false, false),
+        ("toString", PrimitiveMethod("toString", PrimitiveType.String), false, false));
+
+    private static ObjectType CreateBigIntApparentType() => CreatePrimitiveApparentType(
+        "BigInt",
+        ("toString", PrimitiveMethod("toString", PrimitiveType.String,
+            new ParameterType("radix", PrimitiveType.Number, true, false)), false, false),
+        ("toLocaleString", PrimitiveMethod("toLocaleString", PrimitiveType.String), false, false),
+        ("valueOf", PrimitiveMethod("valueOf", PrimitiveType.BigInt), false, false));
+
+    private static ObjectType CreateSymbolApparentType() => CreatePrimitiveApparentType(
+        "Symbol",
+        ("description", new UnionType([PrimitiveType.String, PrimitiveType.Undefined]), false, true),
+        ("toString", PrimitiveMethod("toString", PrimitiveType.String), false, false),
+        ("valueOf", PrimitiveMethod("valueOf", PrimitiveType.Symbol), false, false));
 
     private static bool TryParseNumber(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);

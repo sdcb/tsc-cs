@@ -19,7 +19,31 @@ internal sealed class TypeAliasReference(TypeAliasSymbol alias, IReadOnlyList<Ts
         ? Alias.Name
         : $"{Alias.Name}<{string.Join(", ", Arguments.Select(static argument => argument.DisplayName))}>";
 
-    internal override TsType Materialize() => Alias.Instantiate(Arguments);
+    internal override TsType Materialize()
+    {
+        var instantiated = Alias.Instantiate(Arguments);
+        if (instantiated is TypeAliasReference reference &&
+            ReferenceEquals(reference.Alias, Alias) &&
+            reference.Arguments.Count == Arguments.Count)
+        {
+            var sameArguments = true;
+            for (var i = 0; i < Arguments.Count; i++)
+            {
+                if (!ReferenceEquals(reference.Arguments[i], Arguments[i]))
+                {
+                    sameArguments = false;
+                    break;
+                }
+            }
+
+            if (sameArguments)
+            {
+                return this;
+            }
+        }
+
+        return instantiated;
+    }
 
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
@@ -260,6 +284,7 @@ internal sealed class MappedType(
     bool removeReadonly,
     TsType? homomorphicSource,
     TsType? homomorphicConstraint,
+    TypeParameterType? homomorphicSourceParameter,
     string displayText) : DeferredType
 {
     public TypeParameterType Parameter { get; } = parameter;
@@ -278,11 +303,22 @@ internal sealed class MappedType(
 
     public bool RemoveReadonly { get; } = removeReadonly;
 
-    public TypeParameterType? HomomorphicSource { get; } = homomorphicSource as TypeParameterType;
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go instantiateMappedType keeps the mapped declarative type
+    // variable (T in `{ [K in keyof T]: ... }`) separate from the mapper-bound source type.
+    // Keeping that parameter lets each union/intersection constituent bind T before resolving
+    // the template, just as the upstream mapper prepends typeVariable -> constituent.
+    public TsType? HomomorphicSource { get; } = homomorphicSource;
 
     public TsType? HomomorphicConstraint { get; } = homomorphicConstraint;
 
-    public bool IsHomomorphic => Constraint is KeyOfType;
+    public TypeParameterType? HomomorphicSourceParameter { get; } = homomorphicSourceParameter;
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getHomomorphicTypeVariable.
+    // Distribution, array/tuple remapping, and primitive preservation apply only when the
+    // keyof operand is an actual type parameter. A concrete `[K in keyof Concrete]` is an
+    // ordinary mapped object over Concrete's key set.
+    public bool IsHomomorphic => HomomorphicSource is not null;
 
     public string DisplayText { get; } = displayText;
 
@@ -338,9 +374,44 @@ internal sealed class MappedType(
         var valueType = ValueType is null ? null : substituter.Apply(ValueType);
         var homomorphicSource = HomomorphicSource is null ? null : substituter.Apply(HomomorphicSource);
         var homomorphicConstraint = HomomorphicConstraint is null ? null : substituter.Apply(HomomorphicConstraint);
+        var homomorphicSourceParameter = HomomorphicSourceParameter;
+
+        // When a generic homomorphic mapped type is substituted with a distributable union or
+        // intersection source, retain a source parameter placeholder in the template.
+        // ResolveHomomorphic then binds that placeholder once per constituent, matching the
+        // upstream composite type mapper in instantiateMappedType. Single concrete sources keep
+        // the direct template shape so mapped-to-mapped relations see the real source type.
+        if (HomomorphicSourceParameter is not null && HomomorphicSource is not null && homomorphicSource is not null)
+        {
+            if (HomomorphicSource is TypeParameterType && homomorphicSource is not TypeParameterType)
+            {
+                if (homomorphicSource is UnionType)
+                {
+                    var freshParameter = new TypeParameterType(
+                        HomomorphicSourceParameter.Name,
+                        identity: new object());
+                    nameType = NameType is null
+                        ? null
+                        : substituter.ApplyWithOverride(NameType, HomomorphicSourceParameter.Identity, freshParameter);
+                    valueType = ValueType is null
+                        ? null
+                        : substituter.ApplyWithOverride(ValueType, HomomorphicSourceParameter.Identity, freshParameter);
+                    homomorphicSourceParameter = freshParameter;
+                }
+                else
+                {
+                    homomorphicSourceParameter = null;
+                }
+            }
+            else if (homomorphicSource is TypeParameterType sourceParameter)
+            {
+                homomorphicSourceParameter = sourceParameter;
+            }
+        }
         if (ReferenceEquals(constraint, Constraint) && ReferenceEquals(nameType, NameType) &&
             ReferenceEquals(valueType, ValueType) && ReferenceEquals(homomorphicSource, HomomorphicSource) &&
-            ReferenceEquals(homomorphicConstraint, HomomorphicConstraint))
+            ReferenceEquals(homomorphicConstraint, HomomorphicConstraint) &&
+            ReferenceEquals(homomorphicSourceParameter, HomomorphicSourceParameter))
         {
             return this;
         }
@@ -356,6 +427,7 @@ internal sealed class MappedType(
             RemoveReadonly,
             homomorphicSource,
             homomorphicConstraint,
+            homomorphicSourceParameter,
             DisplayText)
         {
             AliasDisplayName = AliasDisplayName,
@@ -435,7 +507,12 @@ internal static class TypeOperations
             return null;
         }
 
-        if (target.IsAny || target is PrimitiveType { DisplayName: "never" or "unknown" })
+        if (target is PrimitiveType { DisplayName: "unknown" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (target.IsAny || target is PrimitiveType { DisplayName: "never" })
         {
             return new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
         }
@@ -479,8 +556,12 @@ internal static class TypeOperations
 
         if (target is UnionType union)
         {
-            var common = new List<TsType>();
-            IReadOnlyList<TsType>? sharedNames = null;
+            if (union.Types.Count == 0)
+            {
+                return PrimitiveType.Never;
+            }
+
+            var memberKeys = new List<TsType>(union.Types.Count);
             foreach (var member in union.Types)
             {
                 var memberKeyOf = ResolveKeyOf(new KeyOfType(member));
@@ -489,6 +570,21 @@ internal static class TypeOperations
                     return null;
                 }
 
+                memberKeys.Add(memberKeyOf);
+            }
+
+            // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx.
+            // `keyof (A | B)` is the intersection of the members' key types. Primitive
+            // literal unions all resolve to the same apparent-string key set, so keep the
+            // first instance instead of needlessly rebuilding an intersection.
+            if (memberKeys.All(memberKeysOfMember => KeySetsEquivalent(memberKeysOfMember, memberKeys[0])))
+            {
+                return memberKeys[0];
+            }
+
+            IReadOnlyList<TsType>? sharedNames = null;
+            foreach (var memberKeyOf in memberKeys)
+            {
                 var names = KeyNames(memberKeyOf).ToHashSet(StringComparer.Ordinal);
                 if (sharedNames is null)
                 {
@@ -500,7 +596,17 @@ internal static class TypeOperations
                 }
             }
 
-            return sharedNames is { Count: > 0 } ? new UnionType(sharedNames) : PrimitiveType.Never;
+            if (sharedNames is { Count: > 0 })
+            {
+                return new UnionType(sharedNames);
+            }
+
+            if (memberKeys.All(IsLiteralOnlyKeySet))
+            {
+                return PrimitiveType.Never;
+            }
+
+            return IntersectionType.CreateNormalized(memberKeys);
         }
 
         if (target is IntersectionType intersection)
@@ -519,6 +625,16 @@ internal static class TypeOperations
             return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
         }
 
+        if (target is LiteralType literal)
+        {
+            return ResolveKeyOf(new KeyOfType(literal.BaseType));
+        }
+
+        if (target is TemplateLiteralType)
+        {
+            return ResolveKeyOf(new KeyOfType(PrimitiveType.String));
+        }
+
         if (target is PrimitiveType { DisplayName: "string" })
         {
             return new UnionType([PrimitiveType.Number, StringLiteral("length")]);
@@ -531,6 +647,47 @@ internal static class TypeOperations
 
         return null;
     }
+
+    private static bool KeySetsEquivalent(TsType left, TsType right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is UnionType leftUnion && right is UnionType rightUnion)
+        {
+            return leftUnion.Types.Count == rightUnion.Types.Count &&
+                leftUnion.Types.All(leftMember => rightUnion.Types.Any(rightMember => KeyTypesEquivalent(leftMember, rightMember)));
+        }
+
+        return KeyTypesEquivalent(left, right);
+    }
+
+    private static bool KeyTypesEquivalent(TsType left, TsType right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        return (left, right) switch
+        {
+            (PrimitiveType leftPrimitive, PrimitiveType rightPrimitive) =>
+                leftPrimitive.DisplayName == rightPrimitive.DisplayName,
+            (LiteralType leftLiteral, LiteralType rightLiteral) =>
+                leftLiteral.Value == rightLiteral.Value &&
+                leftLiteral.BaseType.DisplayName == rightLiteral.BaseType.DisplayName,
+            _ => false,
+        };
+    }
+
+    private static bool IsLiteralOnlyKeySet(TsType type) => type switch
+    {
+        LiteralType => true,
+        UnionType union => union.Types.All(static member => member is LiteralType),
+        _ => false,
+    };
 
     public static TsType? ResolveIndexedAccess(IndexedAccessType access)
     {
@@ -552,6 +709,29 @@ internal static class TypeOperations
                 return knownProperty.IsOptional
                     ? new UnionType([knownProperty.Type, PrimitiveType.Undefined])
                     : knownProperty.Type;
+            }
+        }
+
+        if (obj is IntersectionType precheckedIntersection)
+        {
+            var results = new List<TsType>();
+            foreach (var member in precheckedIntersection.Types)
+            {
+                var resolved = ResolveIndexedAccess(new IndexedAccessType(member, index));
+                if (resolved is not null)
+                {
+                    results.Add(TypeRelations.Materialize(resolved));
+                }
+            }
+
+            if (results.Count > 0)
+            {
+                if (results.Any(static item => item.IsAny))
+                {
+                    return PrimitiveType.Any;
+                }
+
+                return results.Count == 1 ? results[0] : new IntersectionType(results);
             }
         }
 
@@ -597,6 +777,31 @@ internal static class TypeOperations
             }
 
             return new UnionType(results);
+        }
+
+        if (obj is IntersectionType objectIntersection)
+        {
+            var results = new List<TsType>();
+            foreach (var member in objectIntersection.Types)
+            {
+                var resolved = ResolveIndexedAccess(new IndexedAccessType(member, index));
+                if (resolved is not null)
+                {
+                    results.Add(TypeRelations.Materialize(resolved));
+                }
+            }
+
+            if (results.Count == 0)
+            {
+                return null;
+            }
+
+            if (results.Any(static item => item.IsAny))
+            {
+                return PrimitiveType.Any;
+            }
+
+            return results.Count == 1 ? results[0] : new IntersectionType(results);
         }
 
         if (index is PrimitiveType { DisplayName: "never" })
@@ -817,25 +1022,19 @@ internal static class TypeOperations
 
     private static TsType? ResolveMappedCore(MappedType mapped)
     {
-        if (mapped.Constraint is KeyOfType keyOf)
+        if (mapped.IsHomomorphic)
         {
-            var source = TypeRelations.Materialize(keyOf.Target);
-            if (source is DeferredType || ContainsUnresolved(source))
+            var homomorphicSource = mapped.HomomorphicSource ??
+                (mapped.Constraint as KeyOfType)?.Target;
+            if (homomorphicSource is null)
             {
-                return null;
+                return mapped;
             }
 
-            if (source.IsAny || source is PrimitiveType { DisplayName: "unknown" })
+            var source = TypeRelations.Materialize(homomorphicSource);
+            if (NeedsDeferredHomomorphicSource(source))
             {
-                var constraint = mapped.HomomorphicConstraint is null
-                    ? null
-                    : TypeRelations.Materialize(mapped.HomomorphicConstraint);
-                if (constraint is ArrayType or TupleType)
-                {
-                    return ResolveHomomorphicArrayAny(mapped, constraint);
-                }
-
-                return ResolveIndexMapped(mapped, PrimitiveType.String, null);
+                return null;
             }
 
             return ResolveHomomorphic(mapped, source);
@@ -864,6 +1063,8 @@ internal static class TypeOperations
 
         var keyTypes = resolvedConstraint is UnionType union ? union.Types.ToArray() : [resolvedConstraint];
         var properties = new List<TsProperty>();
+        var indexSignatures = new List<IndexSignatureType>();
+        var indexKeys = new HashSet<string>(StringComparer.Ordinal);
         // `Pick<T, K>` with `K extends keyof T` and similar aliases stay homomorphic even after
         // K is instantiated to a concrete union (for example Exclude<keyof T, "path">). The
         // mapped syntax no longer contains keyof directly, so recover the source object from the
@@ -871,9 +1072,22 @@ internal static class TypeOperations
         var projectedSource = GetProjectedMappedSource(mapped);
         foreach (var keyType in keyTypes)
         {
-            if (keyType is PrimitiveType { DisplayName: "string" or "number" or "symbol" })
+            if (keyType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } mappedIndexKey)
             {
-                return ResolveIndexMapped(mapped, keyType, null);
+                if (mapped.NameType is not null)
+                {
+                    return ResolveIndexMapped(mapped, mappedIndexKey, null);
+                }
+
+                foreach (var signature in CreateMappedIndexSignatures(mapped, mappedIndexKey))
+                {
+                    if (indexKeys.Add(signature.KeyType.DisplayName))
+                    {
+                        indexSignatures.Add(signature);
+                    }
+                }
+
+                continue;
             }
 
             var isOptional = mapped.IsOptional;
@@ -908,7 +1122,30 @@ internal static class TypeOperations
             }
         }
 
-        return new ObjectType(null, () => properties);
+        var stringIndex = indexSignatures
+            .FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")
+            ?.ValueType;
+        return new ObjectType(
+            null,
+            () => properties,
+            indexValueType: stringIndex,
+            aliasDisplayName: indexSignatures.Count > 0 ? mapped.AliasDisplayName : null,
+            indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null);
+    }
+
+    private static bool NeedsDeferredHomomorphicSource(TsType rawSource)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        return source switch
+        {
+            TypeParameterType or InferTypePlaceholder => true,
+            DeferredType and not TemplateLiteralType => true,
+            UnionType union => union.Types.Any(NeedsDeferredHomomorphicSource),
+            IntersectionType intersection => intersection.Types.Any(NeedsDeferredHomomorphicSource),
+            ArrayType array => NeedsDeferredHomomorphicSource(array.ElementType),
+            TupleType tuple => tuple.ElementTypes.Any(NeedsDeferredHomomorphicSource),
+            _ => false,
+        };
     }
 
     private static TsType ResolveUnresolvedMapped(MappedType mapped, TypeParameterType constraint)
@@ -1148,6 +1385,17 @@ internal static class TypeOperations
 
     private static TsType ResolveIndexMapped(MappedType mapped, TsType indexKey, string? aliasDisplayName)
     {
+        var indexSignatures = CreateMappedIndexSignatures(mapped, indexKey);
+        var value = indexSignatures[0].ValueType;
+        var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
+        {
+            AliasDisplayName = mapped.AliasDisplayName ?? aliasDisplayName,
+        };
+        return obj;
+    }
+
+    private static List<IndexSignatureType> CreateMappedIndexSignatures(MappedType mapped, TsType indexKey)
+    {
         var value = SubstituteMappedParameter(mapped, indexKey);
         var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
         var indexSignatures = new List<IndexSignatureType> { new(indexKey, value, isReadonly) };
@@ -1159,11 +1407,7 @@ internal static class TypeOperations
                 isReadonly));
         }
 
-        var obj = new ObjectType(null, indexValueType: value, indexSignatures: indexSignatures)
-        {
-            AliasDisplayName = mapped.AliasDisplayName ?? aliasDisplayName,
-        };
-        return obj;
+        return indexSignatures;
     }
 
     private static TsType ResolveHomomorphicArrayAny(MappedType mapped, TsType constraint)
@@ -1176,76 +1420,127 @@ internal static class TypeOperations
     private static TsType ResolveHomomorphic(
         MappedType mapped,
         TsType source,
-        bool useDirectSourcePropertiesOverride = false)
+        bool useDirectSourcePropertiesOverride = false,
+        bool isConstituent = false)
     {
+        source = TypeRelations.Materialize(source);
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go instantiateMappedType / instantiateConstituent /
+        // mapTypeWithAlias. Union constituents are mapped independently, while primitive
+        // constituents are preserved unchanged (for example a string-literal union stays a
+        // string-literal union instead of becoming an object keyed by those strings).
+        if (source is UnionType union)
+        {
+            if (union.Types.Count == 0)
+            {
+                return PrimitiveType.Never;
+            }
+
+            var mappedMembers = new TsType[union.Types.Count];
+            var changed = false;
+            for (var i = 0; i < union.Types.Count; i++)
+            {
+                var rawMember = union.Types[i];
+                var member = TypeRelations.Materialize(rawMember);
+                var mappedMember = ResolveHomomorphic(mapped, member, isConstituent: true);
+                mappedMembers[i] = mappedMember;
+                changed |= !ReferenceEquals(mappedMember, rawMember);
+            }
+
+            if (!changed)
+            {
+                return union;
+            }
+
+            var mappedUnion = UnionType.CreateFromResolvedTypes(mappedMembers);
+            if (mappedUnion.Types.Count == 0)
+            {
+                return PrimitiveType.Never;
+            }
+
+            if (mappedUnion.Types.Count == 1)
+            {
+                return mappedUnion.Types[0];
+            }
+
+            if (!isConstituent && mappedUnion.AliasDisplayName is null && mapped.AliasDisplayName is not null)
+            {
+                mappedUnion.AliasDisplayName = mapped.AliasDisplayName;
+            }
+
+            return mappedUnion;
+        }
+
+        // Provenance: internal/checker/checker.go instantiateMappedType / instantiateConstituent.
+        // Only intersections made entirely of arrays/tuples map each constituent separately.
+        // An intersection of ordinary object types is mapped as one anonymous object over the
+        // combined property set, preserving a single object result for interface heritage.
+        if (source is IntersectionType intersection)
+        {
+            if (mapped.NameType is null &&
+                intersection.Types.All(static rawMember =>
+                    TypeRelations.Materialize(rawMember) is ArrayType or TupleType))
+            {
+                var mappedMembers = new List<TsType>(intersection.Types.Count);
+                var directAccessOverride = useDirectSourcePropertiesOverride || IsDirectMappedAccess(mapped, intersection);
+                foreach (var rawMember in intersection.Types)
+                {
+                    var member = TypeRelations.Materialize(rawMember);
+                    var boundMember = BindHomomorphicSource(mapped, member, preserveAliasDisplayName: false);
+                    mappedMembers.Add(ResolveHomomorphic(boundMember, member, directAccessOverride, isConstituent: true));
+                }
+
+                var mappedIntersection = new IntersectionType(mappedMembers);
+                if (!isConstituent && mappedIntersection.AliasDisplayName is null && mapped.AliasDisplayName is not null)
+                {
+                    mappedIntersection.AliasDisplayName = mapped.AliasDisplayName;
+                }
+
+                return mappedIntersection;
+            }
+
+            return ResolveHomomorphicIntersectionObject(mapped, intersection, isConstituent);
+        }
+
+        var bound = BindHomomorphicSource(mapped, source, preserveAliasDisplayName: !isConstituent);
+
         if (source is ArrayType array)
         {
-            var element = SubstituteMappedParameter(mapped, PrimitiveType.Number);
-            var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || array.IsReadonly;
+            var element = SubstituteMappedParameter(bound, PrimitiveType.Number);
+            var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || array.IsReadonly;
             return new ArrayType(element, isReadonly);
         }
 
         if (source is TupleType tuple)
         {
-            var elements = new List<TsType>();
+            var elements = new List<TsType>(tuple.ElementTypes.Count);
             for (var i = 0; i < tuple.ElementTypes.Count; i++)
             {
                 var key = new LiteralType(new ExpressionSyntaxValue(i.ToString(System.Globalization.CultureInfo.InvariantCulture)), PrimitiveType.Number);
-                elements.Add(SubstituteMappedParameter(mapped, key));
+                elements.Add(SubstituteMappedParameter(bound, key));
             }
 
-            var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || tuple.IsReadonly;
+            var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || tuple.IsReadonly;
             return new TupleType(elements, isReadonly);
-        }
-
-        // Provenance: internal/checker/checker.go instantiateMappedType / instantiateConstituent.
-        // A homomorphic mapped type with no key remapping distributes over the constituents of
-        // an intersection before instantiating each mapped constituent. Keeping the mapped type
-        // deferred here loses its properties when the source is an intersection such as the
-        // Flatten<Omit<T, K> & {}> shape used by utility types.
-        if (source is IntersectionType intersection && mapped.NameType is null)
-        {
-            var mappedMembers = new List<TsType>(intersection.Types.Count);
-            foreach (var rawMember in intersection.Types)
-            {
-                var member = TypeRelations.Materialize(rawMember);
-                if (member is not (ObjectType or ArrayType or TupleType or IntersectionType))
-                {
-                    mappedMembers.Add(member);
-                    continue;
-                }
-
-                var mappedMember = ResolveHomomorphic(
-                    mapped,
-                    member,
-                    useDirectSourcePropertiesOverride: IsDirectMappedAccess(mapped, intersection));
-                if (ReferenceEquals(mappedMember, mapped))
-                {
-                    return mapped;
-                }
-
-                mappedMembers.Add(mappedMember);
-            }
-
-            return new IntersectionType(mappedMembers);
         }
 
         if (source is ObjectType obj)
         {
             var properties = new List<TsProperty>();
-            var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(mapped, obj);
+            var useDirectSourceProperties = useDirectSourcePropertiesOverride || IsDirectMappedAccess(bound, obj);
             foreach (var property in obj.Properties)
             {
                 var keyType = StringLiteral(property.Name);
-                PushMappedPropertyContext(obj, property, mapped);
+                PushMappedPropertyContext(obj, property, bound);
                 TsProperty? mappedProperty;
                 try
                 {
                     mappedProperty = ResolveMappedProperty(
-                        mapped,
+                        bound,
                         keyType,
-                        isOptional: mapped.RemoveOptional ? false : mapped.IsOptional || property.IsOptional,
-                        isReadonly: mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly,
+                        isOptional: bound.RemoveOptional ? false : bound.IsOptional || property.IsOptional,
+                        isReadonly: bound.RemoveReadonly ? false : bound.IsReadonly || property.IsReadonly,
                         sourcePropertyType: useDirectSourceProperties ? property.Type : null);
                 }
                 finally
@@ -1257,8 +1552,8 @@ internal static class TypeOperations
                 {
                     properties.Add(mappedProperty with
                     {
-                        IsOptional = mapped.IsOptional && !mapped.RemoveOptional || (!mapped.RemoveOptional && property.IsOptional),
-                        IsReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || property.IsReadonly,
+                        IsOptional = bound.IsOptional && !bound.RemoveOptional || (!bound.RemoveOptional && property.IsOptional),
+                        IsReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || property.IsReadonly,
                     });
                 }
             }
@@ -1267,10 +1562,10 @@ internal static class TypeOperations
             foreach (var signature in obj.IndexSignatures)
             {
                 var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
-                var value = mapped.IsOptional && !mapped.RemoveOptional
-                    ? new UnionType([SubstituteMappedParameter(mapped, key), PrimitiveType.Undefined])
-                    : SubstituteMappedParameter(mapped, key);
-                var isReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || signature.IsReadonly;
+                var value = bound.IsOptional && !bound.RemoveOptional
+                    ? new UnionType([SubstituteMappedParameter(bound, key), PrimitiveType.Undefined])
+                    : SubstituteMappedParameter(bound, key);
+                var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || signature.IsReadonly;
                 indexSignatures.Add(new IndexSignatureType(key, value, isReadonly));
             }
 
@@ -1281,41 +1576,227 @@ internal static class TypeOperations
                 indexValueType: stringIndex ?? obj.IndexValueType,
                 indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
             {
-                AliasDisplayName = mapped.AliasDisplayName,
+                AliasDisplayName = bound.AliasDisplayName,
             };
         }
 
-        if (source is UnionType union)
+        if (source.IsAny)
         {
-            var properties = new List<TsProperty>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var member in union.Types)
+            var constraint = mapped.HomomorphicConstraint is null
+                ? null
+                : TypeRelations.Materialize(mapped.HomomorphicConstraint);
+            if (constraint is ArrayType or TupleType)
             {
-                if (member is not LiteralType literal)
-                {
-                    return mapped;
-                }
+                return ResolveHomomorphicArrayAny(bound, constraint);
+            }
 
-                if (!seen.Add(Unquote(literal.Value)))
-                {
-                    continue;
-                }
+            return ResolveIndexMapped(bound, PrimitiveType.String, null);
+        }
 
-                var mappedProperty = ResolveMappedProperty(
-                    mapped,
-                    literal,
-                    isOptional: mapped.IsOptional,
-                    isReadonly: mapped.IsReadonly);
-                if (mappedProperty is not null)
+        if (source is PrimitiveType { DisplayName: "unknown" })
+        {
+            // Provenance: getIndexTypeEx maps unknown to never, so a homomorphic mapped
+            // type over unknown is the empty object rather than an any-indexed object.
+            return new ObjectType(null) { AliasDisplayName = bound.AliasDisplayName };
+        }
+
+        // Provenance: instantiateConstituent returns primitive/non-mappable constituents
+        // unchanged, preserving string/number/boolean literal unions and nullish members.
+        return source;
+    }
+
+    private static TsType ResolveHomomorphicIntersectionObject(
+        MappedType mapped,
+        IntersectionType intersection,
+        bool isConstituent)
+    {
+        var bound = BindHomomorphicSource(mapped, intersection, preserveAliasDisplayName: !isConstituent);
+        var propertyOrder = new List<string>();
+        var propertyShapes = new Dictionary<string, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)>(
+            StringComparer.Ordinal);
+        var indexKeys = new List<TsType>();
+        var seenIndexKeys = new HashSet<string>(StringComparer.Ordinal);
+        var indexReadonly = new Dictionary<string, bool>(StringComparer.Ordinal);
+        CollectIntersectionMappedShape(
+            intersection,
+            propertyOrder,
+            propertyShapes,
+            indexKeys,
+            seenIndexKeys,
+            indexReadonly,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+
+        var properties = new List<TsProperty>(propertyOrder.Count);
+        foreach (var name in propertyOrder)
+        {
+            var shape = propertyShapes[name];
+            if (shape.Owner is not null && shape.Property is not null)
+            {
+                PushMappedPropertyContext(shape.Owner, shape.Property, bound);
+            }
+
+            TsProperty? mappedProperty;
+            try
+            {
+                mappedProperty = ResolveMappedProperty(
+                    bound,
+                    StringLiteral(name),
+                    isOptional: bound.RemoveOptional ? false : bound.IsOptional || shape.IsOptional,
+                    isReadonly: bound.RemoveReadonly ? false : bound.IsReadonly || shape.IsReadonly);
+            }
+            finally
+            {
+                if (shape.Owner is not null && shape.Property is not null)
                 {
-                    properties.Add(mappedProperty);
+                    PopMappedPropertyContext();
                 }
             }
 
-            return new ObjectType(null, () => properties) { AliasDisplayName = mapped.AliasDisplayName };
+            if (mappedProperty is not null)
+            {
+                properties.Add(mappedProperty with
+                {
+                    IsOptional = bound.IsOptional && !bound.RemoveOptional || (!bound.RemoveOptional && shape.IsOptional),
+                    IsReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || shape.IsReadonly,
+                });
+            }
         }
 
-        return mapped;
+        var indexSignatures = new List<IndexSignatureType>(indexKeys.Count);
+        foreach (var indexKey in indexKeys)
+        {
+            var value = bound.IsOptional && !bound.RemoveOptional
+                ? new UnionType([SubstituteMappedParameter(bound, indexKey), PrimitiveType.Undefined])
+                : SubstituteMappedParameter(bound, indexKey);
+            var isReadonly = bound.RemoveReadonly
+                ? false
+                : bound.IsReadonly || indexReadonly.GetValueOrDefault(indexKey.DisplayName);
+            indexSignatures.Add(new IndexSignatureType(indexKey, value, isReadonly));
+        }
+
+        var stringIndex = indexSignatures
+            .FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")
+            ?.ValueType;
+        return new ObjectType(
+            null,
+            () => properties,
+            indexValueType: stringIndex,
+            indexSignatures: indexSignatures.Count > 0 ? indexSignatures : null)
+        {
+            AliasDisplayName = bound.AliasDisplayName,
+        };
+    }
+
+    private static void CollectIntersectionMappedShape(
+        TsType rawMember,
+        List<string> propertyOrder,
+        Dictionary<string, (bool IsOptional, bool IsReadonly, ObjectType? Owner, TsProperty? Property)> propertyShapes,
+        List<TsType> indexKeys,
+        HashSet<string> seenIndexKeys,
+        Dictionary<string, bool> indexReadonly,
+        HashSet<TsType> active)
+    {
+        var member = TypeRelations.Materialize(rawMember);
+        if (!active.Add(member))
+        {
+            return;
+        }
+
+        try
+        {
+            if (member is IntersectionType nested)
+            {
+                foreach (var rawNested in nested.Types)
+                {
+                    CollectIntersectionMappedShape(
+                        rawNested,
+                        propertyOrder,
+                        propertyShapes,
+                        indexKeys,
+                        seenIndexKeys,
+                        indexReadonly,
+                        active);
+                }
+
+                return;
+            }
+
+            if (member is not ObjectType obj)
+            {
+                return;
+            }
+
+            foreach (var property in obj.Properties)
+            {
+                if (propertyShapes.TryGetValue(property.Name, out var existing))
+                {
+                    propertyShapes[property.Name] = (
+                        existing.IsOptional && property.IsOptional,
+                        existing.IsReadonly || property.IsReadonly,
+                        existing.Owner,
+                        existing.Property);
+                }
+                else
+                {
+                    propertyOrder.Add(property.Name);
+                    propertyShapes[property.Name] = (property.IsOptional, property.IsReadonly, obj, property);
+                }
+            }
+
+            foreach (var signature in obj.IndexSignatures)
+            {
+                var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
+                var keyName = key.DisplayName;
+                if (seenIndexKeys.Add(keyName))
+                {
+                    indexKeys.Add(key);
+                    indexReadonly[keyName] = signature.IsReadonly;
+                }
+                else if (signature.IsReadonly)
+                {
+                    indexReadonly[keyName] = true;
+                }
+            }
+        }
+        finally
+        {
+            active.Remove(member);
+        }
+    }
+
+    private static MappedType BindHomomorphicSource(
+        MappedType mapped,
+        TsType source,
+        bool preserveAliasDisplayName = true)
+    {
+        if (mapped.HomomorphicSourceParameter is not { } parameter)
+        {
+            return mapped;
+        }
+
+        var mapper = TypeMapper.Simple(parameter, source);
+        var nameType = mapped.NameType is null
+            ? null
+            : TypeRelations.Substitute(mapped.NameType, mapper);
+        var valueType = mapped.ValueType is null
+            ? null
+            : TypeRelations.Substitute(mapped.ValueType, mapper);
+        return new MappedType(
+            mapped.Parameter,
+            mapped.Constraint,
+            nameType,
+            valueType,
+            mapped.IsOptional,
+            mapped.IsReadonly,
+            mapped.RemoveOptional,
+            mapped.RemoveReadonly,
+            source,
+            mapped.HomomorphicConstraint,
+            homomorphicSourceParameter: null,
+            mapped.DisplayText)
+        {
+            AliasDisplayName = preserveAliasDisplayName ? mapped.AliasDisplayName : null,
+        };
     }
 
     private static bool IsDirectMappedAccess(MappedType mapped, TsType source)
@@ -1379,8 +1860,13 @@ internal static class TypeOperations
             name = remappedName;
         }
 
-        var value = sourcePropertyType ??
-            (mapped.ValueType is null ? PrimitiveType.Any : SubstituteMappedParameter(mapped, keyType, templateMapper));
+        var value = sourcePropertyType is not null
+            ? sourcePropertyType is ArrayType or TupleType
+                ? Checker.MaterializeNestedDeferredTypes(sourcePropertyType)
+                : sourcePropertyType
+            : mapped.ValueType is null
+                ? PrimitiveType.Any
+                : SubstituteMappedParameter(mapped, keyType, templateMapper);
         return new TsProperty(name, value, isOptional, isReadonly);
     }
 
@@ -1452,7 +1938,7 @@ internal static class TypeOperations
         var value = mapped.ValueType is null
             ? TypeRelations.Materialize(mapped.Constraint is KeyOfType keyOf ? keyOf.Target : PrimitiveType.Any)
             : TypeRelations.Substitute(mapped.ValueType, mapper);
-        var materialized = TypeRelations.Materialize(value);
+        var materialized = Checker.MaterializeNestedDeferredTypes(value);
         if (mapped.IsOptional && !mapped.RemoveOptional && materialized is not UnionType union || mapped.IsOptional && !mapped.RemoveOptional && materialized is UnionType u2 && !u2.Types.Any(static t => t is PrimitiveType { DisplayName: "undefined" }))
         {
             return new UnionType([materialized, PrimitiveType.Undefined]);

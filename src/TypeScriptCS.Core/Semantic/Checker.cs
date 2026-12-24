@@ -3566,7 +3566,7 @@ public sealed partial class Checker
             SuperExpressionSyntax => PrimitiveType.Any,
             MetaPropertySyntax => PrimitiveType.Any,
             ObjectLiteralExpressionSyntax objectLiteral => contextualType is not null &&
-                TryGetContextualObjectType(contextualType, out var objectContext)
+                TryGetContextualObjectType(contextualType, out var objectContext, objectLiteral)
                 ? CheckObjectLiteralWithContext(objectLiteral, objectContext, inConstContext: inConstContext).Type
                 : CheckObjectLiteral(objectLiteral, inConstContext),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
@@ -3592,7 +3592,7 @@ public sealed partial class Checker
             TypeAssertionExpressionSyntax typeAssertion => CheckTypeAssertion(typeAssertion),
             ClassExpressionSyntax classExpression => CheckClassExpression(classExpression),
             YieldExpressionSyntax yieldExpression => CheckYieldExpression(yieldExpression, contextualType),
-            TemplateExpressionSyntax templateExpression => CheckTemplateExpression(templateExpression),
+            TemplateExpressionSyntax templateExpression => CheckTemplateExpression(templateExpression, contextualType),
             SpreadElementSyntax spreadElement => CheckSpreadElement(spreadElement, contextualType),
             JsxElementSyntax jsxElement => CheckJsxElement(jsxElement),
             JsxSelfClosingElementSyntax jsxSelfClosing => CheckJsxSelfClosingElement(jsxSelfClosing),
@@ -3616,7 +3616,8 @@ public sealed partial class Checker
             AsExpressionSyntax or
             FunctionExpressionSyntax or
             YieldExpressionSyntax or
-            SpreadElementSyntax;
+            SpreadElementSyntax or
+            TemplateExpressionSyntax;
 
     private ContextCheckResult CheckExpressionWithContextPropagated(
         ExpressionSyntax expression,
@@ -3654,7 +3655,8 @@ public sealed partial class Checker
                 FunctionExpressionSyntax or
                 YieldExpressionSyntax or
                 SpreadElementSyntax or
-                ArrayLiteralExpressionSyntax))
+                ArrayLiteralExpressionSyntax or
+                TemplateExpressionSyntax))
         {
             return;
         }
@@ -3675,7 +3677,10 @@ public sealed partial class Checker
             _contextualExpressionTypes[expression] = context;
         }
 
-        var contextualObject = TryGetContextualObjectType(context, out var objectContext)
+        var contextualObject = TryGetContextualObjectType(
+            context,
+            out var objectContext,
+            expression as ObjectLiteralExpressionSyntax)
             ? objectContext
             : null;
         switch (expression)
@@ -4055,15 +4060,16 @@ public sealed partial class Checker
 
     private static TsType ResolveLiteral(LiteralExpressionSyntax literal) => literal.Kind switch
     {
-        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String),
-        SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number),
+        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String, isFresh: true),
+        SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number, isFresh: true),
         SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
-        SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean),
-        SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean),
+        SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean, isFresh: true),
+        SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean, isFresh: true),
         SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
         SyntaxKind.NoSubstitutionTemplateLiteral => new LiteralType(
             new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)),
-            PrimitiveType.String),
+            PrimitiveType.String,
+            isFresh: true),
         _ => PrimitiveType.Any,
     };
 
@@ -4120,7 +4126,8 @@ public sealed partial class Checker
             SyntaxKind.MinusToken when TypeRelations.Materialize(operand) is LiteralType { BaseType.DisplayName: "number", Value: var numericValue } =>
                 new LiteralType(
                     new ExpressionSyntaxValue(numericValue.StartsWith('-') ? numericValue[1..] : "-" + numericValue),
-                    PrimitiveType.Number),
+                    PrimitiveType.Number,
+                    isFresh: true),
             _ => PrimitiveType.Number,
         };
     }
@@ -10128,7 +10135,7 @@ public sealed partial class Checker
     // and materializes conditional/indexed results before relating them. Substitution in
     // this implementation can leave nested DeferredType wrappers inside function
     // parameters and return types, so resolve them with a bounded structural walk.
-    private static TsType MaterializeNestedDeferredTypes(
+    internal static TsType MaterializeNestedDeferredTypes(
         TsType type,
         HashSet<TsType>? active = null,
         int depth = 0)
@@ -12188,7 +12195,10 @@ public sealed partial class Checker
             return false;
         }
 
-        TsType result = new ObjectType(propertyName, callSignatures: overloads);
+        TsType result = new ObjectType(propertyName, callSignatures: overloads)
+        {
+            IsSyntheticOverloadHolder = true,
+        };
         if (property.IsOptional)
         {
             result = new UnionType([result, PrimitiveType.Undefined]);
@@ -12508,7 +12518,10 @@ public sealed partial class Checker
             return propertyType;
         }
 
-        return new ObjectType(propertyName, callSignatures: overloads);
+        return new ObjectType(propertyName, callSignatures: overloads)
+        {
+            IsSyntheticOverloadHolder = true,
+        };
     }
 
     private TsType? TryGetExpandedPropertyOverloads(TsType rawOwner, string propertyName, int depth = 0)
@@ -14961,21 +14974,53 @@ public sealed partial class Checker
         return (minimum, parameters.Length, hasRest);
     }
 
-    private TsType CheckTemplateExpression(TemplateExpressionSyntax expression)
+    private TsType CheckTemplateExpression(TemplateExpressionSyntax expression, TsType? contextualType)
     {
-        foreach (var span in expression.Spans)
+        var spanTypes = new TsType[expression.Spans.Count];
+        for (var i = 0; i < expression.Spans.Count; i++)
         {
-            CheckExpression(span.Expression);
+            spanTypes[i] = CheckExpression(expression.Spans[i].Expression);
         }
 
         if (TryEvaluateTemplateExpressionConstant(expression, out var evaluated))
         {
             return new LiteralType(
                 new ExpressionSyntaxValue(JsStringCodec.Quote(evaluated)),
-                PrimitiveType.String);
+                PrimitiveType.String,
+                isFresh: true);
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go checkTemplateExpression.
+        // A template expression in a string-literal/template-literal context yields a template
+        // literal type; this allows expressions such as `${side}-start` to satisfy a contextual
+        // Placement union instead of widening to plain string.
+        if (contextualType is not null && IsTemplateLiteralContextualType(contextualType))
+        {
+            var texts = new string[expression.Spans.Count + 1];
+            texts[0] = TemplateLiteralFormatting.DecodeTemplateText(expression.Head.RawText);
+            for (var i = 0; i < expression.Spans.Count; i++)
+            {
+                texts[i + 1] = TemplateLiteralFormatting.DecodeTemplateText(expression.Spans[i].Literal.RawText);
+            }
+
+            return TemplateLiteralTypes.Create(texts, spanTypes);
         }
 
         return PrimitiveType.String;
+    }
+
+    private static bool IsTemplateLiteralContextualType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType { BaseType.DisplayName: "string" } => true,
+            TemplateLiteralType => true,
+            UnionType union => union.Types.Any(IsTemplateLiteralContextualType),
+            TypeParameterType { Constraint: { } constraint } => IsTemplateLiteralContextualType(constraint),
+            IntersectionType intersection => intersection.Types.Any(IsTemplateLiteralContextualType),
+            _ => false,
+        };
     }
 
     private bool TryEvaluateTemplateExpressionConstant(TemplateExpressionSyntax expression, out string value) =>

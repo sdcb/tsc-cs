@@ -477,14 +477,17 @@ public sealed class InterfaceSymbol : TypeSymbol
                 incomingOverloads is not null &&
                 (existingOverloads.Any(TypeResolver.HasTypePredicateSignature) ||
                  incomingOverloads.Any(TypeResolver.HasTypePredicateSignature) ||
-                 preferLibraryTypes && TypeResolver.ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
+                 TypeResolver.ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
             {
                 properties[existingIndex] = property with
                 {
                     Type = new ObjectType(
                         property.Name,
                         callSignatures: TypeResolver.OrderMergedOverloads(
-                            [.. existingOverloads, .. incomingOverloads])),
+                            [.. existingOverloads, .. incomingOverloads]))
+                    {
+                        IsSyntheticOverloadHolder = true,
+                    },
                 };
             }
             else
@@ -505,6 +508,7 @@ public sealed class TypeAliasSymbol : TypeSymbol
 {
     private readonly TypeResolver _resolver;
     private readonly TypeAliasDeclarationSyntax _declaration;
+    private readonly bool _allowsReentrantInstantiation;
 
     [ThreadStatic]
     private static HashSet<(TypeAliasSymbol Symbol, string ArgumentsKey)>? t_activeInstantiations;
@@ -517,6 +521,9 @@ public sealed class TypeAliasSymbol : TypeSymbol
     {
         _declaration = declaration;
         _resolver = resolver;
+        _allowsReentrantInstantiation =
+            declaration.Type is ConditionalTypeSyntax &&
+            !TypeSyntaxReferencesName(declaration.Type, declaration.Name.Value);
     }
 
     public TypeAliasDeclarationSyntax Declaration => _declaration;
@@ -621,8 +628,14 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
         var active = t_activeInstantiations ??= [];
         var argumentsKey = BuildInstantiationKey(arguments);
+        // Re-entering a simple non-recursive conditional alias with different arguments is
+        // safe (for example `output<this>` inspecting a concrete type that mentions `output<T>`).
+        // Structural/mapped aliases and self-referential conditionals retain the deferred
+        // reference path so recursive transformations such as Flatten cannot expand eagerly.
+        var allowsReentrantInstantiation = _allowsReentrantInstantiation;
         var activeKey = (this, argumentsKey);
-        if (Links.InstantiationDepth == 0 &&
+        if (!active.Contains(activeKey) &&
+            (allowsReentrantInstantiation || Links.InstantiationDepth == 0) &&
             Links.Instantiations is not null &&
             Links.Instantiations.TryGetValue(argumentsKey, out var cached))
         {
@@ -645,9 +658,16 @@ public sealed class TypeAliasSymbol : TypeSymbol
             return ErrorType.Instance;
         }
 
-        if (Links.InstantiationDepth > 0)
+        if (!allowsReentrantInstantiation && Links.InstantiationDepth > 0)
         {
             return new TypeAliasReference(this, arguments);
+        }
+
+        const int MaxConcurrentInstantiationDepth = 16;
+        if (allowsReentrantInstantiation && Links.InstantiationDepth >= MaxConcurrentInstantiationDepth)
+        {
+            _resolver.ReportExcessiveInstantiation();
+            return ErrorType.Instance;
         }
 
         active.Add(activeKey);
@@ -784,6 +804,73 @@ public sealed class TypeAliasSymbol : TypeSymbol
         return type is ObjectTypeSyntax or UnionTypeSyntax or IntersectionTypeSyntax or
             TupleTypeSyntax or ArrayTypeSyntax or FunctionTypeSyntax;
     }
+
+    private static bool TypeSyntaxReferencesName(TypeSyntax type, string name) => type switch
+    {
+        TypeReferenceSyntax reference =>
+            reference.TypeName is IdentifierNameSyntax identifier && identifier.Value == name ||
+            reference.TypeArguments.Any(argument => TypeSyntaxReferencesName(argument, name)),
+        ArrayTypeSyntax array => TypeSyntaxReferencesName(array.ElementType, name),
+        TupleTypeSyntax tuple => tuple.Elements.Any(element => TypeSyntaxReferencesName(element, name)),
+        UnionTypeSyntax union => union.Types.Any(member => TypeSyntaxReferencesName(member, name)),
+        IntersectionTypeSyntax intersection => intersection.Types.Any(member => TypeSyntaxReferencesName(member, name)),
+        ParenthesizedTypeSyntax parenthesized => TypeSyntaxReferencesName(parenthesized.Type, name),
+        ObjectTypeSyntax obj => obj.Members.Any(member => TypeElementReferencesName(member, name)),
+        ConditionalTypeSyntax conditional =>
+            TypeSyntaxReferencesName(conditional.CheckType, name) ||
+            TypeSyntaxReferencesName(conditional.ExtendsType, name) ||
+            TypeSyntaxReferencesName(conditional.TrueType, name) ||
+            TypeSyntaxReferencesName(conditional.FalseType, name),
+        InferTypeSyntax infer => infer.Constraint is not null && TypeSyntaxReferencesName(infer.Constraint, name),
+        MappedTypeSyntax mapped =>
+            TypeSyntaxReferencesName(mapped.Constraint, name) ||
+            (mapped.NameType is not null && TypeSyntaxReferencesName(mapped.NameType, name)) ||
+            (mapped.Type is not null && TypeSyntaxReferencesName(mapped.Type, name)),
+        IndexedAccessTypeSyntax indexed =>
+            TypeSyntaxReferencesName(indexed.ObjectType, name) ||
+            TypeSyntaxReferencesName(indexed.IndexType, name),
+        KeyOfTypeSyntax keyOf => TypeSyntaxReferencesName(keyOf.Type, name),
+        TypeOperatorSyntax typeOperator => TypeSyntaxReferencesName(typeOperator.Type, name),
+        TypeQuerySyntax typeQuery => typeQuery.TypeArguments.Any(argument => TypeSyntaxReferencesName(argument, name)),
+        TypePredicateSyntax predicate => predicate.Type is not null && TypeSyntaxReferencesName(predicate.Type, name),
+        FunctionTypeSyntax function =>
+            function.TypeParameters.Any(parameter => TypeParameterReferencesName(parameter, name)) ||
+            function.Parameters.Any(parameter => parameter.Type is not null && TypeSyntaxReferencesName(parameter.Type, name)) ||
+            (function.ReturnType is not null && TypeSyntaxReferencesName(function.ReturnType, name)),
+        RestTypeSyntax rest => TypeSyntaxReferencesName(rest.Type, name),
+        OptionalTypeSyntax optional => TypeSyntaxReferencesName(optional.Type, name),
+        NamedTupleMemberSyntax namedTuple => TypeSyntaxReferencesName(namedTuple.Type, name),
+        ImportTypeSyntax importType =>
+            TypeSyntaxReferencesName(importType.Argument, name) ||
+            (importType.Attributes is not null && TypeSyntaxReferencesName(importType.Attributes, name)) ||
+            importType.TypeArguments.Any(argument => TypeSyntaxReferencesName(argument, name)),
+        TemplateLiteralTypeSyntax template => template.Spans.Any(span => TypeSyntaxReferencesName(span.Type, name)),
+        _ => false,
+    };
+
+    private static bool TypeElementReferencesName(TypeElementSyntax member, string name) => member switch
+    {
+        PropertySignatureSyntax property => property.Type is not null && TypeSyntaxReferencesName(property.Type, name),
+        MethodSignatureSyntax method =>
+            method.TypeParameters.Any(parameter => TypeParameterReferencesName(parameter, name)) ||
+            method.Parameters.Any(parameter => parameter.Type is not null && TypeSyntaxReferencesName(parameter.Type, name)) ||
+            (method.ReturnType is not null && TypeSyntaxReferencesName(method.ReturnType, name)),
+        CallSignatureSyntax call =>
+            call.TypeParameters.Any(parameter => TypeParameterReferencesName(parameter, name)) ||
+            call.Parameters.Any(parameter => parameter.Type is not null && TypeSyntaxReferencesName(parameter.Type, name)) ||
+            (call.ReturnType is not null && TypeSyntaxReferencesName(call.ReturnType, name)),
+        ConstructSignatureSyntax construct =>
+            construct.TypeParameters.Any(parameter => TypeParameterReferencesName(parameter, name)) ||
+            construct.Parameters.Any(parameter => parameter.Type is not null && TypeSyntaxReferencesName(parameter.Type, name)) ||
+            (construct.ReturnType is not null && TypeSyntaxReferencesName(construct.ReturnType, name)),
+        IndexSignatureSyntax index =>
+            TypeSyntaxReferencesName(index.KeyType, name) || TypeSyntaxReferencesName(index.ValueType, name),
+        _ => false,
+    };
+
+    private static bool TypeParameterReferencesName(TypeParameterSyntax parameter, string name) =>
+        (parameter.Constraint is not null && TypeSyntaxReferencesName(parameter.Constraint, name)) ||
+        (parameter.Default is not null && TypeSyntaxReferencesName(parameter.Default, name));
 
     private static string? GetNakedTypeParameterName(TypeSyntax type)
     {

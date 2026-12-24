@@ -948,6 +948,12 @@ internal static class TypeSubstitutionHelpers
 
         if (obj.Name is not null || depth >= 6)
         {
+            if (obj.IsSyntheticOverloadHolder &&
+                ContainsIdentityInCallableOwners(obj, mapping, active, depth))
+            {
+                return true;
+            }
+
             return false;
         }
 
@@ -969,6 +975,15 @@ internal static class TypeSubstitutionHelpers
             }
         }
 
+        return ContainsIdentityInCallableOwners(obj, mapping, active, depth);
+    }
+
+    private static bool ContainsIdentityInCallableOwners(
+        ObjectType obj,
+        IReadOnlyDictionary<object, TsType> mapping,
+        HashSet<TsType> active,
+        int depth)
+    {
         var callSignatures = obj.CallSignatures;
         for (var i = 0; i < callSignatures.Count; i++)
         {
@@ -1314,12 +1329,18 @@ internal sealed class InferenceConditionalType(
         var substitutedExtends = TypeRelations.Substitute(pattern, inferenceMapper);
         var matches = TypeRelations.IsAssignableTo(check, substitutedExtends);
         var branchSyntax = matches ? TrueTypeSyntax : FalseTypeSyntax;
-        var branchEnvironment = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
+        var branchValues = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal);
         foreach (var (name, identity) in InferIdentities)
         {
-            branchEnvironment[name] = bindings.TryGetValue(identity, out var bound) ? bound : PrimitiveType.Unknown;
+            branchValues[name] = bindings.TryGetValue(identity, out var bound) ? bound : PrimitiveType.Unknown;
         }
 
+        IReadOnlyDictionary<string, TsType> branchEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
+            ? new TypeParameterEnvironment(
+                branchValues,
+                typeParameterEnvironment.DeclaredConstraints,
+                typeParameterEnvironment.Owner)
+            : branchValues;
         var resolved = resolver.ResolveType(branchSyntax, branchEnvironment);
         var materialized = TypeRelations.MaterializeFresh(resolved);
         _materialized = materialized;
@@ -1344,12 +1365,18 @@ internal sealed class InferenceConditionalType(
             return this;
         }
 
+        IReadOnlyDictionary<string, TsType> substitutedBranchEnvironment = Environment is TypeParameterEnvironment typeParameterEnvironment
+            ? new TypeParameterEnvironment(
+                new Dictionary<string, TsType>(substitutedEnvironment, StringComparer.Ordinal),
+                typeParameterEnvironment.DeclaredConstraints,
+                typeParameterEnvironment.Owner)
+            : substitutedEnvironment;
         return new InferenceConditionalType(
             checkType,
             extendsType,
             TrueTypeSyntax,
             FalseTypeSyntax,
-            substitutedEnvironment,
+            substitutedBranchEnvironment,
             InferIdentities,
             InferPlaceholders,
             resolver);
@@ -5636,29 +5663,63 @@ public sealed class TypeResolver
             ReportCircularMappedConstraint(mapped);
         }
 
-        TypeParameterType? homomorphicSource = null;
+        TsType? homomorphicSource = null;
         TsType? homomorphicConstraint = null;
-        if (mapped.Constraint is KeyOfTypeSyntax { Type: TypeReferenceSyntax keyTarget } &&
-            keyTarget.TypeArguments.Count == 0 &&
-            environment.TryGetValue(keyTarget.TypeName.Value, out var keyTargetType))
+        TypeParameterType? homomorphicSourceParameter = null;
+        if (TryGetKeyOfTypeOperand(mapped.Constraint, out var keyOfOperand) &&
+            keyOfOperand is TypeReferenceSyntax { TypeArguments.Count: 0 } keyTarget &&
+            environment.TryGetValue(keyTarget.TypeName.Value, out var keyTargetType) &&
+            (keyTargetType is TypeParameterType || IsDeclaredTypeParameter(environment, keyTarget.TypeName.Value)))
         {
-            if (keyTargetType is TypeParameterType keyTargetParameter)
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getHomomorphicTypeVariable / instantiateMappedType. A `keyof T` constraint
+            // whose operand is a declared type parameter is homomorphic even after alias
+            // instantiation has replaced T with a concrete type argument in the environment.
+            homomorphicSource = keyTargetType;
+            homomorphicSourceParameter = keyTargetType switch
             {
-                homomorphicSource = keyTargetParameter;
-                homomorphicConstraint = keyTargetParameter.Constraint;
-            }
-
+                TypeParameterType existingSourceParameter => existingSourceParameter,
+                // Only distributable sources need a rebindable placeholder in the template;
+                // single object/array/tuple/mapped sources keep their direct template shape
+                // so existing mapped-to-mapped relations and inference see the real source.
+                UnionType or IntersectionType => new TypeParameterType(keyTarget.TypeName.Value, identity: new object()),
+                _ => null,
+            };
             if (environment is TypeParameterEnvironment constrainedEnvironment &&
                 constrainedEnvironment.DeclaredConstraints.TryGetValue(keyTarget.TypeName.Value, out var declaredConstraint))
             {
                 homomorphicConstraint = declaredConstraint;
             }
+            else if (keyTargetType is TypeParameterType keyTargetParameter)
+            {
+                homomorphicConstraint = keyTargetParameter.Constraint;
+            }
+        }
+        else if (constraint is KeyOfType { Target: TypeParameterType resolvedTargetParameter })
+        {
+            // Covers an alias that resolves to `keyof T` even though the mapped constraint
+            // syntax did not spell out the type operator directly.
+            homomorphicSource = resolvedTargetParameter;
+            homomorphicSourceParameter = resolvedTargetParameter;
+            homomorphicConstraint = resolvedTargetParameter.Constraint;
         }
 
         var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
         foreach (var pair in environment)
         {
             builder[pair.Key] = pair.Value;
+        }
+
+        // The value/name template must keep referring to the mapped declaration's source
+        // parameter while the constraint itself stays instantiated (for example keyof Union).
+        // ResolveHomomorphic binds that placeholder before resolving each concrete constituent.
+        if (homomorphicSourceParameter is not null &&
+            TryGetKeyOfTypeOperand(mapped.Constraint, out var templateOperand) &&
+            templateOperand is TypeReferenceSyntax { TypeArguments.Count: 0 } templateReference &&
+            environment.TryGetValue(templateReference.TypeName.Value, out var environmentSource) &&
+            !ReferenceEquals(environmentSource, homomorphicSourceParameter))
+        {
+            builder[templateReference.TypeName.Value] = homomorphicSourceParameter;
         }
 
         var parameter = new TypeParameterType(mapped.TypeParameterName.Value, constraint, identity: mapped);
@@ -5680,8 +5741,43 @@ public sealed class TypeResolver
             removeReadonly,
             homomorphicSource,
             homomorphicConstraint,
+            homomorphicSourceParameter,
             mapped.Text);
     }
+
+    private static bool TryGetKeyOfTypeOperand(TypeSyntax constraint, out TypeSyntax operand)
+    {
+        while (constraint is ParenthesizedTypeSyntax parenthesized)
+        {
+            constraint = parenthesized.Type;
+        }
+
+        switch (constraint)
+        {
+            case KeyOfTypeSyntax keyOf:
+                operand = keyOf.Type;
+                break;
+            case TypeOperatorSyntax { OperatorToken: SyntaxKind.KeyOfKeyword, Type: var type }:
+                operand = type;
+                break;
+            default:
+                operand = null!;
+                return false;
+        }
+
+        while (operand is ParenthesizedTypeSyntax parenthesizedOperand)
+        {
+            operand = parenthesizedOperand.Type;
+        }
+
+        return true;
+    }
+
+    private static bool IsDeclaredTypeParameter(
+        IReadOnlyDictionary<string, TsType> environment,
+        string name) =>
+        environment is TypeParameterEnvironment { Owner: { } owner } &&
+        owner.Any(parameter => parameter.Name.Value == name);
 
     private void MarkCircularTypeAliases(TypeAliasSymbol referencedAlias)
     {
@@ -5811,6 +5907,12 @@ public sealed class TypeResolver
         }
 
         var conditionalEnvironment = builder.ToImmutable();
+        IReadOnlyDictionary<string, TsType> branchEnvironment = environment is TypeParameterEnvironment typeParameterEnvironment
+            ? new TypeParameterEnvironment(
+                new Dictionary<string, TsType>(conditionalEnvironment, StringComparer.Ordinal),
+                typeParameterEnvironment.DeclaredConstraints,
+                typeParameterEnvironment.Owner)
+            : conditionalEnvironment;
         var checkType = ResolveType(conditional.CheckType, environment);
         var extendsType = ResolveType(conditional.ExtendsType, conditionalEnvironment);
         if (inferTypes.Count > 0)
@@ -5847,14 +5949,14 @@ public sealed class TypeResolver
                 trueType: null,
                 falseType: null,
                 checkParameterIdentity,
-                () => ResolveType(conditional.TrueType, conditionalEnvironment),
+                () => ResolveType(conditional.TrueType, branchEnvironment),
                 () => ResolveType(conditional.FalseType, environment),
                 trueDisplayText: conditional.TrueType.Text,
                 falseDisplayText: conditional.FalseType.Text,
                 checkParameter: checkParameter);
         }
 
-        var trueType = ResolveType(conditional.TrueType, conditionalEnvironment);
+        var trueType = ResolveType(conditional.TrueType, branchEnvironment);
         var falseType = ResolveType(conditional.FalseType, environment);
         return new ConditionalType(
             checkType,
@@ -6264,13 +6366,16 @@ public sealed class TypeResolver
             if (existingOverloads is not null && incomingOverloads is not null &&
                 (existingOverloads.Any(HasTypePredicateSignature) ||
                  incomingOverloads.Any(HasTypePredicateSignature) ||
-                 PreferLibraryTypes && ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
+                 ShouldPreserveOverloadSet(existingOverloads, incomingOverloads)))
             {
                 mergedProperties[existingIndex] = property with
                 {
                     Type = new ObjectType(
                         property.Name,
                         callSignatures: OrderMergedOverloads([.. existingOverloads, .. incomingOverloads]))
+                    {
+                        IsSyntheticOverloadHolder = true,
+                    },
                 };
             }
             else

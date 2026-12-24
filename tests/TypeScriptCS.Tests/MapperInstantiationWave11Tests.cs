@@ -190,7 +190,7 @@ public sealed class MapperInstantiationWave11Tests
 
         var diagnostics = CompileCheck(source);
         Assert.Equal([2322, 2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
-        Assert.Contains("Box<Source[\"a\"]>", diagnostics[0].Message);
+        Assert.Contains("Type 'Box<string>' is not assignable to type 'Box<number>'.", diagnostics[0].Message);
         Assert.Contains("not assignable to type '\"s\"'", diagnostics[1].Message);
         Assert.Contains("Type 'boolean' is not assignable to type 'string'.", diagnostics[2].Message);
     }

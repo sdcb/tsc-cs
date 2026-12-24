@@ -313,7 +313,7 @@ public sealed partial class Checker
         switch (type)
         {
             case LiteralType literal:
-                return literal.BaseType;
+                return literal.IsFresh ? literal.BaseType : literal;
             case ArrayType array:
                 return new ArrayType(WidenType(array.ElementType), array.IsReadonly);
             case TupleType tuple:
@@ -323,6 +323,11 @@ public sealed partial class Checker
                     tuple.OptionalElements,
                     tuple.DeclaredElementTypes?.Select(WidenType).ToArray());
             case UnionType union:
+                if (!union.Types.Any(RequiresWidening))
+                {
+                    return union;
+                }
+
                 return CreateCollapsedUnion(union.Types.Select(WidenType));
             case ObjectType { Name: null, AliasDisplayName: null } obj:
                 return new ObjectType(
@@ -379,16 +384,22 @@ public sealed partial class Checker
 
     private static TsType WidenObjectPropertyType(TsType type)
     {
-        var materialized = TypeRelations.Materialize(type);
-        if (materialized is UnionType { FreshLiteralElements: null } union &&
-            union.Types.Any(static member => member is LiteralType))
-        {
-            // A union obtained from a declared property type is already a non-fresh type;
-            // widening it would collapse `"valid" | "dirty"` to `string`.
-            return union;
-        }
+        // A union obtained from a declared property type has only regular literal members;
+        // WidenType preserves it instead of collapsing `"valid" | "dirty"` to `string`.
+        return WidenType(TypeRelations.Materialize(type));
+    }
 
-        return WidenType(materialized);
+    private static bool RequiresWidening(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType literal => literal.IsFresh,
+            ArrayType or TupleType => true,
+            ObjectType { Name: null, AliasDisplayName: null } => true,
+            UnionType union => union.Types.Any(RequiresWidening),
+            _ => false,
+        };
     }
 
     private static TsType WidenForAssignment(TsType source, TsType target)
@@ -494,7 +505,7 @@ public sealed partial class Checker
         {
             var materializedContext = TypeRelations.Materialize(context);
             if (expression is ObjectLiteralExpressionSyntax literal &&
-                TryGetContextualObjectType(materializedContext, out var objectContext))
+                TryGetContextualObjectType(materializedContext, out var objectContext, literal))
             {
                 var result = CheckObjectLiteralWithContext(
                     literal,
@@ -534,6 +545,11 @@ public sealed partial class Checker
             {
                 var callType = CheckCall(call, materializedContext);
                 return new ContextCheckResult(callType, false);
+            }
+
+            if (expression is TemplateExpressionSyntax templateExpression)
+            {
+                return new ContextCheckResult(CheckTemplateExpression(templateExpression, materializedContext), false);
             }
 
             if (expression is ConditionalExpressionSyntax conditional)
@@ -1309,8 +1325,8 @@ public sealed partial class Checker
             materializedContext = TypeRelations.Materialize(constraint);
         }
 
-        if (declaredTypeParameterCount == 0 ||
-            materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }))
+        if (materializedContext is not (IntersectionType or ObjectType { CallSignatures.Count: > 1 }) ||
+            declaredTypeParameterCount == 0 && parameters.All(static parameter => parameter.Type is not null))
         {
             return FindContextualFunctionType(materializedContext);
         }
@@ -2771,7 +2787,10 @@ public sealed partial class Checker
         return property.Type;
     }
 
-    private static bool TryGetContextualObjectType(TsType rawContext, out ObjectType objectContext)
+    private static bool TryGetContextualObjectType(
+        TsType rawContext,
+        out ObjectType objectContext,
+        ObjectLiteralExpressionSyntax? literal = null)
     {
         var context = TypeRelations.Materialize(rawContext);
         if (context is ObjectType directObject)
@@ -2804,6 +2823,12 @@ public sealed partial class Checker
         if (objects.Length == 1)
         {
             objectContext = objects[0];
+            return true;
+        }
+
+        if (literal is not null &&
+            TrySelectDiscriminatedContextualObject(literal, objects, out objectContext))
+        {
             return true;
         }
 
@@ -3419,9 +3444,11 @@ public sealed partial class Checker
                             SetProperty(spreadProperty);
                         }
                     }
-                    else if (context is null &&
-                        spreadType is UnionType spreadUnion &&
-                        HasSharedRequiredLiteralDiscriminant(spreadUnion))
+                    else if (spreadType is UnionType spreadUnion &&
+                        (context is null
+                            ? HasSharedRequiredLiteralDiscriminant(spreadUnion)
+                            : spreadUnion.Types.All(static member =>
+                                TypeRelations.Materialize(member) is ObjectType)))
                     {
                         spreadUnionMembers ??= [];
                         spreadUnionMembers.AddRange(spreadUnion.Types);
@@ -5368,7 +5395,13 @@ public sealed partial class Checker
         };
         properties[index] = signatures.Count == 0
             ? property
-            : property with { Type = new ObjectType(property.Name, callSignatures: signatures) };
+            : property with
+            {
+                Type = new ObjectType(property.Name, callSignatures: signatures)
+                {
+                    IsSyntheticOverloadHolder = true,
+                },
+            };
     }
 
     private TsType InferClassStaticInitializerType(ExpressionSyntax initializer, IReadOnlyDictionary<string, TsType> environment)
@@ -5719,6 +5752,137 @@ public sealed partial class Checker
         {
             PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
             LiteralType or EnumType or ArrayType or TupleType or ObjectType or FunctionType or ConstructorType => true,
+            _ => false,
+        };
+    }
+
+    private static bool TrySelectDiscriminatedContextualObject(
+        ObjectLiteralExpressionSyntax literal,
+        IReadOnlyList<ObjectType> objects,
+        out ObjectType selected)
+    {
+        selected = null!;
+        var literalProperties = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var element in literal.Properties)
+        {
+            if (element is not PropertyAssignmentSyntax property ||
+                property.Name is ComputedPropertyNameSyntax)
+            {
+                continue;
+            }
+
+            var initializer = UnwrapParentheses(property.Initializer);
+            if (initializer is not LiteralExpressionSyntax literalValue)
+            {
+                continue;
+            }
+
+            string? value = literalValue.Kind switch
+            {
+                SyntaxKind.StringLiteralExpression =>
+                    JsStringCodec.Quote(literalValue.CookedValue),
+                SyntaxKind.NumericLiteralExpression => literalValue.Text ?? string.Empty,
+                SyntaxKind.TrueLiteralExpression => "true",
+                SyntaxKind.FalseLiteralExpression => "false",
+                _ => null,
+            };
+            if (value is not null)
+            {
+                literalProperties[GetPropertyName(property.Name)] = value;
+            }
+        }
+
+        if (literalProperties.Count == 0)
+        {
+            return false;
+        }
+
+        var candidates = objects.ToList();
+        var usedDiscriminant = false;
+        foreach (var literalProperty in literalProperties)
+        {
+            var propertyTypes = new TsType?[objects.Count];
+            var allLiteral = true;
+            var distinctValues = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < objects.Count; i++)
+            {
+                var property = objects[i].Properties.FirstOrDefault(candidate => candidate.Name == literalProperty.Key);
+                if (property is null)
+                {
+                    allLiteral = false;
+                    break;
+                }
+
+                propertyTypes[i] = TypeRelations.Materialize(property.Type);
+                if (!CollectLiteralTypeValues(propertyTypes[i]!, distinctValues))
+                {
+                    allLiteral = false;
+                    break;
+                }
+            }
+
+            if (!allLiteral || distinctValues.Count < 2)
+            {
+                continue;
+            }
+
+            usedDiscriminant = true;
+            candidates = candidates
+                .Where(candidate =>
+                {
+                    var property = candidate.Properties.FirstOrDefault(candidateProperty =>
+                        candidateProperty.Name == literalProperty.Key);
+                    return property is not null &&
+                        LiteralTypeContains(
+                            TypeRelations.Materialize(property.Type),
+                            literalProperty.Value);
+                })
+                .ToList();
+            if (candidates.Count == 0)
+            {
+                return false;
+            }
+        }
+
+        if (usedDiscriminant && candidates.Count == 1)
+        {
+            selected = candidates[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool CollectLiteralTypeValues(TsType type, HashSet<string> values)
+    {
+        type = TypeRelations.Materialize(type);
+        switch (type)
+        {
+            case LiteralType literal:
+                values.Add(literal.Value);
+                return true;
+            case UnionType union when union.Types.Count > 0:
+                foreach (var member in union.Types)
+                {
+                    if (!CollectLiteralTypeValues(member, values))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool LiteralTypeContains(TsType rawType, string value)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType literal => literal.Value == value,
+            UnionType union => union.Types.Any(member => LiteralTypeContains(member, value)),
             _ => false,
         };
     }
