@@ -282,6 +282,7 @@ public sealed class Compiler
         var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var moduleResolver = new ModuleResolver(project.Options);
+        var javaScriptOptionsCache = new ConcurrentDictionary<string, JavaScriptEmitOptions>(StringComparer.Ordinal);
         var outputDirectories = new ConcurrentDictionary<string, Lazy<byte>>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var emitSkipped = false;
@@ -298,6 +299,7 @@ public sealed class Compiler
                     projectFileIndex,
                     resolveJsonModule,
                     moduleResolver,
+                    javaScriptOptionsCache,
                     outputDirectories);
                 WriteFileEmit(result, emitted, utf8);
                 emitSkipped |= result.Skipped;
@@ -326,6 +328,7 @@ public sealed class Compiler
                     projectFileIndex,
                     resolveJsonModule,
                     moduleResolver,
+                    javaScriptOptionsCache,
                     outputDirectories);
                 batchPaths[0] = new List<string>(result.Artifacts.Count);
                 WriteFileEmit(result, batchPaths[0], utf8);
@@ -347,6 +350,7 @@ public sealed class Compiler
                             projectFileIndex,
                             resolveJsonModule,
                             moduleResolver,
+                            javaScriptOptionsCache,
                             outputDirectories);
                         var paths = new List<string>(result.Artifacts.Count);
                         WriteFileEmit(result, paths, utf8);
@@ -448,6 +452,7 @@ public sealed class Compiler
         Dictionary<string, SourceFileSyntax> projectFileIndex,
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
+        ConcurrentDictionary<string, JavaScriptEmitOptions> javaScriptOptionsCache,
         ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
     {
         var artifacts = new List<EmitArtifact>(2);
@@ -500,9 +505,10 @@ public sealed class Compiler
         {
             var generatedFileName = baseName + GetJavaScriptOutputExtension(file.Source.FilePath, project.Options);
             var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
-            var javaScriptOptions = CreateJavaScriptEmitOptions(
-                project.Options,
-                ModuleFormatHelpers.GetJavaScriptEmitModuleKind(project.Options, file.Source.FilePath));
+            var javaScriptOptions = javaScriptOptionsCache.GetOrAdd(
+                moduleResolver.GetJavaScriptEmitModuleKind(file.Source.FilePath),
+                static (moduleKind, options) => CreateJavaScriptEmitOptions(options, moduleKind),
+                project.Options);
             if (project.Options.SourceMap)
             {
                 var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;

@@ -32,8 +32,6 @@ public sealed class ModuleResolver
 
     private readonly CompilerOptions _options;
     private readonly PackageJsonLookup _packages = new();
-    private static readonly string NodeModulesPathSegment =
-        $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}";
 
     public static ModuleResolver Default { get; } = new();
 
@@ -76,13 +74,16 @@ public sealed class ModuleResolver
         // Package scope only affects .ts/.tsx/.js/.jsx files (see
         // GetImpliedNodeFormatForFile); avoid package.json lookups for .mts/.cts/.mjs/.cjs.
         var needsPackageScope = ModuleFormatHelpers.RequiresPackageJsonTypeForFile(filePath) &&
-                                (resolutionKind is "node16" or "nodenext" ||
-                                filePath.Contains(
-                                    NodeModulesPathSegment,
-                                    StringComparison.OrdinalIgnoreCase));
+            (resolutionKind is "node16" or "nodenext" ||
+             filePath.Contains(
+                 ModuleFormatHelpers.NodeModulesPathSegment,
+                 StringComparison.OrdinalIgnoreCase));
         var packageType = needsPackageScope ? _packages.GetPackageScopeType(filePath) : null;
         return ModuleFormatHelpers.GetImpliedNodeFormatForFile(filePath, packageType);
     }
+
+    internal string GetJavaScriptEmitModuleKind(string filePath) =>
+        ModuleFormatHelpers.GetJavaScriptEmitModuleKind(_options, filePath, _packages);
 
     private ResolutionState CreateState(string containingFile, string containingDirectory)
     {

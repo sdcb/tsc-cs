@@ -15,6 +15,9 @@ public enum ModuleFormat
 /// </summary>
 public static class ModuleFormatHelpers
 {
+    internal static readonly string NodeModulesPathSegment =
+        $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}";
+
     private static readonly JsonDocumentOptions PackageJsonOptions = new()
     {
         AllowTrailingCommas = true,
@@ -88,9 +91,15 @@ public static class ModuleFormatHelpers
         return null;
     }
 
-    public static ModuleFormat GetEmitModuleFormatOfFile(CompilerOptions options, string filePath)
+    public static ModuleFormat GetEmitModuleFormatOfFile(CompilerOptions options, string filePath) =>
+        GetEmitModuleFormatOfFile(options, filePath, packageLookup: null);
+
+    internal static ModuleFormat GetEmitModuleFormatOfFile(
+        CompilerOptions options,
+        string filePath,
+        PackageJsonLookup? packageLookup)
     {
-        var packageJsonType = GetEffectivePackageJsonType(options, filePath);
+        var packageJsonType = GetEffectivePackageJsonType(options, filePath, packageLookup);
         var implied = GetImpliedNodeFormatForFile(filePath, packageJsonType);
         var moduleKind = options.Module;
         if (IsNodeModuleKind(moduleKind))
@@ -128,21 +137,30 @@ public static class ModuleFormatHelpers
         return ModuleFormat.None;
     }
 
-    public static string GetJavaScriptEmitModuleKind(CompilerOptions options, string filePath)
+    public static string GetJavaScriptEmitModuleKind(CompilerOptions options, string filePath) =>
+        GetJavaScriptEmitModuleKind(options, filePath, packageLookup: null);
+
+    internal static string GetJavaScriptEmitModuleKind(
+        CompilerOptions options,
+        string filePath,
+        PackageJsonLookup? packageLookup)
     {
         var moduleKind = options.Module;
         if (IsNodeModuleKind(moduleKind))
         {
-            var emitFormat = GetEmitModuleFormatOfFile(options, filePath);
+            var emitFormat = GetEmitModuleFormatOfFile(options, filePath, packageLookup);
             if (emitFormat == ModuleFormat.None)
             {
-                emitFormat = GetImpliedNodeFormatForFile(filePath);
+                var packageType = packageLookup is null
+                    ? GetPackageScopeType(filePath)
+                    : packageLookup.GetPackageScopeType(filePath);
+                emitFormat = GetImpliedNodeFormatForFile(filePath, packageType);
             }
 
             return emitFormat == ModuleFormat.EsModule ? "esnext" : "commonjs";
         }
 
-        var emitFormatForFile = GetEmitModuleFormatOfFile(options, filePath);
+        var emitFormatForFile = GetEmitModuleFormatOfFile(options, filePath, packageLookup);
         if (emitFormatForFile == ModuleFormat.CommonJs)
         {
             return "commonjs";
@@ -161,11 +179,14 @@ public static class ModuleFormatHelpers
         return moduleKind;
     }
 
-    private static string? GetEffectivePackageJsonType(CompilerOptions options, string filePath)
+    private static string? GetEffectivePackageJsonType(
+        CompilerOptions options,
+        string filePath,
+        PackageJsonLookup? packageLookup)
     {
         var resolutionKind = options.EffectiveModuleResolutionKind;
         var inNodeModules = filePath.Contains(
-            $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}",
+            NodeModulesPathSegment,
             StringComparison.OrdinalIgnoreCase);
         if (resolutionKind is not ("node16" or "nodenext") && !inNodeModules)
         {
@@ -180,7 +201,9 @@ public static class ModuleFormatHelpers
             return null;
         }
 
-        return GetPackageScopeType(filePath);
+        return packageLookup is null
+            ? GetPackageScopeType(filePath)
+            : packageLookup.GetPackageScopeType(filePath);
     }
 
     public static bool IsNodeModuleKind(string moduleKind) =>
