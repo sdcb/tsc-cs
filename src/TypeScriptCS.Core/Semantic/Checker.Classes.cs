@@ -1782,6 +1782,7 @@ public sealed partial class Checker
         CheckClassMemberDuplicates(declaration);
         CheckClassMemberImplementations(declaration, inAmbientContext);
         CheckDerivedClassConstructorSuperCalls(declaration.HeritageClauses, declaration.Members);
+        CheckDerivedClassConstructorThisBeforeSuper(declaration.HeritageClauses, declaration.Members);
         if (declaration.HeritageClauses.Any(static clause => clause.Token == SyntaxKind.ImplementsKeyword))
         {
             var implementingInstanceType = classSymbol?.Type ??
