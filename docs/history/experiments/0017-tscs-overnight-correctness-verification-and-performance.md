@@ -425,3 +425,5 @@ Artifacts from the measured run are ignored and local to the workstation:
     the numeric computed key that the oracle prints twice; JavaScript emit matches.
     Local repros remain under ignored
     `artifacts/object-literal-probes-e19b8cf-2/` and `artifacts/object-literal-mini2/`.
+    The same three outcomes reproduce with the `ad74a89` baseline binary, confirming
+    they predate the final `e19b8cf` allocation change.
