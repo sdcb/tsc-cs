@@ -4,7 +4,7 @@ Updated: 2026-12-24
 
 ## Phase
 
-Open-source preview (`v0.1.0`) of an independent C#/.NET implementation of the TypeScript
+Open-source preview (`v0.2.0`) of an independent C#/.NET implementation of the TypeScript
 compiler. The project compares behavior against one pinned Go oracle and explores the practical
 .NET Native AOT performance frontier. No numeric parity target and no upstream-tracking commitment.
 
@@ -34,19 +34,20 @@ compiler. The project compares behavior against one pinned Go oracle and explore
 - paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS reporting
 - manifest-driven conformance runner over pinned official compiler cases
 
-## Clean acceptance snapshot (`9caa13a`, 2026-12-24)
+## Clean acceptance snapshot (`v0.2.0`, 2026-12-24)
 
-- xUnit tests at `v0.1.0` release prep: 1,297 passed / 0 failed / 0 skipped (973 at `9caa13a`)
+- xUnit tests at `v0.2.0` release prep: 1,583 passed / 0 failed / 0 skipped
 - curated gate (209 configurations): 179 passed / 27 retained oracle-baseline failed / 3 skipped;
   0 candidate-vs-oracle failures, 0 regressions, 0 new skips
-- frozen held-out sample (64 configurations): 50 passed / 2 oracle-baseline-only failed / 12
-  skipped; 0 candidate-vs-oracle failures
-- frozen real projects: check parity for ts-pattern (0/0), type-fest (3/3), zod (2/2), fp-ts (5/5);
-  byte-identical emit for ts-pattern (20/20), zod (88/88), fp-ts (123/123)
-- Native AOT `win-x64` binary: 12,263,424 bytes (11.70 MiB) vs Go oracle 29,468,672 bytes
+- frozen held-out samples v1–v6 (425 configurations): 336 executed configurations — 311 passed /
+  25 retained oracle-baseline failed / 89 skipped; 0 candidate-vs-oracle failures
+- frozen real projects: 11/12 projects pass check; floating-ui emits 97/97 byte-identical files
+  but reports 65 extra check diagnostics against oracle exit 0; 520 emitted artifacts are
+  byte-identical across the frozen project batches
+- Native AOT `win-x64` binary: 13,849,088 bytes (13.21 MiB) vs Go oracle 29,468,672 bytes
   (28.10 MiB)
-- output-gated benchmark (2 runs, 3 warmups + 5 samples): `version` 0.95×, `medium` 1.81–1.84×,
-  `declarations` 1.77×, `huge-file` 0.87×; lower peak RSS on all four workloads
+- output-gated benchmark (7 warmups + 9 samples): `version` 0.95×, `medium` 1.13×,
+  `declarations` 1.10×, `huge-file` 0.64×; lower peak RSS on all four workloads
 
 Correctness, real-project coverage, performance and robustness work continues on `main` after this
 snapshot. See [`docs/history/index.md`](docs/history/index.md) for the chronological history and

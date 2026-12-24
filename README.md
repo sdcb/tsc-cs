@@ -6,7 +6,7 @@
     <a href="https://github.com/sdcb/tscs/actions/workflows/ci.yml"><img src="https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
     <a href="global.json"><img src="https://img.shields.io/badge/.NET-11-512BD4.svg" alt=".NET 11"></a>
-    <img src="https://img.shields.io/badge/status-v0.1.0%20preview-orange.svg" alt="Status: v0.1.0 preview">
+    <img src="https://img.shields.io/badge/status-v0.2.0%20preview-orange.svg" alt="Status: v0.2.0 preview">
   </p>
 </div>
 
@@ -16,7 +16,7 @@ TypeScriptCS (`tsc-cs`) is a from-scratch C# implementation of the TypeScript co
 .NET 11. It aims to behave like the pinned `microsoft/typescript-go` compiler while exploring how
 close a .NET Native AOT implementation can get to the practical compiler performance frontier.
 
-The project is **early-stage (v0.1.0 preview)**. It is useful today for experimenting with a
+The project is **early-stage (v0.2.0 preview)**. It is useful today for experimenting with a
 native .NET TypeScript compiler, running its parser/checker/emitter, and reproducing its
 differential verification workflow. It is not yet a drop-in replacement for `tsc`.
 
@@ -48,43 +48,43 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Snapshot from the clean acceptance run at commit [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a)
-(2026-12-24), with the unit-test count refreshed for the `v0.1.0` release prep. The test suite and
-coverage have continued to grow since the frozen acceptance snapshot; run the commands below for
-the current state.
+Snapshot from the clean acceptance run at compiler commit [`2829e0c`](https://github.com/sdcb/tscs/commit/2829e0c)
+(2026-12-24), with release metadata set to `v0.2.0` at [`dd18e6e`](https://github.com/sdcb/tscs/commit/dd18e6e).
+The test suite and coverage continue to grow on `main`; run the commands below for the current state.
 
 | Gate | Result |
 | --- | --- |
-| Unit tests (`dotnet test TypeScriptCS.slnx -c Release`) | 1,297 passed / 0 failed / 0 skipped at `v0.1.0` release prep (973 at the `9caa13a` snapshot) |
+| Unit tests (`dotnet test TypeScriptCS.slnx -c Release`) | 1,583 passed / 0 failed / 0 skipped at `v0.2.0` release prep |
 | Curated conformance gate (209 configurations) | 179 passed / 27 retained oracle-baseline failures / 3 skipped; **0 candidate-vs-oracle failures**, 0 new skips, 0 regressions |
-| Frozen held-out sample (64 configurations) | 50 passed / 2 oracle-baseline-only failures / 12 skipped; **0 candidate-vs-oracle failures** |
-| Real project checks | ts-pattern 0/0, type-fest 3/3, zod 2/2, fp-ts 5/5 expected diagnostic matches |
-| Real project emit parity | Byte-identical output for ts-pattern (20/20), zod (88/88), fp-ts (123/123) |
-| Native AOT binary | 12.3 MB (11.70 MiB) vs Go oracle 29.5 MB (28.10 MiB) |
+| Frozen held-out samples v1–v6 (425 configurations) | 336 executed configurations: 311 passed / 25 retained oracle-baseline failures / 89 skipped; **all 336 executed configurations candidate-clean** |
+| Real project checks | 11/12 frozen projects match the oracle; floating-ui emits 97/97 byte-identical files but reports 65 additional check diagnostics |
+| Real project emit parity | 520 byte-identical artifacts across the canonical and additional frozen project batches (type-fest is declaration-only) |
+| Native AOT binary | 13.2 MiB (13,849,088 bytes) vs Go oracle 28.1 MiB (29,468,672 bytes) |
 
-Both the framework-dependent CLI and the Native AOT binary were exercised by the same verification
-gates. The 27 curated failures and 2 held-out failures are retained historical baseline differences
-in the oracle's fixture data, not candidate regressions; they remain visible instead of being
-silenced.
+The Native AOT binary passed the final differential gates; the framework-dependent CLI was also
+exercised by the paired benchmark output gate and release package smoke tests. The 27 curated
+failures and 25 held-out failures are retained historical baseline differences in the oracle's
+fixture data, not candidate regressions; they remain visible instead of being silenced.
 
 ## Performance snapshot
 
-Measured at commit [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a) on Windows x64
+Measured at compiler commit [`2829e0c`](https://github.com/sdcb/tscs/commit/2829e0c) on Windows x64
 (Ryzen 7 5800X), comparing the Native AOT `win-x64` build with the pinned Go `tsgo` executable.
-Two independent runs, 3 warmups + 5 samples each; every sample is gated on byte-identical output.
+Seven warmups + nine samples; every sample is gated on byte-identical output.
 
 | Workload | Go `tsgo` | TypeScriptCS (Native AOT) | Ratio (C# / Go) |
 | --- | ---: | ---: | ---: |
-| `version` | 21.0 ms | 20.0 ms | 0.95× (faster) |
-| `medium` | 80.4 ms | 146.8 ms | 1.81–1.84× slower |
-| `declarations` | 62.5 ms | 110.6 ms | 1.77× slower |
-| `huge-file` | 414.3 ms | 361.7 ms | 0.87× (faster) |
+| `version` | 23.98 ms | 22.79 ms | 0.95× (faster) |
+| `medium` | 89.69 ms | 101.25 ms | 1.13× slower |
+| `declarations` | 71.39 ms | 78.81 ms | 1.10× slower |
+| `huge-file` | 462.51 ms | 297.81 ms | 0.64× (faster) |
 
-Peak RSS was lower than the Go oracle on all four workloads (for example `huge-file`: 82.9 MiB vs
-157.7 MiB) and the binary is 12.3 MB vs 29.5 MB. These are synthetic, output-gated workloads — not
-a general claim about compiler performance. Narrowing the remaining gaps on `medium` and
-`declarations` is active work on `main`; numbers in this table are a dated snapshot, not a
-guarantee about later commits.
+The 9-sample run had elevated host noise; a preceding clean 7-sample run measured 101.90 ms for
+`medium` and 78.70 ms for `declarations` with 6.6% p95 noise, supporting the same ratios. Peak RSS
+was lower than the Go oracle on all four workloads (for example `huge-file`: 92.1 MiB vs
+172.4 MiB). These are synthetic, output-gated workloads — not a general claim about compiler
+performance. Narrowing the remaining gaps on `medium` and `declarations` is active work on
+`main`; numbers in this table are a dated snapshot, not a guarantee about later commits.
 
 ## Install and use
 
@@ -94,9 +94,9 @@ Download the archive for your platform from [Releases](https://github.com/sdcb/t
 
 | Platform | Asset |
 | --- | --- |
-| Windows x64 / x86 / Arm64 | `tsc-cs-0.1.0-win-x64.zip`, `tsc-cs-0.1.0-win-x86.zip`, `tsc-cs-0.1.0-win-arm64.zip` |
-| Linux x64 / Arm64 | `tsc-cs-0.1.0-linux-x64.zip`, `tsc-cs-0.1.0-linux-arm64.zip` |
-| macOS x64 / Apple silicon | `tsc-cs-0.1.0-osx-x64.zip`, `tsc-cs-0.1.0-osx-arm64.zip` |
+| Windows x64 / x86 / Arm64 | `tsc-cs-0.2.0-win-x64.zip`, `tsc-cs-0.2.0-win-x86.zip`, `tsc-cs-0.2.0-win-arm64.zip` |
+| Linux x64 / Arm64 | `tsc-cs-0.2.0-linux-x64.zip`, `tsc-cs-0.2.0-linux-arm64.zip` |
+| macOS x64 / Apple silicon | `tsc-cs-0.2.0-osx-x64.zip`, `tsc-cs-0.2.0-osx-arm64.zip` |
 
 Each archive extracts to a versioned folder containing the executable (`tsc-cs.exe` on Windows,
 `tsc-cs` elsewhere), `LICENSE`, `THIRD_PARTY_NOTICES.md`, and a short `README.txt`. Verify downloads
@@ -118,11 +118,11 @@ folder and use it as a package source:
 
 ```bash
 # CLI as a local .NET tool
-dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.1.0
+dotnet tool install --tool-path ./tools --add-source ./packages Sdcb.TypeScriptCS.Cli --version 0.2.0
 ./tools/tsc-cs --version
 
 # Compiler core library (parser/AST, checker, emitters)
-dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.1.0
+dotnet add package Sdcb.TypeScriptCS.Core --source ./packages --version 0.2.0
 ```
 
 The `.NET tool` package and `Sdcb.TypeScriptCS.Core` target `net11.0` and require the .NET 11
