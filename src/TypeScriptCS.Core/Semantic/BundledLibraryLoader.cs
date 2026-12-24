@@ -35,6 +35,8 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
     private readonly Dictionary<string, List<TypeSymbol>> _programTypes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ValueSymbol> _programValues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, NamespaceScope> _programNamespaceScopes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, NamespaceScope> _mergedNamespaceScopes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ValueSymbol> _mergedNamespaceValues = new(StringComparer.Ordinal);
     private Dictionary<string, List<string>>? _declarationIndex;
 
     public IReadOnlyList<string> LoadedFileNames => _loadedFileNames;
@@ -62,6 +64,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     internal void MergeProgramNamespace(string name, NamespaceScope source)
     {
+        _mergedNamespaceScopes.Remove(name);
         if (!_programNamespaceScopes.TryGetValue(name, out var target))
         {
             target = new NamespaceScope(name);
@@ -91,6 +94,42 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     internal NamespaceScope? GetProgramNamespaceScope(string name) =>
         _programNamespaceScopes.GetValueOrDefault(name);
+
+    internal NamespaceScope? GetNamespaceScope(string name)
+    {
+        EnsureCandidatesLoaded(name);
+        if (_mergedNamespaceScopes.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        var merged = new NamespaceScope(name);
+        var found = false;
+        if (_programNamespaceScopes.TryGetValue(name, out var programScope))
+        {
+            MergeNamespaceScope(merged, programScope);
+            found = true;
+        }
+
+        foreach (var library in _loaded.Values.ToArray())
+        {
+            if (library.Checker.Resolver.FindNamespaceScope([name]) is not { } libraryScope)
+            {
+                continue;
+            }
+
+            MergeNamespaceScope(merged, libraryScope);
+            found = true;
+        }
+
+        if (!found)
+        {
+            return null;
+        }
+
+        _mergedNamespaceScopes[name] = merged;
+        return merged;
+    }
 
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
@@ -123,23 +162,47 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
     {
         EnsureCandidatesLoaded(name);
         MergeLoadedInterfaces(name);
+        if (_mergedNamespaceValues.TryGetValue(name, out symbol!))
+        {
+            return true;
+        }
+
+        ValueSymbol? firstValue = null;
+        List<ValueSymbol>? namespaceValues = null;
         foreach (var library in _loaded.Values.ToArray())
         {
-            if (!library.Model.Values.TryGetValue(name, out symbol!))
+            if (!library.Model.Values.TryGetValue(name, out var candidate))
             {
                 continue;
             }
 
-            // Resolving a value can pull in additional library files (for example
-            // `Int8Array` -> `Int8ArrayConstructor` -> es2017.typedarrays). Loading those
-            // files invalidates the resolved value caches, so keep resolving until the
-            // value's type has been produced against the complete set of candidates.
-            var attempts = 0;
-            while (!symbol.IsTypeResolved && attempts++ < 16)
+            ResolveLoadedValue(library.Checker, candidate);
+            if (firstValue is null)
             {
-                library.Checker.ResolveValueSymbolType(symbol, topLevel: false);
+                firstValue = candidate;
+                if (!ValueSymbol.IsNamespaceValueSymbol(candidate))
+                {
+                    symbol = candidate;
+                    return true;
+                }
             }
 
+            if (ValueSymbol.IsNamespaceValueSymbol(candidate))
+            {
+                (namespaceValues ??= []).Add(candidate);
+            }
+        }
+
+        if (namespaceValues is { Count: > 0 })
+        {
+            symbol = MergeNamespaceValues(name, namespaceValues);
+            _mergedNamespaceValues[name] = symbol;
+            return true;
+        }
+
+        if (firstValue is not null)
+        {
+            symbol = firstValue;
             return true;
         }
 
@@ -150,6 +213,51 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
         symbol = null!;
         return false;
+    }
+
+    private static void ResolveLoadedValue(Checker checker, ValueSymbol symbol)
+    {
+        // Resolving a value can pull in additional library files (for example
+        // `Int8Array` -> `Int8ArrayConstructor` -> es2017.typedarrays). Loading those
+        // files invalidates the resolved value caches, so keep resolving until the
+        // value's type has been produced against the complete set of candidates.
+        var attempts = 0;
+        while (!symbol.IsTypeResolved && attempts++ < 16)
+        {
+            checker.ResolveValueSymbolType(symbol, topLevel: false);
+        }
+    }
+
+    private static ValueSymbol MergeNamespaceValues(string name, IReadOnlyList<ValueSymbol> values)
+    {
+        var first = values[0];
+        if (values.Count == 1 && !first.HasMergedNamespaces)
+        {
+            return first;
+        }
+
+        // Reuse ValueSymbol's namespace merge projection without mutating any model-owned
+        // symbol. Each source namespace already owns its declaration-bound ObjectType.
+        var merged = new ValueSymbol(name, first.Span)
+        {
+            Type = first.Type,
+            IsTypeResolved = true,
+        };
+        foreach (var namespaceValue in values)
+        {
+            foreach (var pending in namespaceValue.MergedNamespaceValues)
+            {
+                merged.AddMergedNamespaceValue(pending);
+            }
+
+            if (!ReferenceEquals(namespaceValue, first))
+            {
+                merged.AddMergedNamespaceValue(namespaceValue);
+            }
+        }
+
+        merged.Type = merged.ApplyMergedNamespaces(merged.Type);
+        return merged;
     }
 
     private void MergeLoadedInterfaces(string name)
@@ -168,6 +276,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             }
         }
 
+        var libraryMatchCount = matches.Count;
         if (_programTypes.TryGetValue(name, out var programTypes))
         {
             foreach (var programType in programTypes)
@@ -187,34 +296,169 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
         if (matches.Count > 1)
         {
-            var firstDeclaration = matches[0].Symbol.Declaration;
-            if (matches.All(match => match.Symbol.Declaration.TypeParameters.Count == firstDeclaration.TypeParameters.Count))
+            var canonicalMatches = libraryMatchCount > 0
+                ? matches.Take(libraryMatchCount).ToArray()
+                : matches.ToArray();
+            if (MergeInterfaceSymbols(canonicalMatches, matches) is { } merged)
             {
-                var extends = matches.SelectMany(match => match.Symbol.Declaration.Extends).ToArray();
-                var members = matches.SelectMany(match => match.Symbol.Declaration.Members).ToArray();
-                // Prefer the declaration that carries type-parameter defaults (for example es5's
-                // `Int8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike>`) while merging
-                // all members from every enabled library file.
-                var parameterDeclaration = matches
-                    .Select(static match => match.Symbol.Declaration)
-                    .OrderByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Default is not null))
-                    .ThenByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Constraint is not null))
-                    .First();
-                var mergedDeclaration = new InterfaceDeclarationSyntax(
-                    firstDeclaration.Source,
-                    firstDeclaration.Span,
-                    firstDeclaration.Modifiers,
-                    firstDeclaration.Name,
-                    parameterDeclaration.TypeParameters,
-                    extends,
-                    members);
-                var merged = new InterfaceSymbol(mergedDeclaration, matches[0].Resolver);
                 _mergedTypes[name] = merged;
                 return;
             }
         }
 
         _mergedTypes[name] = matches[0].Symbol;
+    }
+
+    private static InterfaceSymbol? MergeInterfaceSymbols(
+        IReadOnlyList<(InterfaceSymbol Symbol, TypeResolver Resolver)> canonicalMatches,
+        IReadOnlyList<(InterfaceSymbol Symbol, TypeResolver Resolver)> allMatches)
+    {
+        if (canonicalMatches.Count == 0 || allMatches.Count == 0)
+        {
+            return null;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go areTypeParametersIdentical accepts an augmentation
+        // whose arity lies between the canonical declaration's required and maximum arity.
+        // For example, @types/node augments BigInt64Array without type parameters while the
+        // library's canonical declaration has one optional TArrayBuffer parameter.
+        var parameterDeclaration = canonicalMatches
+            .Select(static match => match.Symbol.Declaration)
+            .OrderByDescending(static declaration => declaration.TypeParameters.Count)
+            .ThenByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Default is not null))
+            .ThenByDescending(static declaration => declaration.TypeParameters.Count(static parameter => parameter.Constraint is not null))
+            .First();
+        var maximumTypeParameterCount = parameterDeclaration.TypeParameters.Count;
+        var minimumTypeArgumentCount = GetMinTypeArgumentCount(parameterDeclaration.TypeParameters);
+        foreach (var match in allMatches)
+        {
+            var count = match.Symbol.Declaration.TypeParameters.Count;
+            if (count < minimumTypeArgumentCount || count > maximumTypeParameterCount)
+            {
+                return null;
+            }
+        }
+
+        var firstDeclaration = allMatches[0].Symbol.Declaration;
+        var extends = allMatches.SelectMany(static match => match.Symbol.Declaration.Extends).ToArray();
+        var members = allMatches.SelectMany(static match => match.Symbol.Declaration.Members).ToArray();
+        var mergedDeclaration = new InterfaceDeclarationSyntax(
+            firstDeclaration.Source,
+            firstDeclaration.Span,
+            firstDeclaration.Modifiers,
+            firstDeclaration.Name,
+            parameterDeclaration.TypeParameters,
+            extends,
+            members);
+        return new InterfaceSymbol(mergedDeclaration, allMatches[0].Resolver);
+    }
+
+    private static int GetMinTypeArgumentCount(IReadOnlyList<TypeParameterSyntax> typeParameters)
+    {
+        var minimum = 0;
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            if (typeParameters[i].Default is null)
+            {
+                minimum = i + 1;
+            }
+        }
+
+        return minimum;
+    }
+
+    private static void MergeNamespaceScope(NamespaceScope target, NamespaceScope source)
+    {
+        foreach (var pair in source.Types)
+        {
+            if (target.Types.TryGetValue(pair.Key, out var existing) && !ReferenceEquals(existing, pair.Value))
+            {
+                target.Types[pair.Key] = MergeNamespaceTypeSymbols(existing, pair.Value);
+            }
+            else
+            {
+                target.Types.TryAdd(pair.Key, pair.Value);
+            }
+        }
+
+        foreach (var pair in source.ExportedTypes)
+        {
+            if (target.ExportedTypes.TryGetValue(pair.Key, out var existing) && !ReferenceEquals(existing, pair.Value))
+            {
+                target.ExportedTypes[pair.Key] = MergeNamespaceTypeSymbols(existing, pair.Value);
+            }
+            else
+            {
+                target.ExportedTypes.TryAdd(pair.Key, pair.Value);
+            }
+        }
+
+        foreach (var pair in source.Values)
+        {
+            if (target.Values.TryGetValue(pair.Key, out var existing) && !ReferenceEquals(existing, pair.Value))
+            {
+                target.Values[pair.Key] = MergeNamespaceValueSymbols(pair.Key, existing, pair.Value);
+            }
+            else
+            {
+                target.Values.TryAdd(pair.Key, pair.Value);
+            }
+        }
+
+        foreach (var pair in source.ExportedValues)
+        {
+            if (target.ExportedValues.TryGetValue(pair.Key, out var existing) && !ReferenceEquals(existing, pair.Value))
+            {
+                target.ExportedValues[pair.Key] = MergeNamespaceValueSymbols(pair.Key, existing, pair.Value);
+            }
+            else
+            {
+                target.ExportedValues.TryAdd(pair.Key, pair.Value);
+            }
+        }
+
+        foreach (var pair in source.NamespaceValueDeclarations)
+        {
+            target.NamespaceValueDeclarations.TryAdd(pair.Key, pair.Value);
+        }
+
+        target.ExportedNamespaces.UnionWith(source.ExportedNamespaces);
+        foreach (var pair in source.Namespaces)
+        {
+            if (!target.Namespaces.TryGetValue(pair.Key, out var nestedTarget))
+            {
+                nestedTarget = new NamespaceScope(pair.Key) { Parent = target };
+                target.Namespaces[pair.Key] = nestedTarget;
+            }
+
+            MergeNamespaceScope(nestedTarget, pair.Value);
+        }
+    }
+
+    private static TypeSymbol MergeNamespaceTypeSymbols(TypeSymbol existing, TypeSymbol incoming)
+    {
+        if (existing is InterfaceSymbol existingInterface && incoming is InterfaceSymbol incomingInterface)
+        {
+            var matches = new[]
+            {
+                (existingInterface, existingInterface.Resolver),
+                (incomingInterface, incomingInterface.Resolver),
+            };
+            return MergeInterfaceSymbols(matches, matches) ?? existingInterface;
+        }
+
+        return existing;
+    }
+
+    private static ValueSymbol MergeNamespaceValueSymbols(string name, ValueSymbol existing, ValueSymbol incoming)
+    {
+        if (ValueSymbol.IsNamespaceValueSymbol(existing) && ValueSymbol.IsNamespaceValueSymbol(incoming))
+        {
+            return MergeNamespaceValues(name, [existing, incoming]);
+        }
+
+        return existing;
     }
 
     private void EnsureCandidatesLoaded(string name)
@@ -259,6 +503,9 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     private void InvalidateLoadedCaches(SemanticModel newlyLoadedModel)
     {
+        _mergedNamespaceScopes.Clear();
+        _mergedNamespaceValues.Clear();
+
         // Only interfaces declared by the newly loaded file can change merge results. Keeping
         // unrelated merged symbols intact avoids re-creating a merged declaration while its own
         // members are still being resolved (for example Array/Promise self references).

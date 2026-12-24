@@ -2005,7 +2005,11 @@ public sealed class TypeResolver
         }
 
         NamespaceScope? resolved = null;
-        if (_libraries?.GetProgramNamespaceScope(name) is { } programNamespace)
+        if (_libraries?.GetNamespaceScope(name) is { } libraryNamespace)
+        {
+            resolved = libraryNamespace;
+        }
+        else if (_libraries?.GetProgramNamespaceScope(name) is { } programNamespace)
         {
             resolved = programNamespace;
         }

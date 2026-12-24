@@ -166,7 +166,7 @@ public sealed class UnionType : TsType
     private static readonly IReadOnlyList<TsType> UnknownTypes = ImmutableArray.Create<TsType>(PrimitiveType.Unknown);
 
     public UnionType(IEnumerable<TsType> types)
-        : this(types, freshLiteralElements: null)
+        : this(types, freshLiteralElements: null, reduceSubtypes: true)
     {
     }
 
@@ -176,7 +176,7 @@ public sealed class UnionType : TsType
     /// Ordinary type-level unions arrive through <see cref="IEnumerable{T}"/> and stay widened.
     /// </summary>
     public UnionType(TsType[] types)
-        : this(types, types.ToArray())
+        : this(types, types.ToArray(), reduceSubtypes: false)
     {
     }
 
@@ -185,9 +185,9 @@ public sealed class UnionType : TsType
     /// array elements as fresh literals (which <see cref="UnionType(TsType[])"/> intentionally does).
     /// </summary>
     internal static UnionType CreateFromResolvedTypes(TsType[] types) =>
-        new(types, freshLiteralElements: null);
+        new(types, freshLiteralElements: null, reduceSubtypes: false);
 
-    private UnionType(IEnumerable<TsType> types, TsType[]? freshLiteralElements)
+    private UnionType(IEnumerable<TsType> types, TsType[]? freshLiteralElements, bool reduceSubtypes)
     {
         FreshLiteralElements = freshLiteralElements;
         var inputTypes = types as IReadOnlyList<TsType> ?? types.ToArray();
@@ -287,6 +287,17 @@ public sealed class UnionType : TsType
             return;
         }
 
+        if (reduceSubtypes && !flattenAliasedUnions)
+        {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/checker/checker.go checkConditionalExpression uses
+            // getUnionTypeEx(..., UnionReductionSubtype), and removeSubtypes drops a mutable
+            // array/tuple constituent when the readonly form already subsumes it. This
+            // IEnumerable construction path is used by expression-level collapsed unions;
+            // explicit type-level unions use CreateFromResolvedTypes and keep both forms.
+            flattened = ReduceStructuralSubtypes(flattened);
+        }
+
         // Mirrors formatUnionTypes / CompareTypes in the pinned checker: intrinsic and object
         // constituents follow TypeFlags order (for example `object | U`), named objects sort by
         // name ahead of anonymous object literals, and null/undefined print last.
@@ -335,6 +346,100 @@ public sealed class UnionType : TsType
     public string? AliasDisplayName { get; internal set; }
 
     public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => type.DisplayName));
+
+    private static TsType[] ReduceStructuralSubtypes(TsType[] types)
+    {
+        if (types.Length < 2)
+        {
+            return types;
+        }
+
+        var remove = new bool[types.Length];
+        var removedCount = 0;
+        for (var i = types.Length - 1; i >= 0; i--)
+        {
+            var source = types[i];
+            if (source is not (ArrayType { IsReadonly: false } or TupleType { IsReadonly: false }))
+            {
+                continue;
+            }
+
+            for (var j = 0; j < types.Length; j++)
+            {
+                if (i == j || remove[j] ||
+                    !IsMutableCollectionSubtypeOf(source, types[j]))
+                {
+                    continue;
+                }
+
+                remove[i] = true;
+                removedCount++;
+                break;
+            }
+        }
+
+        if (removedCount == 0)
+        {
+            return types;
+        }
+
+        var reduced = new TsType[types.Length - removedCount];
+        var index = 0;
+        for (var i = 0; i < types.Length; i++)
+        {
+            if (!remove[i])
+            {
+                reduced[index++] = types[i];
+            }
+        }
+
+        return reduced;
+    }
+
+    private static bool IsMutableCollectionSubtypeOf(TsType source, TsType target)
+    {
+        if (source is ArrayType sourceArray && target is ArrayType { IsReadonly: true } targetArray)
+        {
+            return IsElementSubtype(sourceArray.ElementType, targetArray.ElementType);
+        }
+
+        if (source is not TupleType sourceTuple ||
+            target is not TupleType { IsReadonly: true } targetTuple ||
+            sourceTuple.ElementTypes.Count != targetTuple.ElementTypes.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
+        {
+            if (sourceTuple.IsOptionalElement(i) != targetTuple.IsOptionalElement(i))
+            {
+                return false;
+            }
+
+            var sourceElement = sourceTuple.ElementTypes[i];
+            var targetElement = targetTuple.ElementTypes[i];
+            if (i == sourceTuple.ElementTypes.Count - 1 &&
+                sourceElement is ArrayType sourceRest &&
+                targetElement is ArrayType targetRest)
+            {
+                sourceElement = sourceRest.ElementType;
+                targetElement = targetRest.ElementType;
+            }
+
+            if (!IsElementSubtype(sourceElement, targetElement))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsElementSubtype(TsType source, TsType target) =>
+        ReferenceEquals(source, target) ||
+        TypeRelations.AreIdentical(source, target) ||
+        TypeRelations.IsAssignableTo(source, target);
 
     private static IReadOnlyList<TsType> SortAndDeduplicate(TsType[] types)
     {
@@ -5049,7 +5154,9 @@ public static class TypeRelations
         FunctionType target,
         HashSet<ComparisonPair> active,
         out RelationFailure? failure,
-        bool bivariantParameters = false)
+        bool bivariantParameters = false,
+        bool bivariantReturn = false,
+        bool callbackParameterMode = false)
     {
         failure = null;
         string? top = null;
@@ -5163,12 +5270,20 @@ public static class TypeRelations
             var targetParameter = target.Parameters[i];
             var sourceParameterType = GetParameterRelationType(sourceParameter);
             var targetParameterType = GetParameterRelationType(targetParameter);
-            if (!sourceParameter.IsRest &&
+            if (!callbackParameterMode &&
+                !sourceParameter.IsRest &&
                 !targetParameter.IsRest &&
                 sourceParameterType is FunctionType sourceCallback &&
-                targetParameterType is FunctionType targetCallback)
+                targetParameterType is FunctionType targetCallback &&
+                sourceCallback.TypePredicate is null &&
+                targetCallback.TypePredicate is null)
             {
-                if (!IsCallbackAssignableTo(sourceCallback, targetCallback, active, out var callbackFailure))
+                if (!IsCallbackAssignableTo(
+                        sourceCallback,
+                        targetCallback,
+                        bivariantReturn: bivariantParameters,
+                        active,
+                        out var callbackFailure))
                 {
                     var detail = callbackFailure ?? Mismatch(sourceCallback, targetCallback);
                     failure = detail
@@ -5193,14 +5308,39 @@ public static class TypeRelations
             }
         }
 
-        if (!IsVoidReturnType(target.ReturnType) &&
-            !IsAssignableTo(substitutedSource.ReturnType, target.ReturnType, active, out var returnFailure))
+        if (!IsVoidReturnType(target.ReturnType))
         {
-            failure = (returnFailure ?? new RelationFailure(
-                    $"Type '{substitutedSource.ReturnType.DisplayName}' is not assignable to type '{target.ReturnType.DisplayName}'.",
-                    []))
-                .Nest(Top());
-            return false;
+            var returnAssignable = IsAssignableTo(
+                substitutedSource.ReturnType,
+                target.ReturnType,
+                active,
+                out var returnFailure);
+            if (!returnAssignable && bivariantReturn && !IsVoidReturnType(substitutedSource.ReturnType))
+            {
+                var reverseAssignable = IsAssignableTo(
+                    target.ReturnType,
+                    substitutedSource.ReturnType,
+                    active,
+                    out var reverseFailure);
+                if (reverseAssignable)
+                {
+                    returnAssignable = true;
+                    returnFailure = null;
+                }
+                else
+                {
+                    returnFailure ??= reverseFailure;
+                }
+            }
+
+            if (!returnAssignable)
+            {
+                failure = (returnFailure ?? new RelationFailure(
+                        $"Type '{substitutedSource.ReturnType.DisplayName}' is not assignable to type '{target.ReturnType.DisplayName}'.",
+                        []))
+                    .Nest(Top());
+                return false;
+            }
         }
 
         if (target.TypePredicate is { } targetPredicate)
@@ -5233,50 +5373,44 @@ public static class TypeRelations
     private static bool IsCallbackAssignableTo(
         FunctionType source,
         FunctionType target,
+        bool bivariantReturn,
         HashSet<ComparisonPair> active,
         out RelationFailure? failure)
     {
-        failure = null;
-        var count = Math.Min(source.Parameters.Count, target.Parameters.Count);
-        for (var i = 0; i < count; i++)
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/relater.go compareSignaturesRelated. Callback parameters are related
+        // in reverse signature order with callback mode, which compares the callback's own
+        // parameters bivariantly and its return type strictly (or bivariantly for methods).
+        if (IsFunctionAssignableTo(
+                target,
+                source,
+                active,
+                out var swappedFailure,
+                bivariantParameters: true,
+                bivariantReturn: bivariantReturn,
+                callbackParameterMode: true))
         {
-            var sourceParameter = source.Parameters[i];
-            var targetParameter = target.Parameters[i];
-            var sourceParameterType = GetParameterRelationType(sourceParameter);
-            var targetParameterType = GetParameterRelationType(targetParameter);
-            if (!sourceParameter.IsRest &&
-                !targetParameter.IsRest &&
-                sourceParameterType is FunctionType nestedSource &&
-                targetParameterType is FunctionType nestedTarget)
-            {
-                if (!IsCallbackAssignableTo(nestedSource, nestedTarget, active, out var nestedFailure))
-                {
-                    failure = (nestedFailure ?? Mismatch(nestedSource, nestedTarget))
-                        .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.");
-                    return false;
-                }
-
-                continue;
-            }
-
-            // The pinned checker relates callback parameters covariantly (bivariantly in the
-            // non-strict callback mode) so Promise<T>-style callback positions stay covariant.
-            if (!IsAssignableTo(sourceParameterType, targetParameterType, active, out var parameterFailure))
-            {
-                var detail = parameterFailure ?? Mismatch(sourceParameterType, targetParameterType);
-                failure = detail.Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.");
-                return false;
-            }
+            failure = null;
+            return true;
         }
 
-        if (!IsVoidReturnType(target.ReturnType) &&
-            !IsAssignableTo(source.ReturnType, target.ReturnType, active, out var returnFailure))
+        failure = swappedFailure is null ? null : StripTopFailure(swappedFailure);
+        return false;
+    }
+
+    private static RelationFailure StripTopFailure(RelationFailure failure)
+    {
+        if (failure.Chain.Count == 0)
         {
-            failure = returnFailure ?? Mismatch(source.ReturnType, target.ReturnType);
-            return false;
+            return failure;
         }
 
-        return true;
+        static string RemoveIndent(string line) =>
+            line.StartsWith("  ", StringComparison.Ordinal) ? line[2..] : line;
+        return new RelationFailure(
+            RemoveIndent(failure.Chain[0]),
+            failure.Chain.Skip(1).Select(RemoveIndent).ToArray(),
+            failure.PreferredCode);
     }
 
     private static bool IsVoidReturnType(TsType type)
