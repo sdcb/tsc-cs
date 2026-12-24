@@ -1389,38 +1389,47 @@ public sealed partial class Checker
         var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, outerEnvironment);
         environment = resolvedEnvironment;
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
-        var runtimeParameterIndex = 0;
-        var parameters = TypeResolver.GetRuntimeParameters(declaration.Parameters)
-            .Select(parameter =>
+        var runtimeParameters = TypeResolver.GetRuntimeParameters(declaration.Parameters);
+        var parameters = new ParameterType[runtimeParameters.Count];
+        Dictionary<string, TsType>? parameterValueBindings = null;
+        for (var runtimeParameterIndex = 0; runtimeParameterIndex < runtimeParameters.Count; runtimeParameterIndex++)
+        {
+            var parameter = runtimeParameters[runtimeParameterIndex];
+            var contextualParameter = contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
+                ? contextualType.Parameters[runtimeParameterIndex]
+                : null;
+            var parameterType = parameter.Type is not null
+                ? _resolver.ResolveTypeWithTypeQueryBindings(parameter.Type, resolvedEnvironment, parameterValueBindings)
+                : contextualParameter?.Type ?? PrimitiveType.Any;
+            parameters[runtimeParameterIndex] = new ParameterType(
+                parameter.Name.Value,
+                parameterType,
+                parameter.IsOptional || parameter.Initializer is not null ||
+                    (parameter.Type is null && contextualParameter?.IsOptional == true),
+                parameter.IsRest || (parameter.Type is null && contextualParameter?.IsRest == true));
+            if (parameter.Name.Value.Length > 0)
             {
-                var contextualParameter = contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
-                    ? contextualType.Parameters[runtimeParameterIndex]
-                    : null;
-                runtimeParameterIndex++;
-
-                var parameterType = parameter.Type is not null
-                    ? _resolver.ResolveType(parameter.Type, resolvedEnvironment)
-                    : contextualParameter?.Type ?? PrimitiveType.Any;
-                return new ParameterType(
-                    parameter.Name.Value,
-                    parameterType,
-                    parameter.IsOptional || parameter.Initializer is not null ||
-                        (parameter.Type is null && contextualParameter?.IsOptional == true),
-                    parameter.IsRest || (parameter.Type is null && contextualParameter?.IsRest == true));
-            })
-            .ToArray();
+                parameterValueBindings ??= new Dictionary<string, TsType>(StringComparer.Ordinal);
+                parameterValueBindings[parameter.Name.Value] = parameterType;
+            }
+        }
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
         if (declaration.ReturnType is TypePredicateSyntax predicate)
         {
             typePredicate = TypePredicateInfo.FromSyntax(
                 predicate,
-                predicate.Type is null ? null : _resolver.ResolveType(predicate.Type, resolvedEnvironment));
+                predicate.Type is null
+                    ? null
+                    : _resolver.ResolveTypeWithTypeQueryBindings(predicate.Type, resolvedEnvironment, parameterValueBindings));
             returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else if (declaration.ReturnType is not null)
         {
-            returnType = _resolver.ResolveType(declaration.ReturnType, resolvedEnvironment);
+            returnType = _resolver.ResolveTypeWithTypeQueryBindings(
+                declaration.ReturnType,
+                resolvedEnvironment,
+                parameterValueBindings);
         }
         else if (isAsync && contextualType is not null && !contextualType.ReturnType.IsAny)
         {
@@ -17818,9 +17827,27 @@ public sealed partial class Checker
             return true;
         }
 
-        if (source is PrimitiveType { DisplayName: "null" or "undefined" } || target is PrimitiveType { DisplayName: "null" or "undefined" })
+        if (source is PrimitiveType { DisplayName: "null" or "undefined" } ||
+            target is PrimitiveType { DisplayName: "null" or "undefined" })
         {
-            return source.DisplayName == target.DisplayName;
+            if (source.DisplayName == target.DisplayName)
+            {
+                return true;
+            }
+
+            if (source is TypeParameterType sourceParameter)
+            {
+                return sourceParameter.ActualConstraint is null ||
+                    AssertionComparableToConstraint(target, sourceParameter.ActualConstraint);
+            }
+
+            if (target is TypeParameterType targetParameter)
+            {
+                return targetParameter.ActualConstraint is null ||
+                    AssertionComparableToConstraint(source, targetParameter.ActualConstraint);
+            }
+
+            return false;
         }
 
         if (TypeRelations.IsAssignableTo(source, target) || TypeRelations.IsAssignableTo(target, source))

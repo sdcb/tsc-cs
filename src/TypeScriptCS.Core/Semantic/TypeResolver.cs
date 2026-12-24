@@ -1823,6 +1823,7 @@ public sealed class TypeResolver
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
+    private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeQueryValueBindings = new();
     private TextSpan? _currentTypeReferenceSpan;
 
     internal bool PreferLibraryTypes =>
@@ -1901,6 +1902,27 @@ public sealed class TypeResolver
             ImportTypeSyntax => ErrorType.Instance,
             _ => new OpaqueType(type.Text),
         };
+    }
+
+    internal TsType ResolveTypeWithTypeQueryBindings(
+        TypeSyntax type,
+        IReadOnlyDictionary<string, TsType>? environment,
+        IReadOnlyDictionary<string, TsType>? valueBindings)
+    {
+        if (valueBindings is null || valueBindings.Count == 0)
+        {
+            return ResolveType(type, environment);
+        }
+
+        _typeQueryValueBindings.Push(valueBindings);
+        try
+        {
+            return ResolveType(type, environment);
+        }
+        finally
+        {
+            _typeQueryValueBindings.Pop();
+        }
     }
 
     // Grammar checks (for example TS2370) need the declared parameter type, but they
@@ -7127,6 +7149,12 @@ public sealed class TypeResolver
         if (LookupLocalValue(name) is { } localValue)
         {
             return ResolveValueTypeForInference(localValue);
+        }
+
+        if (_typeQueryValueBindings.Count > 0 &&
+            _typeQueryValueBindings.Peek().TryGetValue(name, out var typeQueryBinding))
+        {
+            return typeQueryBinding;
         }
 
         ValueSymbol? value = null;
