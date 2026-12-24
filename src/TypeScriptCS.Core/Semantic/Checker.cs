@@ -131,6 +131,10 @@ public sealed partial class Checker
     private bool _inStaticBlockControlContext;
     private bool _inEnumMemberInitializerContext;
     private int _iifeCallDepth;
+    // Mirrors upstream getControlFlowContainer: sync, non-generator IIFEs share the
+    // enclosing control flow container for evolving-any implicit-any diagnostics.
+    private int _controlFlowNestingDepth;
+    private SyntaxNode? _pendingIifeFunction;
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
     private int _nonNullOperandDepth;
@@ -1612,7 +1616,7 @@ public sealed partial class Checker
                 else
                 {
                     symbol.IsEvolvingAny = true;
-                    symbol.ImplicitAnyDeclarationDepth = _functionNestingDepth;
+                    symbol.ImplicitAnyDeclarationDepth = _controlFlowNestingDepth;
                 }
             }
 
@@ -2583,6 +2587,12 @@ public sealed partial class Checker
             return null;
         }
 
+        var isImmediatelyInvoked = ReferenceEquals(_pendingIifeFunction, declaration);
+        if (isImmediatelyInvoked)
+        {
+            _pendingIifeFunction = null;
+        }
+
         var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
@@ -2774,12 +2784,23 @@ public sealed partial class Checker
         _inEnumMemberInitializerContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
+        if (!isImmediatelyInvoked)
+        {
+            _controlFlowNestingDepth++;
+        }
+
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         FunctionType? checkedInferredFunctionType = null;
+        FlowState? propagationFlow = null;
         try
         {
             var bodyResult = CheckBlockContents(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
+            if (_iifeCallDepth > 0)
+            {
+                propagationFlow = MergeStates(bodyResult.Normals.Concat(bodyResult.Terminating)) ?? _flow;
+            }
+
             if (collectInferredReturns)
             {
                 var inferredReturnType = FinalizeInferredReturnType(
@@ -2829,9 +2850,14 @@ public sealed partial class Checker
         {
             _jumpContexts.Pop();
             _functionNestingDepth--;
+            if (!isImmediatelyInvoked)
+            {
+                _controlFlowNestingDepth--;
+            }
+
             if (_iifeCallDepth > 0)
             {
-                PropagateIifeAssignments(previousFlow, _flow);
+                PropagateIifeAssignments(previousFlow, propagationFlow ?? _flow);
             }
 
             _flow = previousFlow;
@@ -4669,7 +4695,7 @@ public sealed partial class Checker
                 (initializerType is null || nullishInitializedEvolvingAny))
             {
                 symbol.IsEvolvingAny = true;
-                symbol.ImplicitAnyDeclarationDepth = _functionNestingDepth;
+                symbol.ImplicitAnyDeclarationDepth = _controlFlowNestingDepth;
             }
 
             var checkedInitializerType = declaredType is not null && initializerType is not null
@@ -5152,7 +5178,7 @@ public sealed partial class Checker
                 Report(identifier.Span, 2448, DiagnosticMessages.Format(2448, identifier.Value));
             }
 
-            if (symbol.IsEvolvingAny && _functionNestingDepth > symbol.ImplicitAnyDeclarationDepth)
+            if (symbol.IsEvolvingAny && _controlFlowNestingDepth > symbol.ImplicitAnyDeclarationDepth)
             {
                 if (Strict)
                 {
@@ -7224,10 +7250,24 @@ public sealed partial class Checker
             }
         }
 
-        var isIife = UnwrapParentheses(call.Expression) is ArrowFunctionSyntax or FunctionExpressionSyntax;
+        // Provenance: pinned typescript-go internal/binder/binder.go isImmediatelyInvoked:
+        // only sync, non-generator function expressions and arrows share enclosing control flow.
+        var iifeTarget = UnwrapParentheses(call.Expression);
+        var isIife = iifeTarget switch
+        {
+            ArrowFunctionSyntax arrow => (arrow.Modifiers & SyntaxModifiers.Async) == 0,
+            FunctionExpressionSyntax function =>
+                (function.Declaration.Modifiers & SyntaxModifiers.Async) == 0 &&
+                !function.Declaration.IsGenerator,
+            _ => false,
+        };
+        var previousPendingIifeFunction = _pendingIifeFunction;
         if (isIife)
         {
             _iifeCallDepth++;
+            _pendingIifeFunction = iifeTarget is ArrowFunctionSyntax
+                ? iifeTarget
+                : ((FunctionExpressionSyntax)iifeTarget).Declaration;
         }
 
         TsType callee;
@@ -7239,6 +7279,7 @@ public sealed partial class Checker
         {
             if (isIife)
             {
+                _pendingIifeFunction = previousPendingIifeFunction;
                 _iifeCallDepth--;
             }
         }
@@ -19547,6 +19588,12 @@ public sealed partial class Checker
         bool checkBody = true,
         bool allowUncontextualizedBlockReturnInference = true)
     {
+        var isImmediatelyInvoked = checkBody && ReferenceEquals(_pendingIifeFunction, arrow);
+        if (isImmediatelyInvoked)
+        {
+            _pendingIifeFunction = null;
+        }
+
         var isAsync = (arrow.Modifiers & SyntaxModifiers.Async) != 0;
         // Arrow type parameters are lexically nested inside any enclosing generic function,
         // method, or outer arrow. Keep the active type-parameter environment so a nested
@@ -19733,6 +19780,11 @@ public sealed partial class Checker
         _inEnumMemberInitializerContext = false;
         _hasReturnValue = false;
         _functionNestingDepth++;
+        if (!isImmediatelyInvoked)
+        {
+            _controlFlowNestingDepth++;
+        }
+
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
         TsType returnType;
         FlowState? propagationFlow = null;
@@ -19856,6 +19908,11 @@ public sealed partial class Checker
         {
             _jumpContexts.Pop();
             _functionNestingDepth--;
+            if (!isImmediatelyInvoked)
+            {
+                _controlFlowNestingDepth--;
+            }
+
             if (_iifeCallDepth > 0)
             {
                 PropagateIifeAssignments(previousFlow, propagationFlow ?? _flow);

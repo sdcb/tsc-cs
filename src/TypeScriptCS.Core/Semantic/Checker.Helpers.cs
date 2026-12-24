@@ -6065,6 +6065,7 @@ public sealed partial class Checker
             _inEnumMemberInitializerContext = false;
             _hasReturnValue = false;
             _functionNestingDepth++;
+            _controlFlowNestingDepth++;
             _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
             FlowResult bodyResult;
             try
@@ -6090,6 +6091,7 @@ public sealed partial class Checker
             {
                 _jumpContexts.Pop();
                 _functionNestingDepth--;
+                _controlFlowNestingDepth--;
             }
 
             if (explicitReturnType is not null)
@@ -6409,7 +6411,7 @@ public sealed partial class Checker
     {
         if (TryLookupValueIncludingGlobals(name.Value, out var symbol))
         {
-            if (symbol.IsEvolvingAny && _functionNestingDepth > symbol.ImplicitAnyDeclarationDepth)
+            if (symbol.IsEvolvingAny && _controlFlowNestingDepth > symbol.ImplicitAnyDeclarationDepth)
             {
                 if (Strict)
                 {
