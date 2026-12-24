@@ -64,6 +64,29 @@ public sealed class Parser
         {
             while (!At(SyntaxKind.EndOfFileToken))
             {
+                // Mirrors PCSourceElements list recovery in parseListIndex /
+                // abortParsingListOrMoveToNextToken: tokens that cannot start a
+                // statement report TS1128 (or "'export' expected." for `default`)
+                // and are skipped without synthesizing a statement.
+                // Invalid-character tokens keep the parser's placeholder-statement
+                // recovery: the scanner's TS1127 already occupies the position, so
+                // any recovered expression diagnostic at that position is deduplicated
+                // by DiagnosticSink.
+                if (_current.Kind != SyntaxKind.Unknown && !IsStartOfStatement())
+                {
+                    if (At(SyntaxKind.DefaultKeyword))
+                    {
+                        _diagnostics.ReportError(_source, _current.Span, 1005, DiagnosticMessages.Format(1005, "export"));
+                    }
+                    else
+                    {
+                        _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                    }
+
+                    NextToken();
+                    continue;
+                }
+
                 var startPosition = _current.Start;
                 StatementSyntax statement;
                 try
@@ -2222,6 +2245,16 @@ public sealed class Parser
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
             {
+                // Mirrors PCBlockStatements list recovery in parseListIndex /
+                // abortParsingListOrMoveToNextToken: tokens that cannot start a statement
+                // report TS1128 and are skipped without synthesizing an empty statement.
+                if (!IsStartOfStatement())
+                {
+                    _diagnostics.ReportError(_source, _current.Span, 1128, DiagnosticMessages.Format(1128));
+                    NextToken();
+                    continue;
+                }
+
                 var before = _current.Start;
                 statements.Add(ParseStatement());
                 if (_current.Start == before && !At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -5323,6 +5356,17 @@ public sealed class Parser
             SyntaxKind.ContinueKeyword or SyntaxKind.SemicolonToken)
         {
             return true;
+        }
+
+        // Mirrors the pinned parser's isStartOfStatement() case for `import`:
+        // it starts a statement only as a declaration or as an import expression
+        // (`import(`, `import<`, `import.`), rather than an arbitrary token.
+        if (_current.Kind == SyntaxKind.ImportKeyword)
+        {
+            var next = PeekToken(1);
+            return next.Kind is SyntaxKind.StringLiteral or SyntaxKind.AsteriskToken or SyntaxKind.OpenBraceToken or
+                SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken or SyntaxKind.DotToken ||
+                next.Kind.IsIdentifierOrKeyword();
         }
 
         return IsStartOfExpressionKind(_current.Kind);
