@@ -4229,6 +4229,13 @@ public sealed partial class Checker
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
         var directExcessSpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
+        var dynamicStringValues = new List<TsType>();
+        var dynamicNumberValues = new List<TsType>();
+        var dynamicSymbolValues = new List<TsType>();
+        var symbolPropertyNames = new HashSet<string>(StringComparer.Ordinal);
+        var hasComputedStringProperty = false;
+        var hasComputedNumberProperty = false;
+        var hasComputedSymbolProperty = false;
         List<TsType>? spreadUnionMembers = null;
         List<TsType>? genericSpreadTypes = null;
         Dictionary<SpreadAssignmentSyntax, TsType>? spreadTypes = null;
@@ -4314,13 +4321,24 @@ public sealed partial class Checker
             return false;
         }
 
-        void CheckProperty(int index, NameSyntax propertyName, ExpressionSyntax valueExpression, TextSpan nameSpan)
+        void CheckProperty(
+            int index,
+            NameSyntax propertyName,
+            ExpressionSyntax valueExpression,
+            TextSpan nameSpan,
+            ObjectLiteralResolvedKey resolvedKey)
         {
-            var name = GetPropertyName(propertyName);
-            var targetProperty = context?.Properties.FirstOrDefault(property => property.Name == name);
+            var name = resolvedKey.Name;
+            var targetProperty = resolvedKey.IndexKind is null
+                ? context?.Properties.FirstOrDefault(property => property.Name == name)
+                : null;
             var targetType = targetProperty is not null
                 ? GetContextualPropertyType(targetProperty)
-                : context is null ? null : GetContextualIndexValueType(context, propertyName);
+                : context is null
+                    ? null
+                    : resolvedKey.IndexKind is null
+                        ? GetContextualIndexValueType(context, propertyName)
+                        : GetContextualComputedIndexType(context, resolvedKey.IndexKind);
             var validationType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
                 : targetType;
@@ -4356,6 +4374,11 @@ public sealed partial class Checker
                     valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                     ? WidenType(valueResult.Type)
                     : valueResult.Type;
+            if (!inConstContext && targetType is null && resolvedKey.IsComputed)
+            {
+                effectiveValueType = WidenType(effectiveValueType);
+            }
+
             var overwritten = WillBeOverwritten(index, name);
 
             if (overwritten)
@@ -4408,14 +4431,103 @@ public sealed partial class Checker
                 }
             }
 
-            SetProperty(new TsProperty(
-                name,
-                effectiveValueType,
-                false,
-                inConstContext,
-                NameSpan: nameSpan,
-                IsObjectLiteralDirectProperty: true));
-            propertySpans[name] = nameSpan;
+            if (resolvedKey.IndexKind is null)
+            {
+                SetProperty(new TsProperty(
+                    name,
+                    effectiveValueType,
+                    false,
+                    inConstContext,
+                    NameSpan: nameSpan,
+                    IsObjectLiteralDirectProperty: true));
+                propertySpans[name] = nameSpan;
+                if (resolvedKey.IsSymbolKey)
+                {
+                    symbolPropertyNames.Add(name);
+                }
+            }
+            else
+            {
+                switch (resolvedKey.IndexKind)
+                {
+                    case "number":
+                        hasComputedNumberProperty = true;
+                        dynamicNumberValues.Add(effectiveValueType);
+                        break;
+                    case "symbol":
+                        hasComputedSymbolProperty = true;
+                        dynamicSymbolValues.Add(effectiveValueType);
+                        break;
+                    default:
+                        hasComputedStringProperty = true;
+                        dynamicStringValues.Add(effectiveValueType);
+                        break;
+                }
+            }
+        }
+
+        TsType UnionOrSingle(List<TsType> types) => types.Count switch
+        {
+            0 => PrimitiveType.Undefined,
+            1 => types[0],
+            _ => new UnionType(types),
+        };
+
+        IReadOnlyList<IndexSignatureType>? BuildObjectLiteralIndexSignatures(IReadOnlyList<TsProperty> objectProperties)
+        {
+            if (!hasComputedStringProperty && !hasComputedNumberProperty && !hasComputedSymbolProperty)
+            {
+                return null;
+            }
+
+            var signatures = new List<IndexSignatureType>(3);
+            if (hasComputedStringProperty)
+            {
+                var values = new List<TsType>();
+                foreach (var property in objectProperties)
+                {
+                    if (!symbolPropertyNames.Contains(property.Name))
+                    {
+                        values.Add(property.Type);
+                    }
+                }
+
+                values.AddRange(dynamicStringValues);
+                values.AddRange(dynamicNumberValues);
+                signatures.Add(new IndexSignatureType(PrimitiveType.String, UnionOrSingle(values)));
+            }
+
+            if (hasComputedNumberProperty)
+            {
+                var values = new List<TsType>();
+                foreach (var property in objectProperties)
+                {
+                    if (IsNumericPropertyName(property.Name))
+                    {
+                        values.Add(property.Type);
+                    }
+                }
+
+                values.AddRange(dynamicNumberValues);
+                signatures.Add(new IndexSignatureType(PrimitiveType.Number, UnionOrSingle(values)));
+            }
+
+            if (hasComputedSymbolProperty)
+            {
+                var values = new List<TsType>();
+                foreach (var property in objectProperties)
+                {
+                    if (symbolPropertyNames.Contains(property.Name))
+                    {
+                        values.Add(property.Type);
+                    }
+                }
+
+                values.AddRange(dynamicSymbolValues);
+                signatures.Add(new IndexSignatureType(PrimitiveType.Symbol, UnionOrSingle(values)));
+            }
+
+            return signatures;
         }
 
         for (var elementIndex = 0; elementIndex < literal.Properties.Count; elementIndex++)
@@ -4425,7 +4537,12 @@ public sealed partial class Checker
             {
                 case PropertyAssignmentSyntax property:
                     CheckComputedPropertyName(property.Name);
-                    CheckProperty(elementIndex, property.Name, property.Initializer, property.Name.Span);
+                    CheckProperty(
+                        elementIndex,
+                        property.Name,
+                        property.Initializer,
+                        property.Name.Span,
+                        ResolveObjectLiteralKey(property.Name));
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = ResolveIdentifierForProperty(shorthand.Name);
@@ -4680,7 +4797,10 @@ public sealed partial class Checker
         TsType resultType;
         if (spreadUnionMembers is null)
         {
-            resultType = new ObjectType(null, () => properties) { IsFreshLiteral = true };
+            resultType = new ObjectType(
+                null,
+                () => properties,
+                indexSignatures: BuildObjectLiteralIndexSignatures(properties)) { IsFreshLiteral = true };
         }
         else
         {
@@ -4703,11 +4823,17 @@ public sealed partial class Checker
                     }
                 }
 
-                variants.Add(new ObjectType(null, () => variantProperties) { IsFreshLiteral = true });
+                variants.Add(new ObjectType(
+                    null,
+                    () => variantProperties,
+                    indexSignatures: BuildObjectLiteralIndexSignatures(variantProperties)) { IsFreshLiteral = true });
             }
 
             resultType = variants.Count == 0
-                ? new ObjectType(null, () => properties) { IsFreshLiteral = true }
+                ? new ObjectType(
+                    null,
+                    () => properties,
+                    indexSignatures: BuildObjectLiteralIndexSignatures(properties)) { IsFreshLiteral = true }
                 : variants.Count == 1
                     ? variants[0]
                     : new UnionType(variants);
@@ -5343,8 +5469,40 @@ public sealed partial class Checker
     {
         if (name is ComputedPropertyNameSyntax computed)
         {
-            _ = CheckExpression(computed.Expression);
+            _ = EvaluateBindingComputedPropertyName(computed);
         }
+    }
+
+    private readonly record struct ObjectLiteralResolvedKey(string Name, string? IndexKind, bool IsSymbolKey, bool IsComputed);
+
+    private ObjectLiteralResolvedKey ResolveObjectLiteralKey(NameSyntax name)
+    {
+        if (name is not ComputedPropertyNameSyntax computed)
+        {
+            return new ObjectLiteralResolvedKey(GetPropertyName(name), null, false, false);
+        }
+
+        var keyType = TypeRelations.Materialize(EvaluateBindingComputedPropertyName(computed));
+        if (keyType is LiteralType literal)
+        {
+            if (literal.BaseType.DisplayName is "string" or "number" &&
+                TypeOperations.TryGetLiteralKey(keyType, out var literalName))
+            {
+                return new ObjectLiteralResolvedKey(literalName, null, false, true);
+            }
+
+            if (literal.BaseType.DisplayName == "symbol")
+            {
+                return new ObjectLiteralResolvedKey(GetPropertyName(name), null, true, true);
+            }
+        }
+
+        var indexKind = TypeRelations.IsAssignableTo(keyType, PrimitiveType.Number)
+            ? "number"
+            : TypeRelations.IsAssignableTo(keyType, PrimitiveType.Symbol)
+                ? "symbol"
+                : "string";
+        return new ObjectLiteralResolvedKey(GetPropertyName(name), indexKind, false, true);
     }
 
     private TsType EvaluateBindingComputedPropertyName(ComputedPropertyNameSyntax computed)
@@ -5789,6 +5947,13 @@ public sealed partial class Checker
 
         return indexType;
     }
+
+    private static TsType? GetContextualComputedIndexType(ObjectType context, string indexKind) => indexKind switch
+    {
+        "number" => context.GetIndexValueType(PrimitiveType.Number) ?? context.GetIndexValueType(PrimitiveType.String),
+        "symbol" => context.GetIndexValueType(PrimitiveType.Symbol),
+        _ => context.GetIndexValueType(PrimitiveType.String),
+    };
 
     private static bool SuppressComputedExcessPropertyReport(NameSyntax propertyName) =>
         propertyName is ComputedPropertyNameSyntax { Expression: not LiteralExpressionSyntax };
