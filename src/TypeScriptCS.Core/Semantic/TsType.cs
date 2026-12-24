@@ -5314,15 +5314,25 @@ public static class TypeRelations
             Materialize(source) is FunctionType sourceFunction &&
             Materialize(targetType) is FunctionType targetFunction)
         {
-            var active = new HashSet<ComparisonPair>(16);
-            if (IsFunctionAssignableTo(
-                    sourceFunction,
-                    targetFunction,
-                    active,
-                    out _,
-                    bivariantParameters: true))
+            var active = t_activePool is { Count: > 0 } activePool
+                ? activePool.Pop()
+                : new HashSet<ComparisonPair>(16);
+            try
             {
-                return true;
+                if (IsFunctionAssignableTo(
+                        sourceFunction,
+                        targetFunction,
+                        active,
+                        out _,
+                        bivariantParameters: true))
+                {
+                    return true;
+                }
+            }
+            finally
+            {
+                active.Clear();
+                (t_activePool ??= new Stack<HashSet<ComparisonPair>>()).Push(active);
             }
         }
 
