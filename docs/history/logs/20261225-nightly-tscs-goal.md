@@ -132,8 +132,10 @@ thread.
   repros in Experiment 0017 rather than patched during final freeze.
 - An unfrozen exploratory held-out re-sample (`heldout-v8.ps1` with a new seed) ran
   91 configurations: **66 passed / 25 failed / 14 skipped**, with 25 candidate
-  diagnostic mismatches (13 also exit-code). It was not frozen or presented as a
-  gate and is recorded as a major remaining coverage risk.
+  diagnostic mismatches (13 also exit-code). The `ad74a89` baseline produced the
+  same per-case statuses, so these are pre-existing gaps rather than wave
+  regressions. It was not frozen or presented as a gate and is recorded as a major
+  remaining coverage risk.
 
 Detailed tables, competitor mode results, failed experiments, and remaining gaps
 are in [Experiment 0017](../experiments/0017-tscs-overnight-correctness-verification-and-performance.md).

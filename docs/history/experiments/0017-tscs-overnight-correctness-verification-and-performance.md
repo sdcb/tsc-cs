@@ -407,7 +407,9 @@ Artifacts from the measured run are ignored and local to the workstation:
   14 skipped** (91 exercised, 72.5%): all 25 failed configurations had candidate
   diagnostic mismatches and 13 also differed on exit code. Failures span classes,
   control flow, parser, conditional, mapped, JSX, ESM, decorators, generics, and
-  type/index-signature cases. It is intentionally not frozen or counted as a gate
+  type/index-signature cases. The `ad74a89` baseline produced identical per-case
+  statuses (66/25/14), so this sample exposes pre-existing gaps rather than a
+  regression from the wave. It is intentionally not frozen or counted as a gate
   after observation; it is the clearest evidence that parity is still sample-dependent
   despite clean pre-registered v1-v8.
 - Sixty-five retained failures across curated plus held-out (27 + 38) are retained
