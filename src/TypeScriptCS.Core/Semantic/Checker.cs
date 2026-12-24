@@ -5821,6 +5821,13 @@ public sealed partial class Checker
             {
                 parameterType = NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameterType, mapping)));
             }
+            var replaceReturnIntersectionProvisional = parameter?.Type is TypeParameterType directParameter &&
+                directParameter.ActualConstraint is null &&
+                UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax &&
+                contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
+                mapping.TryGetValue(directParameter.Identity, out var directBound) &&
+                ReferenceEquals(directBound, directProvisional) &&
+                ReturnIntersectionContainsTypeParameter(returnType, directParameter);
 
             // Check for the callee's own unresolved type parameters specifically; the
             // conservative deferred-member traversal would drop context for a substituted
@@ -5990,13 +5997,22 @@ public sealed partial class Checker
                                 }
 
                                 var checkingContext = TypeRelations.Substitute(contextualArray, contextualMapping);
-                                argumentTypes[i] = CheckExpressionWithContextResult(aggregateArgument, checkingContext).Type;
+                                argumentTypes[i] = CheckExpressionWithContextResult(
+                                    aggregateArgument,
+                                    checkingContext,
+                                    reportContextualMismatches: !replaceReturnIntersectionProvisional).Type;
                                 if (parameter is not null && typeParameters.Count > 0)
                                 {
                                     var inferenceTarget = parameter.IsRest && parameter.Type is ArrayType restArray
                                         ? restArray.ElementType
                                         : parameter.Type;
-                                    InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
+                                    InferArgumentTypeArguments(
+                                        inferenceTarget,
+                                        argumentTypes[i],
+                                        mapping,
+                                        contextualReturnMapping,
+                                        typeParameters,
+                                        replaceReturnIntersectionProvisional);
                                 }
 
                                 continue;
@@ -6036,7 +6052,10 @@ public sealed partial class Checker
 
                     try
                     {
-                        argumentTypes[i] = CheckExpressionWithContextPropagated(arguments[i], parameterType).Type;
+                        argumentTypes[i] = CheckExpressionWithContextPropagated(
+                            arguments[i],
+                            parameterType,
+                            reportContextualMismatches: !replaceReturnIntersectionProvisional).Type;
                     }
                     finally
                     {
@@ -6054,7 +6073,10 @@ public sealed partial class Checker
             else
             {
                 argumentTypes[i] = parameterType is not null
-                    ? CheckExpressionWithContextPropagated(arguments[i], parameterType).Type
+                    ? CheckExpressionWithContextPropagated(
+                        arguments[i],
+                        parameterType,
+                        reportContextualMismatches: !replaceReturnIntersectionProvisional).Type
                     : CheckExpression(arguments[i]);
             }
 
@@ -6080,7 +6102,13 @@ public sealed partial class Checker
                     continue;
                 }
 
-                InferArgumentTypeArguments(inferenceTarget, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
+                InferArgumentTypeArguments(
+                    inferenceTarget,
+                    argumentTypes[i],
+                    mapping,
+                    contextualReturnMapping,
+                    typeParameters,
+                    replaceReturnIntersectionProvisional);
             }
         }
 
@@ -6456,12 +6484,41 @@ public sealed partial class Checker
         return result;
     }
 
+    private static bool ReturnIntersectionContainsTypeParameter(TsType returnType, TypeParameterType parameter)
+    {
+        if (TypeRelations.Materialize(returnType) is not IntersectionType intersection)
+        {
+            return false;
+        }
+
+        var foundDirectParameter = false;
+        var foundConcreteObject = false;
+        foreach (var member in intersection.Types)
+        {
+            switch (TypeRelations.Materialize(member))
+            {
+                case TypeParameterType memberParameter when ReferenceEquals(memberParameter.Identity, parameter.Identity):
+                    foundDirectParameter = true;
+                    break;
+                case ObjectType { Name: not null }:
+                    foundConcreteObject = true;
+                    break;
+                case PrimitiveType { DisplayName: "object" }:
+                    foundConcreteObject = true;
+                    break;
+            }
+        }
+
+        return foundDirectParameter && foundConcreteObject;
+    }
+
     private static void InferArgumentTypeArguments(
         TsType parameterType,
         TsType argumentType,
         Dictionary<object, TsType> mapping,
         Dictionary<object, TsType> contextualReturnMapping,
-        IReadOnlyList<TypeParameterType> typeParameters)
+        IReadOnlyList<TypeParameterType> typeParameters,
+        bool replaceReturnIntersectionProvisional = false)
     {
         if (contextualReturnMapping.Count == 0)
         {
@@ -6523,7 +6580,12 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
             ReferenceEquals(pair.Value, provisional) &&
             ContainsAnyInInferenceCandidate(provisional));
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional)
+        var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
+            TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
+            contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
+            mapping.TryGetValue(directParameter.Identity, out var directBound) &&
+            ReferenceEquals(directBound, directProvisional);
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasDirectParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -6574,7 +6636,10 @@ public sealed partial class Checker
                         new HashSet<TsType>(ReferenceEqualityComparer.Instance),
                         0);
                 var replaceAnyProvisional = argumentIsAny || ContainsAnyInInferenceCandidate(provisional);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional)
+                var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
+                    TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
+                    ReferenceEquals(directParameterType.Identity, pair.Key);
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceDirectParameterProvisional)
                 {
                     mapping[pair.Key] = pair.Value;
                     contextualReturnMapping.Remove(pair.Key);
