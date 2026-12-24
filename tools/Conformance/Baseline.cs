@@ -147,7 +147,7 @@ internal static class DiagnosticTextParser
             if (fileMatch.Success)
             {
                 Flush();
-                file = NormalizeDiagnosticFilePath(fileMatch.Groups["file"].Value, projectDirectory);
+                file = NormalizeDiagnosticFilePath(fileMatch.Groups["file"].Value, projectDirectory, expectedBaseline);
                 line = int.Parse(fileMatch.Groups["line"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 column = int.Parse(fileMatch.Groups["column"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 category = fileMatch.Groups["category"].Value.ToLowerInvariant();
@@ -202,9 +202,15 @@ internal static class DiagnosticTextParser
         target.UnparsedOutput.AddRange(source.UnparsedOutput);
     }
 
-    private static string NormalizeDiagnosticFilePath(string file, string? projectDirectory)
+    private static string NormalizeDiagnosticFilePath(string file, string? projectDirectory, bool expectedBaseline)
     {
-        var normalized = file.Trim().Replace('\\', '/');
+        var trimmed = file.Trim();
+        var normalized = trimmed.Replace('\\', '/');
+        if (expectedBaseline && IsVirtualRootBaselinePath(trimmed, normalized))
+        {
+            normalized = normalized[1..];
+        }
+
         if (!string.IsNullOrEmpty(projectDirectory))
         {
             var root = Path.GetFullPath(projectDirectory).Replace('\\', '/').TrimEnd('/');
@@ -220,6 +226,36 @@ internal static class DiagnosticTextParser
         }
 
         return normalized;
+    }
+
+    private static bool IsVirtualRootBaselinePath(string trimmed, string normalized)
+    {
+        // Official fixture errors use one leading '/' for files in the virtual project root.
+        // Strip only that canonical form; rooted Windows/UNC paths, drive-qualified paths,
+        // parent traversal, and repeated or empty separators are left unchanged by this step.
+        if (trimmed.Length <= 1 ||
+            trimmed[0] != '/' ||
+            normalized.StartsWith("//", StringComparison.Ordinal) ||
+            normalized.Contains(':', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var hasPathSegment = false;
+        foreach (var segment in normalized[1..].Split('/'))
+        {
+            if (segment.Length == 0 || segment == "..")
+            {
+                return false;
+            }
+
+            if (segment != ".")
+            {
+                hasPathSegment = true;
+            }
+        }
+
+        return hasPathSegment;
     }
 
     private static string NormalizeUnparsedLine(string line, string? projectDirectory)

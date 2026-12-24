@@ -34,6 +34,8 @@ internal static class SelfCheckRunner
             ("unit-materialization-supports-tsx-modern-modules-and-json-roots", UnitMaterializationSupportsNewExtensions),
             ("pre-execution-skips-allow-tsx-and-reject-unsafe-layouts", PreExecutionSkipsAllowTsx),
             ("expected-diagnostics-ignore-squiggle-duplicate-lines", ExpectedDiagnosticsIgnoreSquiggleDuplicates),
+            ("expected-diagnostics-normalize-virtual-root-paths", ExpectedDiagnosticsNormalizeVirtualRootPaths),
+            ("expected-diagnostics-keep-unrelated-root-path-forms", ExpectedDiagnosticsKeepUnrelatedRootPathForms),
             ("map-baseline-loader-parses-multiple-map-sections", MapBaselineLoaderParsesSections),
             ("emit-baseline-loader-parses-glued-declaration-map-headers", EmitBaselineLoaderParsesGluedHeaders),
         };
@@ -777,6 +779,75 @@ internal static class SelfCheckRunner
         AssertEqual(1, parsedContinued.Diagnostics.Count, "continued global diagnostic count");
         AssertSequence([], parsedContinued.UnparsedOutput, "continued global diagnostic unparsed");
         AssertTrue(parsedContinued.Diagnostics[0].Message.Contains("'es5'", StringComparison.Ordinal), "continuation retained");
+    }
+
+    private static void ExpectedDiagnosticsNormalizeVirtualRootPaths()
+    {
+        const string baseline =
+            "/a.ts(2,1): error TS2456: Type alias 'A' circularly references itself.\n" +
+            "/node_modules/pkg/index.d.ts(3,4): warning TS9000: package declaration.\n" +
+            "/src/bar.cts(4,5): message TS9001: nested source.\n";
+        var expected = DiagnosticTextParser.ParseExpected(baseline);
+        AssertSequence(["a.ts", "node_modules/pkg/index.d.ts", "src/bar.cts"], expected.Diagnostics.Select(static item => item.File), "virtual-root baseline paths");
+        AssertEqual(
+            "a.ts(2,1): error TS2456: Type alias 'A' circularly references itself.",
+            expected.Diagnostics[0].ToDisplayString(),
+            "virtual-root diagnostic display identity");
+
+        var projectDirectory = Path.Combine(Path.GetTempPath(), "typescriptcs-conformance-selfcheck", "materialized-project");
+        var oracleOutput =
+            $"{projectDirectory}\\a.ts(2,1): error TS2456: Type alias 'A' circularly references itself.\n" +
+            $"{projectDirectory}/node_modules/pkg/index.d.ts(3,4): warning TS9000: package declaration.\n" +
+            $"{projectDirectory}\\src\\bar.cts(4,5): message TS9001: nested source.\n";
+        var oracle = DiagnosticTextParser.ParseProcessOutput(oracleOutput, string.Empty, projectDirectory);
+        AssertSequence([], expected.UnparsedOutput, "virtual-root baseline unparsed output");
+        AssertTrue(
+            DiagnosticTextParser.SequencesEqual(expected.Diagnostics, oracle.Diagnostics),
+            "virtual-root diagnostics match materialized oracle diagnostics");
+
+        var dotRelative = DiagnosticTextParser.ParseExpected("./a.ts(2,1): error TS2456: message.\n");
+        AssertEqual("a.ts", dotRelative.Diagnostics.Single().File, "existing dot-relative baseline normalization preserved");
+        var literalRootedProcess = DiagnosticTextParser.ParseProcessOutput(
+            "/a.ts(2,1): error TS2456: message.\n",
+            string.Empty,
+            projectDirectory);
+        AssertEqual("/a.ts", literalRootedProcess.Diagnostics.Single().File, "process diagnostic paths are not virtual-root normalized");
+
+        var lowerCase = DiagnosticTextParser.ParseExpected("/a.ts(2,1): error TS2456: message.\n");
+        var upperCase = DiagnosticTextParser.ParseExpected("/A.ts(2,1): error TS2456: message.\n");
+        var rootOnly = DiagnosticTextParser.ParseExpected("a.ts(2,1): error TS2456: message.\n");
+        var subdirectory = DiagnosticTextParser.ParseExpected("/src/a.ts(2,1): error TS2456: message.\n");
+        var otherRoot = DiagnosticTextParser.ParseExpected("/project/a.ts(2,1): error TS2456: message.\n");
+        AssertTrue(!DiagnosticTextParser.SequencesEqual(lowerCase.Diagnostics, upperCase.Diagnostics), "case differences preserved");
+        AssertTrue(DiagnosticTextParser.SequencesEqual(lowerCase.Diagnostics, rootOnly.Diagnostics), "project-root match expected");
+        AssertTrue(!DiagnosticTextParser.SequencesEqual(lowerCase.Diagnostics, subdirectory.Diagnostics), "subdirectories preserved");
+        AssertTrue(!DiagnosticTextParser.SequencesEqual(otherRoot.Diagnostics, rootOnly.Diagnostics), "different project roots preserved");
+    }
+
+    private static void ExpectedDiagnosticsKeepUnrelatedRootPathForms()
+    {
+        foreach (var (rawPath, expectedPath) in new[]
+        {
+            ("//server/share/a.ts", "//server/share/a.ts"),
+            ("///a.ts", "///a.ts"),
+            ("/../a.ts", "/../a.ts"),
+            ("/src/../../a.ts", "/src/../../a.ts"),
+            ("/C:/a.ts", "/C:/a.ts"),
+            ("\\a.ts", "/a.ts"),
+            ("\\\\server\\share\\a.ts", "//server/share/a.ts"),
+            ("/a//b.ts", "/a//b.ts"),
+            ("/a/", "/a/"),
+            ("/", "/"),
+            ("/.", "/."),
+        })
+        {
+            var parsed = DiagnosticTextParser.ParseExpected($"{rawPath}(2,1): error TS2456: message.\n");
+            AssertEqual(expectedPath, parsed.Diagnostics.Single().File, $"unrelated root path preserved: {rawPath}");
+        }
+
+        var rootedServer = DiagnosticTextParser.ParseExpected("//server/share/a.ts(2,1): error TS2456: message.\n");
+        var relativeServer = DiagnosticTextParser.ParseExpected("server/share/a.ts(2,1): error TS2456: message.\n");
+        AssertTrue(!DiagnosticTextParser.SequencesEqual(rootedServer.Diagnostics, relativeServer.Diagnostics), "UNC path not collapsed");
     }
 
     private static void MapBaselineLoaderParsesSections()
