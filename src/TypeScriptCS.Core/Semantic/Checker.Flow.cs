@@ -3441,12 +3441,28 @@ public sealed partial class Checker
         NarrowFlowPath(state, path, type => NarrowTypeForIn(type, propertyName, whenTrue));
     }
 
-    private static TsType NarrowTypeForIn(TsType rawType, string propertyName, bool whenTrue)
+    private static TsType NarrowTypeForIn(TsType rawType, string propertyName, bool whenTrue) =>
+        NarrowTypeForIn(rawType, propertyName, whenTrue, allowUnknownPropertyIntersection: true);
+
+    private static TsType NarrowTypeForIn(
+        TsType rawType,
+        string propertyName,
+        bool whenTrue,
+        bool allowUnknownPropertyIntersection)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } or DeferredType)
         {
             return type;
+        }
+
+        if (type is PrimitiveType { DisplayName: "object" })
+        {
+            return whenTrue
+                ? allowUnknownPropertyIntersection
+                    ? IntersectWithInferredInProperty(type, propertyName)
+                    : PrimitiveType.Never
+                : type;
         }
 
         if (type is TypeParameterType { Constraint: not null } constrained)
@@ -3459,8 +3475,17 @@ public sealed partial class Checker
 
         if (type is UnionType union)
         {
+            if (!union.Types.Any(member => HasKnownInProperty(member, propertyName)))
+            {
+                return whenTrue && allowUnknownPropertyIntersection
+                    ? IntersectWithInferredInProperty(type, propertyName)
+                    : type;
+            }
+
             var kept = union.Types
-                .Select(member => (Member: member, Narrowed: NarrowTypeForIn(member, propertyName, whenTrue)))
+                .Select(member => (
+                    Member: member,
+                    Narrowed: NarrowTypeForIn(member, propertyName, whenTrue, allowUnknownPropertyIntersection: false)))
                 .Where(pair => pair.Narrowed is not PrimitiveType { IsNever: true })
                 .Select(static pair => pair.Narrowed)
                 .ToArray();
@@ -3476,10 +3501,43 @@ public sealed partial class Checker
         var hasProperty = property is not null || obj.GetIndexValueType(PrimitiveType.String) is not null;
         if (whenTrue)
         {
-            return hasProperty ? type : PrimitiveType.Never;
+            if (hasProperty)
+            {
+                return type;
+            }
+
+            return allowUnknownPropertyIntersection
+                ? IntersectWithInferredInProperty(type, propertyName)
+                : PrimitiveType.Never;
         }
 
         return property is { IsOptional: false } ? PrimitiveType.Never : type;
+    }
+
+    private static bool HasKnownInProperty(TsType rawType, string propertyName)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType obj => obj.Properties.Any(property => property.Name == propertyName) ||
+                obj.GetIndexValueType(PrimitiveType.String) is not null,
+            UnionType union => union.Types.Any(member => HasKnownInProperty(member, propertyName)),
+            IntersectionType intersection => intersection.Types.Any(member => HasKnownInProperty(member, propertyName)),
+            TypeParameterType { Constraint: not null } parameter => HasKnownInProperty(parameter.Constraint, propertyName),
+            _ => false,
+        };
+    }
+
+    private static TsType IntersectWithInferredInProperty(TsType type, string propertyName)
+    {
+        // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByInKeyword.
+        // When a successful `name in value` checks a property not present on a constituent,
+        // retain the constituent intersected with an object carrying that property as unknown
+        // instead of discarding it as never.
+        var inferredRecord = new ObjectType(
+            null,
+            () => [new TsProperty(propertyName, PrimitiveType.Unknown, false, false)]);
+        return new IntersectionType([type, inferredRecord]);
     }
 
     private bool TryGetTypePredicateCall(FlowState state, CallExpressionSyntax call, out ExpressionSyntax argument, out TsType assertedType)
