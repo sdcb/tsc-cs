@@ -1997,7 +1997,9 @@ public sealed partial class Checker
             functionFlow.OuterVariables = capturedVariables;
             foreach (var assignment in _flow.Assigned)
             {
-                if (capturedVariables.Contains(assignment.Key))
+                if (capturedVariables.Contains(assignment.Key) &&
+                    assignment.Key.VariableDeclaration is { Initializer: null, HasExclamation: false } &&
+                    (assignment.Key.Modifiers & SyntaxModifiers.Declare) == 0)
                 {
                     functionFlow.Assigned[assignment.Key] = assignment.Value;
                 }

@@ -68,4 +68,18 @@ public sealed class HeldoutV7CapturedUnassignedTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
     }
+
+    [Fact]
+    public void FunctionReadingLaterConstDeclarationDoesNotReportUnassigned()
+    {
+        const string source = """
+            export {};
+            export function readValue() {
+                return laterValue();
+            }
+            const laterValue = () => 1;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2015"));
+    }
 }
