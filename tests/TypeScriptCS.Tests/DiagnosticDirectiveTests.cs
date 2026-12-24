@@ -25,4 +25,17 @@ public sealed class DiagnosticDirectiveTests
             "// @ts-ignore\nconst value = 1;\n",
             target: "es2022"));
     }
+
+    [Fact]
+    public void ExpectErrorSuppressesParserModifierDiagnostic()
+    {
+        const string source = """
+            export class C {
+                // @ts-expect-error 'accessor' modifier cannot be used with 'declare' modifier.
+                declare accessor value: number;
+            }
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

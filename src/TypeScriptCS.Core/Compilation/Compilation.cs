@@ -262,9 +262,9 @@ public sealed class Compiler
             {
                 semantics = module.Checker.Check();
                 module.Diagnostics.SortAndDeduplicate();
-                module.Diagnostics.RemoveSuppressedByComments(module.Source);
             }
             module.Diagnostics.SortAndDeduplicate();
+            module.Diagnostics.RemoveSuppressedByComments(module.Source);
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
         var checkModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
