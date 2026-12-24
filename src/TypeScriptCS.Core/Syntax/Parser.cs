@@ -4705,24 +4705,78 @@ public sealed class Parser
             return expression;
         }
 
-        if (_current.Kind is SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.ExclamationToken or
-            SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken or SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword)
+        if (_current.Kind is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
         {
-            var operatorToken = _current.Kind;
-            NextToken();
+            return ParsePrefixUpdateExpression(start);
+        }
+
+        if (IsSimplePrefixUnaryOperator(_current.Kind))
+        {
+            return ParseSimplePrefixUnaryExpression(start, checkExponentiationLeftOperand);
+        }
+
+        return ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
+    }
+
+    // Provenance: pinned typescript-go internal/parser/parser.go parseUpdateExpression.
+    // Prefix updates take a LeftHandSideExpression rather than a full unary expression,
+    // so an `await` operand is not consumed as an AwaitExpression (for example `++await x`).
+    private ExpressionSyntax ParsePrefixUpdateExpression(int start)
+    {
+        var operatorToken = _current.Kind;
+        NextToken();
+        var operand = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true, allowPostfixUpdate: false);
+        return new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
+    }
+
+    private ExpressionSyntax ParseSimplePrefixUnaryExpression(int start, bool checkExponentiationLeftOperand)
+    {
+        var outerOperator = _current.Kind;
+        NextToken();
+        if (!IsSimplePrefixUnaryOperator(_current.Kind))
+        {
             var operand = ParseUnaryExpression(checkExponentiationLeftOperand: false);
-            var expression = new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), operatorToken, operand);
-            if (checkExponentiationLeftOperand &&
-                operatorToken is not (SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken))
+            var expression = new PrefixUnaryExpressionSyntax(_source, SpanFrom(start), outerOperator, operand);
+            if (checkExponentiationLeftOperand)
             {
-                ReportInvalidExponentiationLeftOperand(expression, operatorToken);
+                ReportInvalidExponentiationLeftOperand(expression, outerOperator);
             }
 
             return expression;
         }
 
-        return ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
+        // Flatten long `!`/`-`/`+`/`~`/`typeof`/`void`/`delete` chains so recursive
+        // unary parsing cannot exhaust the execution stack.
+        var operators = new List<(int Start, SyntaxKind Kind)>(8) { (start, outerOperator) };
+        do
+        {
+            operators.Add((_current.Start, _current.Kind));
+            NextToken();
+        }
+        while (IsSimplePrefixUnaryOperator(_current.Kind));
+
+        ExpressionSyntax nested = ParseUnaryExpression(checkExponentiationLeftOperand: false);
+        for (var index = operators.Count - 1; index >= 0; index--)
+        {
+            var (operatorStart, operatorToken) = operators[index];
+            nested = new PrefixUnaryExpressionSyntax(
+                _source,
+                new TextSpan(operatorStart, Math.Max(0, _lastEnd - operatorStart)),
+                operatorToken,
+                nested);
+        }
+
+        if (checkExponentiationLeftOperand)
+        {
+            ReportInvalidExponentiationLeftOperand(nested, outerOperator);
+        }
+
+        return nested;
     }
+
+    private static bool IsSimplePrefixUnaryOperator(SyntaxKind kind) => kind is
+        SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken or SyntaxKind.ExclamationToken or
+        SyntaxKind.TypeOfKeyword or SyntaxKind.VoidKeyword or SyntaxKind.DeleteKeyword;
 
     // Provenance: pinned typescript-go internal/parser/parser.go
     // parseUnaryExpressionOrHigher. An exponentiation left-hand side may be an
@@ -4805,7 +4859,7 @@ public sealed class Parser
              next.Kind is SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.StringLiteral);
     }
 
-    private ExpressionSyntax ParsePostfixExpression(ExpressionSyntax expression, bool allowCalls)
+    private ExpressionSyntax ParsePostfixExpression(ExpressionSyntax expression, bool allowCalls, bool allowPostfixUpdate = true)
     {
         while (true)
         {
@@ -4902,7 +4956,8 @@ public sealed class Parser
                 continue;
             }
 
-            if (At(SyntaxKind.PlusPlusToken) || At(SyntaxKind.MinusMinusToken))
+            if (allowPostfixUpdate && !_current.PrecedingLineBreak &&
+                (At(SyntaxKind.PlusPlusToken) || At(SyntaxKind.MinusMinusToken)))
             {
                 var operatorToken = ConsumeToken().Kind;
                 expression = new PostfixUnaryExpressionSyntax(_source, TextSpan.FromBounds(expression.Span.Start, _lastEnd), expression, operatorToken);
