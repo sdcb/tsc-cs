@@ -108,6 +108,9 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, List<VariableDeclarationSyntax>> _secondaryTopLevelVarDeclarations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, TsType>> _functionExpandoProperties = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, List<PendingFunctionExpandoAssignment>> _pendingFunctionExpandoAssignments =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ValueSymbol> _activeFunctionExpandoBuilds = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _evolvingArraySymbols = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<VariableDeclarationSyntax> _deferredTopLevelInitializerBodies =
         new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
@@ -158,6 +161,8 @@ public sealed partial class Checker
     private SemanticModel? _checkedSemanticModel;
     private bool _isChecking;
     private int _onDemandCheckDepth;
+
+    private readonly record struct PendingFunctionExpandoAssignment(string Name, TextSpan NameSpan, ExpressionSyntax Value);
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
         : this(sourceFile, diagnostics, libraries: null)
@@ -814,7 +819,8 @@ public sealed partial class Checker
 
             var unwrappedLeft = UnwrapParentheses(left);
             if (unwrappedLeft is PropertyAccessExpressionSyntax access &&
-                TryGetFunctionExpandoTarget(access, out var symbol, out var propertyName))
+                TryGetFunctionExpandoTarget(access, out var symbol, out var propertyName) &&
+                symbol.FunctionDeclaration is not null)
             {
                 var declaredType = right switch
                 {
@@ -830,6 +836,8 @@ public sealed partial class Checker
                 properties.TryAdd(propertyName, declaredType);
             }
         }
+
+        CollectConstFunctionExpandoAssignments(_sourceFile.Statements, shadowedNames: null, topLevel: true);
     }
 
     private static TsType InferSimpleExpandoType(ExpressionSyntax expression) => expression switch
@@ -845,6 +853,421 @@ public sealed partial class Checker
         },
         _ => PrimitiveType.Any,
     };
+
+    // Provenance: pinned typescript-go internal/binder/binder.go bindDeferredExpandoAssignment /
+    // getInitializerSymbol. A const variable initialized with a function expression or arrow
+    // function receives expando property declarations from direct property assignments in the
+    // same binding container; declarations inside nested functions/classes do not participate.
+    private void CollectConstFunctionExpandoAssignments(
+        IReadOnlyList<StatementSyntax> statements,
+        HashSet<string>? shadowedNames,
+        bool topLevel)
+    {
+        foreach (var statement in statements)
+        {
+            CollectConstFunctionExpandoStatement(statement, shadowedNames, topLevel);
+        }
+    }
+
+    private void CollectConstFunctionExpandoStatement(
+        StatementSyntax statement,
+        HashSet<string>? shadowedNames,
+        bool topLevel)
+    {
+        switch (statement)
+        {
+            case ExpressionStatementSyntax
+            {
+                Expression: AssignmentExpressionSyntax
+                {
+                    OperatorToken: SyntaxKind.EqualsToken,
+                    Left: var left,
+                    Right: var right,
+                },
+            }:
+                if (TryGetConstFunctionExpandoAssignmentTarget(
+                        left,
+                        shadowedNames,
+                        topLevel,
+                        out var symbol,
+                        out var propertyName,
+                        out var propertySpan))
+                {
+                    AddPendingConstFunctionExpandoAssignment(symbol, propertyName, propertySpan, right);
+                }
+
+                break;
+            case BlockSyntax block:
+                CollectConstFunctionExpandoAssignments(
+                    block.Statements,
+                    AddBlockShadowedNames(shadowedNames, block.Statements),
+                    topLevel);
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectConstFunctionExpandoStatement(ifStatement.ThenStatement, shadowedNames, topLevel);
+                if (ifStatement.ElseStatement is { } elseStatement)
+                {
+                    CollectConstFunctionExpandoStatement(elseStatement, shadowedNames, topLevel);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectConstFunctionExpandoStatement(whileStatement.Statement, shadowedNames, topLevel);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectConstFunctionExpandoStatement(doStatement.Statement, shadowedNames, topLevel);
+                break;
+            case ForStatementSyntax forStatement:
+                CollectConstFunctionExpandoStatement(
+                    forStatement.Statement,
+                    AddVariableDeclarationListShadowedNames(shadowedNames, forStatement.InitializerDeclaration),
+                    topLevel);
+                break;
+            case ForInStatementSyntax forInStatement:
+                CollectConstFunctionExpandoStatement(
+                    forInStatement.Statement,
+                    AddVariableDeclarationListShadowedNames(shadowedNames, forInStatement.InitializerDeclaration),
+                    topLevel);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                CollectConstFunctionExpandoStatement(
+                    forOfStatement.Statement,
+                    AddVariableDeclarationListShadowedNames(shadowedNames, forOfStatement.InitializerDeclaration),
+                    topLevel);
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectConstFunctionExpandoStatement(tryStatement.TryBlock, shadowedNames, topLevel);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    var catchShadowed = catchClause.VariableDeclaration is { } catchDeclaration
+                        ? AddBindingShadowedNames(shadowedNames, catchDeclaration.Name)
+                        : shadowedNames;
+                    CollectConstFunctionExpandoStatement(catchClause.Block, catchShadowed, topLevel);
+                }
+
+                if (tryStatement.FinallyBlock is { } finallyBlock)
+                {
+                    CollectConstFunctionExpandoStatement(finallyBlock, shadowedNames, topLevel);
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                var switchShadowed = AddBlockShadowedNames(
+                    shadowedNames,
+                    switchStatement.Clauses.SelectMany(static clause => clause.Statements).ToArray());
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    CollectConstFunctionExpandoAssignments(clause.Statements, switchShadowed, topLevel);
+                }
+
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CollectConstFunctionExpandoStatement(labeledStatement.Statement, shadowedNames, topLevel);
+                break;
+            case WithStatementSyntax withStatement:
+                CollectConstFunctionExpandoStatement(withStatement.Statement, shadowedNames, topLevel);
+                break;
+        }
+    }
+
+    private bool TryGetConstFunctionExpandoAssignmentTarget(
+        ExpressionSyntax rawLeft,
+        HashSet<string>? shadowedNames,
+        bool topLevel,
+        out ValueSymbol symbol,
+        out string propertyName,
+        out TextSpan propertySpan)
+    {
+        symbol = null!;
+        propertyName = string.Empty;
+        propertySpan = default;
+        string? identifierName = null;
+        var left = UnwrapParentheses(rawLeft);
+        if (left is PropertyAccessExpressionSyntax access &&
+            UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax accessIdentifier)
+        {
+            identifierName = accessIdentifier.Value;
+            propertyName = access.Name.Value;
+            propertySpan = access.Name.Span;
+        }
+        else if (left is ElementAccessExpressionSyntax element &&
+            UnwrapParentheses(element.Expression) is IdentifierExpressionSyntax elementIdentifier &&
+            TryGetStaticElementAccessName(element, out var staticName, out var staticSpan))
+        {
+            identifierName = elementIdentifier.Value;
+            propertyName = staticName;
+            propertySpan = staticSpan;
+        }
+
+        if (identifierName is null || shadowedNames?.Contains(identifierName) == true)
+        {
+            return false;
+        }
+
+        var found = topLevel
+            ? _values.TryGetValue(identifierName, out symbol!)
+            : TryLookupValue(identifierName, out symbol!);
+        if (!found || !IsConstFunctionExpressionHost(symbol))
+        {
+            symbol = null!;
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryGetStaticElementAccessName(
+        ElementAccessExpressionSyntax element,
+        out string name,
+        out TextSpan span)
+    {
+        if (UnwrapParentheses(element.ArgumentExpression) is LiteralExpressionSyntax literal)
+        {
+            switch (literal.Kind)
+            {
+                case SyntaxKind.StringLiteralExpression:
+                case SyntaxKind.NoSubstitutionTemplateLiteral:
+                    name = literal.CookedValue;
+                    span = literal.Span;
+                    return true;
+                case SyntaxKind.NumericLiteralExpression:
+                    name = literal.Text;
+                    span = literal.Span;
+                    return true;
+            }
+        }
+
+        name = string.Empty;
+        span = default;
+        return false;
+    }
+
+    private void AddPendingConstFunctionExpandoAssignment(
+        ValueSymbol symbol,
+        string propertyName,
+        TextSpan propertySpan,
+        ExpressionSyntax value)
+    {
+        if (!_pendingFunctionExpandoAssignments.TryGetValue(symbol, out var assignments))
+        {
+            assignments = [];
+            _pendingFunctionExpandoAssignments[symbol] = assignments;
+        }
+
+        if (assignments.Any(existing => ReferenceEquals(existing.Value, value)))
+        {
+            return;
+        }
+
+        assignments.Add(new PendingFunctionExpandoAssignment(propertyName, propertySpan, value));
+    }
+
+    private static bool IsConstFunctionExpressionHost(ValueSymbol symbol) =>
+        symbol.IsConst &&
+        symbol.VariableDeclaration is { Initializer: { } initializer } &&
+        UnwrapParentheses(initializer) is ArrowFunctionSyntax or FunctionExpressionSyntax;
+
+    private TsType ApplyConstFunctionExpandoProperties(
+        ValueSymbol? symbol,
+        ExpressionSyntax? initializer,
+        TsType initializerType)
+    {
+        if (symbol is null ||
+            initializer is null ||
+            !IsConstFunctionExpressionHost(symbol) ||
+            UnwrapParentheses(initializer) is not (ArrowFunctionSyntax or FunctionExpressionSyntax) ||
+            !_pendingFunctionExpandoAssignments.TryGetValue(symbol, out var assignments) ||
+            assignments.Count == 0 ||
+            !_activeFunctionExpandoBuilds.Add(symbol))
+        {
+            return initializerType;
+        }
+
+        try
+        {
+            var materializedInitializer = TypeRelations.Materialize(initializerType);
+            var properties = new List<TsProperty>();
+            var propertyIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (materializedInitializer is ObjectType existingObject)
+            {
+                foreach (var existing in existingObject.Properties)
+                {
+                    propertyIndexByName[existing.Name] = properties.Count;
+                    properties.Add(existing);
+                }
+            }
+
+            if (!_functionExpandoProperties.TryGetValue(symbol, out var recorded))
+            {
+                recorded = new Dictionary<string, TsType>(StringComparer.Ordinal);
+                _functionExpandoProperties[symbol] = recorded;
+            }
+
+            var previousFlow = _flow;
+            try
+            {
+                foreach (var assignment in assignments)
+                {
+                    _flow = previousFlow.Clone();
+                    _diagnosticSuppressionDepth++;
+                    TsType valueType;
+                    try
+                    {
+                        valueType = WidenMutableLiteralType(CheckExpression(assignment.Value));
+                    }
+                    finally
+                    {
+                        _diagnosticSuppressionDepth--;
+                        _flow = previousFlow;
+                    }
+
+                    if (propertyIndexByName.TryGetValue(assignment.Name, out var propertyIndex))
+                    {
+                        var existingProperty = properties[propertyIndex];
+                        properties[propertyIndex] = existingProperty with
+                        {
+                            Type = CreateCollapsedUnion([existingProperty.Type, valueType]),
+                        };
+                    }
+                    else
+                    {
+                        propertyIndexByName[assignment.Name] = properties.Count;
+                        properties.Add(new TsProperty(
+                            assignment.Name,
+                            valueType,
+                            IsOptional: false,
+                            IsReadonly: false,
+                            DeclarationName: assignment.Name,
+                            NameSpan: assignment.NameSpan,
+                            Declaration: assignment.Value));
+                    }
+                }
+            }
+            finally
+            {
+                _flow = previousFlow;
+            }
+
+            if (properties.Count == 0)
+            {
+                return initializerType;
+            }
+
+            foreach (var property in properties)
+            {
+                recorded[property.Name] = property.Type;
+            }
+
+            IReadOnlyList<FunctionType>? callSignatures = materializedInitializer switch
+            {
+                FunctionType function => [function],
+                ObjectType existingCallable => existingCallable.CallSignatures,
+                _ => null,
+            };
+            IReadOnlyList<ConstructorType>? constructSignatures = materializedInitializer is ObjectType existingConstructable
+                ? existingConstructable.ConstructSignatures
+                : null;
+            IReadOnlyList<IndexSignatureType>? indexSignatures =
+                materializedInitializer is ObjectType { IndexSignatures.Count: > 0 } existingIndexed
+                    ? existingIndexed.IndexSignatures
+                    : null;
+            return new ObjectType(
+                null,
+                () => properties,
+                constructSignatures: constructSignatures,
+                callSignatures: callSignatures,
+                indexSignatures: indexSignatures);
+        }
+        finally
+        {
+            _activeFunctionExpandoBuilds.Remove(symbol);
+        }
+    }
+
+    private static HashSet<string>? AddShadowedName(HashSet<string>? existing, string name)
+    {
+        if (existing?.Contains(name) == true)
+        {
+            return existing;
+        }
+
+        var shadowed = existing is not null
+            ? new HashSet<string>(existing, StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        shadowed.Add(name);
+        return shadowed;
+    }
+
+    private static HashSet<string>? AddBindingShadowedNames(HashSet<string>? existing, NameSyntax name)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                return AddShadowedName(existing, identifier.Value);
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    existing = AddBindingShadowedNames(existing, element.Name);
+                }
+
+                return existing;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    existing = AddBindingShadowedNames(existing, element.Name);
+                }
+
+                return existing;
+            default:
+                return existing;
+        }
+    }
+
+    private static HashSet<string>? AddVariableDeclarationListShadowedNames(
+        HashSet<string>? existing,
+        VariableDeclarationListSyntax? list)
+    {
+        if (list is null)
+        {
+            return existing;
+        }
+
+        foreach (var declaration in list.Declarations)
+        {
+            existing = AddBindingShadowedNames(existing, declaration.Name);
+        }
+
+        return existing;
+    }
+
+    private static HashSet<string>? AddBlockShadowedNames(
+        HashSet<string>? existing,
+        IReadOnlyList<StatementSyntax> statements)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax
+                {
+                    DeclarationList.DeclarationKind: SyntaxKind.ConstKeyword or SyntaxKind.LetKeyword or SyntaxKind.UsingKeyword,
+                } variableStatement:
+                    existing = AddVariableDeclarationListShadowedNames(existing, variableStatement.DeclarationList);
+                    break;
+                case FunctionDeclarationSyntax { Name: { } functionName }:
+                    existing = AddShadowedName(existing, functionName.Value);
+                    break;
+                case ClassDeclarationSyntax { Name: { } className }:
+                    existing = AddShadowedName(existing, className.Value);
+                    break;
+                case EnumDeclarationSyntax { Name: { } enumName }:
+                    existing = AddShadowedName(existing, enumName.Value);
+                    break;
+            }
+        }
+
+        return existing;
+    }
 
     private void ResolveTopLevelValueTypes()
     {
@@ -1123,6 +1546,11 @@ public sealed partial class Checker
                 {
                     initializerType = CheckExpression(initializer);
                 }
+            }
+
+            if (initializerType is not null && declaration.Initializer is { } expandoInitializer)
+            {
+                initializerType = ApplyConstFunctionExpandoProperties(symbol, expandoInitializer, initializerType);
             }
 
             var nullishInitializedEvolvingAny = declaredType is null &&
@@ -2391,6 +2819,19 @@ public sealed partial class Checker
         return type is UnionType union && union.Types.Any(ReturnTypeAllowsMissingValue);
     }
 
+    private static bool AllowsMissingContextualAsyncReturn(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (ReturnTypeAllowsMissingValue(type) ||
+            type is PrimitiveType { DisplayName: "unknown" } ||
+            type is TypeParameterType { ActualConstraint: null })
+        {
+            return true;
+        }
+
+        return type is UnionType union && union.Types.Any(AllowsMissingContextualAsyncReturn);
+    }
+
     private static bool ReturnTypeAllowsMissingValue(TypeSyntax? syntax, TsType rawType)
     {
         // Assertion signatures have an effective void return and may fall through without
@@ -3197,6 +3638,7 @@ public sealed partial class Checker
 
     private FlowResult CheckBlockContents(BlockSyntax block)
     {
+        CollectConstFunctionExpandoAssignments(block.Statements, shadowedNames: null, topLevel: false);
         var result = new FlowResult();
         var currentNormals = new List<FlowState> { _flow.Clone() };
         foreach (var child in block.Statements)
@@ -4152,6 +4594,11 @@ public sealed partial class Checker
 
             _predeclaredLexicalTypeResolvers.Remove(symbol);
             symbol.IsTypeResolved = true;
+
+            if (initializerType is not null && declaration.Initializer is { } localExpandoInitializer)
+            {
+                initializerType = ApplyConstFunctionExpandoProperties(symbol, localExpandoInitializer, initializerType);
+            }
 
             var nullishInitializedEvolvingAny = declaredType is null &&
                 !symbol.IsConst &&
@@ -8905,11 +9352,21 @@ public sealed partial class Checker
                 var leftParameter = leftFunction.Parameters[i];
                 var rightParameter = rightFunction.Parameters[i];
                 if (leftParameter.IsOptional != rightParameter.IsOptional ||
-                    leftParameter.IsRest != rightParameter.IsRest ||
-                    !TryMergeUnionContextualType(leftParameter.Type, rightParameter.Type, out var mergedParameterType, depth + 1))
+                    leftParameter.IsRest != rightParameter.IsRest)
                 {
                     merged = PrimitiveType.Any;
                     return false;
+                }
+
+                if (!TryMergeUnionContextualType(leftParameter.Type, rightParameter.Type, out var mergedParameterType, depth + 1))
+                {
+                    // A callback passed to a union of call signatures must accept values from
+                    // every constituent, so differing callback parameter types widen to a union
+                    // (for example Array<string>.some | ReadonlyArray<number>.some yields
+                    // value: string | number). The any/unknown pair keeps its special case above.
+                    var materializedLeft = TypeRelations.Materialize(leftParameter.Type);
+                    var materializedRight = TypeRelations.Materialize(rightParameter.Type);
+                    mergedParameterType = CreateCollapsedUnion([materializedLeft, materializedRight]);
                 }
 
                 mergedParameters.Add(leftParameter with { Type = mergedParameterType });
@@ -10243,6 +10700,11 @@ public sealed partial class Checker
         TsType target,
         int depth = 0)
     {
+        if (!SatisfiesIndexSignatureRequirement(source, target))
+        {
+            return false;
+        }
+
         if (IsSameInstantiationOrAssignable(source, target))
         {
             return true;
@@ -10285,6 +10747,98 @@ public sealed partial class Checker
         }
 
         return TypeRelations.IsAssignableTo(apparentSource, materializedTarget);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/relater.go indexSignaturesRelatedTo /
+    // typeRelatedToIndexInfo. A string index signature whose value type is any accepts every
+    // non-primitive source; otherwise a source without an applicable index signature must be an
+    // inferable-index object (object/type literal, mapped or fresh literal). Interfaces, classes
+    // and callables do not have implicit index signatures.
+    private static bool SatisfiesIndexSignatureRequirement(TsType rawSource, TsType rawTarget, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (target is UnionType targetUnion)
+        {
+            return targetUnion.Types.Any(member => SatisfiesIndexSignatureRequirement(source, member, depth + 1));
+        }
+
+        if (target is IntersectionType targetIntersection)
+        {
+            return targetIntersection.Types.All(member => SatisfiesIndexSignatureRequirement(source, member, depth + 1));
+        }
+
+        if (target is not ObjectType targetObject || targetObject.IndexSignatures.Count == 0)
+        {
+            return true;
+        }
+
+        if (source is UnionType sourceUnion)
+        {
+            return sourceUnion.Types.All(member => SatisfiesIndexSignatureRequirement(member, target, depth + 1));
+        }
+
+        var targetHasStringIndex = targetObject.IndexSignatures.Any(static signature =>
+            TypeRelations.Materialize(signature.KeyType) is PrimitiveType { DisplayName: "string" });
+        foreach (var targetSignature in targetObject.IndexSignatures)
+        {
+            if (targetHasStringIndex &&
+                TypeRelations.Materialize(targetSignature.ValueType).IsAny &&
+                source is not PrimitiveType)
+            {
+                continue;
+            }
+
+            if (source is ObjectType sourceObject)
+            {
+                if (HasApplicableSourceIndexSignature(sourceObject, targetSignature.KeyType) ||
+                    IsInferableIndexSourceObject(sourceObject))
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (source is FunctionType or ConstructorType)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasApplicableSourceIndexSignature(ObjectType source, TsType rawTargetKeyType)
+    {
+        if (source.IndexSignatures.Count == 0)
+        {
+            return false;
+        }
+
+        var targetKeyType = TypeRelations.Materialize(rawTargetKeyType);
+        if (targetKeyType is UnionType targetUnion)
+        {
+            return targetUnion.Types.All(member => HasApplicableSourceIndexSignature(source, member));
+        }
+
+        foreach (var sourceSignature in source.IndexSignatures)
+        {
+            var sourceKeyType = TypeRelations.Materialize(sourceSignature.KeyType);
+            if (sourceKeyType.DisplayName == targetKeyType.DisplayName ||
+                targetKeyType is PrimitiveType { DisplayName: "string" } &&
+                sourceKeyType is PrimitiveType { DisplayName: "number" })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool AcceptsNonStrictUnconstrainedTypeParameter(TsType rawConstraint)
@@ -11318,6 +11872,47 @@ public sealed partial class Checker
                             state.ActiveChecks))
                     {
                         continue;
+                    }
+
+                    // Provenance: pinned typescript-go internal/checker/inference.go
+                    // inferFromIndexTypes. An object literal/type literal (or a mapped object
+                    // materialized from one) has an inferred index signature whose value type is
+                    // the union of its applicable property types, with optional undefined
+                    // removed before inference.
+                    if (IsInferableIndexSourceObject(argumentObject))
+                    {
+                        var inferredValueTypes = new List<TsType>();
+                        foreach (var argumentProperty in argumentObject.Properties)
+                        {
+                            if (!IndexSignatureAppliesToPropertyName(parameterIndex.KeyType, argumentProperty.Name))
+                            {
+                                continue;
+                            }
+
+                            var argumentPropertyType = argumentProperty.Type;
+                            if (argumentProperty.IsOptional && !TypeRelations.ExactOptionalPropertyTypes)
+                            {
+                                argumentPropertyType = RemoveUndefinedType(argumentPropertyType);
+                            }
+
+                            inferredValueTypes.Add(argumentPropertyType);
+                        }
+
+                        foreach (var argumentIndex in argumentObject.IndexSignatures)
+                        {
+                            if (IndexKeyAppliesToIndexKey(argumentIndex.KeyType, parameterIndex.KeyType))
+                            {
+                                inferredValueTypes.Add(argumentIndex.ValueType);
+                            }
+                        }
+
+                        if (inferredValueTypes.Count > 0)
+                        {
+                            var inferredValueType = inferredValueTypes.Count == 1
+                                ? inferredValueTypes[0]
+                                : CreateCollapsedUnion(inferredValueTypes);
+                            InferTypeArgumentsCore(parameterIndex.ValueType, inferredValueType, state, depth + 1);
+                        }
                     }
 
                     var argumentValueType = argumentObject.IndexSignatures
@@ -13288,6 +13883,40 @@ public sealed partial class Checker
             UnionType union => union.Types.Any(member => IndexSignatureAppliesToPropertyName(member, propertyName)),
             _ => false,
         };
+    }
+
+    private static bool IsInferableIndexSourceObject(ObjectType obj) =>
+        obj.Name is null &&
+        obj.CallSignatures.Count == 0 &&
+        obj.ConstructSignatures.Count == 0 &&
+        (obj.Properties.Count > 0 || obj.IndexSignatures.Count > 0 || obj.IsFreshLiteral);
+
+    private static bool IndexKeyAppliesToIndexKey(TsType rawSourceKey, TsType rawTargetKey)
+    {
+        var sourceKey = TypeRelations.Materialize(rawSourceKey);
+        var targetKey = TypeRelations.Materialize(rawTargetKey);
+        if (sourceKey is PrimitiveType { IsAny: true } || targetKey is PrimitiveType { IsAny: true })
+        {
+            return true;
+        }
+
+        if (sourceKey is UnionType sourceUnion)
+        {
+            return sourceUnion.Types.All(member => IndexKeyAppliesToIndexKey(member, targetKey));
+        }
+
+        if (targetKey is UnionType targetUnion)
+        {
+            return targetUnion.Types.Any(member => IndexKeyAppliesToIndexKey(sourceKey, member));
+        }
+
+        if (sourceKey is PrimitiveType { DisplayName: "number" } &&
+            targetKey is PrimitiveType { DisplayName: "string" })
+        {
+            return true;
+        }
+
+        return TypeRelations.IsAssignableTo(sourceKey, targetKey);
     }
 
     private TsType MergeContextualFunctionTypes(IReadOnlyList<FunctionType> functions, int depth)
@@ -15460,6 +16089,13 @@ public sealed partial class Checker
     {
         CheckStaticBlockPropertyAccess(access);
         CheckPrivateIdentifierAccess(access, expressionType);
+        if (!TryLookupValue("globalThis", out _) &&
+            UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax { Value: "globalThis" } &&
+            TryLookupValueIncludingGlobals(access.Name.Value, out var globalMember))
+        {
+            return ResolveValueUse(globalMember, access.Name.Value, access.Name.Span, applyFlow: false);
+        }
+
         if (expressionType is ModuleNamespaceType namespaceType)
         {
             return CheckNamespacePropertyAccess(namespaceType, access);
@@ -17273,7 +17909,7 @@ public sealed partial class Checker
 
         return expressionType switch
         {
-            ObjectType objectType => ResolveObjectIndexAccess(objectType, indexType),
+            ObjectType objectType => ResolveObjectElementAccess(objectType, indexType),
             ArrayType array => array.ElementType,
             TupleType tuple => ResolveTupleIndexAccess(tuple, indexType),
             PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
@@ -17420,9 +18056,54 @@ public sealed partial class Checker
         return elementType;
     }
 
+    private static TsType ResolveObjectElementAccess(ObjectType objectType, TsType indexType)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getIndexedAccessTypeOrUndefined / getConstraintOfIndexType resolves an indexed access
+        // with a generic key through the key type parameter's constraint (for example
+        // `K extends keyof Props` yields `Props[K]` = the union of matching property types).
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (materializedIndex is TypeParameterType { ActualConstraint: { } indexConstraint } indexParameter &&
+            !ReferenceEquals(indexConstraint, indexParameter))
+        {
+            var resolvedConstraint = TypeRelations.Materialize(indexConstraint);
+            if (resolvedConstraint is not TypeParameterType &&
+                !ReferenceEquals(resolvedConstraint, indexParameter) &&
+                !TypeOperations.ContainsUnresolved(resolvedConstraint))
+            {
+                var constrainedResult = ResolveObjectElementAccess(objectType, resolvedConstraint);
+                if (constrainedResult is not PrimitiveType { DisplayName: "unknown" })
+                {
+                    return constrainedResult;
+                }
+            }
+
+            return new IndexedAccessType(objectType, indexParameter);
+        }
+
+        return ResolveObjectIndexAccess(objectType, indexType);
+    }
+
     private static TsType ResolveObjectIndexAccess(ObjectType objectType, TsType indexType)
     {
         indexType = TypeRelations.Materialize(indexType);
+        if (indexType is UnionType indexUnion)
+        {
+            // Provenance: pinned typescript-go internal/checker/checker.go
+            // getSimplifiedIndexedAccessTypeWorker distributes T[A | B] over the index
+            // constituents (T[A] | T[B]). An invalid constituent still resolves to any,
+            // matching the existing non-union fallback.
+            var resolvedMembers = new List<TsType>(indexUnion.Types.Count);
+            foreach (var member in indexUnion.Types)
+            {
+                resolvedMembers.Add(ResolveObjectIndexAccess(objectType, member));
+            }
+
+            return resolvedMembers.Count == 0
+                ? PrimitiveType.Any
+                : CreateCollapsedUnion(resolvedMembers);
+        }
+
         if (TypeOperations.TryGetLiteralKey(indexType, out var keyName))
         {
             var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
@@ -18175,7 +18856,7 @@ public sealed partial class Checker
         propertyName = access.Name.Value;
         if (UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax identifier &&
             TryLookupValueIncludingGlobals(identifier.Value, out var candidate) &&
-            candidate.FunctionDeclaration is not null)
+            (candidate.FunctionDeclaration is not null || IsConstFunctionExpressionHost(candidate)))
         {
             symbol = candidate;
             return true;
@@ -18616,7 +19297,13 @@ public sealed partial class Checker
                     PopBlockScopes();
                 }
 
-                if ((explicitReturnType is not null || isAsync && contextualType?.ReturnType is not null) &&
+                var allowsMissingContextualAsyncReturn =
+                    isAsync &&
+                    explicitReturnType is null &&
+                    contextualType?.ReturnType is not null &&
+                    AllowsMissingContextualAsyncReturn(bodyReturnType);
+                if ((explicitReturnType is not null ||
+                     isAsync && contextualType?.ReturnType is not null && !allowsMissingContextualAsyncReturn) &&
                     !ReturnTypeAllowsMissingValue(arrow.ReturnType, bodyReturnType) &&
                     bodyResult is { Normals.Count: > 0 })
                 {

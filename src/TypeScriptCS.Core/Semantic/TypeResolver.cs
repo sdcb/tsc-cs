@@ -10254,15 +10254,6 @@ public sealed class TypeResolver
             var genericSignatures = all
                 .Where(static signature => signature.TypeParameters.Count > 0)
                 .ToArray();
-            if (genericSignatures.Any(static signature =>
-                    signature.TypeParameters.Any(parameter =>
-                        (parameter.Constraint is null ||
-                         TypeRelations.Materialize(parameter.Constraint) is PrimitiveType { DisplayName: "any" or "unknown" }) &&
-                        !IsTypeParameterInferableFromMultipleParameters(signature, parameter))))
-            {
-                return false;
-            }
-
             if (all.Any(static signature => signature.Parameters.Any(static parameter => parameter.IsRest)))
             {
                 return false;
@@ -10285,31 +10276,6 @@ public sealed class TypeResolver
         // Non-generic overloads may differ in arity and parameter shapes (for example
         // ReadableStream.getReader). Preserve declaration order for all non-rest families.
         return true;
-    }
-
-    private static bool IsTypeParameterInferableFromMultipleParameters(
-        FunctionType signature,
-        TypeParameterType typeParameter)
-    {
-        var matches = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
-        {
-            [typeParameter.Identity] = typeParameter,
-        };
-        var parameterCount = 0;
-        foreach (var parameter in signature.Parameters)
-        {
-            if (TypeSubstitutionHelpers.ContainsIdentity(
-                    parameter.Type,
-                    matches,
-                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-                    0) &&
-                ++parameterCount >= 2)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     internal static IReadOnlyList<FunctionType> OrderMergedOverloads(IReadOnlyList<FunctionType> signatures)
