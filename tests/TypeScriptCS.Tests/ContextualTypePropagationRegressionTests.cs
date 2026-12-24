@@ -68,4 +68,40 @@ public sealed class ContextualTypePropagationRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void ArrayLiteralOverloadChoiceContextualizesReadonlyMapEntries()
+    {
+        const string source = """
+            type K = 'select' | 'combobox' | 'label';
+            type V = 'listbox' | false;
+            const map = new Map<K, V>([
+              ['select', 'listbox'],
+              ['combobox', 'listbox'],
+              ['label', false],
+            ]);
+            const nested = new Map<K, Array<[K, V]>>([
+              ['select', [['select', 'listbox']]],
+            ]);
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
+
+    [Fact]
+    public void GenericReturnContextPreservesLiteralMembersInPrimitiveUnion()
+    {
+        const string source = """
+            interface Props {
+              'aria-expanded'?: boolean | 'true' | 'false';
+            }
+            declare function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
+            declare const open: boolean;
+            const reference: Props = useMemo(() => ({
+              'aria-expanded': open ? 'true' : 'false',
+            }), []);
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }

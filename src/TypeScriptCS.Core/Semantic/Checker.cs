@@ -7855,6 +7855,23 @@ public sealed partial class Checker
                 continue;
             }
 
+            if (argument is ArrayLiteralExpressionSyntax)
+            {
+                var arrayParameterType = TypeRelations.Materialize(parameter.Type);
+                if (parameter.IsRest && arrayParameterType is ArrayType arrayRest)
+                {
+                    arrayParameterType = TypeRelations.Materialize(arrayRest.ElementType);
+                }
+
+                if (TryGetContextualArrayType(arrayParameterType, out _) ||
+                    arrayParameterType is TupleType)
+                {
+                    score += 2;
+                }
+
+                continue;
+            }
+
             if (argument is ObjectLiteralExpressionSyntax objectLiteral)
             {
                 var objectParameterType = TypeRelations.Materialize(parameter.Type);

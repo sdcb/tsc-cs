@@ -428,6 +428,14 @@ public sealed partial class Checker
                 continue;
             }
 
+            if (member is PrimitiveType)
+            {
+                // A contextual union such as `boolean | "true" | "false"` still offers a
+                // literal slot for matching fresh string literals even though it also carries
+                // the wider primitive constituent.
+                continue;
+            }
+
             if (!ShouldPreserveLiteral(member))
             {
                 return false;
