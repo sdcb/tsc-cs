@@ -277,7 +277,12 @@ Honest position:
   the curated gate, but paired A/B against `da5afa7` measured `version 1.0203x`,
   `medium 1.0035x`, `declarations 1.0034x`, `huge-file 0.9905x` (medium noise p95
   14.5%). The check-workload gain did not survive noise and medium/declarations
-  trended slower, so the patch was not merged.
+  trended slower, so the patch was not merged. A follow-up revision split the
+  active-set entries into separate `object?[] _sources/_targets` and hash/slot
+  arrays to avoid `ComparisonPair[]` struct copies; combined with `e19b8cf` it
+  passed 2,099 tests, but A/B measured `version 1.025x`, `medium 1.010x`,
+  `declarations 0.997x`, `huge-file 0.984x` (medium p95 8.7%). The ~1.6%
+  `huge-file` trend was still inside noise and did not justify the added invariant.
 - **Checker duplicate-relation probe (Jason)**: returned the already validated
   object/reduced target from `WidenForAssignmentPreservingUniqueSymbols` instead of
   calling `WidenForAssignment` and repeating the same relation. Its worktree passed
@@ -335,6 +340,11 @@ matches the Laplace experiment's allocation counts but explains why shrinking th
 key alone did not improve wall time: growth, probing, copying, and churn matter more
 than payload size. The later Faraday `ActivePairSet` probe confirmed that replacing
 the pooled `HashSet` alone does not produce an end-to-end check-workload gain.
+A final `huge-file` trace at `e19b8cf` attributed about 29% of main-thread sample
+time to `Buffer.BulkMoveWithWriteBarrier` beneath `HashSet<ComparisonPair>.Add`, but
+the revised separated-array active set improved AOT `huge-file` by only ~1.6%.
+That is a useful warning that CoreCLR frame attribution cannot be translated
+directly into AOT payoff without paired measurement.
 
 Recommended order for the next wave:
 
@@ -377,7 +387,7 @@ Artifacts from the measured run are ignored and local to the workstation:
 - `artifacts/harness-robustness-final-e19b8cf/` plus the three additional seed directories
 - `artifacts/benchmarks/final-e19b8cf/`
 - `artifacts/benchmarks/final-ab-ad74a89-e19b8cf/`
-- `artifacts/benchmarks/ab-active-set/`, `ab-checker-hotpath/`, and
+- `artifacts/benchmarks/ab-active-set{,-v2}/`, `ab-checker-hotpath/`, and
   `ab-object-literal-alloc{,-confirm}/`
 - `artifacts/competitors/results/competitors-final-e19b8cf/`
 

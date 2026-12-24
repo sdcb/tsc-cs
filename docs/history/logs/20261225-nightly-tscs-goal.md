@@ -83,6 +83,9 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   `huge-file` gain with output/work parity, so it was reviewed and merged as
   `e19b8cf`. All five tasks were worthwhile: four produced concrete implementation
   evidence and one delivered the wave's final retained optimization.
+  After the final `huge-file` profile, Faraday also delivered a follow-up revision
+  using separated reference/hash arrays; it passed 2,099 combined tests but showed
+  only a noise-level ~1.6% `huge-file` trend in A/B and was rejected.
 - **08:00-09:00:** no new subagent implementation tasks were opened during final
   freeze; main thread completed full gates, quiet benchmarks, artifact audit, and
   history delivery so the verified snapshot stayed fixed.
