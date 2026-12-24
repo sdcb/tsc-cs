@@ -1400,8 +1400,148 @@ internal sealed partial class ModuleBinder
             }
         }
 
+        CheckMergedValueExportConsistency();
         ReportDuplicateFunctionImplementations(reportedDuplicateFunctionStarts);
     }
+
+    private void CheckMergedValueExportConsistency()
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkExportsOnMergedDeclarations and internal/binder/binder.go
+        // setExportContextFlag/hasExportDeclarations. Exported and local declarations
+        // that share a value declaration space must all be exported or all local.
+        CheckMergedValueExportConsistency(
+            _module.Syntax.Statements,
+            _module.IsAmbientContext,
+            _module.ImplicitExportStatements);
+    }
+
+    private void CheckMergedValueExportConsistency(
+        IReadOnlyList<StatementSyntax> statements,
+        bool ambientContext,
+        IReadOnlySet<StatementSyntax>? implicitExportStatements)
+    {
+        var implicitlyExported = ambientContext &&
+                                 !SourceModule.HasTopLevelExportDeclarations(statements);
+        Dictionary<string, List<(TextSpan Span, bool Exported)>>? groups = null;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            var statement = statements[i];
+            switch (statement)
+            {
+                case FunctionDeclarationSyntax functionDeclaration:
+                    AddValueExportDeclaration(
+                        functionDeclaration.Name.Value,
+                        functionDeclaration.Name.Span,
+                        IsExported(functionDeclaration.Modifiers) || IsImplicitlyExported(functionDeclaration));
+                    break;
+                case ClassDeclarationSyntax { Name: { } className } classDeclaration:
+                    AddValueExportDeclaration(
+                        className.Value,
+                        className.Span,
+                        IsExported(classDeclaration.Modifiers) || IsImplicitlyExported(classDeclaration));
+                    break;
+                case EnumDeclarationSyntax enumDeclaration:
+                    AddValueExportDeclaration(
+                        enumDeclaration.Name.Value,
+                        enumDeclaration.Name.Span,
+                        IsExported(enumDeclaration.Modifiers) || IsImplicitlyExported(enumDeclaration));
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    var exportedVariable = IsExported(variableStatement.Modifiers) ||
+                                           IsImplicitlyExported(variableStatement);
+                    for (var declarationIndex = 0; declarationIndex < variableStatement.DeclarationList.Declarations.Count; declarationIndex++)
+                    {
+                        var declaration = variableStatement.DeclarationList.Declarations[declarationIndex];
+                        var names = new List<IdentifierNameSyntax>();
+                        CollectBoundIdentifierNames(declaration.Name, names);
+                        for (var nameIndex = 0; nameIndex < names.Count; nameIndex++)
+                        {
+                            AddValueExportDeclaration(names[nameIndex].Value, names[nameIndex].Span, exportedVariable);
+                        }
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock &&
+                         SymbolFlagsAdapter.IsInstantiatedNamespace(namespaceBlock.Statements):
+                    AddValueExportDeclaration(
+                        namespaceName.Value,
+                        namespaceName.Span,
+                        IsExported(moduleDeclaration.Modifiers) || IsImplicitlyExported(moduleDeclaration));
+                    break;
+            }
+
+            if (statement is ModuleDeclarationSyntax moduleBlockDeclaration &&
+                NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleBlockDeclaration) is { } nestedBlock)
+            {
+                var nestedAmbient = ambientContext ||
+                                    (moduleBlockDeclaration.Modifiers & SyntaxModifiers.Declare) != 0 ||
+                                    moduleBlockDeclaration.Name is LiteralExpressionSyntax;
+                CheckMergedValueExportConsistency(nestedBlock.Statements, nestedAmbient, implicitExportStatements: null);
+            }
+        }
+
+        if (groups is null)
+        {
+            return;
+        }
+
+        foreach (var pair in groups)
+        {
+            var declarations = pair.Value;
+            var hasExported = false;
+            var hasLocal = false;
+            for (var i = 0; i < declarations.Count; i++)
+            {
+                hasExported |= declarations[i].Exported;
+                hasLocal |= !declarations[i].Exported;
+            }
+
+            if (!hasExported || !hasLocal)
+            {
+                continue;
+            }
+
+            for (var i = 0; i < declarations.Count; i++)
+            {
+                var declaration = declarations[i];
+                if (HasDiagnosticAt(2395, declaration.Span))
+                {
+                    continue;
+                }
+
+                _module.Diagnostics.ReportError(
+                    _module.Source,
+                    declaration.Span,
+                    2395,
+                    DiagnosticMessages.Format(2395, pair.Key));
+            }
+        }
+
+        return;
+
+        bool IsImplicitlyExported(StatementSyntax declaration) =>
+            implicitExportStatements?.Contains(declaration) ?? implicitlyExported;
+
+        void AddValueExportDeclaration(string name, TextSpan span, bool exported)
+        {
+            groups ??= new Dictionary<string, List<(TextSpan Span, bool Exported)>>(StringComparer.Ordinal);
+            if (!groups.TryGetValue(name, out var declarations))
+            {
+                declarations = [];
+                groups[name] = declarations;
+            }
+
+            declarations.Add((span, exported));
+        }
+    }
+
+    private bool HasDiagnosticAt(int code, TextSpan span) =>
+        _module.Diagnostics.Diagnostics.Any(diagnostic =>
+            diagnostic.Code == code &&
+            diagnostic.Span.Start == span.Start &&
+            diagnostic.Span.Length == span.Length);
 
     private void RegisterHoistedVarBinding(ModuleScopedVarDeclaration item)
     {
