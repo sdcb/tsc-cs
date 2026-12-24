@@ -668,6 +668,8 @@ internal sealed class ModuleLinkContext
             return;
         }
 
+        ReportUmdGlobalBlockScopedConflicts(binders, umdNamespaces);
+
         // `export as namespace X` exposes the module namespace as a global in scripts.
         // Values are installed directly on each script's module scope so both value access
         // (typeof import) and qualified type references (X.Member) resolve through the
@@ -708,6 +710,108 @@ internal sealed class ModuleLinkContext
                 };
                 script.Module.Values[pair.Key] = symbol;
             }
+        }
+    }
+
+    private static void ReportUmdGlobalBlockScopedConflicts(
+        IReadOnlyList<ModuleBinder> binders,
+        IReadOnlyDictionary<string, (ModuleBinder Target, TextSpan Span)> umdNamespaces)
+    {
+        var reportedGlobalSpans = new HashSet<(ModuleBinder Module, int Start)>();
+        foreach (var binder in binders)
+        {
+            var statements = binder.Module.Syntax.Statements;
+            for (var statementIndex = 0; statementIndex < statements.Count; statementIndex++)
+            {
+                var statement = statements[statementIndex];
+                if (!binder.Module.Syntax.IsExternalModule)
+                {
+                    ReportUmdConflictFromStatement(binder, statement, umdNamespaces, reportedGlobalSpans);
+                }
+
+                if (statement is ModuleDeclarationSyntax
+                    {
+                        Keyword: SyntaxKind.GlobalKeyword,
+                        ModuleBlock: { } globalBlock,
+                    })
+                {
+                    for (var globalIndex = 0; globalIndex < globalBlock.Statements.Count; globalIndex++)
+                    {
+                        ReportUmdConflictFromStatement(
+                            binder,
+                            globalBlock.Statements[globalIndex],
+                            umdNamespaces,
+                            reportedGlobalSpans);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void ReportUmdConflictFromStatement(
+        ModuleBinder binder,
+        StatementSyntax statement,
+        IReadOnlyDictionary<string, (ModuleBinder Target, TextSpan Span)> umdNamespaces,
+        HashSet<(ModuleBinder Module, int Start)> reportedGlobalSpans)
+    {
+        if (statement is not VariableStatementSyntax variableStatement ||
+            variableStatement.DeclarationList.DeclarationKind is not (
+                SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword))
+        {
+            return;
+        }
+
+        var declarations = variableStatement.DeclarationList.Declarations;
+        for (var declarationIndex = 0; declarationIndex < declarations.Count; declarationIndex++)
+        {
+            var names = new List<IdentifierNameSyntax>();
+            CollectUmdBoundIdentifierNames(declarations[declarationIndex].Name, names);
+            foreach (var name in names)
+            {
+                if (!umdNamespaces.TryGetValue(name.Value, out var umdExport) ||
+                    !reportedGlobalSpans.Add((binder, name.Span.Start)))
+                {
+                    continue;
+                }
+
+                var message = DiagnosticMessages.Format(2451, name.Value);
+                binder.Module.Diagnostics.ReportError(binder.Module.Source, name.Span, 2451, message);
+                umdExport.Target.Module.Diagnostics.ReportError(
+                    umdExport.Target.Module.Source,
+                    umdExport.Span,
+                    2451,
+                    message);
+            }
+        }
+    }
+
+    private static void CollectUmdBoundIdentifierNames(
+        NameSyntax name,
+        List<IdentifierNameSyntax> names)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                if (!string.IsNullOrEmpty(identifier.Value))
+                {
+                    names.Add(identifier);
+                }
+
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CollectUmdBoundIdentifierNames(element.Name, names);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CollectUmdBoundIdentifierNames(element.Name, names);
+                }
+
+                break;
         }
     }
 
