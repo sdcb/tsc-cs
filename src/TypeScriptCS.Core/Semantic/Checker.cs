@@ -1087,20 +1087,48 @@ public sealed partial class Checker
         {
             foreach (var declaration in statement.DeclarationList.Declarations)
             {
-                if (declaration.Initializer is { } initializer)
+                ValueSymbol? symbol = null;
+                TsType? declaredType = null;
+                if (declaration.Name is IdentifierNameSyntax declaredIdentifier &&
+                    _values.TryGetValue(declaredIdentifier.Value, out var declaredSymbol) &&
+                    ReferenceEquals(declaredSymbol.VariableDeclaration, declaration))
                 {
-                    _ = CheckExpression(initializer);
+                    symbol = declaredSymbol;
+                    if (!symbol.IsTypeResolved)
+                    {
+                        ResolveValueSymbolType(symbol, topLevel: false);
+                    }
+
+                    declaredType = symbol.Type;
                 }
 
-                if (declaration.Name is IdentifierNameSyntax identifier &&
-                    _values.TryGetValue(identifier.Value, out var symbol) &&
-                    ReferenceEquals(symbol.VariableDeclaration, declaration))
+                TsType? initializerType = null;
+                if (declaration.Initializer is { } initializer)
+                {
+                    initializerType = declaredType is null
+                        ? CheckExpression(initializer)
+                        : CheckExpressionWithContextPropagated(initializer, declaredType).Type;
+                }
+
+                if (symbol is not null)
                 {
                     var assigned = declaration.Initializer is not null ||
                         declaration.HasExclamation ||
                         (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
                     _flow.Assigned[symbol] = assigned;
-                    if (!assigned)
+                    if (assigned && initializerType is not null)
+                    {
+                        var targetType = symbol.Type;
+                        var flowType = WidenForAssignment(initializerType, targetType);
+                        if (TypeRelations.Materialize(initializerType).IsAny ||
+                            !TypeRelations.IsAssignableTo(initializerType, targetType))
+                        {
+                            flowType = targetType;
+                        }
+
+                        SetFlowType(_flow, symbol, flowType);
+                    }
+                    else if (!assigned)
                     {
                         _flow.Narrowed.Remove(symbol);
                     }
@@ -3108,8 +3136,6 @@ public sealed partial class Checker
             return true;
         }
 
-        // Top-level initializers are already type-checked before flow analysis runs; the
-        // flow pass emits only TS2454 and reports it for named object/array/tuple types too.
         if (_topLevelInitializerFlowDepth > 0)
         {
             return false;
@@ -3120,7 +3146,10 @@ public sealed partial class Checker
             return false;
         }
 
-        return type is ObjectType { Name: not null } or ArrayType or TupleType;
+        // Preserve the existing conservative handling for top-level named object/tuple
+        // bindings while allowing uninitialized top-level arrays to report TS2454 (for
+        // example when used as a for-of collection).
+        return type is ObjectType { Name: not null } or TupleType;
     }
 
     private TsType ResolveValueUse(ValueSymbol symbol, string name, TextSpan span, bool applyFlow = false)
@@ -11017,12 +11046,18 @@ public sealed partial class Checker
                 : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
         }
 
-        var target = ResolveAssignmentTarget(assignment.Left);
         var leftExpression = assignment.Left;
         while (leftExpression is ParenthesizedExpressionSyntax leftParenthesized)
         {
             leftExpression = leftParenthesized.Expression;
         }
+
+        if (leftExpression is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax)
+        {
+            return CheckDestructuringAssignment(assignment, contextualType);
+        }
+
+        var target = ResolveAssignmentTarget(leftExpression);
 
         TsType? assignmentThisType = null;
         if (assignment.Right is FunctionExpressionSyntax && leftExpression is PropertyAccessExpressionSyntax leftAccess)
