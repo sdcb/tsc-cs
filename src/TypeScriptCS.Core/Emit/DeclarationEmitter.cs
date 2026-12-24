@@ -1270,6 +1270,11 @@ public sealed partial class DeclarationEmitter
             }
 
             var inferred = InferVariableDeclarationType(declaration, scope: null);
+            if (declaration.Name is IdentifierNameSyntax identifierName)
+            {
+                CheckSerializedType(inferred, identifierName.Span);
+            }
+
             _writer.Write(": ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext(
@@ -1459,6 +1464,12 @@ public sealed partial class DeclarationEmitter
         var returnType = declaration.ReturnType is not null
             ? new SyntaxDeclaredType(declaration.ReturnType)
             : InferFunctionReturnTypeWithBindingPatterns(declaration);
+        if (declaration.ReturnType is null)
+        {
+            var returnDiagnosticSpan = declaration.Name.Span.Length > 0 ? declaration.Name.Span : declaration.Span;
+            CheckSerializedType(returnType, returnDiagnosticSpan);
+        }
+
         var returnContext = ContextForScope(functionScope, functionContext);
         _writer.Write(": ");
         _declaredTypePrinter.Print(returnType, returnContext);
@@ -1810,6 +1821,11 @@ public sealed partial class DeclarationEmitter
                     : property.Initializer is not null
                         ? InferExpressionType(property.Initializer, classScope)
                         : new KeywordDeclaredType("any");
+                if (property.Type is null)
+                {
+                    CheckSerializedType(propertyType, property.Name.Span);
+                }
+
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(propertyType, classContext);
                 _writer.Write(';');
@@ -1860,6 +1876,11 @@ public sealed partial class DeclarationEmitter
                     : method.Body is not null
                         ? InferMethodReturnType(method, classScope)
                         : new KeywordDeclaredType("any");
+                if (method.ReturnType is null && method.Body is not null)
+                {
+                    CheckSerializedType(methodReturn, method.Name.Span);
+                }
+
                 var computedAnyMethod = method.Name is ComputedPropertyNameSyntax computedMethodName &&
                     InferExpressionType(computedMethodName.Expression, classScope) is KeywordDeclaredType { Keyword: "any" };
                 _writer.Write(computedAnyMethod ? ": (" : "(");
@@ -1895,6 +1916,11 @@ public sealed partial class DeclarationEmitter
                 PrintParameterList(getter.Parameters, classContext, classScope);
                 _writer.Write(')');
                 var getterReturn = InferGetterReturnType(declaration, getter, classScope);
+                if (getter.ReturnType is null)
+                {
+                    CheckSerializedType(getterReturn, getter.Name.Span);
+                }
+
                 _writer.Write(": ");
                 _declaredTypePrinter.Print(getterReturn, classContext);
                 _writer.Write(';');
@@ -2757,6 +2783,7 @@ public sealed partial class DeclarationEmitter
         if (!assignment.IsExportEquals &&
             ShouldExpandDefaultExport(assignment.Expression, out var inferredDefaultType))
         {
+            CheckSerializedType(inferredDefaultType, assignment.Span);
             var defaultName = AllocateDefaultExportName();
             _writer.Write("declare const ");
             _writer.Write(defaultName);

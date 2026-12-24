@@ -13,6 +13,7 @@ public sealed partial class DeclarationEmitter
     private Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType>? _classMemberTypeCacheStorage;
     private HashSet<(ClassDeclarationSyntax Class, string Name, bool IsStatic)>? _inferringClassMembersStorage;
     private Dictionary<string, JsonModuleShape?>? _jsonModuleShapeCacheStorage;
+    private HashSet<(SourceFileSyntax File, string Name)>? _convertingTypeQueriesStorage;
     private Dictionary<MethodDeclarationSyntax, DeclaredType> _methodReturnCache => _methodReturnCacheStorage ??= [];
     private Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType> _classMemberTypeCache =>
         _classMemberTypeCacheStorage ??= [];
@@ -20,6 +21,10 @@ public sealed partial class DeclarationEmitter
         _inferringClassMembersStorage ??= [];
     private Dictionary<string, JsonModuleShape?> _jsonModuleShapeCache =>
         _jsonModuleShapeCacheStorage ??= new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<(SourceFileSyntax File, string Name)> _convertingTypeQueries =>
+        _convertingTypeQueriesStorage ??= [];
+
+    private readonly record struct MappedKeyName(string Name, bool IsUniqueSymbol = false);
 
     private sealed class InferenceScope
     {
@@ -136,6 +141,8 @@ public sealed partial class DeclarationEmitter
                 return ConvertExternalObjectType(objectType, owner);
             case MappedTypeSyntax mapped:
                 return ConvertExternalMappedType(mapped, owner);
+            case TypeQuerySyntax query:
+                return ConvertExternalTypeQuery(query, owner);
             default:
                 return new SyntaxDeclaredType(syntax, MapSource: false);
         }
@@ -157,12 +164,23 @@ public sealed partial class DeclarationEmitter
                 name = JsStringCodec.Quote(name);
             }
 
+            var propertyType = property.Type is not null
+                ? ConvertExternalDeclarationType(property.Type, owner)
+                : new KeywordDeclaredType("any");
+            // Property annotations are reused by declaration emit rather than expanded. Preserve
+            // annotations whose display form changed with unique-symbol mapped-type expansion.
+            TypeSyntax? annotationSyntax = property.Type switch
+            {
+                TypeQuerySyntax query => query,
+                MappedTypeSyntax mapped when HasDirectNonSerializableProperty(propertyType) => mapped,
+                _ => null,
+            };
             properties.Add(new DeclaredProperty(
                 name,
                 property.IsOptional,
-                property.Type is not null
-                    ? ConvertExternalDeclarationType(property.Type, owner)
-                    : new KeywordDeclaredType("any")));
+                propertyType,
+                ReuseTypeAnnotation: property.Type is not null,
+                AnnotationSyntax: annotationSyntax));
         }
 
         return new ObjectDeclaredType(properties);
@@ -170,7 +188,15 @@ public sealed partial class DeclarationEmitter
 
     private DeclaredType ConvertExternalMappedType(MappedTypeSyntax mapped, SourceFileSyntax owner)
     {
-        var keys = ExpandMappedKeyNames(ConvertExternalDeclarationType(mapped.Constraint, owner), 0);
+        var constraintKeys = ExpandMappedKeyNames(ConvertExternalDeclarationType(mapped.Constraint, owner), 0);
+        if (constraintKeys.Count == 0)
+        {
+            return new SyntaxDeclaredType(mapped, MapSource: false);
+        }
+
+        var keys = mapped.NameType is not null
+            ? ExpandMappedKeyNames(ConvertExternalDeclarationType(mapped.NameType, owner), 0)
+            : constraintKeys;
         if (keys.Count == 0)
         {
             return new SyntaxDeclaredType(mapped, MapSource: false);
@@ -188,14 +214,21 @@ public sealed partial class DeclarationEmitter
         var properties = new List<DeclaredProperty>(keys.Count);
         foreach (var key in keys)
         {
-            var name = IsSimpleDeclaredPropertyName(key) ? key : JsStringCodec.Quote(key);
-            properties.Add(new DeclaredProperty(name, optional, valueType));
+            var formattedKey = "[" + key.Name + "]";
+            var name = key.IsUniqueSymbol
+                ? formattedKey
+                : IsSimpleDeclaredPropertyName(key.Name) ? key.Name : JsStringCodec.Quote(key.Name);
+            properties.Add(new DeclaredProperty(
+                name,
+                optional,
+                valueType,
+                NonSerializablePropertyName: key.IsUniqueSymbol ? formattedKey : null));
         }
 
         return new ObjectDeclaredType(properties);
     }
 
-    private IReadOnlyList<string> ExpandMappedKeyNames(DeclaredType type, int depth)
+    private IReadOnlyList<MappedKeyName> ExpandMappedKeyNames(DeclaredType type, int depth)
     {
         if (depth > 8)
         {
@@ -207,12 +240,12 @@ public sealed partial class DeclarationEmitter
             case NamedDeclaredType { TypeAlias: { } alias, SourceFile: { } owner }:
                 return ExpandMappedKeyNames(ConvertExternalDeclarationType(alias.Type, owner), depth + 1);
             case UnionDeclaredType union:
-                var names = new List<string>();
+                var names = new List<MappedKeyName>();
                 foreach (var member in union.Types)
                 {
                     foreach (var name in ExpandMappedKeyNames(member, depth + 1))
                     {
-                        if (!names.Contains(name, StringComparer.Ordinal))
+                        if (!names.Contains(name))
                         {
                             names.Add(name);
                         }
@@ -220,14 +253,101 @@ public sealed partial class DeclarationEmitter
                 }
 
                 return names;
+            case UniqueSymbolDeclaredType unique:
+                return [new MappedKeyName(unique.SymbolName, IsUniqueSymbol: true)];
+            case SyntaxDeclaredType { Syntax: ParenthesizedTypeSyntax parenthesized }:
+                return ExpandMappedKeyNames(new SyntaxDeclaredType(parenthesized.Type, MapSource: false), depth + 1);
             case SyntaxDeclaredType { Syntax: LiteralTypeSyntax literal }:
-                return [literal.Literal is LiteralExpressionSyntax expression
+                return [new MappedKeyName(literal.Literal is LiteralExpressionSyntax expression
                     ? expression.CookedValue
-                    : literal.Literal.Text];
+                    : literal.Literal.Text)];
             default:
                 return [];
         }
     }
+
+    private DeclaredType ConvertExternalTypeQuery(TypeQuerySyntax query, SourceFileSyntax owner)
+    {
+        if (query.TypeArguments.Count > 0)
+        {
+            return new SyntaxDeclaredType(query, MapSource: false);
+        }
+
+        ResolvedDeclaration? resolved = query.ExpressionName switch
+        {
+            IdentifierNameSyntax identifier => ResolveNameDeclaration(owner, identifier.Value),
+            QualifiedNameSyntax qualified => TryResolveQualifiedTypeDeclaration(owner, qualified),
+            _ => null,
+        };
+        if (resolved is null)
+        {
+            return new SyntaxDeclaredType(query, MapSource: false);
+        }
+
+        var name = resolved.Declaration.Name;
+        if (resolved.Declaration.Statement is VariableStatementSyntax &&
+            resolved.Declaration.VariableDeclaration is { } variable)
+        {
+            if (IsUniqueSymbolTypeSyntax(variable.Type))
+            {
+                return new UniqueSymbolDeclaredType(name, resolved.File);
+            }
+
+            if (!_convertingTypeQueries.Add((resolved.File, name)))
+            {
+                return new SyntaxDeclaredType(query, MapSource: false);
+            }
+
+            try
+            {
+                if (variable.Type is not null)
+                {
+                    return ConvertExternalDeclarationType(variable.Type, resolved.File);
+                }
+
+                if (variable.Initializer is not null)
+                {
+                    var variableScope = new InferenceScope { SourceFile = resolved.File };
+                    return InferExpressionType(variable.Initializer, variableScope);
+                }
+
+                return new KeywordDeclaredType("any");
+            }
+            finally
+            {
+                _convertingTypeQueries.Remove((resolved.File, name));
+            }
+        }
+
+        return resolved.Declaration.Statement switch
+        {
+            FunctionDeclarationSyntax => new NamedDeclaredType(
+                name,
+                SourceFile: resolved.File,
+                IsClassReference: true),
+            ClassDeclarationSyntax classDeclaration => new NamedDeclaredType(
+                name,
+                classDeclaration,
+                resolved.File,
+                IsClassReference: true),
+            EnumDeclarationSyntax or ModuleDeclarationSyntax => new NamedDeclaredType(
+                name,
+                SourceFile: resolved.File,
+                IsClassReference: true),
+            _ => new SyntaxDeclaredType(query, MapSource: false),
+        };
+    }
+
+    private static bool IsUniqueSymbolTypeSyntax(TypeSyntax? type) =>
+        type is TypeOperatorSyntax
+        {
+            OperatorToken: SyntaxKind.UniqueKeyword,
+            Type: KeywordTypeSyntax { Keyword: SyntaxKind.SymbolKeyword },
+        };
+
+    private static bool HasDirectNonSerializableProperty(DeclaredType type) =>
+        type is ObjectDeclaredType objectType &&
+        objectType.Properties.Any(static property => property.NonSerializablePropertyName is not null);
 
     private static bool IsSimpleDeclaredPropertyName(string name)
     {
@@ -919,6 +1039,9 @@ public sealed partial class DeclarationEmitter
         SyntaxDeclaredType syntax => "s:" + syntax.Syntax.Text,
         NamedDeclaredType named => "n:" + named.Name,
         ModuleNamespaceDeclaredType module => "m:" + NormalizeProjectPath(module.File.Source.FilePath),
+        UniqueSymbolDeclaredType unique => "q:" + (unique.SourceFile is null
+            ? unique.SymbolName
+            : NormalizeProjectPath(unique.SourceFile.Source.FilePath) + ":" + unique.SymbolName),
         KeywordDeclaredType keyword => "k:" + keyword.Keyword,
         ArrayDeclaredType array => "a:" + TypeFingerprint(array.ElementType),
         TupleDeclaredType tuple => "t:" + string.Join(";", tuple.Types.Select(TypeFingerprint)),
@@ -1322,6 +1445,13 @@ public sealed partial class DeclarationEmitter
                 return jsonType;
             }
 
+            if (TryResolveNamespaceImport(file, name) is { } namespaceFile)
+            {
+                var namespaceType = new ModuleNamespaceDeclaredType(namespaceFile);
+                _topLevelTypes[key] = namespaceType;
+                return namespaceType;
+            }
+
             var declaration = ResolveNameDeclaration(file, name);
             if (declaration is null)
             {
@@ -1352,6 +1482,18 @@ public sealed partial class DeclarationEmitter
         {
             _inferringTopLevel.Remove(key);
         }
+    }
+
+    private SourceFileSyntax? TryResolveNamespaceImport(SourceFileSyntax file, string name)
+    {
+        var index = GetFileDeclarationIndex(file);
+        if (index.ImportsByName.TryGetValue(name, out var binding) &&
+            binding.Import.NamespaceImport?.Value == name)
+        {
+            return ResolveImportedFile(file, binding.Import.ModuleSpecifier);
+        }
+
+        return null;
     }
 
     private DeclaredType InferCallExpressionType(CallExpressionSyntax call, InferenceScope? scope)

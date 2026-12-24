@@ -17,6 +17,10 @@ internal sealed record NamedDeclaredType(
 
 internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
 
+internal sealed record UniqueSymbolDeclaredType(
+    string SymbolName,
+    SourceFileSyntax? SourceFile = null) : DeclaredType;
+
 internal sealed record KeywordDeclaredType(string Keyword) : DeclaredType;
 
 internal sealed record ArrayDeclaredType(DeclaredType ElementType) : DeclaredType;
@@ -34,7 +38,14 @@ internal sealed record FunctionDeclaredType(
     IReadOnlyList<ParameterSyntax> Parameters,
     DeclaredType ReturnType) : DeclaredType;
 
-internal sealed record DeclaredProperty(string Name, bool Optional, DeclaredType Type, NameSyntax? NameNode = null);
+internal sealed record DeclaredProperty(
+    string Name,
+    bool Optional,
+    DeclaredType Type,
+    NameSyntax? NameNode = null,
+    bool ReuseTypeAnnotation = false,
+    string? NonSerializablePropertyName = null,
+    TypeSyntax? AnnotationSyntax = null);
 
 internal static class DeclaredBindingPattern
 {
@@ -243,6 +254,11 @@ internal sealed class DeclaredTypePrinter(
                 }
 
                 break;
+            case UniqueSymbolDeclaredType:
+                // Inferred unique-symbol values widen to `symbol` during declaration serialization
+                // when the declaration itself is not the unique-symbol declaration.
+                writer.Write("symbol");
+                break;
             case KeywordDeclaredType keyword:
                 writer.Write(keyword.Keyword);
                 break;
@@ -383,7 +399,15 @@ internal sealed class DeclaredTypePrinter(
             }
 
             writer.Write(": ");
-            Print(property.Type, context);
+            if (property.AnnotationSyntax is not null)
+            {
+                typePrinter.PrintSynthesized(property.AnnotationSyntax, context);
+            }
+            else
+            {
+                Print(property.Type, context);
+            }
+
             writer.WriteLine(";");
         }
 

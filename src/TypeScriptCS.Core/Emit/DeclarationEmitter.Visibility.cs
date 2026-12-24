@@ -347,6 +347,8 @@ public sealed partial class DeclarationEmitter
                 CheckModuleDeclarationVisibility(moduleDeclaration, scope, ambientNamespace);
                 break;
         }
+
+        CheckEmittedStatementSerialization(statement);
     }
 
     private void CheckModuleDeclarationVisibility(
