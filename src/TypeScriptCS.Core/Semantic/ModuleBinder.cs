@@ -579,6 +579,7 @@ internal sealed class ModuleBinder
 {
     private readonly SourceModule _module;
     private readonly TypeResolver _resolver;
+    private readonly ModuleBinder? _parentNamespaceBinder;
     private readonly Dictionary<string, ExportBinding> _directExports = new(StringComparer.Ordinal);
     private readonly List<LocalExportDirective> _localExports = [];
     private readonly List<ModuleExportDirective> _moduleExports = [];
@@ -611,11 +612,16 @@ internal sealed class ModuleBinder
     private List<TsProperty>? _namespaceRuntimeProperties;
     private bool _buildingNamespaceRuntimeProperties;
 
-    public ModuleBinder(SourceModule module, ModuleLinkContext context, TypeResolver resolver)
+    public ModuleBinder(
+        SourceModule module,
+        ModuleLinkContext context,
+        TypeResolver resolver,
+        ModuleBinder? parentNamespaceBinder = null)
     {
         _module = module;
         Context = context;
         _resolver = resolver;
+        _parentNamespaceBinder = parentNamespaceBinder;
     }
 
     public ModuleLinkContext Context { get; }
@@ -944,7 +950,7 @@ internal sealed class ModuleBinder
             };
             var checker = new Checker(nestedModule, Context, Context.Libraries);
             nestedModule.Checker = checker;
-            var binder = new ModuleBinder(nestedModule, Context, checker.Resolver);
+            var binder = new ModuleBinder(nestedModule, Context, checker.Resolver, this);
             nestedModule.Binder = binder;
             binder.RegisterDeclarations();
             _nestedNamespaceBindersByName[builder.Name] = binder;
@@ -1512,10 +1518,23 @@ internal sealed class ModuleBinder
         }
 
         var root = parts[0];
-        if (!_module.Values.TryGetValue(root.Name, out var rootValue) ||
-            ResolveNamespaceTarget(this, rootValue) is not { } currentBinder)
+        var hasLocalValue = _module.Values.TryGetValue(root.Name, out var rootValue);
+        var currentBinder = hasLocalValue && rootValue is not null
+            ? ResolveNamespaceTarget(this, rootValue)
+            : null;
+        if (currentBinder is null && TryResolveOuterNamespaceTargetBinder(root.Name) is { } outerBinder)
         {
-            Report(root.Span, 2503, DiagnosticMessages.Format(2503, root.Name));
+            if (hasLocalValue && rootValue is not null && IsLocalValueHidingNamespace(rootValue))
+            {
+                ReportEntityImportError(root.Span, 2437, DiagnosticMessages.Format(2437, root.Name));
+            }
+
+            currentBinder = outerBinder;
+        }
+
+        if (currentBinder is null)
+        {
+            ReportEntityImportError(root.Span, 2503, DiagnosticMessages.Format(2503, root.Name));
             BindErrorBinding(importEquals.Name.Value, importEquals.Name.Span, importEquals.IsTypeOnly);
             return;
         }
@@ -1572,6 +1591,52 @@ internal sealed class ModuleBinder
             targetPart.Name,
             targetPart.Span,
             namespacePath));
+    }
+
+    private ModuleBinder? TryResolveOuterNamespaceTargetBinder(string name)
+    {
+        for (var parent = _parentNamespaceBinder; parent is not null; parent = parent._parentNamespaceBinder)
+        {
+            if (parent._nestedNamespaceBindersByName.TryGetValue(name, out var nested))
+            {
+                return nested;
+            }
+
+            var lookup = parent.ResolveExportCore(name, new HashSet<ExportLookupKey>());
+            if (lookup.Status == ExportLookupStatus.Found &&
+                lookup.Binding is { ValueSymbol: { } exportValue } &&
+                ResolveNamespaceTarget(lookup.Binding.Owner, exportValue) is { } exportNamespace)
+            {
+                return exportNamespace;
+            }
+
+            if (parent._module.Values.TryGetValue(name, out var localValue) &&
+                ResolveNamespaceTarget(parent, localValue) is { } localNamespace)
+            {
+                return localNamespace;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsLocalValueHidingNamespace(ValueSymbol value) =>
+        value is not ImportedValueSymbol and not NamespaceValueSymbol &&
+        (value.VariableDeclaration is not null ||
+         value.FunctionDeclaration is not null ||
+         value.FunctionDeclarations.Count > 0 ||
+         value.ClassDeclaration is not null ||
+         value.EnumDeclaration is not null);
+
+    private void ReportEntityImportError(TextSpan span, int code, string message)
+    {
+        var reporter = this;
+        while (reporter._parentNamespaceBinder is not null)
+        {
+            reporter = reporter._parentNamespaceBinder;
+        }
+
+        reporter.Report(span, code, message);
     }
 
     private static void CollectEntityNameParts(NameSyntax name, List<(string Name, TextSpan Span)> parts)
