@@ -4729,7 +4729,9 @@ public sealed class TypeResolver
         };
         if (typeParameters is not null)
         {
-            var required = typeParameters.Count(static parameter => parameter.Default is null);
+            var required = symbol is ClassSymbol classTypeSymbol
+                ? GetRequiredClassTypeArgumentCount(classTypeSymbol)
+                : typeParameters.Count(static parameter => parameter.Default is null);
             if (arguments.Count < required || arguments.Count > typeParameters.Count)
             {
                 var display = $"{symbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
@@ -4775,6 +4777,70 @@ public sealed class TypeResolver
         }
 
         return symbol.Type;
+    }
+
+    private static int GetRequiredClassTypeArgumentCount(ClassSymbol symbol)
+    {
+        var parameters = symbol.Declaration.TypeParameters;
+        var required = 0;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (parameters[i].Default is not null)
+            {
+                continue;
+            }
+
+            var hasMergedDefault = symbol.MergedInterfaces.Any(merged =>
+                i < merged.Declaration.TypeParameters.Count &&
+                merged.Declaration.TypeParameters[i].Default is not null);
+            if (!hasMergedDefault)
+            {
+                required++;
+            }
+        }
+
+        return required;
+    }
+
+    internal IReadOnlyList<TsType> CompleteClassTypeArguments(ClassSymbol symbol, IReadOnlyList<TsType> suppliedArguments)
+    {
+        var parameters = symbol.Declaration.TypeParameters;
+        if (suppliedArguments.Count >= parameters.Count)
+        {
+            return suppliedArguments;
+        }
+
+        var completed = new List<TsType>(suppliedArguments);
+        for (var i = suppliedArguments.Count; i < parameters.Count; i++)
+        {
+            TypeParameterSyntax? defaultParameter = parameters[i].Default is not null ? parameters[i] : null;
+            TypeResolver owner = this;
+            IReadOnlyList<TypeParameterSyntax> ownerParameters = parameters;
+            if (defaultParameter is null)
+            {
+                foreach (var merged in symbol.MergedInterfaces)
+                {
+                    if (i < merged.Declaration.TypeParameters.Count &&
+                        merged.Declaration.TypeParameters[i].Default is not null)
+                    {
+                        defaultParameter = merged.Declaration.TypeParameters[i];
+                        owner = merged.Resolver;
+                        ownerParameters = merged.Declaration.TypeParameters;
+                        break;
+                    }
+                }
+            }
+
+            if (defaultParameter?.Default is not { } defaultSyntax)
+            {
+                return suppliedArguments;
+            }
+
+            var environment = owner.CreateEnvironment(ownerParameters, completed);
+            completed.Add(owner.ResolveType(defaultSyntax, environment));
+        }
+
+        return completed;
     }
 
     private IReadOnlyList<TsType> CompleteInterfaceTypeArguments(

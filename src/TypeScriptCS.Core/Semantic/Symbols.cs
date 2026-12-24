@@ -818,6 +818,9 @@ public sealed class ClassSymbol : TypeSymbol
     internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
         _mergedInterfaces.Select(static merged => merged.Declaration);
 
+    internal IReadOnlyList<(InterfaceDeclarationSyntax Declaration, TypeResolver Resolver)> MergedInterfaces =>
+        _mergedInterfaces;
+
     internal void AddMergedInterface(InterfaceDeclarationSyntax declaration, TypeResolver resolver)
     {
         if (_mergedInterfaces.Any(existing => ReferenceEquals(existing.Declaration, declaration)))
@@ -834,6 +837,7 @@ public sealed class ClassSymbol : TypeSymbol
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {
+        arguments = _resolver.CompleteClassTypeArguments(this, arguments);
         if (arguments.Count == 0)
         {
             return Type;
