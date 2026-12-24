@@ -131,6 +131,21 @@ public sealed class FlowNarrowingWave7Tests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void DoesNotTreatConditionalWithOneVariableBranchAsAlwaysFalsy()
+    {
+        const string source = """
+            declare const disabledIndices: number[] | ((index: number) => boolean) | undefined;
+            const items = (typeof disabledIndices !== 'function'
+              ? disabledIndices
+              : null) || [1, 2];
+            const stillFalsy = null || 3;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2873, diagnostic.Code);
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source) =>
         TestCompiler.CompileDiagnostics(source, target: "es2020");
 }

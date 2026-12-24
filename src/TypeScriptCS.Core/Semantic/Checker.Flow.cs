@@ -1668,7 +1668,12 @@ public sealed partial class Checker
             case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.VoidKeyword }:
                 return SyntacticTruthiness.Never;
             case ConditionalExpressionSyntax conditional:
-                return GetSyntacticTruthiness(conditional.WhenTrue) | GetSyntacticTruthiness(conditional.WhenFalse);
+                var whenTrueTruthiness = GetSyntacticTruthiness(conditional.WhenTrue);
+                var whenFalseTruthiness = GetSyntacticTruthiness(conditional.WhenFalse);
+                return whenTrueTruthiness == whenFalseTruthiness &&
+                    whenTrueTruthiness != SyntacticTruthiness.Sometimes
+                    ? whenTrueTruthiness
+                    : SyntacticTruthiness.Sometimes;
             case IdentifierExpressionSyntax identifier when identifier.Value == "undefined" &&
                 (!TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
                  TypeRelations.Materialize(symbol.Type) is PrimitiveType { DisplayName: "undefined" }):
