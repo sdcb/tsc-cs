@@ -591,7 +591,47 @@ internal static class SelfCheckRunner
             AssertTrue(!ConformanceRunner.IsSupportedUnitPath(path), $"unsupported unit: {path}");
         }
 
-        foreach (var path in new[] { "/index.ts", "../index.ts", "C:/index.ts", "CON.ts", "bad?.ts", "." })
+        foreach (var (rawPath, expectedPath) in new[]
+        {
+            ("/index.ts", "index.ts"),
+            ("/a.ts", "a.ts"),
+            ("/node_modules/pkg/package.json", "node_modules/pkg/package.json"),
+            ("/src/bar.cts", "src/bar.cts"),
+            (" /src/./bar.cts ", "src/bar.cts"),
+            ("/src\\bar.cts", "src/bar.cts"),
+        })
+        {
+            AssertEqual(expectedPath, ConformanceRunner.TryNormalizeUnitPath(rawPath), $"rooted unit normalized: {rawPath}");
+        }
+
+        foreach (var path in new[]
+        {
+            "../index.ts",
+            "/../index.ts",
+            "/src/../../index.ts",
+            "//server/share/a.ts",
+            "///index.ts",
+            "C:/index.ts",
+            "C:\\index.ts",
+            "/C:/index.ts",
+            "\\index.ts",
+            "\\\\server\\share\\a.ts",
+            "/",
+            "//",
+            "/.",
+            "/CON.ts",
+            "/aux/index.ts",
+            "/NUL.txt",
+            "/COM1.ts",
+            "/LPT9.log",
+            "/bad?.ts",
+            "/bad:name.ts",
+            "/bad /index.ts",
+            "/bad./index.ts",
+            "CON.ts",
+            "bad?.ts",
+            ".",
+        })
         {
             AssertTrue(ConformanceRunner.TryNormalizeUnitPath(path) is null, $"unsafe unit rejected: {path}");
         }
@@ -639,6 +679,44 @@ internal static class SelfCheckRunner
             [new ParsedTestUnit { Name = "file.tsx", Content = "const el = <div />;\n" }]);
         AssertTrue(ConformanceRunner.GetPreExecutionSkip(tsx, "case.tsx") is null, "tsx should no longer be pre-skipped");
 
+        var rootedLayout = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "/node_modules/pkg/package.json", Content = "{}\n" },
+                new ParsedTestUnit { Name = "/src/bar.cts", Content = "export const value = 1;\n" },
+                new ParsedTestUnit { Name = "/index.ts", Content = "import './src/bar.cjs';\n" },
+            ]);
+        AssertTrue(ConformanceRunner.GetPreExecutionSkip(rootedLayout, "case.ts") is null, "rooted units map into project root");
+
+        var unsafeUnit = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "/../index.ts", Content = "export const x = 1;\n" }]);
+        AssertEqual("unsafe-or-unsupported-unit-path", ConformanceRunner.GetPreExecutionSkip(unsafeUnit, "case.ts")?.Code, "unsafe rooted unit skip");
+
+        var duplicateRootedUnit = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "index.ts", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "/index.ts", Content = "export const y = 2;\n" },
+            ]);
+        AssertEqual("duplicate-unit-name", ConformanceRunner.GetPreExecutionSkip(duplicateRootedUnit, "case.ts")?.Code, "duplicate rooted unit skip");
+
+        var embeddedTsconfig = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "/tsconfig.json", Content = "{}\n" }]);
+        AssertEqual("embedded-tsconfig-fixture", ConformanceRunner.GetPreExecutionSkip(embeddedTsconfig, "case.ts")?.Code, "embedded tsconfig skip");
+
+        var customLib = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "/index.ts", Content = "/// <reference path=\"/.lib/lib.d.ts\" />\n" }]);
+        AssertEqual("custom-lib-fixture", ConformanceRunner.GetPreExecutionSkip(customLib, "case.ts")?.Code, "custom lib skip");
+
+        var currentDirectory = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "/index.ts", Content = "export const x = 1;\n" }],
+            [new RawDirective(1, "currentdirectory", "/")]);
+        AssertEqual("unsupported-current-directory", ConformanceRunner.GetPreExecutionSkip(currentDirectory, "case.ts")?.Code, "currentDirectory skip");
+
         var jsonOnly = MakeParsedContainer(
             new Dictionary<string, string>(StringComparer.Ordinal),
             [new ParsedTestUnit { Name = "package.json", Content = "{}" }]);
@@ -649,10 +727,20 @@ internal static class SelfCheckRunner
             [new ParsedTestUnit { Name = "file.js", Content = "module.exports = {};\n" }]);
         AssertEqual("unsupported-source-extension", ConformanceRunner.GetPreExecutionSkip(scriptUnit, "case.ts")?.Code, "js unit skip");
 
+        var rootedScriptUnit = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [new ParsedTestUnit { Name = "/file.js", Content = "module.exports = {};\n" }]);
+        AssertEqual("unsupported-source-extension", ConformanceRunner.GetPreExecutionSkip(rootedScriptUnit, "case.ts")?.Code, "rooted js unit skip");
+
         var outDirCollision = MakeParsedContainer(
             new Dictionary<string, string>(StringComparer.Ordinal) { ["outdir"] = "out" },
             [new ParsedTestUnit { Name = "out/index.ts", Content = "export const x = 1;\n" }]);
         AssertEqual("unit-collides-with-output-directory", ConformanceRunner.GetPreExecutionSkip(outDirCollision, "case.ts")?.Code, "outDir collision skip");
+
+        var rootedOutDirCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["outdir"] = "out" },
+            [new ParsedTestUnit { Name = "/out/index.ts", Content = "export const x = 1;\n" }]);
+        AssertEqual("unit-collides-with-output-directory", ConformanceRunner.GetPreExecutionSkip(rootedOutDirCollision, "case.ts")?.Code, "rooted outDir collision skip");
 
         var declarationDirCollision = MakeParsedContainer(
             new Dictionary<string, string>(StringComparer.Ordinal) { ["declarationdir"] = "types", ["declaration"] = "true" },
@@ -755,13 +843,14 @@ internal static class SelfCheckRunner
 
     private static ParsedTestContainer MakeParsedContainer(
         IReadOnlyDictionary<string, string> compilerSettings,
-        IReadOnlyList<ParsedTestUnit> units) => new()
+        IReadOnlyList<ParsedTestUnit> units,
+        IReadOnlyList<RawDirective>? directives = null) => new()
     {
         SourcePath = "selfcheck/case.ts",
         RawText = string.Empty,
         RawSha256 = "SELFCHECK",
         Units = units,
-        Directives = [],
+        Directives = directives ?? [],
         CompilerSettings = compilerSettings,
         GlobalOptions = compilerSettings,
         HasStructuralDirective = false,

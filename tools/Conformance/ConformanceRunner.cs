@@ -1042,8 +1042,22 @@ internal sealed class ConformanceRunner
             return null;
         }
 
-        var normalized = rawName.Trim().Replace('\\', '/');
-        if (normalized.StartsWith('/', StringComparison.Ordinal) ||
+        var trimmed = rawName.Trim();
+        var normalized = trimmed.Replace('\\', '/');
+        // Official fixtures use a single leading '/' for paths rooted at the virtual project root.
+        // Keep Windows rooted paths and UNC paths rejected; map one leading '/' into the project root.
+        if (trimmed.StartsWith('\\') ||
+            normalized.StartsWith("//", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (normalized.StartsWith('/', StringComparison.Ordinal))
+        {
+            normalized = normalized[1..];
+        }
+
+        if (string.IsNullOrEmpty(normalized) ||
             normalized.Contains(':', StringComparison.Ordinal) ||
             Path.IsPathRooted(normalized))
         {
