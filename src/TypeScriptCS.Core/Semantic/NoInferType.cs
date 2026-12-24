@@ -96,4 +96,3 @@ internal sealed class NoInferType(TsType inner) : TsType
         return seenPlaceholder;
     }
 }
-

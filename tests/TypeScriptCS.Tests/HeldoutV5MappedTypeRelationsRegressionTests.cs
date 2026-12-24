@@ -14,66 +14,66 @@ public sealed class HeldoutV5MappedTypeRelationsRegressionTests
             function f1<T>(x: T, k: keyof T) {
                 return x[k];
             }
-            
+
             function f2<T, K extends keyof T>(x: T, k: K) {
                 return x[k];
             }
-            
+
             function f3<T, U extends T>(x: T, y: U, k: keyof T) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f4<T, U extends T, K extends keyof T>(x: T, y: U, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f5<T, U extends T>(x: T, y: U, k: keyof U) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f6<T, U extends T, K extends keyof U>(x: T, y: U, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f10<T>(x: T, y: Partial<T>, k: keyof T) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f11<T, K extends keyof T>(x: T, y: Partial<T>, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f12<T, U extends T>(x: T, y: Partial<U>, k: keyof T) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f13<T, U extends T, K extends keyof T>(x: T, y: Partial<U>, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f20<T>(x: T, y: Readonly<T>, k: keyof T) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f21<T, K extends keyof T>(x: T, y: Readonly<T>, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f22<T, U extends T>(x: T, y: Readonly<U>, k: keyof T) {
                 x[k] = y[k];
                 y[k] = x[k];
             }
-            
+
             function f23<T, U extends T, K extends keyof T>(x: T, y: Readonly<U>, k: K) {
                 x[k] = y[k];
                 y[k] = x[k];
@@ -111,32 +111,32 @@ public sealed class HeldoutV5MappedTypeRelationsRegressionTests
             function f1<T>(x: T, k: keyof T) {
                 return x[k];
             }
-            
+
             function f2<T, K extends keyof T>(x: T, k: K) {
                 return x[k];
             }
-            
+
             function f10<T>(x: T, y: Partial<T>, k: keyof T) {
                 y[k] = x[k];
             }
-            
+
             function f20<T>(x: T, y: Readonly<T>, k: keyof T) {
                 x[k] = y[k];
             }
-            
+
             type Item = { name: string; };
             type ItemMap = { [x: string]: Item; };
-            
+
             function f50<T extends ItemMap>(obj: T, key: keyof T) {
                 let item: Item = obj[key];
                 return obj[key].name;
             }
-            
+
             function f51<T extends ItemMap, K extends keyof T>(obj: T, key: K) {
                 let item: Item = obj[key];
                 return obj[key].name;
             }
-            
+
             function f81<T, K extends keyof T>(t: T, k: K): Partial<T[K]> {
                 return t[k];
             }
@@ -195,5 +195,3 @@ public sealed class HeldoutV5MappedTypeRelationsRegressionTests
         }
     }
 }
-
-

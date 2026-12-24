@@ -130,4 +130,3 @@ public sealed class HeldoutV5BooleanBitwiseOperatorRegressionTests
         }
     }
 }
-

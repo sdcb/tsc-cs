@@ -78,4 +78,3 @@ public sealed class HeldoutV5ParameterPropertyBindingPatternRegressionTests
         }
     }
 }
-

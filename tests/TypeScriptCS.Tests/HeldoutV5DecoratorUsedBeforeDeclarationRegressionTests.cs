@@ -161,4 +161,3 @@ public sealed class HeldoutV5DecoratorUsedBeforeDeclarationRegressionTests
         }
     }
 }
-
