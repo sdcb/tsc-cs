@@ -12094,7 +12094,8 @@ public static class TypeRelations
         TsType rawSource,
         TsType rawTarget,
         HashSet<(TsType Source, TsType Target)> active,
-        int depth)
+        int depth,
+        bool eraseSignatureTypeParameters = true)
     {
         if (depth > 48)
         {
@@ -12135,8 +12136,12 @@ public static class TypeRelations
 
         if (source is TypeParameterType constrainedSourceParameter)
         {
-            return constrainedSourceParameter.ActualConstraint is not null &&
-                AreComparableDirectional(constrainedSourceParameter.ActualConstraint, target, active, depth + 1);
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // isRelatedToEx source TypeVariable case. Under the comparable relation an
+            // unconstrained source type parameter is related through `unknown`, just
+            // like one constrained explicitly to `unknown`.
+            var sourceConstraint = constrainedSourceParameter.ActualConstraint ?? PrimitiveType.Unknown;
+            return AreComparableDirectional(sourceConstraint, target, active, depth + 1);
         }
 
         if (target is TypeParameterType constrainedTargetParameter)
@@ -12239,7 +12244,12 @@ public static class TypeRelations
         {
             if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
             {
-                return AreFunctionsComparable(sourceFunction, targetFunction, active, depth + 1);
+                return AreFunctionsComparable(
+                    sourceFunction,
+                    targetFunction,
+                    active,
+                    depth + 1,
+                    eraseSignatureTypeParameters);
             }
 
             if (source is ConstructorType sourceConstructor && target is ConstructorType targetConstructor)
@@ -12248,7 +12258,8 @@ public static class TypeRelations
                     new FunctionType(sourceConstructor.Parameters, sourceConstructor.InstanceType),
                     new FunctionType(targetConstructor.Parameters, targetConstructor.InstanceType),
                     active,
-                    depth + 1);
+                    depth + 1,
+                    eraseSignatureTypeParameters);
             }
 
             if ((source is ArrayType or TupleType) && target is ObjectType targetArrayObject)
@@ -12517,17 +12528,28 @@ public static class TypeRelations
         FunctionType source,
         FunctionType target,
         HashSet<(TsType Source, TsType Target)> active,
-        int depth)
+        int depth,
+        bool eraseSignatureTypeParameters = true)
     {
         if (depth > 48)
         {
             return true;
         }
 
+        if (eraseSignatureTypeParameters)
+        {
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // signaturesRelatedTo/compareSignaturesRelated. The comparable relation erases
+            // generic call signature type parameters to `any` before comparing the shape.
+            source = EraseCallSignatureGenericsCore(source);
+            target = EraseCallSignatureGenericsCore(target);
+        }
+
         IReadOnlyList<ParameterType> sourceParameters = source.Parameters;
         IReadOnlyList<ParameterType> targetParameters = target.Parameters;
         TsType sourceReturn = source.ReturnType;
-        if (source.TypeParameters.Count > 0 || target.TypeParameters.Count > 0)
+        if (!eraseSignatureTypeParameters &&
+            (source.TypeParameters.Count > 0 || target.TypeParameters.Count > 0))
         {
             if (source.TypeParameters.Count != target.TypeParameters.Count)
             {
@@ -12618,10 +12640,12 @@ public static class TypeRelations
                 : targetHasRest ? targetParameters[^1] : null;
             if (sourceParameter is null || targetParameter is null)
             {
-                return false;
+                // Provenance: compareSignaturesRelated skips positions absent from one side;
+                // the min-argument arity check above still rejects extra required source parameters.
+                continue;
             }
 
-            if (!AreComparable(sourceParameter.Type, targetParameter.Type, active, depth + 1))
+            if (!AreCallbackTypesComparable(sourceParameter.Type, targetParameter.Type, active, depth + 1))
             {
                 return false;
             }
@@ -12638,6 +12662,25 @@ public static class TypeRelations
         int depth) =>
         AreComparableDirectional(source, target, active, depth) ||
         AreComparableDirectional(target, source, active, depth);
+
+    private static bool AreCallbackTypesComparable(
+        TsType rawSource,
+        TsType rawTarget,
+        HashSet<(TsType Source, TsType Target)> active,
+        int depth)
+    {
+        var source = MaterializeIfDeferred(rawSource);
+        var target = MaterializeIfDeferred(rawTarget);
+        if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
+        {
+            // Function-typed parameters use compareSignaturesRelated's callback path rather
+            // than the outer comparable relation, so their own generics are contextualized.
+            return AreFunctionsComparable(sourceFunction, targetFunction, active, depth, eraseSignatureTypeParameters: false) ||
+                AreFunctionsComparable(targetFunction, sourceFunction, active, depth, eraseSignatureTypeParameters: false);
+        }
+
+        return AreComparable(source, target, active, depth);
+    }
 
     private static bool TryGetNumber(LiteralType literal, out double value)
     {
