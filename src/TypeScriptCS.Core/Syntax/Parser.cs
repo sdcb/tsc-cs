@@ -5187,7 +5187,7 @@ public sealed class Parser
     private SyntaxKind ReScanSlashToken()
     {
         _hasBufferedNext = false;
-        var kind = _scanner.ReScanSlashToken();
+        var kind = _scanner.ReScanSlashToken(reportErrors: true);
         _current = _scanner.Token;
         return kind;
     }

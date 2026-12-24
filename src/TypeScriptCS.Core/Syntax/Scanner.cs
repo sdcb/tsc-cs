@@ -318,6 +318,7 @@ public sealed class Scanner
 
         if (terminated)
         {
+            var bodyEnd = position;
             position++;
             var flagsStart = position;
             while (position < _bytes.Length && IsRegularExpressionFlagPartAt(position, out var size))
@@ -328,6 +329,17 @@ public sealed class Scanner
             if (reportErrors)
             {
                 ValidateRegularExpressionFlags(flagsStart, position);
+                var hasUnicodeFlag = false;
+                for (var flagPosition = flagsStart; flagPosition < position; flagPosition++)
+                {
+                    if (_bytes[flagPosition] is (byte)'u' or (byte)'v')
+                    {
+                        hasUnicodeFlag = true;
+                        break;
+                    }
+                }
+
+                ValidateRegularExpressionEscapes(bodyStart, bodyEnd, hasUnicodeFlag);
             }
         }
         else
@@ -1828,6 +1840,79 @@ public sealed class Scanner
             }
 
             position += size;
+        }
+    }
+
+    private void ValidateRegularExpressionEscapes(int bodyStart, int bodyEnd, bool hasUnicodeFlag)
+    {
+        var position = bodyStart;
+        while (position < bodyEnd)
+        {
+            if (_bytes[position] != (byte)'\\')
+            {
+                position++;
+                continue;
+            }
+
+            if (position + 1 >= bodyEnd)
+            {
+                break;
+            }
+
+            if (_bytes[position + 1] != (byte)'u' ||
+                position + 2 >= bodyEnd ||
+                _bytes[position + 2] != (byte)'{')
+            {
+                // Skip the escaped byte so an escaped backslash cannot start a new escape.
+                position += 2;
+                continue;
+            }
+
+            var digitsStart = position + 3;
+            var digitsEnd = digitsStart;
+            var digitCount = 0;
+            ulong codePoint = 0;
+            var outOfRange = false;
+            while (digitsEnd < bodyEnd && IsAsciiHexDigit(_bytes[digitsEnd]))
+            {
+                if (digitCount < 8)
+                {
+                    codePoint = codePoint * 16 + (ulong)HexValue(_bytes[digitsEnd]);
+                    if (codePoint > 0x10FFFF)
+                    {
+                        outOfRange = true;
+                    }
+                }
+                else
+                {
+                    outOfRange = true;
+                }
+
+                digitCount++;
+                digitsEnd++;
+            }
+
+            if (digitCount > 0)
+            {
+                if (outOfRange)
+                {
+                    ReportError(
+                        1198,
+                        TextSpan.FromBounds(digitsStart, digitsEnd),
+                        DiagnosticMessages.Format(1198));
+                }
+
+                if (!hasUnicodeFlag)
+                {
+                    var escapeEnd = digitsEnd < bodyEnd && _bytes[digitsEnd] == (byte)'}' ? digitsEnd + 1 : digitsEnd;
+                    ReportError(
+                        1538,
+                        TextSpan.FromBounds(position, escapeEnd),
+                        DiagnosticMessages.Format(1538));
+                }
+            }
+
+            position = digitCount > 0 ? digitsEnd : position + 3;
         }
     }
 

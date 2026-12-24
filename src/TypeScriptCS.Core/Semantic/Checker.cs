@@ -1424,6 +1424,7 @@ public sealed partial class Checker
             }
 
             if (!isConstructor &&
+                declaration.ReturnType is not null &&
                 !ReturnTypeAllowsMissingValue(declaration.ReturnType, bodyReturnType) &&
                 bodyResult.Normals.Count > 0)
             {
