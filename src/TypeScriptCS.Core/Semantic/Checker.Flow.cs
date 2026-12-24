@@ -2524,59 +2524,449 @@ public sealed partial class Checker
         return PrimitiveType.Any;
     }
 
-    private static TsType NarrowTypeForTypePredicate(TsType type, TsType assertedType, bool whenTrue)
+    private static TsType NarrowTypeForTypePredicate(
+        TsType type,
+        TsType assertedType,
+        bool whenTrue,
+        int constraintDepth = 0)
     {
         type = TypeRelations.Materialize(type);
         assertedType = TypeRelations.Materialize(assertedType);
-        if (whenTrue)
+
+        // The pinned checker substitutes a union constraint for a generic reference before
+        // applying control-flow narrowing (getNarrowableTypeForReference). Predicates are one
+        // such narrowing context, so narrow the constraint itself instead of preserving a bare
+        // type parameter whose members can no longer be filtered.
+        if (constraintDepth < 16 &&
+            type is TypeParameterType { Constraint: not null } constrainedParameter)
         {
-            if (type is TypeParameterType)
+            var constraint = TypeRelations.Materialize(constrainedParameter.Constraint);
+            if (constraint is UnionType)
             {
-                return assertedType;
-            }
+                var narrowedConstraint = NarrowTypeForTypePredicate(
+                    constraint,
+                    assertedType,
+                    whenTrue,
+                    constraintDepth + 1);
+                if (whenTrue || IsFlowNeverType(narrowedConstraint))
+                {
+                    return narrowedConstraint;
+                }
 
-            if (type is UnionType union)
-            {
-                var kept = FlattenUnionMembers(union).Where(member => TypeRelations.IsAssignableTo(member, assertedType)).ToArray();
-                return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+                // Negation keeps the enclosing type-variable identity. Generic inference then
+                // retains the outer T, while DisplayName still reports the narrowed constraint
+                // (for example `undefined` in `if (!isBox(x)) unbox(x)` reports Box<T>).
+                return constrainedParameter.Narrow(narrowedConstraint);
             }
-
-            return assertedType;
         }
 
-        if (type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } or DeferredType)
+        if (whenTrue)
+        {
+            return NarrowTypeForTypePredicateTrue(type, assertedType);
+        }
+
+        var trueType = NarrowTypeForTypePredicateTrue(type, assertedType);
+        return FilterFlowType(type, member => !IsFlowTypeSubsetOf(member, trueType));
+    }
+
+    // Provenance: internal/checker/flow.go getNarrowedTypeWorker. First retain or select the
+    // directly related constituents, then intersect generic constituents whose constraints allow
+    // the asserted type. If no constituent matched, fall back to the most specific assignable
+    // type or a structural intersection rather than replacing the current type wholesale.
+    private static TsType NarrowTypeForTypePredicateTrue(TsType type, TsType candidate)
+    {
+        type = TypeRelations.Materialize(type);
+        candidate = TypeRelations.Materialize(candidate);
+        if (IsFlowAnyType(type) || IsFlowUnknownType(type))
+        {
+            return candidate;
+        }
+
+        if (FlowTypesMatch(type, candidate))
         {
             return type;
         }
 
-        if (type is TypeParameterType { Constraint: not null } parameter)
+        var candidateMembers = candidate is UnionType candidateUnion
+            ? FlattenUnionMembers(candidateUnion).ToArray()
+            : [candidate];
+        var narrowedMembers = new List<TsType>(candidateMembers.Length);
+        foreach (var candidateMember in candidateMembers)
         {
-            var remaining = ExcludeAssignable(parameter.Constraint, assertedType);
-            return remaining is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(remaining);
+            var directlyRelated = MapTypePredicateCandidate(type, candidateMember);
+            if (!IsFlowNeverType(directlyRelated))
+            {
+                narrowedMembers.Add(directlyRelated);
+                continue;
+            }
+
+            var instantiableRelated = MapInstantiablePredicateCandidate(type, candidateMember);
+            if (!IsFlowNeverType(instantiableRelated))
+            {
+                narrowedMembers.Add(instantiableRelated);
+            }
         }
 
-        return ExcludeAssignable(type, assertedType);
+        var narrowed = CombineFlowTypes(narrowedMembers);
+        if (!IsFlowNeverType(narrowed))
+        {
+            return narrowed;
+        }
+
+        if (TypeRelations.IsAssignableTo(candidate, type))
+        {
+            return candidate;
+        }
+
+        if (TypeRelations.IsAssignableTo(type, candidate))
+        {
+            return type;
+        }
+
+        return IntersectFlowTypes(type, candidate);
     }
 
-    private static TsType ExcludeAssignable(TsType type, TsType excluded)
+    private static TsType MapTypePredicateCandidate(TsType type, TsType candidate)
     {
         type = TypeRelations.Materialize(type);
-        excluded = TypeRelations.Materialize(excluded);
-        if (type is TypeParameterType { Constraint: not null } parameter)
+        if (type is not UnionType union)
         {
-            return ExcludeAssignable(parameter.Constraint, excluded);
+            return MapTypePredicateConstituent(type, candidate);
         }
 
+        var mapped = new List<TsType>();
+        foreach (var member in FlattenUnionMembers(union))
+        {
+            var narrowed = MapTypePredicateConstituent(member, candidate);
+            if (!IsFlowNeverType(narrowed))
+            {
+                mapped.Add(narrowed);
+            }
+        }
+
+        return CombineFlowTypes(mapped);
+    }
+
+    private static TsType MapTypePredicateConstituent(TsType member, TsType candidate)
+    {
+        member = TypeRelations.Materialize(member);
+        candidate = TypeRelations.Materialize(candidate);
+        if (IsPredicateSubtypeOf(member, candidate))
+        {
+            return member;
+        }
+
+        return IsPredicateSubtypeOf(candidate, member)
+            ? candidate
+            : PrimitiveType.Never;
+    }
+
+    // The pinned flow checker uses the subtype relation (not plain assignability) when picking
+    // the more specific constituent. In particular, subtype requires every optional target
+    // property to be present on a named source type; this prevents a base interface from
+    // replacing a richer union constituent that actually carries a predicate's properties.
+    private static bool IsPredicateSubtypeOf(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (ReferenceEquals(source, target) || IsFlowNeverType(source))
+        {
+            return true;
+        }
+
+        if (target is UnionType targetUnion)
+        {
+            return FlattenUnionMembers(targetUnion)
+                .Any(member => IsPredicateSubtypeOf(source, member));
+        }
+
+        if (target is IntersectionType targetIntersection)
+        {
+            return targetIntersection.Types.All(member => IsPredicateSubtypeOf(source, member));
+        }
+
+        if (!TypeRelations.IsAssignableTo(source, target))
+        {
+            return false;
+        }
+
+        if (!RequiresPredicateSourceProperties(source) || target is not ObjectType targetObject)
+        {
+            return true;
+        }
+
+        foreach (var property in targetObject.Properties)
+        {
+            if (!HasPredicateProperty(source, property.Name))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool RequiresPredicateSourceProperties(TsType source) =>
+        source switch
+        {
+            ObjectType { Name: null } => false,
+            ObjectType { IsArrayDerived: true } or ArrayType or TupleType => false,
+            _ => true,
+        };
+
+    private static bool HasPredicateProperty(TsType rawType, string propertyName)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType obj => obj.Properties.Any(property => property.Name == propertyName),
+            IntersectionType intersection => intersection.Types.Any(member => HasPredicateProperty(member, propertyName)),
+            UnionType union => union.Types.All(member => HasPredicateProperty(member, propertyName)),
+            TypeParameterType { Constraint: not null } parameter =>
+                HasPredicateProperty(parameter.Constraint, propertyName),
+            TypeParameterType { ActualConstraint: not null } parameter =>
+                HasPredicateProperty(parameter.ActualConstraint, propertyName),
+            _ => false,
+        };
+    }
+
+    private static TsType MapInstantiablePredicateCandidate(TsType rawType, TsType candidate)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var members = type is UnionType union
+            ? FlattenUnionMembers(union).ToArray()
+            : [type];
+        var mapped = new List<TsType>();
+        foreach (var member in members)
+        {
+            var instantiable = TypeRelations.Materialize(member);
+            if (!IsPredicateInstantiable(instantiable))
+            {
+                continue;
+            }
+
+            var constraint = GetPredicateBaseConstraint(instantiable, depth: 0);
+            if (constraint is null || IsPredicateSubtypeOf(candidate, constraint))
+            {
+                mapped.Add(IntersectFlowTypes(instantiable, candidate));
+            }
+        }
+
+        return CombineFlowTypes(mapped);
+    }
+
+    private static bool IsPredicateInstantiable(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if ((TypeFlagsClassifier.GetFlags(type) & TypeFlags.Instantiable) != TypeFlags.None)
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(IsPredicateInstantiable),
+            IntersectionType intersection => intersection.Types.Any(IsPredicateInstantiable),
+            _ => false,
+        };
+    }
+
+    private static TsType? GetPredicateBaseConstraint(TsType rawType, int depth)
+    {
+        if (depth >= 16)
+        {
+            return null;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case TypeParameterType parameter:
+                var constraint = parameter.ActualConstraint ?? parameter.Constraint;
+                return constraint is null ? null : TypeRelations.Materialize(constraint);
+            case IntersectionType intersection:
+                var constraints = new List<TsType>();
+                foreach (var member in intersection.Types)
+                {
+                    if (GetPredicateBaseConstraint(member, depth + 1) is { } memberConstraint)
+                    {
+                        constraints.Add(memberConstraint);
+                    }
+                    else if (!IsPredicateInstantiable(member))
+                    {
+                        constraints.Add(TypeRelations.Materialize(member));
+                    }
+                }
+
+                return constraints.Count == 0 ? null : IntersectFlowTypes(constraints.ToArray());
+            default:
+                return null;
+        }
+    }
+
+    private static TsType FilterFlowType(TsType rawType, Func<TsType, bool> predicate)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not UnionType union)
+        {
+            return predicate(type) ? type : PrimitiveType.Never;
+        }
+
+        var sourceMembers = FlattenUnionMembers(union).ToArray();
+        var kept = new List<TsType>(sourceMembers.Length);
+        foreach (var member in sourceMembers)
+        {
+            if (predicate(member))
+            {
+                kept.Add(member);
+            }
+        }
+
+        return kept.Count == sourceMembers.Length ? type : CombineFlowTypes(kept);
+    }
+
+    // Provenance: internal/checker/relater.go isTypeSubsetOf. This is deliberately source-set
+    // membership rather than assignability: `any` is assignable to `string`, but is not a subset
+    // of the narrowed true branch for `x is string` and must survive negation.
+    private static bool IsFlowTypeSubsetOf(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (FlowTypesMatch(source, target) || IsFlowNeverType(source))
+        {
+            return true;
+        }
+
+        return target is UnionType targetUnion &&
+            IsFlowTypeSubsetOfUnion(source, FlattenUnionMembers(targetUnion).ToArray());
+    }
+
+    private static bool IsFlowTypeSubsetOfUnion(TsType source, TsType[] targetMembers)
+    {
+        if (source is UnionType sourceUnion)
+        {
+            foreach (var member in FlattenUnionMembers(sourceUnion))
+            {
+                if (!IsFlowTypeSubsetOfUnion(member, targetMembers))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (source is EnumType { IsNumeric: true } &&
+            targetMembers.Any(static member => member is PrimitiveType { DisplayName: "number" }))
+        {
+            return true;
+        }
+
+        return targetMembers.Any(member => FlowTypesMatch(source, member));
+    }
+
+    private static bool IsFlowNeverType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type.IsNever || type is UnionType { Types.Count: 0 };
+    }
+
+    // A syntax-level union such as `any | string` retains a UnionType envelope whose single
+    // member is `any` (the same is true for `unknown`). The pinned checker canonicalizes those
+    // to the intrinsic type, so predicate narrowing must inspect the classified kind rather than
+    // only matching PrimitiveType instances.
+    private static bool IsFlowAnyType(TsType rawType) =>
+        (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(rawType)) & TypeFlags.Any) != TypeFlags.None;
+
+    private static bool IsFlowUnknownType(TsType rawType) =>
+        (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(rawType)) & TypeFlags.Unknown) != TypeFlags.None;
+
+    private static TsType IntersectFlowTypes(params TsType[] types)
+    {
+        if (types.Length == 0)
+        {
+            return PrimitiveType.Unknown;
+        }
+
+        return SimplifyPredicateIntersection(IntersectionType.CreateNormalized(types));
+    }
+
+    private static TsType SimplifyPredicateIntersection(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
         if (type is UnionType union)
         {
-            var kept = FlattenUnionMembers(union)
-                .Where(member => !TypeRelations.IsAssignableTo(member, excluded))
-                .ToArray();
-            return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
+            var sourceMembers = FlattenUnionMembers(union).ToArray();
+            var changed = false;
+            var simplifiedMembers = new List<TsType>(sourceMembers.Length);
+            foreach (var member in sourceMembers)
+            {
+                var simplified = SimplifyPredicateIntersection(member);
+                changed |= !ReferenceEquals(simplified, member);
+                if (!IsFlowNeverType(simplified))
+                {
+                    simplifiedMembers.Add(simplified);
+                }
+            }
+
+            return changed || simplifiedMembers.Count != union.Types.Count
+                ? CombineFlowTypes(simplifiedMembers)
+                : type;
         }
 
-        return TypeRelations.IsAssignableTo(type, excluded) ? PrimitiveType.Never : type;
+        return type is IntersectionType intersection &&
+            IsDisjointPredicateIntersection(intersection.Types)
+            ? PrimitiveType.Never
+            : type;
     }
+
+    private static bool IsDisjointPredicateIntersection(IReadOnlyList<TsType> members)
+    {
+        var includes = TypeFlags.None;
+        foreach (var rawMember in members)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is IntersectionType nested)
+            {
+                if (IsDisjointPredicateIntersection(nested.Types))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            var flags = TypeFlagsClassifier.GetFlags(member) & TypeFlags.IncludesMask;
+            if ((flags & TypeFlags.Unknown) != TypeFlags.None)
+            {
+                continue;
+            }
+
+            includes |= flags;
+        }
+
+        const TypeFlags disjointDomains = TypeFlags.DisjointDomains;
+        if (TypeRelations.StrictNullChecks &&
+            (includes & TypeFlags.Nullable) != TypeFlags.None &&
+            (includes & (TypeFlags.Object | TypeFlags.NonPrimitive)) != TypeFlags.None)
+        {
+            return true;
+        }
+
+        return HasDisjointDomain(includes, TypeFlags.NonPrimitive, disjointDomains) ||
+            HasDisjointDomain(includes, TypeFlags.StringLike, disjointDomains) ||
+            HasDisjointDomain(includes, TypeFlags.NumberLike, disjointDomains) ||
+            HasDisjointDomain(includes, TypeFlags.BigIntLike, disjointDomains) ||
+            HasDisjointDomain(includes, TypeFlags.ESSymbolLike, disjointDomains) ||
+            HasDisjointDomain(includes, TypeFlags.VoidLike, disjointDomains);
+    }
+
+    private static bool HasDisjointDomain(
+        TypeFlags includes,
+        TypeFlags domain,
+        TypeFlags disjointDomains) =>
+        (includes & domain) != TypeFlags.None &&
+        (includes & (disjointDomains & ~domain)) != TypeFlags.None;
 
     private static IEnumerable<TsType> FlattenUnionMembers(TsType rawType, int depth = 0)
     {
