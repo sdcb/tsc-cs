@@ -7295,6 +7295,7 @@ public static class TypeRelations
         private readonly HashSet<TsType> _identityActive = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<TypeInstantiationIdentity> _activeInstantiationIdentities = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<ObjectType> _activeObjects = new(ReferenceEqualityComparer.Instance);
+        private Dictionary<TsType, bool>? _identityPresence;
 
         internal TsType[] ApplyAll(IReadOnlyList<TsType> types)
         {
@@ -7405,10 +7406,20 @@ public static class TypeRelations
 
         private TsType ApplyCore(TsType type)
         {
-            if (type is not TypeParameterType && type is not InferTypePlaceholder &&
-                !TypeSubstitutionHelpers.ContainsIdentity(type, mapping, _identityActive, 0))
+            if (type is not TypeParameterType && type is not InferTypePlaceholder)
             {
-                return type;
+                var identityPresence = _identityPresence ??=
+                    new Dictionary<TsType, bool>(ReferenceEqualityComparer.Instance);
+                if (!identityPresence.TryGetValue(type, out var containsIdentity))
+                {
+                    containsIdentity = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, _identityActive, 0);
+                    identityPresence[type] = containsIdentity;
+                }
+
+                if (!containsIdentity)
+                {
+                    return type;
+                }
             }
 
             switch (type)
