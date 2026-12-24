@@ -481,6 +481,21 @@ public sealed class InterfaceSymbol : TypeSymbol
         bool preferLibraryTypes)
     {
         var properties = new List<TsProperty>(primary.Properties);
+        HashSet<string>? ownPropertyNames = null;
+        if (primary.OwnPropertyNames is not null || additional.OwnPropertyNames is not null)
+        {
+            ownPropertyNames = new HashSet<string>(StringComparer.Ordinal);
+            if (primary.OwnPropertyNames is not null)
+            {
+                ownPropertyNames.UnionWith(primary.OwnPropertyNames);
+            }
+
+            if (additional.OwnPropertyNames is not null)
+            {
+                ownPropertyNames.UnionWith(additional.OwnPropertyNames);
+            }
+        }
+
         foreach (var property in additional.Properties)
         {
             var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
@@ -491,6 +506,16 @@ public sealed class InterfaceSymbol : TypeSymbol
             }
 
             var existingProperty = properties[existingIndex];
+            if (additional.OwnPropertyNames?.Contains(property.Name) == true &&
+                primary.OwnPropertyNames?.Contains(property.Name) != true)
+            {
+                // An own member from a later merged interface declaration overrides a member
+                // inherited from an earlier declaration's base interface (for example
+                // NodeListOf<TNode>.[Symbol.iterator] overriding NodeList.[Symbol.iterator]).
+                properties[existingIndex] = property;
+                continue;
+            }
+
             var existingOverloads = TypeResolver.GetMethodOverloads(existingProperty.Type);
             var incomingOverloads = TypeResolver.GetMethodOverloads(property.Type);
             if (existingOverloads is not null &&
@@ -520,7 +545,8 @@ public sealed class InterfaceSymbol : TypeSymbol
             properties,
             [.. primary.IndexSignatures, .. additional.IndexSignatures],
             [.. primary.CallSignatures, .. additional.CallSignatures],
-            [.. primary.ConstructSignatures, .. additional.ConstructSignatures]);
+            [.. primary.ConstructSignatures, .. additional.ConstructSignatures],
+            OwnPropertyNames: ownPropertyNames);
     }
 }
 

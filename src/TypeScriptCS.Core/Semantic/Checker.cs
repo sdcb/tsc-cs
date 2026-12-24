@@ -385,6 +385,12 @@ public sealed partial class Checker
 
             if (existing is InterfaceSymbol && symbol is InterfaceSymbol)
             {
+                // Standalone checker paths used for bundled libraries must also preserve
+                // later interface declarations (for example lib.dom's two URLSearchParams
+                // declarations) instead of discarding them on duplicate type symbols.
+                ((InterfaceSymbol)existing).AddMergedDeclaration(
+                    ((InterfaceSymbol)symbol).Declaration,
+                    ((InterfaceSymbol)symbol).Resolver);
                 return;
             }
 

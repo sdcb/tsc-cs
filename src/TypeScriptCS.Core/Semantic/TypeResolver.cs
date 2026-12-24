@@ -242,7 +242,8 @@ internal sealed record ResolvedObjectMembers(
     IReadOnlyList<IndexSignatureType> IndexSignatures,
     IReadOnlyList<FunctionType> CallSignatures,
     IReadOnlyList<ConstructorType> ConstructSignatures,
-    bool IsProvisional = false)
+    bool IsProvisional = false,
+    IReadOnlySet<string>? OwnPropertyNames = null)
 {
     public static readonly ResolvedObjectMembers Empty = new([], [], [], []);
 
@@ -3191,7 +3192,10 @@ public sealed class TypeResolver
                 resolvedProperties,
                 resolvedIndexSignatures,
                 resolvedCallSignatures,
-                resolvedConstructSignatures);
+                resolvedConstructSignatures,
+                OwnPropertyNames: own.Properties
+                    .Select(static property => property.Name)
+                    .ToHashSet(StringComparer.Ordinal));
         }
         finally
         {
@@ -4504,7 +4508,12 @@ public sealed class TypeResolver
             var candidate = TypeRelations.Materialize(rawCandidate);
             if (candidate.IsAny || candidate is ErrorType)
             {
-                return PrimitiveType.Any;
+                // A union parameter can traverse a constituent that does not match the
+                // argument's matching union member (for example IteratorResult<T, any>'s
+                // return branch versus IteratorYieldResult<Element>), yielding a spurious
+                // any candidate alongside the real inferred element type. Keep the any
+                // fallback only when no specific candidate was inferred.
+                continue;
             }
 
             if (!unique.Any(existing =>
