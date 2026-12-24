@@ -2436,6 +2436,15 @@ internal sealed partial class ModuleBinder
     {
         if (edge.Resolution is not null && Context.GetModule(edge.Resolution.FilePath) is { } target)
         {
+            // Provenance: pinned typescript-go module resolution treats an ambient module
+            // declaration in a resolved script .d.ts (for example @types/chai's
+            // `declare module "chai" { export = ... }`) as the module target instead of
+            // reporting the containing declaration file as a non-module.
+            if (!target.Syntax.IsExternalModule && Context.GetAmbientModule(edge.Specifier) is { } ambient)
+            {
+                return ambient;
+            }
+
             return target;
         }
 
