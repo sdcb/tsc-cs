@@ -5126,6 +5126,52 @@ public sealed partial class Checker
             return new UnionType(union.Types.Select(member => UnwrapAwaitType(member, depth + 1)));
         }
 
+        if (type is IntersectionType intersection)
+        {
+            var awaitedMembers = new List<TsType>();
+            CollectIntersectionAwaitedTypes(intersection, awaitedMembers, depth);
+            if (awaitedMembers.Count > 0)
+            {
+                return awaitedMembers.Count == 1
+                    ? awaitedMembers[0]
+                    : IntersectionType.CreateNormalized(awaitedMembers);
+            }
+        }
+
+        if (TryGetPromiseAwaitType(type, out var awaitedType))
+        {
+            return UnwrapAwaitType(awaitedType, depth + 1);
+        }
+
+        return type;
+    }
+
+    private static void CollectIntersectionAwaitedTypes(TsType rawType, List<TsType> awaitedMembers, int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is IntersectionType nestedIntersection)
+        {
+            foreach (var member in nestedIntersection.Types)
+            {
+                CollectIntersectionAwaitedTypes(member, awaitedMembers, depth + 1);
+            }
+
+            return;
+        }
+
+        if (TryGetPromiseAwaitType(type, out var awaitedType))
+        {
+            awaitedMembers.Add(UnwrapAwaitType(awaitedType, depth + 1));
+        }
+    }
+
+    private static bool TryGetPromiseAwaitType(TsType type, out TsType awaitedType)
+    {
         if (type is ObjectType { Name: { } name } promise)
         {
             var genericStart = name.IndexOf('<');
@@ -5136,12 +5182,14 @@ public sealed partial class Checker
                 var awaited = arguments.Values.FirstOrDefault();
                 if (awaited is not null)
                 {
-                    return UnwrapAwaitType(awaited, depth + 1);
+                    awaitedType = awaited;
+                    return true;
                 }
             }
         }
 
-        return type;
+        awaitedType = type;
+        return false;
     }
 
     private TsType CheckYieldExpression(YieldExpressionSyntax expression, TsType? contextualType = null)
