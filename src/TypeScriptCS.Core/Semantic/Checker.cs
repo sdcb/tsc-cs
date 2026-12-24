@@ -99,6 +99,7 @@ public sealed partial class Checker
     private int _functionNestingDepth;
     private bool _inGeneratorFunction;
     private bool _currentGeneratorHasReturnType;
+    private bool _topLevelBindingPatternValuesRegistered;
     private int _suppressYieldImplicitAnyDepth;
     private JsxPragmas? _jsxPragmas;
     private bool _jsxImplicitImportResolved;
@@ -108,6 +109,7 @@ public sealed partial class Checker
     private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<TsProperty>> _classStaticMemberCache = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
@@ -203,7 +205,7 @@ public sealed partial class Checker
             if (!isBundledLibrary)
             {
                 ResolveTopLevelTypeAliases();
-                RegisterTopLevelBindingPatternValues();
+                EnsureTopLevelBindingPatternValuesRegistered();
                 ResolveTopLevelValueTypes();
                 ResolveTopLevelInterfaces();
                 CheckClassDeclarations();
@@ -645,6 +647,21 @@ public sealed partial class Checker
             return;
         }
 
+        if (_module is not null)
+        {
+            // Imported symbols can be resolved before this module reaches Check(). Register
+            // destructured top-level bindings first so exported initializers and their nested
+            // arrows resolve against the same lexical names as ordinary checking.
+            EnsureTopLevelBindingPatternValuesRegistered();
+        }
+
+        if (_predeclaredLexicalTypeResolvers.TryGetValue(symbol, out var lexicalTypeResolver))
+        {
+            symbol.IsTypeResolved = true;
+            symbol.Type = lexicalTypeResolver();
+            return;
+        }
+
         symbol.IsTypeResolved = true;
         ResolveValueSymbolTypeCore(symbol, topLevel);
         if (symbol.HasMergedNamespaces)
@@ -917,6 +934,13 @@ public sealed partial class Checker
             case ValueResolutionStatus.Found when resolution.Owner is not null && resolution.Symbol is not null:
                 resolution.Owner.Module.Checker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
                 imported.Type = resolution.Symbol.Type;
+                if (IsOpaqueExportEqualsNamespaceProperty(resolution.Symbol) &&
+                    TryResolveExportEqualsNamespaceMember(resolution.Owner, imported.ExportName) is { } member)
+                {
+                    member.Owner.Module.Checker.ResolveValueSymbolType(member.Symbol, topLevel: false);
+                    imported.Type = member.Symbol.Type;
+                }
+
                 break;
             case ValueResolutionStatus.SyntheticDefault when resolution.Owner is not null:
                 imported.Type = new ModuleNamespaceType(
@@ -952,6 +976,50 @@ public sealed partial class Checker
         }
     }
 
+    // Export-assignment namespaces expose synthetic runtime members. The module binder creates
+    // placeholder `any` properties for callable/class members; recover the declared member from
+    // the nested namespace binder so imported callbacks retain their real signatures.
+    private static bool IsOpaqueExportEqualsNamespaceProperty(ValueSymbol symbol) =>
+        TypeRelations.Materialize(symbol.Type) is PrimitiveType { IsAny: true } &&
+        symbol.VariableDeclaration is null &&
+        symbol.FunctionDeclaration is null &&
+        symbol.ClassDeclaration is null &&
+        symbol.EnumDeclaration is null &&
+        symbol.ExportExpressionDeclaration is null &&
+        symbol is not ImportedValueSymbol and not NamespaceValueSymbol;
+
+    private static (ModuleBinder Owner, ValueSymbol Symbol)? TryResolveExportEqualsNamespaceMember(
+        ModuleBinder owner,
+        string exportName)
+    {
+        foreach (var statement in owner.Module.Syntax.Statements)
+        {
+            if (statement is not ExportAssignmentSyntax
+                {
+                    IsExportEquals: true,
+                    Expression: IdentifierExpressionSyntax identifier,
+                })
+            {
+                continue;
+            }
+
+            var namespaceBinder = owner.GetNestedNamespaceBinder(identifier.Value);
+            if (namespaceBinder is null)
+            {
+                continue;
+            }
+
+            var lookup = namespaceBinder.ResolveExportCore(exportName, new HashSet<ExportLookupKey>());
+            if (lookup.Status == ExportLookupStatus.Found &&
+                lookup.Binding is { Owner: { } memberOwner, ValueSymbol: { } member })
+            {
+                return (memberOwner, member);
+            }
+        }
+
+        return null;
+    }
+
     private TsType ResolveValueForTypeQuery(ValueSymbol symbol)
     {
         if (!symbol.IsTypeResolved)
@@ -972,17 +1040,13 @@ public sealed partial class Checker
         environment = resolvedEnvironment;
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var runtimeParameterIndex = 0;
-        var parameters = declaration.Parameters
+        var parameters = TypeResolver.GetRuntimeParameters(declaration.Parameters)
             .Select(parameter =>
             {
-                var isThisParameter = parameter.Name.Value == "this";
-                var contextualParameter = !isThisParameter && contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
+                var contextualParameter = contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
                     ? contextualType.Parameters[runtimeParameterIndex]
                     : null;
-                if (!isThisParameter)
-                {
-                    runtimeParameterIndex++;
-                }
+                runtimeParameterIndex++;
 
                 var parameterType = parameter.Type is not null
                     ? _resolver.ResolveType(parameter.Type, resolvedEnvironment)
@@ -1131,7 +1195,7 @@ public sealed partial class Checker
                     if (assigned && initializerType is not null)
                     {
                         var targetType = symbol.Type;
-                        var flowType = WidenForAssignment(initializerType, targetType);
+                        var flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
                         if (TypeRelations.Materialize(initializerType).IsAny ||
                             !TypeRelations.IsAssignableTo(initializerType, targetType))
                         {
@@ -1434,14 +1498,26 @@ public sealed partial class Checker
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var functionScope = _localScopes.Peek();
         var functionFlow = new FlowState();
+        var runtimeParameterOffset = 0;
+        if (declaration.Parameters.Count > 0 &&
+            declaration.Parameters[0].Name is IdentifierNameSyntax { Value: "this" })
+        {
+            var thisParameter = declaration.Parameters[0];
+            runtimeParameterOffset = 1;
+            var explicitThisType = thisParameter.Type is not null
+                ? _resolver.ResolveType(thisParameter.Type, environment)
+                : PrimitiveType.Any;
+            BindParameterPattern(thisParameter.Name, explicitThisType, functionScope, functionFlow);
+        }
+
         for (var i = 0; i < parameters.Parameters.Count; i++)
         {
             var parameter = parameters.Parameters[i];
-            var parameterSyntax = declaration.Parameters[i];
+            var parameterSyntax = declaration.Parameters[i + runtimeParameterOffset];
             BindParameterPattern(parameterSyntax.Name, parameter.Type, functionScope, functionFlow);
         }
 
-        PushBlockScopes(declaration.Body, isFunctionBody: true);
+        PushBlockScopes(declaration.Body, isFunctionBody: true, lexicalTypeEnvironment: environment);
         Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
         try
         {
@@ -1693,7 +1769,11 @@ public sealed partial class Checker
                         break;
                     }
 
-                    PushBlockScopes(block, reportConflicts: false, recordEnumSymbols: false);
+                    PushBlockScopes(
+                        block,
+                        reportConflicts: false,
+                        recordEnumSymbols: false,
+                        lexicalTypeEnvironment: typeEnvironment);
                     try
                     {
                         foreach (var child in block.Statements)
@@ -1867,6 +1947,11 @@ public sealed partial class Checker
                             nestedClassName.Span,
                             2567);
                     }
+                    else if (TryLookupLocalValue(nestedClassName.Value, out var predeclaredClassValue) &&
+                        ReferenceEquals(predeclaredClassValue.ClassDeclaration, nestedClass))
+                    {
+                        _flow.Assigned[predeclaredClassValue] = true;
+                    }
                     else if (!TryLookupLocalValue(nestedClassName.Value, out _))
                     {
                         var classValue = new ValueSymbol(nestedClassName.Value, nestedClassName.Span)
@@ -1935,7 +2020,8 @@ public sealed partial class Checker
         BlockSyntax block,
         bool reportConflicts = true,
         bool recordEnumSymbols = true,
-        bool isFunctionBody = false)
+        bool isFunctionBody = false,
+        IReadOnlyDictionary<string, TsType>? lexicalTypeEnvironment = null)
     {
         var valueScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
         var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
@@ -1948,10 +2034,21 @@ public sealed partial class Checker
 
         try
         {
-            PredeclareBlockDeclarations(block, valueScope, typeScope, reportConflicts, recordEnumSymbols);
+            PredeclareBlockDeclarations(
+                block,
+                valueScope,
+                typeScope,
+                reportConflicts,
+                recordEnumSymbols,
+                lexicalTypeEnvironment);
         }
         catch
         {
+            foreach (var symbol in valueScope.Values)
+            {
+                _predeclaredLexicalTypeResolvers.Remove(symbol);
+            }
+
             _functionBodyValueScopes.Remove(valueScope);
             _localTypeScopes.Pop();
             _localScopes.Pop();
@@ -1963,6 +2060,14 @@ public sealed partial class Checker
     {
         _localTypeScopes.Pop();
         var valueScope = _localScopes.Pop();
+        if (_predeclaredLexicalTypeResolvers.Count > 0)
+        {
+            foreach (var symbol in valueScope.Values)
+            {
+                _predeclaredLexicalTypeResolvers.Remove(symbol);
+            }
+        }
+
         _functionBodyValueScopes.Remove(valueScope);
     }
 
@@ -2017,8 +2122,10 @@ public sealed partial class Checker
         Dictionary<string, ValueSymbol> valueScope,
         Dictionary<string, TypeSymbol> typeScope,
         bool reportConflicts,
-        bool recordEnumSymbols)
+        bool recordEnumSymbols,
+        IReadOnlyDictionary<string, TsType>? blockTypeEnvironment = null)
     {
+        var declarationEnvironment = blockTypeEnvironment ?? CurrentTypeEnvironment;
         foreach (var statement in block.Statements)
         {
             switch (statement)
@@ -2046,6 +2153,196 @@ public sealed partial class Checker
             {
                 ResolveValueSymbolType(symbol, topLevel: false);
             }
+        }
+
+        // ECMAScript lexical declarations bind their names for the whole block. Keep their
+        // inferred types lazy until a declaration is checked or an earlier closure refers to
+        // the binding, so forward references resolve without moving initialization or flow.
+        foreach (var statement in block.Statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax
+                {
+                    DeclarationList:
+                    {
+                        DeclarationKind: SyntaxKind.ConstKeyword or SyntaxKind.LetKeyword or SyntaxKind.UsingKeyword,
+                    } declarationList,
+                } variableStatement:
+                    foreach (var declaration in declarationList.Declarations)
+                    {
+                        PredeclareBlockLexicalBinding(
+                            declaration,
+                            declarationList.DeclarationKind,
+                            variableStatement.Modifiers,
+                            valueScope,
+                            declarationEnvironment);
+                    }
+
+                    break;
+                case ClassDeclarationSyntax { Name: { } className } classDeclaration:
+                    valueScope.TryAdd(className.Value, new ValueSymbol(className.Value, className.Span)
+                    {
+                        Modifiers = classDeclaration.Modifiers,
+                        DeclarationKind = SyntaxKind.ClassKeyword,
+                        ClassDeclaration = classDeclaration,
+                        Type = PrimitiveType.Any,
+                        IsTypeResolved = true,
+                    });
+                    break;
+            }
+        }
+    }
+
+    private void PredeclareBlockLexicalBinding(
+        VariableDeclarationSyntax declaration,
+        SyntaxKind declarationKind,
+        SyntaxModifiers modifiers,
+        Dictionary<string, ValueSymbol> valueScope,
+        IReadOnlyDictionary<string, TsType> declarationEnvironment)
+    {
+        var isConst = declarationKind == SyntaxKind.ConstKeyword;
+        if (declaration.Name is IdentifierNameSyntax identifier)
+        {
+            var symbol = new ValueSymbol(identifier.Value, identifier.Span)
+            {
+                Modifiers = modifiers,
+                IsConst = isConst,
+                DeclarationKind = declarationKind,
+                VariableDeclaration = declaration,
+                Type = PrimitiveType.Any,
+                IsTypeResolved = false,
+            };
+            if (valueScope.TryAdd(identifier.Value, symbol))
+            {
+                _predeclaredLexicalTypeResolvers[symbol] = () =>
+                    ResolvePredeclaredLexicalBindingType(declaration, isConst, declarationEnvironment);
+            }
+
+            return;
+        }
+
+        if (declaration.Name is not (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax))
+        {
+            return;
+        }
+
+        TsType? sourceType = null;
+        TsType ResolveSourceType() => sourceType ??=
+            ResolvePredeclaredLexicalPatternSourceType(declaration, declarationEnvironment);
+
+        void VisitPattern(NameSyntax pattern, Func<TsType, TsType> project)
+        {
+            if (pattern is ObjectBindingPatternSyntax objectPattern)
+            {
+                foreach (var element in objectPattern.Elements)
+                {
+                    var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
+                    var hasDefault = element.Initializer is not null;
+                    VisitPattern(element.Name, type =>
+                    {
+                        var elementType = ResolveObjectBindingElementType(project(type), propertyName);
+                        return hasDefault ? RemoveUndefinedType(elementType) : elementType;
+                    });
+                }
+
+                return;
+            }
+
+            if (pattern is ArrayBindingPatternSyntax arrayPattern)
+            {
+                for (var index = 0; index < arrayPattern.Elements.Count; index++)
+                {
+                    var element = arrayPattern.Elements[index];
+                    var elementIndex = index;
+                    var hasDefault = element.Initializer is not null;
+                    VisitPattern(element.Name, type =>
+                    {
+                        var elementType = ResolveArrayBindingElementType(project(type), elementIndex);
+                        return hasDefault ? RemoveUndefinedType(elementType) : elementType;
+                    });
+                }
+
+                return;
+            }
+
+            if (pattern is not IdentifierNameSyntax identifier)
+            {
+                return;
+            }
+
+            var symbol = new ValueSymbol(identifier.Value, identifier.Span)
+            {
+                Modifiers = modifiers,
+                IsConst = isConst,
+                DeclarationKind = declarationKind,
+                VariableDeclaration = declaration,
+                Type = PrimitiveType.Any,
+                IsTypeResolved = false,
+            };
+            if (valueScope.TryAdd(identifier.Value, symbol))
+            {
+                var symbolProjection = project;
+                _predeclaredLexicalTypeResolvers[symbol] = () => symbolProjection(ResolveSourceType());
+            }
+        }
+
+        VisitPattern(declaration.Name, static type => type);
+    }
+
+    private TsType ResolvePredeclaredLexicalBindingType(
+        VariableDeclarationSyntax declaration,
+        bool isConst,
+        IReadOnlyDictionary<string, TsType> declarationEnvironment)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            if (declaration.Type is not null)
+            {
+                return _resolver.ResolveType(declaration.Type, declarationEnvironment);
+            }
+
+            if (declaration.Initializer is not { } initializer ||
+                !isConst && IsNullishFlowInitializer(initializer))
+            {
+                return PrimitiveType.Any;
+            }
+
+            var initializerType = CheckExpression(initializer);
+            return isConst ? initializerType : WidenType(initializerType);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+    }
+
+    private TsType ResolvePredeclaredLexicalPatternSourceType(
+        VariableDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> declarationEnvironment)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            if (declaration.Type is not null)
+            {
+                return _resolver.ResolveType(declaration.Type, declarationEnvironment);
+            }
+
+            return declaration.Initializer is { } initializer
+                ? CheckExpression(initializer)
+                : PrimitiveType.Any;
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
         }
     }
 
@@ -2182,17 +2479,17 @@ public sealed partial class Checker
         _flow = _flow.Clone();
         CheckExpression(ifStatement.Condition);
         var afterCondition = _flow.Clone();
-        _flow = NarrowStateForCondition(afterCondition, ifStatement.Condition, true);
+        _flow = NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, true);
         var thenResult = CheckStatement(ifStatement.ThenStatement);
         FlowResult elseResult;
         if (ifStatement.ElseStatement is not null)
         {
-            _flow = NarrowStateForCondition(afterCondition, ifStatement.Condition, false);
+            _flow = NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, false);
             elseResult = CheckStatement(ifStatement.ElseStatement);
         }
         else
         {
-            elseResult = FlowResult.FallThrough(NarrowStateForCondition(afterCondition, ifStatement.Condition, false));
+            elseResult = FlowResult.FallThrough(NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, false));
         }
 
         var result = new FlowResult();
@@ -2200,6 +2497,287 @@ public sealed partial class Checker
         result.AddBranches(elseResult);
         _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
         return result;
+    }
+
+    private FlowState NarrowCheckerStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        var narrowed = NarrowStateForCondition(state, condition, whenTrue);
+        ApplyCheckerConditionNarrowing(narrowed, condition, whenTrue);
+        return narrowed;
+    }
+
+    // Residual flow cases are applied after the shared condition narrowers so this checker can
+    // remain within its assigned file while feeding the same FlowState into statement/expression
+    // checks. Each case is sound only on the corresponding true/false branch.
+    private void ApplyCheckerConditionNarrowing(FlowState state, ExpressionSyntax condition, bool whenTrue)
+    {
+        condition = UnwrapParentheses(condition);
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            ApplyCheckerConditionNarrowing(state, negated.Operand, !whenTrue);
+            return;
+        }
+
+        if (condition is BinaryExpressionSyntax binary)
+        {
+            switch (binary.OperatorToken)
+            {
+                case SyntaxKind.AmpersandAmpersandToken:
+                    if (whenTrue)
+                    {
+                        ApplyCheckerConditionNarrowing(state, binary.Left, true);
+                        ApplyCheckerConditionNarrowing(state, binary.Right, true);
+                    }
+
+                    return;
+                case SyntaxKind.BarBarToken:
+                    if (!whenTrue)
+                    {
+                        ApplyCheckerConditionNarrowing(state, binary.Left, false);
+                        ApplyCheckerConditionNarrowing(state, binary.Right, false);
+                    }
+                    else if (IsFalseLiteral(binary.Left))
+                    {
+                        ApplyCheckerConditionNarrowing(state, binary.Right, true);
+                    }
+                    else if (IsFalseLiteral(binary.Right))
+                    {
+                        ApplyCheckerConditionNarrowing(state, binary.Left, true);
+                    }
+
+                    return;
+                case SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.ExclamationEqualsEqualsToken or
+                    SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken:
+                    ApplyCheckerEqualityNarrowing(state, binary, whenTrue);
+                    return;
+            }
+        }
+
+        if (whenTrue && condition is CallExpressionSyntax predicateCall)
+        {
+            ApplyCheckerObjectPredicateNarrowing(state, predicateCall);
+            return;
+        }
+
+        if (whenTrue && TryGetStructuralFlowPath(condition, out var path) && path.Root is not null)
+        {
+            NarrowFlowPath(state, path, type => NarrowCheckerTruthyType(type, truthy: true));
+        }
+    }
+
+    private void ApplyCheckerEqualityNarrowing(FlowState state, BinaryExpressionSyntax binary, bool conditionTrue)
+    {
+        var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+        var equal = conditionTrue == isEquality;
+        var loose = binary.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+        var leftIsValue = TryEvalComparisonValue(binary.Left, out var leftValue);
+        var rightIsValue = TryEvalComparisonValue(binary.Right, out var rightValue);
+
+        if (equal)
+        {
+            if (IsOptionalChainParticipant(binary.Left) &&
+                TryGetCheckerComparisonOperandType(state, binary.Right, rightIsValue, rightValue, out var rightType) &&
+                !CouldBeNullishChecker(rightType))
+            {
+                NarrowOptionalChainReceivers(state, binary.Left);
+            }
+            else if (IsOptionalChainParticipant(binary.Right) &&
+                TryGetCheckerComparisonOperandType(state, binary.Left, leftIsValue, leftValue, out var leftType) &&
+                !CouldBeNullishChecker(leftType))
+            {
+                NarrowOptionalChainReceivers(state, binary.Right);
+            }
+        }
+
+        if (IsCheckerBooleanLiteral(rightValue) &&
+            TryGetStructuralFlowPath(binary.Left, out var leftPath) &&
+            leftPath.Root is not null)
+        {
+            NarrowFlowPath(state, leftPath, type => NarrowCheckerEqualityType(type, rightValue, equal, loose));
+        }
+
+        if (IsCheckerBooleanLiteral(leftValue) &&
+            TryGetStructuralFlowPath(binary.Right, out var rightPath) &&
+            rightPath.Root is not null)
+        {
+            NarrowFlowPath(state, rightPath, type => NarrowCheckerEqualityType(type, leftValue, equal, loose));
+        }
+    }
+
+    private static bool IsCheckerBooleanLiteral(TsType type) =>
+        TypeRelations.Materialize(type) is LiteralType { BaseType.DisplayName: "boolean" } literal &&
+        literal.Value is "true" or "false";
+
+    private bool TryGetCheckerComparisonOperandType(
+        FlowState state,
+        ExpressionSyntax expression,
+        bool evaluated,
+        TsType evaluatedValue,
+        out TsType type)
+    {
+        if (evaluated)
+        {
+            type = TypeRelations.Materialize(evaluatedValue);
+            return true;
+        }
+
+        return TryGetFlowExpressionType(state, expression, out type);
+    }
+
+    private static bool CouldBeNullishChecker(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type is PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } ||
+            ContainsNullish(type);
+    }
+
+    private static TsType NarrowCheckerEqualityType(TsType rawType, TsType rawLiteral, bool equal, bool loose)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var literal = TypeRelations.Materialize(rawLiteral);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            var changed = false;
+            foreach (var member in union.Types)
+            {
+                var narrowed = NarrowCheckerEqualityType(member, literal, equal, loose);
+                changed |= !ReferenceEquals(narrowed, TypeRelations.Materialize(member));
+                if (narrowed is not PrimitiveType { IsNever: true })
+                {
+                    kept.Add(narrowed);
+                }
+            }
+
+            if (!changed)
+            {
+                return type;
+            }
+
+            return kept.Count == 0
+                ? PrimitiveType.Never
+                : kept.Count == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        if (type is PrimitiveType { DisplayName: "boolean" } &&
+            literal is LiteralType { BaseType.DisplayName: "boolean" } booleanLiteral &&
+            booleanLiteral.Value is "true" or "false")
+        {
+            var matchesTrue = booleanLiteral.Value == "true";
+            var narrowedToTrue = equal == matchesTrue;
+            return new LiteralType(
+                new ExpressionSyntaxValue(narrowedToTrue ? "true" : "false"),
+                PrimitiveType.Boolean);
+        }
+
+        return type;
+    }
+
+    private TsType NarrowCheckerTruthyType(TsType rawType, bool truthy)
+    {
+        var narrowed = NarrowTypeForTruthy(rawType, truthy);
+        if (!truthy)
+        {
+            return narrowed;
+        }
+
+        if (narrowed is PrimitiveType { DisplayName: "unknown" })
+        {
+            return new ObjectType(null);
+        }
+
+        if (narrowed is UnionType union)
+        {
+            var memberHasUnknown = false;
+            for (var i = 0; i < union.Types.Count; i++)
+            {
+                if (TypeRelations.Materialize(union.Types[i]) is PrimitiveType { DisplayName: "unknown" })
+                {
+                    memberHasUnknown = true;
+                    break;
+                }
+            }
+
+            if (!memberHasUnknown)
+            {
+                return narrowed;
+            }
+
+            var members = union.Types
+                .Select(member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "unknown" }
+                    ? new ObjectType(null)
+                    : member)
+                .ToArray();
+            return members.Length == 1 ? members[0] : new UnionType(members);
+        }
+
+        return narrowed;
+    }
+
+    private void ApplyCheckerObjectPredicateNarrowing(FlowState state, CallExpressionSyntax call)
+    {
+        if (!TryGetTypePredicateCall(state, call, out var argument, out var assertedType) ||
+            assertedType is not PrimitiveType { DisplayName: "object" } ||
+            !TryGetStructuralFlowPath(argument, out var path) ||
+            path.Root is null)
+        {
+            return;
+        }
+
+        NarrowFlowPath(state, path, type => NarrowCheckerObjectPredicateType(type, assertedType));
+    }
+
+    private static TsType NarrowCheckerObjectPredicateType(TsType rawType, TsType assertedType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            var changed = false;
+            foreach (var member in union.Types)
+            {
+                var narrowed = NarrowCheckerObjectPredicateType(member, assertedType);
+                changed |= !ReferenceEquals(narrowed, TypeRelations.Materialize(member));
+                if (narrowed is not PrimitiveType { IsNever: true })
+                {
+                    kept.Add(narrowed);
+                }
+            }
+
+            if (!changed)
+            {
+                return type;
+            }
+
+            return kept.Count == 0
+                ? PrimitiveType.Never
+                : kept.Count == 1 ? kept[0] : new UnionType(kept);
+        }
+
+        if (type is TypeParameterType parameter &&
+            (parameter.Constraint is null ||
+             !IsDisjointPredicateIntersection([parameter.Constraint, assertedType])))
+        {
+            return parameter.Narrow(assertedType);
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            var intersectionParameter = intersection.Types
+                .Select(TypeRelations.Materialize)
+                .OfType<TypeParameterType>()
+                .FirstOrDefault(candidate =>
+                    candidate.Constraint is null ||
+                    !IsDisjointPredicateIntersection([candidate.Constraint, assertedType]));
+            if (intersectionParameter is not null &&
+                intersection.Types.Any(static member =>
+                    TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "object" }))
+            {
+                return intersectionParameter.Narrow(assertedType);
+            }
+        }
+
+        return type;
     }
 
     private FlowResult CheckWhileStatement(WhileStatementSyntax whileStatement)
@@ -2211,7 +2789,7 @@ public sealed partial class Checker
             _flow = loopEntry.Clone();
             CheckExpression(whileStatement.Condition);
             var afterCondition = _flow.Clone();
-            _flow = NarrowStateForCondition(afterCondition, whileStatement.Condition, true);
+            _flow = NarrowCheckerStateForCondition(afterCondition, whileStatement.Condition, true);
             var bodyResult = CheckStatement(whileStatement.Statement);
             var result = new FlowResult();
             result.Terminating.AddRange(bodyResult.Terminating);
@@ -2225,7 +2803,7 @@ public sealed partial class Checker
                 result.Normals.Add(_flow.Clone());
             }
 
-            result.Normals.Add(NarrowStateForCondition(afterCondition, whileStatement.Condition, false));
+            result.Normals.Add(NarrowCheckerStateForCondition(afterCondition, whileStatement.Condition, false));
             _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
             return result;
         }
@@ -2249,7 +2827,7 @@ public sealed partial class Checker
                 _flow = probeEntry.Clone();
                 CheckExpression(whileStatement.Condition);
                 var afterCondition = _flow.Clone();
-                _flow = NarrowStateForCondition(afterCondition, whileStatement.Condition, true);
+                _flow = NarrowCheckerStateForCondition(afterCondition, whileStatement.Condition, true);
                 var bodyResult = CheckStatement(whileStatement.Statement);
                 var backStates = bodyResult.Normals
                     .Concat(bodyResult.Continues)
@@ -2358,8 +2936,8 @@ public sealed partial class Checker
                 _flow = state.Clone();
                 CheckExpression(doStatement.Condition);
                 var afterCondition = _flow.Clone();
-                result.Normals.Add(NarrowStateForCondition(afterCondition, doStatement.Condition, false));
-                var truthy = NarrowStateForCondition(afterCondition, doStatement.Condition, true);
+                result.Normals.Add(NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, false));
+                var truthy = NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, true);
                 if (!truthy.IsUnreachable)
                 {
                     result.Normals.Add(truthy);
@@ -2397,14 +2975,14 @@ public sealed partial class Checker
             }
 
             var afterCondition = _flow.Clone();
-            _flow = forStatement.Condition is null ? afterCondition.Clone() : NarrowStateForCondition(afterCondition, forStatement.Condition, true);
+            _flow = forStatement.Condition is null ? afterCondition.Clone() : NarrowCheckerStateForCondition(afterCondition, forStatement.Condition, true);
             var bodyResult = CheckStatement(forStatement.Statement);
             var result = new FlowResult();
             result.Terminating.AddRange(bodyResult.Terminating);
             result.Normals.AddRange(bodyResult.Breaks);
             if (forStatement.Condition is not null)
             {
-                result.Normals.Add(NarrowStateForCondition(afterCondition, forStatement.Condition, false));
+                result.Normals.Add(NarrowCheckerStateForCondition(afterCondition, forStatement.Condition, false));
             }
 
             foreach (var state in bodyResult.Normals.Concat(bodyResult.Continues))
@@ -2580,7 +3158,14 @@ public sealed partial class Checker
                 else if (_localScopes.Count > 0)
                 {
                     var currentScope = _localScopes.Peek();
-                    if (currentScope.TryGetValue(predeclaredName.Value, out var namespacePlaceholder) &&
+                    if (currentScope.TryGetValue(predeclaredName.Value, out var lexicalPredeclared) &&
+                        ReferenceEquals(lexicalPredeclared.VariableDeclaration, declaration) &&
+                        lexicalPredeclared.DeclarationKind == list.DeclarationKind)
+                    {
+                        predeclaredSymbol = lexicalPredeclared;
+                        _predeclaredLexicalTypeResolvers.Remove(lexicalPredeclared);
+                    }
+                    else if (currentScope.TryGetValue(predeclaredName.Value, out var namespacePlaceholder) &&
                         namespacePlaceholder.Span.Start == 0 && namespacePlaceholder.Span.Length == 0 &&
                         namespacePlaceholder.VariableDeclaration is null &&
                         namespacePlaceholder.FunctionDeclaration is null &&
@@ -2677,12 +3262,14 @@ public sealed partial class Checker
                 if (_localScopes.Count > 0)
                 {
                     CheckBindingPatternExpressions(declaration.Name);
-                    BindParameterPattern(
+                    BindDeclaredBindingPattern(
                         declaration.Name,
                         patternType,
                         _localScopes.Peek(),
                         _flow,
-                        list.DeclarationKind == SyntaxKind.ConstKeyword);
+                        list.DeclarationKind == SyntaxKind.ConstKeyword,
+                        declaration,
+                        list.DeclarationKind);
                 }
 
                 continue;
@@ -2708,6 +3295,9 @@ public sealed partial class Checker
                 };
                 DeclareLocal(symbol);
             }
+
+            _predeclaredLexicalTypeResolvers.Remove(symbol);
+            symbol.IsTypeResolved = true;
 
             var nullishInitializedEvolvingAny = declaredType is null &&
                 !symbol.IsConst &&
@@ -2739,9 +3329,10 @@ public sealed partial class Checker
             if (initializerType is not null)
             {
                 _flow.Assigned[symbol] = true;
-                var flowInitializerType = nullishInitializedEvolvingAny
-                    ? initializerType
-                    : WidenForAssignment(initializerType, symbol.Type);
+                var flowInitializerType = WidenFlowInitializerType(
+                    initializerType,
+                    symbol.Type,
+                    nullishInitializedEvolvingAny);
                 if (declaredType is not null &&
                     (TypeRelations.Materialize(initializerType).IsAny ||
                      checkedInitializerType is not null &&
@@ -3163,18 +3754,7 @@ public sealed partial class Checker
         }
 
         var type = TypeRelations.Materialize(symbol.Type);
-        if (type.IsAny || type is ErrorType)
-        {
-            return true;
-        }
-
-        if (type is PrimitiveType { DisplayName: "unknown" or "void" or "undefined" })
-        {
-            return true;
-        }
-
-        if (type is UnionType union &&
-            union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "undefined" }))
+        if (AllowsUnassignedValue(type))
         {
             return true;
         }
@@ -3193,6 +3773,44 @@ public sealed partial class Checker
         // bindings while allowing uninitialized top-level arrays to report TS2454 (for
         // example when used as a for-of collection).
         return type is ObjectType { Name: not null } or TupleType;
+    }
+
+    private static bool AllowsUnassignedValue(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type.IsAny ||
+            type is ErrorType ||
+            type is PrimitiveType { DisplayName: "unknown" or "void" or "undefined" } ||
+            type is UnionType union && union.Types.Any(member => AllowsUnassignedValue(member, depth + 1)) ||
+            type is TypeParameterType { Constraint: not null } parameter &&
+                AllowsUnassignedValue(parameter.Constraint, depth + 1);
+    }
+
+    private static TsType WidenFlowInitializerType(
+        TsType initializerType,
+        TsType declaredType,
+        bool preserveInitializer)
+    {
+        if (preserveInitializer)
+        {
+            return initializerType;
+        }
+
+        if (TypeRelations.Materialize(declaredType) is IntersectionType &&
+            TypeRelations.IsAssignableTo(initializerType, declaredType))
+        {
+            // Keep an annotated intersection binding at its declared type once the initializer
+            // is compatible; narrowing to the fresh object literal would lose the declared
+            // intersection identity and misclassify later assertions.
+            return declaredType;
+        }
+
+        return WidenForAssignment(initializerType, declaredType);
     }
 
     private TsType ResolveValueUse(ValueSymbol symbol, string name, TextSpan span, bool applyFlow = false)
@@ -3747,8 +4365,8 @@ public sealed partial class Checker
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
-        var truthyState = NarrowStateForCondition(afterLeft, expression.Left, true);
-        var falsyState = NarrowStateForCondition(afterLeft, expression.Left, false);
+        var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
+        var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = truthyState;
         var right = contextualType is null
             ? CheckExpression(expression.Right)
@@ -3801,8 +4419,8 @@ public sealed partial class Checker
         var afterLeft = _flow.Clone();
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
-        var truthyState = NarrowStateForCondition(afterLeft, expression.Left, true);
-        var falsyState = NarrowStateForCondition(afterLeft, expression.Left, false);
+        var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
+        var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = falsyState;
         var right = contextualType is null
             ? CheckExpression(expression.Right)
@@ -3861,13 +4479,13 @@ public sealed partial class Checker
             {
                 if (operatorToken == SyntaxKind.AmpersandAmpersandToken)
                 {
-                    branches.Add(NarrowStateForCondition(afterOperand, operands[i], false));
-                    continuingState = NarrowStateForCondition(afterOperand, operands[i], true);
+                    branches.Add(NarrowCheckerStateForCondition(afterOperand, operands[i], false));
+                    continuingState = NarrowCheckerStateForCondition(afterOperand, operands[i], true);
                 }
                 else
                 {
-                    branches.Add(NarrowStateForCondition(afterOperand, operands[i], true));
-                    continuingState = NarrowStateForCondition(afterOperand, operands[i], false);
+                    branches.Add(NarrowCheckerStateForCondition(afterOperand, operands[i], true));
+                    continuingState = NarrowCheckerStateForCondition(afterOperand, operands[i], false);
                 }
             }
             else
@@ -3966,12 +4584,12 @@ public sealed partial class Checker
     {
         CheckExpression(conditional.Condition);
         var afterCondition = _flow.Clone();
-        _flow = NarrowStateForCondition(afterCondition, conditional.Condition, true);
+        _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, true);
         var trueType = contextualType is null
             ? CheckExpression(conditional.WhenTrue)
             : CheckExpressionWithContextPropagated(conditional.WhenTrue, contextualType).Type;
         var trueExit = _flow.Clone();
-        _flow = NarrowStateForCondition(afterCondition, conditional.Condition, false);
+        _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, false);
         var falseType = contextualType is null
             ? CheckExpression(conditional.WhenFalse)
             : CheckExpressionWithContextPropagated(conditional.WhenFalse, contextualType).Type;
@@ -12245,7 +12863,7 @@ public sealed partial class Checker
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
             {
-                PushBlockScopes(bodyBlock, isFunctionBody: true);
+                PushBlockScopes(bodyBlock, isFunctionBody: true, lexicalTypeEnvironment: environment);
                 Dictionary<VariableDeclarationSyntax, ValueSymbol> hoisted;
                 try
                 {
@@ -12409,6 +13027,28 @@ public sealed partial class Checker
         BindParameterPatternCore(name, type, scope, flow, isConst, group, propertyPath: null);
     }
 
+    private void BindDeclaredBindingPattern(
+        NameSyntax name,
+        TsType type,
+        Dictionary<string, ValueSymbol> scope,
+        FlowState flow,
+        bool isConst,
+        VariableDeclarationSyntax declaration,
+        SyntaxKind declarationKind)
+    {
+        var group = CreateDestructuredBindingGroup(type);
+        BindParameterPatternCore(
+            name,
+            type,
+            scope,
+            flow,
+            isConst,
+            group,
+            propertyPath: null,
+            declaration,
+            declarationKind);
+    }
+
     private void BindParameterPatternCore(
         NameSyntax name,
         TsType type,
@@ -12416,7 +13056,9 @@ public sealed partial class Checker
         FlowState flow,
         bool isConst,
         DestructuredBindingGroup? group,
-        string? propertyPath)
+        string? propertyPath,
+        VariableDeclarationSyntax? declaration = null,
+        SyntaxKind? declarationKind = null)
     {
         if (name is ObjectBindingPatternSyntax objectPattern)
         {
@@ -12424,6 +13066,11 @@ public sealed partial class Checker
             {
                 var propertyName = Unquote(element.PropertyName?.Value ?? element.Name.Value);
                 var elementType = ResolveObjectBindingElementType(type, propertyName);
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
                 BindParameterPatternCore(
                     element.Name,
@@ -12432,7 +13079,9 @@ public sealed partial class Checker
                     flow,
                     isConst,
                     isNestedPattern ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName));
+                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, propertyName),
+                    declaration,
+                    declarationKind);
             }
 
             return;
@@ -12444,6 +13093,11 @@ public sealed partial class Checker
             {
                 var element = arrayPattern.Elements[index];
                 var elementType = ResolveArrayBindingElementType(type, index);
+                if (element.Initializer is not null)
+                {
+                    elementType = RemoveUndefinedType(elementType);
+                }
+
                 var isNestedPattern = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax;
                 BindParameterPatternCore(
                     element.Name,
@@ -12452,14 +13106,39 @@ public sealed partial class Checker
                     flow,
                     isConst,
                     isNestedPattern ? null : group,
-                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                    isNestedPattern ? null : AppendFlowPathProperty(propertyPath, index.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    declaration,
+                    declarationKind);
             }
 
             return;
         }
 
-        var simple = new ValueSymbol(name.Value, name.Span) { Type = type, IsTypeResolved = true, IsConst = isConst };
-        scope[name.Value] = simple;
+        ValueSymbol simple;
+        if (declaration is not null &&
+            scope.TryGetValue(name.Value, out var predeclared) &&
+            ReferenceEquals(predeclared.VariableDeclaration, declaration) &&
+            predeclared.Span == name.Span &&
+            predeclared.DeclarationKind == declarationKind)
+        {
+            simple = predeclared;
+            _predeclaredLexicalTypeResolvers.Remove(simple);
+            simple.Type = type;
+            simple.IsTypeResolved = true;
+        }
+        else
+        {
+            simple = new ValueSymbol(name.Value, name.Span)
+            {
+                Type = type,
+                IsTypeResolved = true,
+                IsConst = isConst,
+                DeclarationKind = declarationKind,
+                VariableDeclaration = declaration,
+            };
+            scope[name.Value] = simple;
+        }
+
         flow.Assigned[simple] = true;
         if (propertyPath is not null)
         {
@@ -13562,8 +14241,14 @@ public sealed partial class Checker
         }
     }
 
-    private void RegisterTopLevelBindingPatternValues()
+    private void EnsureTopLevelBindingPatternValuesRegistered()
     {
+        if (_topLevelBindingPatternValuesRegistered)
+        {
+            return;
+        }
+
+        _topLevelBindingPatternValuesRegistered = true;
         foreach (var statement in _sourceFile.Statements)
         {
             if (statement is not VariableStatementSyntax variableStatement)
