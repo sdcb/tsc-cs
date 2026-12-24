@@ -8730,94 +8730,110 @@ public sealed partial class Checker
             (declaration.Name is not null && _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
                 ? typeSymbol.Type
                 : null);
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
-        TsType? staticThisType = null;
         foreach (var member in declaration.Members)
         {
-            switch (member)
+            _classBodiesByMember[member] = declaration;
+        }
+
+        var previousClassBodyCount = _enclosingClassBodies.Count;
+        _enclosingClassBodies.Add(declaration);
+        try
+        {
+            var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+            TsType? staticThisType = null;
+            foreach (var member in declaration.Members)
             {
-                case GetAccessorDeclarationSyntax getter:
-                    if (getter.Body is null ||
-                        (getter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
-                    {
-                        continue;
-                    }
-
-                    CheckClassAccessorBody(
-                        getter.Modifiers,
-                        getter.Name,
-                        getter.Span,
-                        getter.Parameters,
-                        getter.ReturnType,
-                        getter.Body,
-                        declaration,
-                        typeEnvironment,
-                        instanceType,
-                        isStatic: (getter.Modifiers & SyntaxModifiers.Static) != 0,
-                        contextualType: null,
-                        ref staticThisType);
-                    break;
-                case SetAccessorDeclarationSyntax setter:
-                    if (setter.Body is null ||
-                        (setter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
-                    {
-                        continue;
-                    }
-
-                    var setterIsStatic = (setter.Modifiers & SyntaxModifiers.Static) != 0;
-                    var setterName = GetPropertyName(setter.Name);
-                    GetAccessorDeclarationSyntax? pairedGetter = null;
-                    foreach (var candidate in declaration.Members)
-                    {
-                        if (candidate is GetAccessorDeclarationSyntax candidateGetter &&
-                            ((candidateGetter.Modifiers & SyntaxModifiers.Static) != 0) == setterIsStatic &&
-                            GetPropertyName(candidateGetter.Name) == setterName)
+                switch (member)
+                {
+                    case GetAccessorDeclarationSyntax getter:
+                        if (getter.Body is null ||
+                            (getter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
                         {
-                            pairedGetter = candidateGetter;
-                            break;
+                            continue;
                         }
-                    }
 
-                    // A setter parameter without an annotation inherits the paired getter's
-                    // return type; without a getter the property is implicitly any (TS7032).
-                    FunctionType? setterContext = null;
-                    if (setter.Parameters.Count > 0 && setter.Parameters[0].Type is null)
-                    {
-                        if (pairedGetter is not null)
+                        CheckClassAccessorBody(
+                            getter.Modifiers,
+                            getter.Name,
+                            getter.Span,
+                            getter.Parameters,
+                            getter.ReturnType,
+                            getter.Body,
+                            declaration,
+                            typeEnvironment,
+                            instanceType,
+                            isStatic: (getter.Modifiers & SyntaxModifiers.Static) != 0,
+                            contextualType: null,
+                            ref staticThisType);
+                        break;
+                    case SetAccessorDeclarationSyntax setter:
+                        if (setter.Body is null ||
+                            (setter.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
                         {
-                            var getterType = ResolveClassAccessorGetterType(
-                                pairedGetter,
-                                declaration,
-                                typeEnvironment,
-                                instanceType,
-                                setterIsStatic,
-                                ref staticThisType);
-                            setterContext = new FunctionType(
-                                [new ParameterType(setter.Parameters[0].Name.Value, getterType, false, false)],
-                                PrimitiveType.Void,
-                                setterName);
+                            continue;
                         }
-                        else if (Strict)
-                        {
-                            Report(setter.Name.Span, 7032, DiagnosticMessages.Format(7032, setterName));
-                        }
-                    }
 
-                    CheckClassAccessorBody(
-                        setter.Modifiers,
-                        setter.Name,
-                        setter.Span,
-                        setter.Parameters,
-                        setter.ReturnType,
-                        setter.Body,
-                        declaration,
-                        typeEnvironment,
-                        instanceType,
-                        isStatic: setterIsStatic,
-                        contextualType: setterContext,
-                        ref staticThisType);
-                    break;
+                        var setterIsStatic = (setter.Modifiers & SyntaxModifiers.Static) != 0;
+                        var setterName = GetPropertyName(setter.Name);
+                        GetAccessorDeclarationSyntax? pairedGetter = null;
+                        foreach (var candidate in declaration.Members)
+                        {
+                            if (candidate is GetAccessorDeclarationSyntax candidateGetter &&
+                                ((candidateGetter.Modifiers & SyntaxModifiers.Static) != 0) == setterIsStatic &&
+                                GetPropertyName(candidateGetter.Name) == setterName)
+                            {
+                                pairedGetter = candidateGetter;
+                                break;
+                            }
+                        }
+
+                        // A setter parameter without an annotation inherits the paired getter's
+                        // return type; without a getter the property is implicitly any (TS7032).
+                        FunctionType? setterContext = null;
+                        if (setter.Parameters.Count > 0 && setter.Parameters[0].Type is null)
+                        {
+                            if (pairedGetter is not null)
+                            {
+                                var getterType = ResolveClassAccessorGetterType(
+                                    pairedGetter,
+                                    declaration,
+                                    typeEnvironment,
+                                    instanceType,
+                                    setterIsStatic,
+                                    ref staticThisType);
+                                setterContext = new FunctionType(
+                                    [new ParameterType(setter.Parameters[0].Name.Value, getterType, false, false)],
+                                    PrimitiveType.Void,
+                                    setterName);
+                            }
+                            else if (Strict)
+                            {
+                                Report(setter.Name.Span, 7032, DiagnosticMessages.Format(7032, setterName));
+                            }
+                        }
+
+                        CheckClassAccessorBody(
+                            setter.Modifiers,
+                            setter.Name,
+                            setter.Span,
+                            setter.Parameters,
+                            setter.ReturnType,
+                            setter.Body,
+                            declaration,
+                            typeEnvironment,
+                            instanceType,
+                            isStatic: setterIsStatic,
+                            contextualType: setterContext,
+                            ref staticThisType);
+                        break;
+                }
             }
+        }
+        finally
+        {
+            _enclosingClassBodies.RemoveRange(
+                previousClassBodyCount,
+                _enclosingClassBodies.Count - previousClassBodyCount);
         }
     }
 

@@ -55,4 +55,28 @@ public sealed class HeldoutV8PrivateIdentifierAccessTests
             "Property '#value' is not accessible outside class 'C' because it has a private identifier.",
             diagnostic.Message);
     }
+
+    [Fact]
+    public void AllowsPrivateIdentifierAccessInsideClassAccessors()
+    {
+        const string source = """
+            class C {
+                #value?: string;
+                get value(): string {
+                    return this.#value ?? '';
+                }
+                set value(next: string) {
+                    this.#value = next;
+                }
+            }
+            """;
+
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "es2015",
+            strict: true,
+            sortByFile: false);
+
+        Assert.Empty(diagnostics);
+    }
 }
