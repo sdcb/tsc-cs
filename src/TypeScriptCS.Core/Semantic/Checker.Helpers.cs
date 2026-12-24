@@ -398,6 +398,17 @@ public sealed partial class Checker
         };
     }
 
+    private static bool ShouldPreserveLiteralInMutableLocation(TsType? context)
+    {
+        // Provenance: pinned typescript-go isLiteralOfContextualType returns false for
+        // unknown. Contextual array/tuple checking reaches this case when an unresolved
+        // constructor type parameter is provisionally instantiated as unknown (for example
+        // Set's `readonly T[]` and Map's `readonly (readonly [K, V])[]`). Fresh literal
+        // elements in those mutable positions must widen to their base primitive types.
+        return TypeRelations.Materialize(context ?? PrimitiveType.Unknown) is not PrimitiveType { DisplayName: "unknown" } &&
+            ShouldPreserveLiteral(context);
+    }
+
     private static bool ShouldPreserveLiteralInUnion(UnionType union)
     {
         var hasPreservable = false;
@@ -778,7 +789,12 @@ public sealed partial class Checker
                         element,
                         elementContext,
                         reportContextualMismatches);
-                    elementTypes.Add(elementResult.Type);
+                    // Match the mutable-location widening applied by the contextual array
+                    // branch above (pinned getWidenedLiteralLikeTypeForContextualType).
+                    var contextualElementType = elementResult.Type is LiteralType && !ShouldPreserveLiteralInMutableLocation(elementContext)
+                        ? WidenType(elementResult.Type)
+                        : elementResult.Type;
+                    elementTypes.Add(contextualElementType);
                     if (elementResult.HadError)
                     {
                         hadError = true;
@@ -787,7 +803,7 @@ public sealed partial class Checker
                     {
                         if (reportContextualMismatches)
                         {
-                            ReportRelationFailure(elementResult.Type, elementContext, element.Span, 2322);
+                            ReportRelationFailure(contextualElementType, elementContext, element.Span, 2322);
                             hadError = true;
                         }
                     }
@@ -819,7 +835,7 @@ public sealed partial class Checker
                         reportContextualMismatches);
                     // Elaborated element diagnostics use the mutable-location type (a fresh
                     // literal widens to its base primitive) as in the pinned checker.
-                    var contextualElementType = elementResult.Type is LiteralType && !ShouldPreserveLiteral(arrayContext.ElementType)
+                    var contextualElementType = elementResult.Type is LiteralType && !ShouldPreserveLiteralInMutableLocation(arrayContext.ElementType)
                         ? WidenType(elementResult.Type)
                         : elementResult.Type;
                     elementTypes.Add(contextualElementType);
