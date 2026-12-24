@@ -4203,7 +4203,11 @@ public sealed partial class Checker
                 "bigint" => PrimitiveType.BigInt,
                 "symbol" => PrimitiveType.Symbol,
                 "undefined" => PrimitiveType.Undefined,
-                "object" => PrimitiveType.Object,
+                // JavaScript reports `typeof null === "object"`, so narrowing unknown by
+                // `typeof value === "object"` retains null until a truthiness check removes it.
+                "object" => StrictNullChecks
+                    ? new UnionType([PrimitiveType.Object, PrimitiveType.Null])
+                    : PrimitiveType.Object,
                 _ => type,
             };
         }
