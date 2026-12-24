@@ -54,8 +54,11 @@ public sealed class TypePrinter(
     Action<SyntaxNode>? exitNode = null)
 {
     private bool _suppressSourceMaps;
+    private bool _mappingEnabled = true;
 
     public void Print(TypeSyntax type) => Print(type, context: null);
+
+    internal void SetMappingEnabled(bool enabled) => _mappingEnabled = enabled;
 
     public void PrintSynthesized(TypeSyntax type, TypePrintContext? context = null)
     {
@@ -75,7 +78,7 @@ public sealed class TypePrinter(
 
     public void Print(TypeSyntax type, TypePrintContext? context)
     {
-        var map = !_suppressSourceMaps && type.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = _mappingEnabled && !_suppressSourceMaps && type.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(type);
@@ -327,7 +330,7 @@ public sealed class TypePrinter(
 
     public void PrintParameter(ParameterSyntax parameter, bool includeParameterProperties = false, TypePrintContext? context = null)
     {
-        var map = !_suppressSourceMaps && parameter.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = _mappingEnabled && !_suppressSourceMaps && parameter.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(parameter);
@@ -530,7 +533,7 @@ public sealed class TypePrinter(
 
     public void PrintTypeElement(TypeElementSyntax member, TypePrintContext? context = null)
     {
-        var map = !_suppressSourceMaps && member.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = _mappingEnabled && !_suppressSourceMaps && member.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(member);
@@ -833,7 +836,7 @@ public sealed class TypePrinter(
 
     private void WriteIdentifier(SyntaxNode identifier)
     {
-        var map = !_suppressSourceMaps && identifier.Span.Length > 0 && (enterNode is not null || exitNode is not null);
+        var map = _mappingEnabled && !_suppressSourceMaps && identifier.Span.Length > 0 && (enterNode is not null || exitNode is not null);
         if (map)
         {
             enterNode?.Invoke(identifier);

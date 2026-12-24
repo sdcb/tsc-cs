@@ -961,6 +961,15 @@ public sealed partial class JavaScriptEmitter
             EmitBindingName(declaration.Name);
             if (declaration.Initializer is not null)
             {
+                if (!_sourceMayHaveComments)
+                {
+                    _writer.Write(" = ");
+                    WriteAssignmentExpression(declaration.Initializer);
+                    ExitNode(declaration);
+                    wroteAny = true;
+                    continue;
+                }
+
                 var equalsSearchStart = declaration.Type is null
                     ? declaration.Name.Span.End
                     : SourceMapRanges.GetEnd(declaration.Type);
@@ -1056,7 +1065,7 @@ public sealed partial class JavaScriptEmitter
         VariableDeclarationSyntax next)
     {
         _writer.Write(", ");
-        if (previous is null)
+        if (previous is null || !_sourceMayHaveComments)
         {
             return;
         }

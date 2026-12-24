@@ -4,11 +4,12 @@ namespace TypeScriptCS.Emit;
 
 public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string Target = "es2022")
 {
-    private sealed record ParsedOptions(
+    internal sealed record ParsedOptions(
         bool IsCommonJs,
         bool IsTargetEsNext,
         int TargetVersion,
-        bool EffectiveUseDefineForClassFields);
+        bool EffectiveUseDefineForClassFields,
+        string JsxMode);
 
     private static readonly ConditionalWeakTable<JavaScriptEmitOptions, ParsedOptions> ParsedOptionsCache = new();
 
@@ -16,14 +17,16 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
         static options =>
         {
             var targetVersion = ParseTargetVersion(options.Target);
+            var jsxMode = (options.Jsx ?? "preserve").Trim().ToLowerInvariant();
             return new ParsedOptions(
                 string.Equals(options.ModuleKind, "commonjs", StringComparison.OrdinalIgnoreCase),
                 string.Equals(options.Target, "esnext", StringComparison.OrdinalIgnoreCase),
                 targetVersion,
-                options.UseDefineForClassFields ?? targetVersion >= 2022);
+                options.UseDefineForClassFields ?? targetVersion >= 2022,
+                jsxMode);
         };
 
-    private ParsedOptions Parsed => ParsedOptionsCache.GetValue(this, ParsedOptionsFactory);
+    internal ParsedOptions Parsed => ParsedOptionsCache.GetValue(this, ParsedOptionsFactory);
 
     public bool? UseDefineForClassFields { get; init; }
 

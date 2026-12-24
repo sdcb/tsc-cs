@@ -236,6 +236,7 @@ public sealed partial class DeclarationEmitter
     public string Emit(SourceFileSyntax sourceFile)
     {
         _sourceFile = sourceFile;
+        _typePrinter.SetMappingEnabled(_sourceMap is not null);
         var normalizedSourcePath = NormalizeProjectPathCached(sourceFile.Source.FilePath);
         if (!_projectFilesByPath.ContainsKey(normalizedSourcePath))
         {
@@ -246,7 +247,7 @@ public sealed partial class DeclarationEmitter
         if (!sourceFile.IsExternalModule)
         {
             EmitScriptStatements(sourceFile.Statements);
-            return _writer.ToString();
+            return _writer.DrainToString();
         }
 
         if (CanEmitExternalModuleDirectly(sourceFile))
@@ -258,7 +259,7 @@ public sealed partial class DeclarationEmitter
             EmitExternalModule(sourceFile);
         }
 
-        return _writer.ToString();
+        return _writer.DrainToString();
     }
 
     public DeclarationEmitResult EmitWithSourceMap(

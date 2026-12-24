@@ -46,11 +46,12 @@ public sealed partial class JavaScriptEmitter
     public JavaScriptEmitter(JavaScriptEmitOptions options)
     {
         _options = options;
-        _targetVersion = options.TargetVersion;
-        _isCommonJs = options.IsCommonJs;
-        _isTargetEsNext = options.IsTargetEsNext;
-        _effectiveUseDefineForClassFields = options.UseDefineForClassFields ?? _targetVersion >= 2022;
-        _jsxMode = (options.Jsx ?? "preserve").Trim().ToLowerInvariant();
+        var parsed = options.Parsed;
+        _targetVersion = parsed.TargetVersion;
+        _isCommonJs = parsed.IsCommonJs;
+        _isTargetEsNext = parsed.IsTargetEsNext;
+        _effectiveUseDefineForClassFields = parsed.EffectiveUseDefineForClassFields;
+        _jsxMode = parsed.JsxMode;
     }
 
     private bool IsTargetAtLeast(int year) => _targetVersion >= year;
@@ -260,7 +261,7 @@ public sealed partial class JavaScriptEmitter
 
         EmitCommentsInRange(sourceFile.Source, trailingCommentStart, sourceFile.Source.Bytes.Length);
 
-        return _writer.ToString();
+        return _writer.DrainToString();
     }
 
     private bool ShouldElideUnusedValueImport(
@@ -3503,6 +3504,11 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryWritePureAnnotationBefore(ExpressionSyntax expression)
     {
+        if (!_sourceMayHaveComments)
+        {
+            return false;
+        }
+
         var bytes = expression.Source.Bytes;
         var position = Math.Clamp(expression.Span.Start, 0, bytes.Length);
         while (position > 0 && bytes[position - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')

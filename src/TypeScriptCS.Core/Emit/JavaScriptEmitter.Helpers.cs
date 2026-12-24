@@ -1,4 +1,3 @@
-using System.Buffers;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
@@ -44,8 +43,6 @@ public sealed partial class JavaScriptEmitter
         bool HasCommentSyntax);
 
     private static readonly List<EmitHelperKind> EmptyRequestedHelpers = [];
-    private static readonly SearchValues<byte> PreAnalyzeTriggerBytes =
-        SearchValues.Create("@<&|?cnuaim/"u8);
     private List<EmitHelperKind>? _requestedHelpersStorage;
     private ulong _requestedHelperMask;
     private bool _usesExternalHelpers;
@@ -431,17 +428,11 @@ public sealed partial class JavaScriptEmitter
         var mayHaveNamespace = false;
         var hasCommentSyntax = false;
 
-        var offset = 0;
-        while (offset < bytes.Length)
+        var index = 0;
+        while (index < bytes.Length)
         {
-            var relativeIndex = bytes[offset..].IndexOfAny(PreAnalyzeTriggerBytes);
-            if (relativeIndex < 0)
-            {
-                break;
-            }
-
-            var index = offset + relativeIndex;
-            switch (bytes[index])
+            var value = bytes[index];
+            switch (value)
             {
                 case (byte)'@':
                     hasDecorator = true;
@@ -483,6 +474,13 @@ public sealed partial class JavaScriptEmitter
                         bytes[index + 2] == (byte)'=')
                     {
                         hasLogicalAssignment = true;
+                    }
+
+                    break;
+                case (byte)'/':
+                    if (index + 1 < bytes.Length && bytes[index + 1] is (byte)'/' or (byte)'*')
+                    {
+                        hasCommentSyntax = true;
                     }
 
                     break;
@@ -528,16 +526,19 @@ public sealed partial class JavaScriptEmitter
                     }
 
                     break;
-                case (byte)'/':
-                    if (index + 1 < bytes.Length && bytes[index + 1] is (byte)'/' or (byte)'*')
-                    {
-                        hasCommentSyntax = true;
-                    }
-
-                    break;
             }
 
-            offset = index + 1;
+            index++;
+            if (IsAsciiIdentifierPart(value))
+            {
+                // Only the first character of an ASCII identifier word can start a
+                // keyword. Skipping the rest avoids rescanning trigger letters such as
+                // the 'c'/'n'/'a'/'u' inside common identifiers and member names.
+                while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
+                {
+                    index++;
+                }
+            }
         }
 
         var hasNamespace = mayHaveNamespace && HasTopLevelModuleDeclaration(sourceFile);
@@ -569,6 +570,12 @@ public sealed partial class JavaScriptEmitter
     private static bool StartsWithAscii(ReadOnlySpan<byte> bytes, int start, ReadOnlySpan<byte> text) =>
         bytes.Length - start >= text.Length &&
         bytes.Slice(start, text.Length).SequenceEqual(text);
+
+    private static bool IsAsciiIdentifierPart(byte value) =>
+        value is >= (byte)'a' and <= (byte)'z' or
+            >= (byte)'A' and <= (byte)'Z' or
+            >= (byte)'0' and <= (byte)'9' or
+            (byte)'_' or (byte)'$';
 
     private static bool HasTopLevelModuleDeclaration(SourceFileSyntax sourceFile)
     {

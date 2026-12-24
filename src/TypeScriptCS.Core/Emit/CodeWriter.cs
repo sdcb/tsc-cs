@@ -6,7 +6,9 @@ namespace TypeScriptCS.Emit;
 
 public sealed class CodeWriter
 {
-    private readonly StringBuilder _builder = new();
+    private const int MinimumBufferCapacity = 256;
+    private char[]? _buffer;
+    private int _length;
     private bool _atStartOfLine = true;
     private int _line;
     private int _column;
@@ -19,7 +21,13 @@ public sealed class CodeWriter
 
     public bool IsAtStartOfLine => _atStartOfLine;
 
-    public void EnsureCapacity(int capacity) => _builder.EnsureCapacity(capacity);
+    public void EnsureCapacity(int capacity)
+    {
+        if (capacity > 0)
+        {
+            EnsureCapacityCore(capacity);
+        }
+    }
 
     public void AppendBeforeTrailingNewLine(string text)
     {
@@ -28,11 +36,12 @@ public sealed class CodeWriter
             return;
         }
 
-        if (_builder.Length > 0 && _builder[^1] == '\n')
+        if (_length > 0 && _buffer![_length - 1] == '\n')
         {
-            _builder.Length--;
-            _builder.Append(text);
-            _builder.Append('\n');
+            EnsureCapacityCore(_length + text.Length);
+            text.AsSpan().CopyTo(_buffer.AsSpan(_length - 1));
+            _length += text.Length;
+            _buffer[_length - 1] = '\n';
             return;
         }
 
@@ -52,7 +61,7 @@ public sealed class CodeWriter
         }
 
         EnsureIndent();
-        _builder.Append(text);
+        AppendCore(text);
         Advance(text);
     }
 
@@ -61,6 +70,43 @@ public sealed class CodeWriter
         if (utf8.IsEmpty)
         {
             return;
+        }
+
+        EnsureIndent();
+        if (utf8.Length <= 64)
+        {
+            EnsureCapacityCore(_length + utf8.Length);
+            var start = _length;
+            var buffer = _buffer!;
+            var hasLineBreak = false;
+            var ascii = true;
+            for (var index = 0; index < utf8.Length; index++)
+            {
+                var value = utf8[index];
+                if (value >= 0x80)
+                {
+                    ascii = false;
+                    break;
+                }
+
+                hasLineBreak |= value == (byte)'\n';
+                buffer[start + index] = (char)value;
+            }
+
+            if (ascii)
+            {
+                _length = start + utf8.Length;
+                if (hasLineBreak)
+                {
+                    Advance(buffer.AsSpan(start, utf8.Length));
+                }
+                else
+                {
+                    _column += utf8.Length;
+                }
+
+                return;
+            }
         }
 
         var maxCharacters = Encoding.UTF8.GetMaxCharCount(utf8.Length);
@@ -75,7 +121,9 @@ public sealed class CodeWriter
             {
                 count = Encoding.UTF8.GetChars(utf8, characters);
             }
-            Write(characters[..count]);
+
+            AppendCore(characters[..count]);
+            Advance(characters[..count]);
         }
         finally
         {
@@ -89,7 +137,8 @@ public sealed class CodeWriter
     public void Write(char value)
     {
         EnsureIndent();
-        _builder.Append(value);
+        EnsureCapacityCore(_length + 1);
+        _buffer![_length++] = value;
         if (value == '\n')
         {
             _line++;
@@ -114,7 +163,7 @@ public sealed class CodeWriter
             return;
         }
 
-        _builder.Append(text);
+        AppendCore(text.AsSpan());
         Advance(text);
         _atStartOfLine = _column == 0;
     }
@@ -126,7 +175,8 @@ public sealed class CodeWriter
             Write(text);
         }
 
-        _builder.Append('\n');
+        EnsureCapacityCore(_length + 1);
+        _buffer![_length++] = '\n';
         _atStartOfLine = true;
         _line++;
         _column = 0;
@@ -136,7 +186,54 @@ public sealed class CodeWriter
 
     public void Unindent() => IndentLevel--;
 
-    public override string ToString() => _builder.ToString();
+    public override string ToString() => _length == 0
+        ? string.Empty
+        : new string(_buffer!, 0, _length);
+
+    internal string DrainToString()
+    {
+        var result = ToString();
+        if (_buffer is { } buffer)
+        {
+            _buffer = null;
+            ArrayPool<char>.Shared.Return(buffer);
+        }
+
+        _length = 0;
+        _atStartOfLine = true;
+        _line = 0;
+        _column = 0;
+        IndentLevel = 0;
+        return result;
+    }
+
+    private void EnsureCapacityCore(int required)
+    {
+        var buffer = _buffer;
+        if (buffer is not null && (uint)required <= (uint)buffer.Length)
+        {
+            return;
+        }
+
+        var capacity = buffer is null
+            ? Math.Max(required, MinimumBufferCapacity)
+            : Math.Max(required, buffer.Length <= int.MaxValue / 2 ? buffer.Length * 2 : int.MaxValue);
+        var next = ArrayPool<char>.Shared.Rent(capacity);
+        if (buffer is not null)
+        {
+            buffer.AsSpan(0, _length).CopyTo(next);
+            ArrayPool<char>.Shared.Return(buffer);
+        }
+
+        _buffer = next;
+    }
+
+    private void AppendCore(ReadOnlySpan<char> text)
+    {
+        EnsureCapacityCore(_length + text.Length);
+        text.CopyTo(_buffer.AsSpan(_length));
+        _length += text.Length;
+    }
 
     private void EnsureIndent()
     {
@@ -145,8 +242,15 @@ public sealed class CodeWriter
             return;
         }
 
-        _builder.Append(' ', IndentLevel * 4);
-        _column += IndentLevel * 4;
+        var spaces = IndentLevel * 4;
+        if (spaces > 0)
+        {
+            EnsureCapacityCore(_length + spaces);
+            _buffer!.AsSpan(_length, spaces).Fill(' ');
+            _length += spaces;
+            _column += spaces;
+        }
+
         _atStartOfLine = false;
     }
 
