@@ -4185,7 +4185,7 @@ public sealed partial class Checker
         {
             IdentifierExpressionSyntax identifier => ResolveIdentifier(identifier),
             IdentifierNameSyntax identifierName => ResolveJsxTagIdentifier(identifierName),
-            LiteralExpressionSyntax literal => ResolveLiteral(literal),
+            LiteralExpressionSyntax literal => ResolveLiteral(literal, inConstContext),
             ThisExpressionSyntax => _currentThisType ?? ResolveIdentifierName("this", expression.Span),
             SuperExpressionSyntax => PrimitiveType.Any,
             MetaPropertySyntax => PrimitiveType.Any,
@@ -4844,18 +4844,18 @@ public sealed partial class Checker
         ? GetFlowType(symbol)
         : ErrorType.Instance;
 
-    private static TsType ResolveLiteral(LiteralExpressionSyntax literal) => literal.Kind switch
+    private static TsType ResolveLiteral(LiteralExpressionSyntax literal, bool inConstContext = false) => literal.Kind switch
     {
-        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String, isFresh: true),
-        SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number, isFresh: true),
+        SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String, isFresh: !inConstContext),
+        SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number, isFresh: !inConstContext),
         SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
-        SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean, isFresh: true),
-        SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean, isFresh: true),
+        SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean, isFresh: !inConstContext),
+        SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean, isFresh: !inConstContext),
         SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
         SyntaxKind.NoSubstitutionTemplateLiteral => new LiteralType(
             new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)),
             PrimitiveType.String,
-            isFresh: true),
+            isFresh: !inConstContext),
         _ => PrimitiveType.Any,
     };
 
@@ -5821,9 +5821,13 @@ public sealed partial class Checker
         var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
         var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = falsyState;
-        var right = contextualType is null
+        var rightContext = contextualType ?? (truthyLeft is ErrorType or
+            PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "never" }
+            ? null
+            : truthyLeft);
+        var right = rightContext is null
             ? CheckExpression(expression.Right)
-            : CheckExpressionWithContextPropagated(expression.Right, contextualType).Type;
+            : CheckExpressionWithContextPropagated(expression.Right, rightContext).Type;
         var afterRight = _flow.Clone();
         if (left.IsAny)
         {
@@ -5997,9 +6001,18 @@ public sealed partial class Checker
             : CheckExpressionWithContextPropagated(conditional.WhenTrue, contextualType).Type;
         var trueExit = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, false);
-        var falseType = contextualType is null
+        var falseContext = contextualType;
+        if (falseContext is null &&
+            conditional.WhenFalse is ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
+            conditional.WhenTrue is not ArrayLiteralExpressionSyntax { Elements.Count: 0 } &&
+            trueType is not ErrorType and not PrimitiveType { IsAny: true })
+        {
+            falseContext = trueType;
+        }
+
+        var falseType = falseContext is null
             ? CheckExpression(conditional.WhenFalse)
-            : CheckExpressionWithContextPropagated(conditional.WhenFalse, contextualType).Type;
+            : CheckExpressionWithContextPropagated(conditional.WhenFalse, falseContext).Type;
         var falseExit = _flow.Clone();
         _flow = MergeStates([trueExit, falseExit]) ?? new FlowState { IsUnreachable = true };
         if (ContainsAnyType(trueType) || ContainsAnyType(falseType))
@@ -8125,6 +8138,16 @@ public sealed partial class Checker
 
         var left = TypeRelations.Materialize(rawLeft);
         var right = TypeRelations.Materialize(rawRight);
+        if (left is UnionType { Types.Count: 1 } leftSingleton)
+        {
+            left = TypeRelations.Materialize(leftSingleton.Types[0]);
+        }
+
+        if (right is UnionType { Types.Count: 1 } rightSingleton)
+        {
+            right = TypeRelations.Materialize(rightSingleton.Types[0]);
+        }
+
         if (AreKnownIdentical(left, right))
         {
             merged = left;
@@ -8140,6 +8163,15 @@ public sealed partial class Checker
         if (right is PrimitiveType { IsAny: true } && left is PrimitiveType { DisplayName: "unknown" })
         {
             merged = left;
+            return true;
+        }
+
+        if (left is ArrayType leftArray &&
+            right is ArrayType rightArray &&
+            leftArray.IsReadonly == rightArray.IsReadonly &&
+            TryMergeUnionContextualType(leftArray.ElementType, rightArray.ElementType, out var mergedElement, depth + 1))
+        {
+            merged = new ArrayType(mergedElement, leftArray.IsReadonly);
             return true;
         }
 

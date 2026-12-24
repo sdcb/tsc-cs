@@ -796,7 +796,8 @@ public sealed class TypeAliasSymbol : TypeSymbol
 
             if (!_resolver.TryReportCircularMappedProperty())
             {
-                _resolver.ReportExcessiveInstantiation();
+                _resolver.ReportExcessiveInstantiation(
+                    suppressForSpeculativeConditionalBranch: arguments.Any(static argument => ContainsInferPlaceholder(argument)));
             }
 
             return ErrorType.Instance;
@@ -929,6 +930,26 @@ public sealed class TypeAliasSymbol : TypeSymbol
             Links.InstantiationDepth--;
             active.Remove(activeKey);
         }
+    }
+
+    private static bool ContainsInferPlaceholder(TsType type, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return type switch
+        {
+            InferTypePlaceholder => true,
+            TypeAliasReference reference => reference.Arguments.Any(argument =>
+                ContainsInferPlaceholder(argument, depth + 1)),
+            UnionType union => union.Types.Any(member =>
+                ContainsInferPlaceholder(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                ContainsInferPlaceholder(member, depth + 1)),
+            _ => false,
+        };
     }
 
     private static bool KeepsAliasDisplayName(TypeSyntax type)

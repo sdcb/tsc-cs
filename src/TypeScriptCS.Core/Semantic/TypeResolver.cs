@@ -2001,6 +2001,7 @@ public sealed class TypeResolver
     private bool _reportedUnusedRenamedBindings;
     private TextSpan? _currentTypeReferenceSpan;
     private int _diagnosticSuppressionDepth;
+    private int _conditionalBranchDiagnosticDepth;
     private int _conditionalExtendsDepth;
 
     internal bool PreferLibraryTypes =>
@@ -6121,8 +6122,18 @@ public sealed class TypeResolver
         }
     }
 
-    internal void ReportExcessiveInstantiation()
+    internal void ReportExcessiveInstantiation(bool suppressForSpeculativeConditionalBranch = false)
     {
+        // CheckConditionalBranchDiagnostics deliberately resolves both branches to visit
+        // declarations even when a branch will not be selected. A recursive alias reference in
+        // that speculative pass can re-enter the active instantiation before its distributive
+        // check has narrowed the arguments, so ignore only depth diagnostics from this pass.
+        // Real instantiations still report TS2589 through the normal path.
+        if (suppressForSpeculativeConditionalBranch && _conditionalBranchDiagnosticDepth > 0)
+        {
+            return;
+        }
+
         var span = _currentTypeReferenceSpan ?? default;
         _diagnostics.ReportError(_source, span, 2589, DiagnosticMessages.Format(2589));
     }
@@ -8490,8 +8501,16 @@ public sealed class TypeResolver
             outerEnvironment,
             trueBranchEnvironment,
             extendsType);
-        _ = ResolveType(conditional.TrueType, trueDiagnosticEnvironment);
-        _ = ResolveType(conditional.FalseType, outerEnvironment);
+        _conditionalBranchDiagnosticDepth++;
+        try
+        {
+            _ = ResolveType(conditional.TrueType, trueDiagnosticEnvironment);
+            _ = ResolveType(conditional.FalseType, outerEnvironment);
+        }
+        finally
+        {
+            _conditionalBranchDiagnosticDepth--;
+        }
     }
 
     private IReadOnlyDictionary<string, TsType> CreateConditionalTrueDiagnosticEnvironment(

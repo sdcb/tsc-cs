@@ -112,6 +112,25 @@ public sealed class FlowNarrowingWave7Tests
         Assert.Empty(CompileCheck(source));
     }
 
+    [Fact]
+    public void KeepsConstructSignatureObjectsAfterFunctionTypeofCheck()
+    {
+        const string source = """
+            declare var Constructor: { new (): { value: number } };
+            class Box { value = 1; }
+            const classObject = Box;
+
+            if (typeof Constructor === 'function') {
+              Constructor.toString();
+            }
+            if (typeof classObject === 'function') {
+              classObject.toString();
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source) =>
         TestCompiler.CompileDiagnostics(source, target: "es2020");
 }

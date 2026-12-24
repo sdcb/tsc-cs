@@ -883,7 +883,7 @@ public sealed partial class Checker
                     }
                 }
 
-                TsType elementType = elementTypes.Count == 0 ? PrimitiveType.Any : new UnionType(elementTypes);
+                TsType elementType = elementTypes.Count == 0 ? arrayContext.ElementType : new UnionType(elementTypes);
                 return new ContextCheckResult(new ArrayType(elementType, arrayContext.IsReadonly), hadError);
             }
         }

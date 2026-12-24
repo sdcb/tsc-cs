@@ -4523,7 +4523,9 @@ public sealed partial class Checker
             "undefined" => type is PrimitiveType { DisplayName: "undefined" },
             "bigint" => type is PrimitiveType { DisplayName: "bigint" },
             "symbol" => type is PrimitiveType { DisplayName: "symbol" },
-            "function" => type is FunctionType or ConstructorType or ObjectType { CallSignatures.Count: > 0 },
+            "function" => type is FunctionType or ConstructorType or
+                ObjectType { CallSignatures.Count: > 0 } or
+                ObjectType { ConstructSignatures.Count: > 0 },
             "object" => type is ObjectType or ArrayType or TupleType or EnumType,
             _ => false,
         };
@@ -5279,7 +5281,7 @@ public sealed partial class Checker
         var type = TypeRelations.Materialize(rawType);
         switch (type)
         {
-            case PrimitiveType { DisplayName: "null" or "undefined" }:
+            case PrimitiveType { DisplayName: "null" or "undefined" or "void" }:
                 canShortCircuit = true;
                 return true;
             case UnionType union:

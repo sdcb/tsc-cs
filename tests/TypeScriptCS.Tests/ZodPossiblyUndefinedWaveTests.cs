@@ -88,6 +88,23 @@ public sealed class ZodPossiblyUndefinedWaveTests
     }
 
     [Fact]
+    public void OptionalChainsTreatVoidAsShortCircuitingWhileUncheckedAccessStillReportsMissingProperty()
+    {
+        const string source = """
+            type Props = { reference?: string };
+            declare const maybe: Props | void;
+            maybe?.reference;
+            maybe?.['reference'];
+            maybe.reference;
+            """;
+
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2339, diagnostic.Code);
+        Assert.Contains("Property 'reference' does not exist on type 'void | Props'", diagnostic.Message);
+        Assert.Contains("Property 'reference' does not exist on type 'void'", diagnostic.Message);
+    }
+
+    [Fact]
     public void NarrowsThisCacheAfterGuardAndAssignmentAcrossBranches()
     {
         const string source = """
