@@ -4360,6 +4360,25 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // unionOrIntersectionRelatedTo and structuredTypeRelatedTo generic mapped target case.
+        if (source is IntersectionType genericSourceIntersection &&
+            GetCombinedMappedTypeOptionality(target) > 0 &&
+            Materialize(target.Constraint) is KeyOfType { Target: var concreteTargetKeySource } &&
+            !MappedKeyConstraintHasFreeTypeParameter(concreteTargetKeySource) &&
+            MappedKeyConstraintHasFreeTypeParameter(genericSourceIntersection))
+        {
+            // When the target key schema is concrete, a generic mapped intersection can be
+            // related through its constituents without forcing its symbolic key set to expand.
+            foreach (var constituent in genericSourceIntersection.Types)
+            {
+                if (IsAssignableTo(constituent, target, active, out _))
+                {
+                    return true;
+                }
+            }
+        }
+
         var includeOptional = GetCombinedMappedTypeOptionality(target) > 0;
         var sourceKeys = GetKeyOfTypeWithoutIndexSignatures(source);
         if (target.NameType is null &&
@@ -4372,6 +4391,19 @@ public static class TypeRelations
                     : IsAssignableTo(target.Constraint, sourceKeys, active, out _)) &&
                 IsAssignableTo(source, ResolveMappedTemplateObject(target, templateObject), active, out _))
             {
+                return true;
+            }
+
+            if (includeOptional &&
+                source is ObjectType { Properties.Count: 0, IndexSignatures.Count: > 0 } indexOnlySource &&
+                Materialize(target.Constraint) is KeyOfType { Target: var targetKeySource } &&
+                !MappedKeyConstraintHasFreeTypeParameter(targetKeySource) &&
+                indexOnlySource.IndexSignatures.All(static signature =>
+                    Materialize(signature.ValueType) is PrimitiveType { DisplayName: "never" }))
+            {
+                // A never-valued index-only source carries no values that could violate an
+                // optional mapped target once its key constraint is concrete. Keep this guarded
+                // to concrete key constraints; generic key schemas remain deferred.
                 return true;
             }
         }
@@ -4428,6 +4460,110 @@ public static class TypeRelations
 
         failure = Mismatch(source, target);
         return false;
+    }
+
+    /// <summary>
+    /// Determines whether a mapped key constraint still depends on an unbound type parameter after
+    /// unwrapping mapped/intersection views. Concrete key schemas can use the direct index-only and
+    /// intersection shortcuts without forcing symbolic recursive mapped types to expand.
+    /// </summary>
+    private static bool MappedKeyConstraintHasFreeTypeParameter(TsType rawType)
+    {
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var bound = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return Check(rawType, active, bound, depth: 0);
+
+        static bool Check(
+            TsType rawType,
+            HashSet<TsType> active,
+            HashSet<object> boundTypeParameters,
+            int depth)
+        {
+            if (depth > 24)
+            {
+                return true;
+            }
+
+            var type = Materialize(rawType);
+            switch (type)
+            {
+                case TypeParameterType parameter:
+                    return !boundTypeParameters.Contains(parameter.Identity);
+                case InferTypePlaceholder:
+                    return true;
+                case PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType:
+                    return false;
+            }
+
+            if (!active.Add(type))
+            {
+                return false;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case NoInferType noInfer:
+                        return Check(noInfer.Inner, active, boundTypeParameters, depth + 1);
+                    case KeyOfType keyOf:
+                        return Check(keyOf.Target, active, boundTypeParameters, depth + 1);
+                    case MappedType mapped:
+                    {
+                        var innerBound = new HashSet<object>(boundTypeParameters, ReferenceEqualityComparer.Instance)
+                        {
+                            mapped.Parameter.Identity,
+                        };
+                        if (mapped.RebindableSourceParameter is { } rebindable)
+                        {
+                            innerBound.Add(rebindable.Identity);
+                        }
+
+                        return Check(mapped.Constraint, active, innerBound, depth + 1) ||
+                            mapped.NameType is not null &&
+                            Check(mapped.NameType, active, innerBound, depth + 1);
+                    }
+                    case ObjectType { MappedIntersectionSource: { } intersection }:
+                        return Check(intersection, active, boundTypeParameters, depth + 1);
+                    case ObjectType { SourceMappedType: { } sourceMapped }:
+                        return Check(sourceMapped, active, boundTypeParameters, depth + 1);
+                    case ObjectType obj:
+                        return (obj.GenericArguments is { Count: > 0 } genericArguments &&
+                                genericArguments.Any(argument => Check(argument, active, boundTypeParameters, depth + 1))) ||
+                            (obj.TypeArguments is { Count: > 0 } typeArguments &&
+                             typeArguments.Values.Any(argument => Check(argument, active, boundTypeParameters, depth + 1))) ||
+                            obj.IndexSignatures.Any(signature =>
+                                Check(signature.KeyType, active, boundTypeParameters, depth + 1));
+                    case ConditionalType conditional:
+                        return Check(conditional.CheckType, active, boundTypeParameters, depth + 1) ||
+                            Check(conditional.ExtendsType, active, boundTypeParameters, depth + 1) ||
+                            conditional.ResolvedTrueType is { } trueType &&
+                            Check(trueType, active, boundTypeParameters, depth + 1) ||
+                            conditional.ResolvedFalseType is { } falseType &&
+                            Check(falseType, active, boundTypeParameters, depth + 1) ||
+                            conditional.HasLazyTrueType ||
+                            conditional.HasLazyFalseType;
+                    case UnionType union:
+                        return union.Types.Any(member => Check(member, active, boundTypeParameters, depth + 1));
+                    case IntersectionType intersection:
+                        return intersection.Types.Any(member => Check(member, active, boundTypeParameters, depth + 1));
+                    case IndexedAccessType indexed:
+                        return Check(indexed.ObjectType, active, boundTypeParameters, depth + 1) ||
+                            Check(indexed.IndexType, active, boundTypeParameters, depth + 1);
+                    case IntersectionAwareIndexedAccess indexed:
+                        return Check(indexed.ObjectType, active, boundTypeParameters, depth + 1) ||
+                            Check(indexed.IndexType, active, boundTypeParameters, depth + 1);
+                    case DeferredType:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
     }
 
     private static bool IsGenericMappedTargetOverTypeParameter(MappedType mapped) =>
@@ -7998,6 +8134,39 @@ public static class TypeRelations
         }
 
         var substitutedSource = hasSourceParameters ? SubstituteFunction(source, mapping, eraseTypeParameters: true) : source;
+        if (hasSourceParameters)
+        {
+            // Contextual typing may reuse a target parameter type instance directly. Avoid
+            // invalidating that identity when the conservative substitution reachability check
+            // descends through a recursive mapped alias without finding any mapped occurrence.
+            ParameterType[]? preservedParameters = null;
+            var sharedParameterCount = Math.Min(
+                Math.Min(source.Parameters.Count, target.Parameters.Count),
+                substitutedSource.Parameters.Count);
+            for (var i = 0; i < sharedParameterCount; i++)
+            {
+                if (!ReferenceEquals(source.Parameters[i].Type, target.Parameters[i].Type))
+                {
+                    continue;
+                }
+
+                preservedParameters ??= substitutedSource.Parameters.ToArray();
+                preservedParameters[i] = substitutedSource.Parameters[i] with { Type = source.Parameters[i].Type };
+            }
+
+            if (preservedParameters is not null)
+            {
+                substitutedSource = new FunctionType(
+                    preservedParameters,
+                    substitutedSource.ReturnType,
+                    substitutedSource.Name,
+                    typeParameterNames: substitutedSource.TypeParameterNames,
+                    typeParameters: substitutedSource.TypeParameters,
+                    typePredicate: substitutedSource.TypePredicate,
+                    aliasDisplayName: substitutedSource.AliasDisplayName,
+                    bivariantParameters: substitutedSource.BivariantParameters);
+            }
+        }
         // Provenance: pinned typescript-go internal/checker/relater.go compareSignaturesRelated.
         // Parameter counts and positional lookups expand tuple rest parameters, and a fixed
         // tuple rest (without a variable rest element) does not make the target variadic.
