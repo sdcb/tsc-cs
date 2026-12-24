@@ -1,5 +1,6 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
+using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -1469,44 +1470,96 @@ public sealed partial class Checker
 
     private void CheckTopLevelStatements()
     {
+        var topLevelDeclarations = new HashSet<VariableDeclarationSyntax>(
+            SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
         foreach (var statement in _sourceFile.Statements)
         {
-            switch (statement)
+            if (statement is not VariableStatementSyntax variableStatement)
             {
-                case FunctionDeclarationSyntax function:
-                    CheckIllegalStatementDecorators(function);
-                    CheckFunctionDeclaration(function);
-                    break;
-                case ClassDeclarationSyntax classDeclaration:
-                    CheckLegacyClassMemberDecorators(classDeclaration.Members);
-                    CheckClassStaticBlocks(classDeclaration);
-                    break;
-                case EnumDeclarationSyntax enumDeclaration:
-                    CheckIllegalStatementDecorators(enumDeclaration);
-                    var topLevelEnumSymbol = _types.TryGetValue(enumDeclaration.Name.Value, out var enumTypeSymbol)
-                        ? enumTypeSymbol as EnumSymbol
-                        : null;
-                    CheckEnumDeclaration(enumDeclaration, topLevelEnumSymbol);
-                    break;
-                case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
-                    CheckIllegalStatementDecorators(statement);
-                    break;
-                case VariableStatementSyntax variableStatement:
-                    CheckIllegalStatementDecorators(variableStatement);
-                    ResolveSecondaryTopLevelVariableStatement(variableStatement);
-                    CheckTopLevelVariableStatement(variableStatement);
-                    break;
-                case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
-                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
-                    CheckIllegalStatementDecorators(moduleDeclaration);
-                    CheckNamespaceBlock(namespaceBlock, [namespaceName.Value]);
-                    break;
-                default:
-                    _flow = _flow.Clone();
-                    var result = CheckStatement(statement);
-                    _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
-                    break;
+                continue;
             }
+
+            foreach (var declaration in variableStatement.DeclarationList.Declarations)
+            {
+                topLevelDeclarations.Add(declaration);
+            }
+        }
+
+        var topLevelLexicalScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        foreach (var symbol in _values.Values)
+        {
+            if (symbol.VariableDeclaration is { } declaration &&
+                topLevelDeclarations.Contains(declaration))
+            {
+                // A top-level binding is not initialized until its declaration is reached.
+                // Resetting here overrides the conservative initialized-by-initializer seed
+                // from InitializeTopLevelFlow now that sequential statement checking begins.
+                var assigned = declaration.HasExclamation ||
+                    (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
+                _flow.Assigned[symbol] = assigned;
+                if (!assigned)
+                {
+                    _flow.Narrowed.Remove(symbol);
+                }
+            }
+
+            if (symbol.VariableDeclaration is not { } lexicalDeclaration ||
+                !topLevelDeclarations.Contains(lexicalDeclaration) ||
+                symbol.DeclarationKind is not (SyntaxKind.LetKeyword or SyntaxKind.ConstKeyword or SyntaxKind.UsingKeyword))
+            {
+                continue;
+            }
+
+            topLevelLexicalScope.TryAdd(symbol.Name, symbol);
+            _lexicalDeclarationScopes[symbol] = topLevelLexicalScope;
+        }
+
+        _localScopes.Push(topLevelLexicalScope);
+        try
+        {
+            foreach (var statement in _sourceFile.Statements)
+            {
+                switch (statement)
+                {
+                    case FunctionDeclarationSyntax function:
+                        CheckIllegalStatementDecorators(function);
+                        CheckFunctionDeclaration(function);
+                        break;
+                    case ClassDeclarationSyntax classDeclaration:
+                        CheckLegacyClassMemberDecorators(classDeclaration.Members);
+                        CheckClassStaticBlocks(classDeclaration);
+                        break;
+                    case EnumDeclarationSyntax enumDeclaration:
+                        CheckIllegalStatementDecorators(enumDeclaration);
+                        var topLevelEnumSymbol = _types.TryGetValue(enumDeclaration.Name.Value, out var enumTypeSymbol)
+                            ? enumTypeSymbol as EnumSymbol
+                            : null;
+                        CheckEnumDeclaration(enumDeclaration, topLevelEnumSymbol);
+                        break;
+                    case InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax:
+                        CheckIllegalStatementDecorators(statement);
+                        break;
+                    case VariableStatementSyntax variableStatement:
+                        CheckIllegalStatementDecorators(variableStatement);
+                        ResolveSecondaryTopLevelVariableStatement(variableStatement);
+                        CheckTopLevelVariableStatement(variableStatement);
+                        break;
+                    case ModuleDeclarationSyntax { Name: IdentifierNameSyntax namespaceName } moduleDeclaration
+                        when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(moduleDeclaration) is { } namespaceBlock:
+                        CheckIllegalStatementDecorators(moduleDeclaration);
+                        CheckNamespaceBlock(namespaceBlock, [namespaceName.Value]);
+                        break;
+                    default:
+                        _flow = _flow.Clone();
+                        var result = CheckStatement(statement);
+                        _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            _localScopes.Pop();
         }
     }
 
@@ -1592,6 +1645,29 @@ public sealed partial class Checker
                     else if (!assigned)
                     {
                         _flow.Narrowed.Remove(symbol);
+                    }
+                }
+                else if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+                {
+                    var assigned = declaration.Initializer is not null ||
+                        declaration.HasExclamation ||
+                        (statement.Modifiers & SyntaxModifiers.Declare) != 0;
+                    foreach (var boundSymbol in _values.Values)
+                    {
+                        if (!ReferenceEquals(boundSymbol.VariableDeclaration, declaration))
+                        {
+                            continue;
+                        }
+
+                        _flow.Assigned[boundSymbol] = assigned;
+                        if (assigned)
+                        {
+                            SetFlowType(_flow, boundSymbol, boundSymbol.Type);
+                        }
+                        else
+                        {
+                            _flow.Narrowed.Remove(boundSymbol);
+                        }
                     }
                 }
             }
@@ -4902,14 +4978,22 @@ public sealed partial class Checker
 
         if (IsArithmeticBinaryOperator(expression.OperatorToken))
         {
-            if (!IsArithmeticOperandTypeAllowed(left))
+            if (!TryReportBooleanBitwiseOperator(
+                    expression.Left,
+                    expression.OperatorToken,
+                    expression.Right,
+                    left,
+                    right))
             {
-                Report(expression.Left.Span, 2362, DiagnosticMessages.Format(2362));
-            }
+                if (!IsArithmeticOperandTypeAllowed(left))
+                {
+                    Report(expression.Left.Span, 2362, DiagnosticMessages.Format(2362));
+                }
 
-            if (!IsArithmeticOperandTypeAllowed(right))
-            {
-                Report(expression.Right.Span, 2363, DiagnosticMessages.Format(2363));
+                if (!IsArithmeticOperandTypeAllowed(right))
+                {
+                    Report(expression.Right.Span, 2363, DiagnosticMessages.Format(2363));
+                }
             }
         }
 
@@ -4964,6 +5048,60 @@ public sealed partial class Checker
             SyntaxKind.CaretToken or SyntaxKind.LessThanLessThanToken or SyntaxKind.GreaterThanGreaterThanToken or
             SyntaxKind.GreaterThanGreaterThanGreaterThanToken;
 
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkBinaryLikeExpression and getSuggestedBooleanOperator.
+    // After checkNonNullType, two boolean-like operands on a bitwise operator produce TS2447
+    // at the operator token and return numberType without running checkArithmeticOperandType.
+    private bool TryReportBooleanBitwiseOperator(
+        ExpressionSyntax leftExpression,
+        SyntaxKind operatorToken,
+        ExpressionSyntax rightExpression,
+        TsType leftType,
+        TsType rightType)
+    {
+        if (!IsBooleanLike(leftType) || !IsBooleanLike(rightType))
+        {
+            return false;
+        }
+
+        var suggestedOperator = GetSuggestedBooleanOperator(operatorToken);
+        if (suggestedOperator == SyntaxKind.Unknown)
+        {
+            return false;
+        }
+
+        var operatorSpan = new TextSpan(
+            SourceMapRanges.SkipTrivia(
+                leftExpression.Source,
+                leftExpression.Span.End,
+                rightExpression.Span.Start),
+            operatorToken.GetText().Length);
+        Report(
+            operatorSpan,
+            2447,
+            DiagnosticMessages.Format(
+                2447,
+                operatorToken.GetText(),
+                suggestedOperator.GetText()));
+        return true;
+    }
+
+    private static bool IsBooleanLike(TsType rawType) => TypeRelations.Materialize(rawType) switch
+    {
+        PrimitiveType { DisplayName: "boolean" } => true,
+        LiteralType { BaseType.DisplayName: "boolean" } => true,
+        UnionType union => union.Types.Count > 0 && union.Types.All(IsBooleanLike),
+        _ => false,
+    };
+
+    private static SyntaxKind GetSuggestedBooleanOperator(SyntaxKind operatorToken) => operatorToken switch
+    {
+        SyntaxKind.BarToken or SyntaxKind.BarEqualsToken => SyntaxKind.BarBarToken,
+        SyntaxKind.CaretToken or SyntaxKind.CaretEqualsToken => SyntaxKind.ExclamationEqualsEqualsToken,
+        SyntaxKind.AmpersandToken or SyntaxKind.AmpersandEqualsToken => SyntaxKind.AmpersandAmpersandToken,
+        _ => SyntaxKind.Unknown,
+    };
+
     // Provenance: pinned typescript-go internal/checker/checker.go checkBinaryLikeExpression.
     // In the pinned AST compound assignments are binary expressions, so arithmetic and bitwise
     // compound assignments share the same operand checks as their binary counterparts.
@@ -4982,6 +5120,16 @@ public sealed partial class Checker
         var rightType = TypeRelations.Materialize(rawRightType);
         leftType = CheckNonNullishBinaryOperand(assignment.Left, leftType);
         rightType = CheckNonNullishBinaryOperand(assignment.Right, rightType);
+        if (TryReportBooleanBitwiseOperator(
+                assignment.Left,
+                assignment.OperatorToken,
+                assignment.Right,
+                leftType,
+                rightType))
+        {
+            return;
+        }
+
         if (!IsArithmeticOperandTypeAllowed(leftType))
         {
             Report(assignment.Left.Span, 2362, DiagnosticMessages.Format(2362));
@@ -15601,6 +15749,7 @@ public sealed partial class Checker
             .ToArray();
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var arrowScope = _localScopes.Peek();
+        _functionBodyValueScopes.Add(arrowScope);
         var arrowFlow = new FlowState();
         CopyCapturedArrowFlow(arrowFlow);
         for (var i = 0; i < arrow.Parameters.Count; i++)
@@ -15779,6 +15928,7 @@ public sealed partial class Checker
             _inGeneratorFunction = previousInGenerator;
             _currentGeneratorHasReturnType = previousGeneratorHasReturnType;
             _typeEnvironments.Pop();
+            _functionBodyValueScopes.Remove(arrowScope);
             _localScopes.Pop();
         }
 

@@ -2512,6 +2512,28 @@ public sealed partial class Checker
                     method.Body);
                 CheckFunctionDeclaration(function, typeEnvironment, thisType: constructor.InstanceType);
             }
+
+            foreach (var memberConstructor in expression.Members.OfType<ConstructorDeclarationSyntax>())
+            {
+                if (memberConstructor.Body is null ||
+                    (memberConstructor.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                {
+                    continue;
+                }
+
+                var constructorName = expression.Name ?? new IdentifierNameSyntax(memberConstructor.Source, memberConstructor.Span);
+                var function = new FunctionDeclarationSyntax(
+                    memberConstructor.Source,
+                    memberConstructor.Span,
+                    memberConstructor.Modifiers,
+                    isGenerator: false,
+                    constructorName,
+                    memberConstructor.TypeParameters,
+                    memberConstructor.Parameters,
+                    memberConstructor.ReturnType,
+                    memberConstructor.Body);
+                CheckFunctionDeclaration(function, typeEnvironment, thisType: constructor.InstanceType, isConstructor: true);
+            }
         }
         finally
         {
