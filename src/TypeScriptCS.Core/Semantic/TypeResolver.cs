@@ -806,6 +806,8 @@ internal static class TypeSubstitutionHelpers
                     return ContainsIdentity(reference.Target, mapping, active, depth + 1);
                 case DeferredTypeReference deferredReference:
                     return ContainsIdentity(deferredReference.Target, mapping, active, depth + 1);
+                case ObjectType { MappedIntersectionSource: { } mappedIntersectionSource }:
+                    return ContainsIdentity(mappedIntersectionSource, mapping, active, depth + 1);
                 case ObjectType obj:
                     return ContainsIdentityInObject(obj, mapping, active, depth);
                 case DeferredType:
@@ -1332,7 +1334,9 @@ internal sealed class InferenceConditionalType(
     IReadOnlyDictionary<string, TsType> environment,
     IReadOnlyDictionary<string, object> inferIdentities,
     IReadOnlyList<InferTypePlaceholder> inferPlaceholders,
-    TypeResolver resolver) : DeferredType
+    TypeResolver resolver,
+    string? distributiveParameterName = null,
+    TypeParameterType? distributiveCheckParameter = null) : DeferredType
 {
     private TsType? _materialized;
 
@@ -1350,6 +1354,10 @@ internal sealed class InferenceConditionalType(
 
     public IReadOnlyList<InferTypePlaceholder> InferPlaceholders { get; } = inferPlaceholders;
 
+    public string? DistributiveParameterName { get; } = distributiveParameterName;
+
+    public TypeParameterType? DistributiveCheckParameter { get; } = distributiveCheckParameter;
+
     public override string DisplayName => $"{CheckType.DisplayName} extends {ExtendsType.DisplayName} ? {TrueTypeSyntax.Text} : {FalseTypeSyntax.Text}";
 
     internal override TsType Materialize()
@@ -1360,6 +1368,53 @@ internal sealed class InferenceConditionalType(
         }
 
         var check = TypeRelations.MaterializeFresh(CheckType);
+        if (check is UnionType union && DistributiveParameterName is not null)
+        {
+            var distributivePattern = TypeRelations.MaterializeFresh(ExtendsType);
+            if (distributivePattern is not UnionType)
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go getConditionalType
+                // distributes a naked type parameter over union check types before infer matching.
+                if (union.Types.Count == 0)
+                {
+                    _materialized = PrimitiveType.Never;
+                    return _materialized;
+                }
+
+                var branches = new List<TsType>(union.Types.Count);
+                foreach (var member in union.Types)
+                {
+                    var memberEnvironment = new Dictionary<string, TsType>(Environment, StringComparer.Ordinal)
+                    {
+                        [DistributiveParameterName] = member,
+                    };
+                    var branchExtends = DistributiveCheckParameter is null
+                        ? ExtendsType
+                        : TypeRelations.Substitute(
+                            ExtendsType,
+                            new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+                            {
+                                [DistributiveCheckParameter.Identity] = member,
+                            });
+                    var branch = new InferenceConditionalType(
+                        member,
+                        branchExtends,
+                        TrueTypeSyntax,
+                        FalseTypeSyntax,
+                        memberEnvironment,
+                        InferIdentities,
+                        InferPlaceholders,
+                        resolver,
+                        distributiveParameterName: null,
+                        distributiveCheckParameter: null);
+                    branches.Add(branch.Materialize());
+                }
+
+                _materialized = UnionType.CreateFromResolvedTypes(branches.ToArray());
+                return _materialized;
+            }
+        }
+
         if (HasUnresolved(check, allowInfer: false, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
         {
             return this;
@@ -1473,7 +1528,9 @@ internal sealed class InferenceConditionalType(
             substitutedBranchEnvironment,
             InferIdentities,
             InferPlaceholders,
-            resolver);
+            resolver,
+            DistributiveParameterName,
+            DistributiveCheckParameter);
     }
 
     private static bool HasUnresolved(TsType rawType, bool allowInfer, HashSet<TsType> active, int depth)
@@ -1526,7 +1583,7 @@ internal sealed class InferenceConditionalType(
                 ConstructorType constructor => HasUnresolved(constructor.InstanceType, allowInfer, active, depth + 1) ||
                     constructor.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1)),
                 ObjectType obj => obj.TypeArguments is { Count: > 0 } args && args.Values.Any(value => HasUnresolved(value, allowInfer, active, depth + 1)) ||
-                    (obj.Name is null && obj.AliasDisplayName is null && depth < 4 &&
+                    (obj.Name is null && depth < 4 &&
                         obj.Properties.Any(property => HasUnresolved(property.Type, allowInfer, active, depth + 1))),
                 _ => false,
             };
@@ -1924,7 +1981,7 @@ internal sealed class InferenceConditionalType(
                     constructor.TypeParameters.Any(parameter => parameter.Constraint is not null && ContainsInferPlaceholder(parameter.Constraint, active, depth + 1)),
                 ObjectType obj => (obj.TypeArguments is { Count: > 0 } arguments &&
                         arguments.Values.Any(value => ContainsInferPlaceholder(value, active, depth + 1))) ||
-                    (obj.Name is null && obj.AliasDisplayName is null &&
+                    (obj.Name is null &&
                         obj.Properties.Any(property => ContainsInferPlaceholder(property.Type, active, depth + 1))),
                 _ => true,
             };
@@ -3676,7 +3733,25 @@ public sealed class TypeResolver
         var pushed = PushDeclarationNamespace(declaration);
         try
         {
-            return ResolveType(declaration.Type, environment);
+            var resolved = ResolveType(declaration.Type, environment);
+            if (resolved is IntersectionType intersection)
+            {
+                // Generic mapped intersections keep an intersection source for relations while
+                // exposing an object view to element-access and index-signature consumers.
+                var aliasDisplayName = declaration.TypeParameters.Count == 0
+                    ? declaration.Name.Value
+                    : $"{declaration.Name.Value}<{string.Join(", ", declaration.TypeParameters.Select(parameter =>
+                        environment.TryGetValue(parameter.Name.Value, out var argument)
+                            ? argument.DisplayName
+                            : parameter.Name.Value))}>";
+
+                if (TypeOperations.TryCreateMappedIntersectionObjectView(intersection, aliasDisplayName, out var view))
+                {
+                    return view;
+                }
+            }
+
+            return resolved;
         }
         finally
         {
@@ -3701,6 +3776,23 @@ public sealed class TypeResolver
         }
 
         return declaredType is KeywordTypeSyntax { Kind: SyntaxKind.IntrinsicKeyword };
+    }
+
+    private static TypeParameterType ApplyResolvedConstraint(
+        TypeParameterType placeholder,
+        TsType? constraint,
+        TsType? defaultType)
+    {
+        if (constraint is not null &&
+            TypeOperations.IsMappedIntersectionConstraint(constraint))
+        {
+            return placeholder.WithConstraintMetadata(
+                new MappedIntersectionContextType(constraint),
+                constraint,
+                defaultType);
+        }
+
+        return placeholder.WithDefaultMetadata(constraint, defaultType);
     }
 
     public IReadOnlyDictionary<string, TsType> CreateTypeArgumentMap(
@@ -3735,7 +3827,7 @@ public sealed class TypeResolver
             var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
-                : placeholder.WithDefaultMetadata(constraint, defaultType);
+                : ApplyResolvedConstraint(placeholder, constraint, defaultType);
         }
 
         _ = NormalizeCircularTypeParameterConstraints(parameters, builder);
@@ -6101,11 +6193,68 @@ public sealed class TypeResolver
             return new ConstructorType(parameters, returnType, typeParameters: typeParameters, isAbstract: isAbstract);
         }
 
+        parameters = NormalizeUnexposedMappedIntersectionParameters(parameters, returnType, typeParameters);
+
         return new FunctionType(
             parameters,
             returnType,
             typeParameters: typeParameters,
             typePredicate: typePredicate);
+    }
+
+    private static ParameterType[] NormalizeUnexposedMappedIntersectionParameters(
+        ParameterType[] parameters,
+        TsType returnType,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return parameters;
+        }
+
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            if (parameters[i].Type is not TypeParameterType parameter ||
+                parameter.Constraint is not MappedIntersectionContextType constraintView)
+            {
+                continue;
+            }
+
+            var targetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance)
+            {
+                parameter.Identity,
+            };
+            var emptyMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            if (TypeRelations.MayContainUnmappedTypeParameter(
+                    returnType,
+                    targetIdentities,
+                    emptyMapping,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+            {
+                continue;
+            }
+
+            var referencedByAnotherParameter = false;
+            for (var j = 0; j < parameters.Length; j++)
+            {
+                if (j != i && TypeRelations.MayContainUnmappedTypeParameter(
+                        parameters[j].Type,
+                        targetIdentities,
+                        emptyMapping,
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+                {
+                    referencedByAnotherParameter = true;
+                    break;
+                }
+            }
+
+            if (!referencedByAnotherParameter)
+            {
+                parameters[i] = parameters[i] with { Type = constraintView };
+            }
+        }
+
+        return parameters;
     }
 
     private TsType ResolveTypeReference(TypeReferenceSyntax reference, IReadOnlyDictionary<string, TsType> environment)
@@ -8200,6 +8349,16 @@ public sealed class TypeResolver
         if (inferTypes.Count > 0)
         {
             CheckConditionalBranchDiagnostics(conditional, environment, branchEnvironment, extendsType);
+            string? distributiveParameterName = null;
+            TypeParameterType? distributiveCheckParameter = null;
+            if (TryGetNakedTypeParameterName(conditional.CheckType, out var nakedParameterName) &&
+                environment.TryGetValue(nakedParameterName, out var nakedParameterValue) &&
+                nakedParameterValue is TypeParameterType nakedParameter)
+            {
+                distributiveParameterName = nakedParameterName;
+                distributiveCheckParameter = nakedParameter;
+            }
+
             // Resolve the branches lazily so inferred arguments become concrete before alias
             // instantiations embed their display names.
             return new InferenceConditionalType(
@@ -8210,7 +8369,9 @@ public sealed class TypeResolver
                 environment,
                 inferIdentities,
                 inferPlaceholders,
-                this);
+                this,
+                distributiveParameterName,
+                distributiveCheckParameter);
         }
 
         object? checkParameterIdentity = null;
@@ -9809,7 +9970,7 @@ public sealed class TypeResolver
             var defaultType = PreferLibraryTypes || parameter.Default is null ? null : ResolveType(parameter.Default, builder);
             builder[parameter.Name.Value] = constraint is null && defaultType is null
                 ? placeholder
-                : placeholder.WithDefaultMetadata(constraint, defaultType);
+                : ApplyResolvedConstraint(placeholder, constraint, defaultType);
         }
 
         _ = NormalizeCircularTypeParameterConstraints(typeParameters, builder);
@@ -10578,6 +10739,7 @@ public sealed class TypeResolver
             return type switch
             {
                 PrimitiveType { DisplayName: "string" or "number" or "symbol" } => true,
+                TemplateLiteralType => true,
                 UnionType union => union.Types.Count > 0 && union.Types.All(member => IsValidIndexKeyType(member, active, depth + 1)),
                 TypeParameterType { Constraint: not null } parameter => IsValidIndexKeyType(parameter.Constraint, active, depth + 1),
                 _ => false,
@@ -10649,7 +10811,10 @@ public sealed class TypeResolver
             }
             else if (syntax.Constraint is not null)
             {
-                values[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, values));
+                values[name] = ApplyResolvedConstraint(
+                    placeholder,
+                    ResolveType(syntax.Constraint, values),
+                    defaultType: null);
             }
         }
 
@@ -10714,7 +10879,10 @@ public sealed class TypeResolver
             {
                 try
                 {
-                    environment[name] = placeholder.WithDeclaredConstraint(ResolveType(syntax.Constraint, environment));
+                    environment[name] = ApplyResolvedConstraint(
+                        placeholder,
+                        ResolveType(syntax.Constraint, environment),
+                        defaultType: null);
                 }
                 finally
                 {

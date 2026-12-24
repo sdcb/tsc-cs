@@ -1097,7 +1097,7 @@ public sealed class ObjectType : TsType
 
     internal IReadOnlyList<TsType>? GenericArguments { get; set; }
 
-    public TsType? IndexValueType { get; }
+    public TsType? IndexValueType { get; internal set; }
 
     /// <summary>Element type when a class extends Array&lt;T&gt; or ReadonlyArray&lt;T&gt;.</summary>
     public TsType? ArrayElementType { get; }
@@ -1129,7 +1129,7 @@ public sealed class ObjectType : TsType
                 return GetOrCache(ref _indexSignatures, _indexSignatureResolver);
             }
 
-            if (IndexValueType is { } indexValueType)
+            if (MappedIntersectionSource is null && IndexValueType is { } indexValueType)
             {
                 return _indexSignatures = [new IndexSignatureType(PrimitiveType.String, indexValueType)];
             }
@@ -1153,7 +1153,7 @@ public sealed class ObjectType : TsType
             }
         }
 
-        return IndexValueType;
+        return MappedIntersectionSource is null ? IndexValueType : null;
     }
 
     internal Func<TsType, TsType?>? IndexValueResolver { get; init; }
@@ -1174,6 +1174,13 @@ public sealed class ObjectType : TsType
     /// mapped declaration for key-constraint and template comparisons.
     /// </summary>
     internal MappedType? SourceMappedType { get; init; }
+
+    /// <summary>
+    /// Original intersection represented by an object view for a generic mapped intersection.
+    /// The view supplies contextual property lookup and generic indexed access without
+    /// changing the intersection's relation and display semantics.
+    /// </summary>
+    internal IntersectionType? MappedIntersectionSource { get; init; }
 
     private static bool MatchesIndexKey(TsType keyType, TsType indexKeyType)
     {
@@ -1710,6 +1717,16 @@ public sealed class TypeParameterType(
 
     public TypeParameterType WithDefaultMetadata(TsType? constraint, TsType? defaultType) =>
         new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType);
+
+    public TypeParameterType WithConstraintMetadata(TsType? constraint, TsType? actualConstraint, TsType? defaultType) =>
+        new(
+            Name,
+            constraint,
+            Identity,
+            displayConstraint: false,
+            declaredConstraint: actualConstraint,
+            defaultType: defaultType,
+            displayedDeclaredConstraint: actualConstraint);
 
     public TypeParameterType WithConstraintParts(TsType? constraint, TsType? actualConstraint, TsType? defaultType, TsType? declaredConstraint = null) =>
         new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint);
@@ -2317,6 +2334,8 @@ public static class TypeRelations
         failure = null;
         var source = MaterializeIfDeferred(rawSource);
         var target = MaterializeIfDeferred(rawTarget);
+        source = UnwrapMappedIntersectionObject(source);
+        target = UnwrapMappedIntersectionObject(target);
 
         if (ReferenceEquals(source, target))
         {
@@ -2461,6 +2480,23 @@ public static class TypeRelations
                 $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
                 [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
             return false;
+        }
+
+        if (target is IntersectionAwareIndexedAccess targetMappedIndexedAccess &&
+            source is not (IndexedAccessType or IntersectionAwareIndexedAccess) &&
+            IsMappedIntersectionObject(targetMappedIndexedAccess.ObjectType))
+        {
+            failure = Mismatch(source, target);
+            return false;
+        }
+
+        if (source is IntersectionAwareIndexedAccess sourceMappedIndexedAccess &&
+            target is not (IndexedAccessType or IntersectionAwareIndexedAccess) &&
+            IsMappedIntersectionObject(sourceMappedIndexedAccess.ObjectType) &&
+            TypeOperations.GetMappedIntersectionIndexedAccessConstraint(sourceMappedIndexedAccess) is { } sourceIndexedConstraint &&
+            !ReferenceEquals(sourceIndexedConstraint, sourceMappedIndexedAccess))
+        {
+            return IsAssignableTo(sourceIndexedConstraint, target, active, out failure);
         }
 
         if (source is UnionType unionToTypeParameter && target is TypeParameterType targetTypeParameterForUnion)
@@ -3825,6 +3861,18 @@ public static class TypeRelations
 
     internal static string FormatTypeForDiagnostic(TsType type) => FormatDiagnosticTypeDisplay(type);
 
+    private static TsType UnwrapMappedIntersectionObject(TsType type) =>
+        type is ObjectType { MappedIntersectionSource: { } sourceIntersection }
+            ? sourceIntersection
+            : type;
+
+    private static bool IsMappedIntersectionObject(TsType rawObject)
+    {
+        var obj = UnwrapMappedIntersectionObject(Materialize(rawObject));
+        return obj is IntersectionType intersection &&
+            intersection.Types.Any(member => Materialize(member) is MappedType);
+    }
+
     private static string FormatDiagnosticTypeDisplay(TsType type) =>
         type is ConstructorType { Name: null } anonymousConstructor
             ? FormatConstructorSignatureDisplay(anonymousConstructor)
@@ -3832,8 +3880,35 @@ public static class TypeRelations
 
     private static RelationFailure Mismatch(TsType source, TsType target) =>
         RelationFailure.Simple(
-            $"Type '{FormatDiagnosticTypeDisplay(source)}' is not assignable to type '{FormatDiagnosticTypeDisplay(target)}'.",
+            $"Type '{FormatMismatchSourceDisplay(source, target)}' is not assignable to type '{FormatDiagnosticTypeDisplay(target)}'.",
             2322);
+
+    private static string FormatMismatchSourceDisplay(TsType source, TsType target)
+    {
+        // Fresh literals widen when the target cannot supply a literal-return context;
+        // relation diagnostics mirror that widening for mapped indexed targets and arrows.
+        if (source is LiteralType { IsFresh: true } freshLiteral &&
+            target is IntersectionAwareIndexedAccess indexedTarget &&
+            IsMappedIntersectionObject(indexedTarget.ObjectType))
+        {
+            return FormatDiagnosticTypeDisplay(freshLiteral.BaseType);
+        }
+
+        if (source is FunctionType { ReturnType: LiteralType { IsFresh: true } literal } function &&
+            target is not FunctionType and not ObjectType { CallSignatures.Count: > 0 })
+        {
+            return new FunctionType(
+                function.Parameters,
+                literal.BaseType,
+                function.Name,
+                typeParameterNames: function.TypeParameterNames,
+                typeParameters: function.TypeParameters,
+                typePredicate: function.TypePredicate,
+                aliasDisplayName: function.AliasDisplayName).DisplayName;
+        }
+
+        return FormatDiagnosticTypeDisplay(source);
+    }
 
     private static bool IsBroadPropertyKeyConstraint(TsType? constraint) =>
         constraint is PrimitiveType { IsAny: true } or KeyOfType { Target: PrimitiveType { IsAny: true } } ||
@@ -8207,6 +8282,16 @@ public static class TypeRelations
 
                     return false;
                 case ObjectType obj:
+                    if (obj.MappedIntersectionSource is { } mappedIntersectionSource)
+                    {
+                        return MayContainUnmappedTypeParameter(
+                            mappedIntersectionSource,
+                            targetIdentities,
+                            mapping,
+                            active,
+                            depth + 1);
+                    }
+
                     if (obj.GenericSymbol is not null && obj.GenericArguments is { Count: > 0 } genericArguments)
                     {
                         foreach (var argument in genericArguments)
@@ -9331,6 +9416,29 @@ public static class TypeRelations
                     {
                         _activeDeferred.Remove(deferred);
                     }
+                case ObjectType { MappedIntersectionSource: { } sourceIntersection } obj:
+                    var substitutedSource = Apply(sourceIntersection);
+                    if (ReferenceEquals(substitutedSource, sourceIntersection))
+                    {
+                        return obj;
+                    }
+
+                    if (substitutedSource is IntersectionType mappedSourceIntersection &&
+                        TypeOperations.TryCreateMappedIntersectionObjectView(
+                            mappedSourceIntersection,
+                            obj.AliasDisplayName ?? mappedSourceIntersection.DisplayName,
+                            out var rebuiltView))
+                    {
+                        rebuiltView.GenericSymbol = obj.GenericSymbol;
+                        if (obj.GenericArguments is { Count: > 0 } genericArguments)
+                        {
+                            rebuiltView.GenericArguments = genericArguments.Select(Apply).ToArray();
+                        }
+
+                        return rebuiltView;
+                    }
+
+                    return substitutedSource;
                 case ObjectType obj:
                     return ApplyObject(obj);
                 case FunctionType function:

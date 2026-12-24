@@ -524,6 +524,34 @@ internal sealed class MappedIndexedAccessType(
     }
 }
 
+/// <summary>
+/// Lazily derives the contextual object view of an intersection constraint containing mapped
+/// members. Keeping the derivation deferred lets substitutions (for example binding an outer
+/// generic function parameter) rebuild the contextual properties from the current types.
+/// </summary>
+internal sealed class MappedIntersectionContextType(TsType source) : DeferredType
+{
+    public TsType Source { get; } = source;
+
+    public override string DisplayName => Source.DisplayName;
+
+    internal override TsType Materialize()
+    {
+        if (TypeOperations.TryCreateMappedIntersectionContext(Source, out var context))
+        {
+            return context;
+        }
+
+        return Source is DeferredType ? TypeRelations.Materialize(Source) : Source;
+    }
+
+    internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+    {
+        var substituted = substituter.Apply(Source);
+        return ReferenceEquals(substituted, Source) ? this : new MappedIntersectionContextType(substituted);
+    }
+}
+
 internal static class TypeOperations
 {
     private sealed record MappedPropertyContext(ObjectType Source, TsProperty Property, MappedType Mapped);
@@ -545,6 +573,11 @@ internal static class TypeOperations
         }
 
         var target = TypeRelations.Materialize(keyOf.Target);
+        if (target is ObjectType { MappedIntersectionSource: { } mappedIntersectionTarget })
+        {
+            target = mappedIntersectionTarget;
+        }
+
         if (target is DeferredType or TypeParameterType or InferTypePlaceholder)
         {
             return null;
@@ -735,6 +768,11 @@ internal static class TypeOperations
     public static TsType? ResolveIndexedAccess(IndexedAccessType access)
     {
         var obj = TypeRelations.Materialize(access.ObjectType);
+        if (obj is ObjectType { MappedIntersectionSource: { } mappedIntersectionObject })
+        {
+            obj = mappedIntersectionObject;
+        }
+
         var index = TypeRelations.Materialize(access.IndexType);
         if (index is DeferredType || ContainsUnresolved(index))
         {
@@ -1126,7 +1164,14 @@ internal static class TypeOperations
             return ResolveHomomorphic(mapped, source);
         }
 
-        var resolvedConstraint = TypeRelations.Materialize(mapped.Constraint);
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getConstraintTypeFromMappedType resolves nested infer conditionals before key
+        // iteration; normalize the rebuilt intersection as well so union distributions collapse.
+        var resolvedConstraint = Checker.MaterializeNestedDeferredTypes(mapped.Constraint);
+        if (resolvedConstraint is IntersectionType materializedIntersection)
+        {
+            resolvedConstraint = IntersectionType.CreateNormalized(materializedIntersection.Types);
+        }
         if (resolvedConstraint is TypeParameterType mappedConstraintParameter)
         {
             return ResolveUnresolvedMapped(mapped, mappedConstraintParameter);
@@ -2153,6 +2198,395 @@ internal static class TypeOperations
         return true;
     }
 
+    /// <summary>
+    /// Projects an intersection constraint containing mapped constituents into the contextual
+    /// object view used when checking an argument literal. Concrete mapped members contribute
+    /// their materialized properties; unresolved members answer keys lazily from the mapped
+    /// template once their key constraint accepts the candidate property name.
+    /// Provenance: pinned typescript-go internal/checker/checker.go
+    /// getTypeOfPropertyOfContextualTypeEx, getIndexedMappedTypeSubstitutedTypeOfContextualType,
+    /// and isExcludedMappedPropertyName.
+    /// </summary>
+    internal static bool IsMappedIntersectionConstraint(TsType rawConstraint)
+    {
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        return constraint is IntersectionType intersection &&
+            TryCollectMappedIntersectionConstituents(intersection, out _, out var mappedConstraint) &&
+            mappedConstraint is not null;
+    }
+
+    internal static bool TryCreateMappedIntersectionContext(TsType rawConstraint, out ObjectType context)
+    {
+        context = null!;
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        if (constraint is not IntersectionType intersection ||
+            !TryCollectMappedIntersectionConstituents(intersection, out var constituents, out var mappedConstraint) ||
+            mappedConstraint is null)
+        {
+            return false;
+        }
+
+        context = CreateMappedIntersectionContext(constituents);
+        return true;
+    }
+
+    internal static bool TryCreateMappedIntersectionObjectView(
+        IntersectionType intersection,
+        string aliasDisplayName,
+        out ObjectType view)
+    {
+        view = null!;
+        if (intersection.Types.Count < 2 ||
+            !TryCollectMappedIntersectionConstituents(intersection, out var constituents, out var mappedConstraint) ||
+            mappedConstraint is null)
+        {
+            return false;
+        }
+
+        var context = CreateMappedIntersectionContext(constituents);
+        intersection.AliasDisplayName ??= aliasDisplayName;
+        view = new ObjectType(
+            null,
+            () => context.Properties,
+            aliasDisplayName: aliasDisplayName)
+        {
+            MappedIntersectionSource = intersection,
+        };
+        view.IndexValueType = new IntersectionAwareIndexedAccess(view, mappedConstraint);
+        return true;
+    }
+
+    private static bool TryCollectMappedIntersectionConstituents(
+        IntersectionType intersection,
+        out List<TsType> constituents,
+        out TsType? mappedConstraint)
+    {
+        var collected = new List<TsType>(intersection.Types.Count);
+        mappedConstraint = null;
+        var hasMapped = false;
+        if (intersection.Types.Any(static member =>
+                member is ConditionalType or MappedType { NameType: not null }))
+        {
+            constituents = null!;
+            return false;
+        }
+
+        foreach (var rawMember in intersection.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is MappedType mapped)
+            {
+                if (mapped.NameType is not null)
+                {
+                    constituents = null!;
+                    return false;
+                }
+
+                hasMapped = true;
+                mappedConstraint ??= mapped.Constraint;
+                collected.Add(mapped);
+                continue;
+            }
+
+            if (member is ObjectType objectType)
+            {
+                collected.Add(objectType);
+                continue;
+            }
+
+            constituents = null!;
+            return false;
+        }
+
+        if (!hasMapped)
+        {
+            constituents = null!;
+            return false;
+        }
+
+        constituents = collected;
+        return true;
+    }
+
+    private static ObjectType CreateMappedIntersectionContext(IReadOnlyList<TsType> constituents)
+    {
+        var propertyOrder = new List<string>();
+        var propertiesByName = new Dictionary<string, TsProperty>(StringComparer.Ordinal);
+        foreach (var constituent in constituents)
+        {
+            if (constituent is not ObjectType objectConstituent)
+            {
+                continue;
+            }
+
+            foreach (var property in objectConstituent.Properties)
+            {
+                if (propertiesByName.TryGetValue(property.Name, out var existing))
+                {
+                    propertiesByName[property.Name] = property with
+                    {
+                        Type = IntersectionType.CreateNormalized([existing.Type, property.Type]),
+                        IsOptional = existing.IsOptional && property.IsOptional,
+                        IsReadonly = existing.IsReadonly || property.IsReadonly,
+                    };
+                }
+                else
+                {
+                    propertyOrder.Add(property.Name);
+                    propertiesByName[property.Name] = property;
+                }
+            }
+        }
+
+        var properties = propertyOrder.Select(name => propertiesByName[name]).ToArray();
+        return new ObjectType(null, () => properties)
+        {
+            IndexValueResolver = keyType => ResolveMappedIntersectionContextIndex(constituents, keyType),
+        };
+    }
+
+    private static TsType? ResolveMappedIntersectionContextIndex(IReadOnlyList<TsType> constituents, TsType rawKeyType)
+    {
+        var keyType = TypeRelations.Materialize(rawKeyType);
+        if (!TryGetLiteralKey(keyType, out _) &&
+            keyType is not PrimitiveType { DisplayName: "string" or "number" or "symbol" })
+        {
+            return null;
+        }
+
+        var contributions = new List<TsType>();
+        foreach (var constituent in constituents)
+        {
+            switch (constituent)
+            {
+                case MappedType mapped:
+                    if (TryGetContextualMappedPropertyType(mapped, keyType, out var mappedType))
+                    {
+                        contributions.Add(mappedType);
+                    }
+
+                    break;
+                case ObjectType obj:
+                    if (TryGetObjectContextProperty(obj, keyType, out var objectType))
+                    {
+                        contributions.Add(objectType);
+                    }
+
+                    break;
+            }
+        }
+
+        if (contributions.Count == 0)
+        {
+            return null;
+        }
+
+        return contributions.Count == 1
+            ? contributions[0]
+            : IntersectionType.CreateNormalized(contributions);
+    }
+
+    private static bool TryGetObjectContextProperty(ObjectType obj, TsType keyType, out TsType propertyType)
+    {
+        if (TryGetLiteralKey(keyType, out var keyName))
+        {
+            var property = obj.Properties.FirstOrDefault(candidate => candidate.Name == keyName);
+            if (property is not null)
+            {
+                propertyType = property.IsOptional && TypeRelations.StrictNullChecks
+                    ? new UnionType([property.Type, PrimitiveType.Undefined])
+                    : property.Type;
+                return true;
+            }
+        }
+
+        var indexKey = keyType is LiteralType literal ? literal.BaseType : keyType;
+        propertyType = obj.GetIndexValueType(indexKey) ?? obj.IndexValueType!;
+        return propertyType is not null;
+    }
+
+    private static bool TryGetContextualMappedPropertyType(MappedType mapped, TsType keyType, out TsType propertyType)
+    {
+        propertyType = null!;
+        if (mapped.NameType is not null ||
+            !TryGetLiteralKey(keyType, out _) &&
+            keyType is not PrimitiveType { DisplayName: "string" or "number" or "symbol" })
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(mapped.Constraint);
+        if (IsExcludedMappedPropertyName(constraint, keyType, 0))
+        {
+            return false;
+        }
+
+        var baseConstraint = GetMappedContextualBaseConstraint(constraint, 0);
+        if (baseConstraint is not null && !TypeRelations.IsAssignableTo(keyType, baseConstraint))
+        {
+            return false;
+        }
+
+        var template = mapped.ValueType is null
+            ? PrimitiveType.Any
+            : TypeRelations.Substitute(mapped.ValueType, TypeMapper.Simple(mapped.Parameter, keyType));
+        var materialized = Checker.MaterializeNestedDeferredTypes(template);
+        if (mapped.IsOptional && !mapped.RemoveOptional &&
+            !(materialized is UnionType existing &&
+              existing.Types.Any(static member => member is PrimitiveType { DisplayName: "undefined" })))
+        {
+            materialized = new UnionType([materialized, PrimitiveType.Undefined]);
+        }
+
+        propertyType = materialized;
+        return true;
+    }
+
+    internal static TsType? GetMappedIntersectionIndexedAccessConstraint(IntersectionAwareIndexedAccess access)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getConstraintOfIndexedAccess / substituteIndexedMappedType; generic mapped
+        // constituents contribute their instantiated templates to a read-position access.
+        var obj = TypeRelations.Materialize(access.ObjectType);
+        if (obj is ObjectType { MappedIntersectionSource: { } sourceIntersection })
+        {
+            obj = sourceIntersection;
+        }
+
+        if (obj is not IntersectionType intersection)
+        {
+            return null;
+        }
+
+        var index = TypeRelations.Materialize(access.IndexType);
+        var parts = new List<TsType>();
+        foreach (var rawMember in intersection.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            switch (member)
+            {
+                case MappedType mapped:
+                {
+                    var mappedConstraint = TypeRelations.Materialize(mapped.Constraint);
+                    var hasConcreteLiteralKeys = mappedConstraint is LiteralType ||
+                        mappedConstraint is UnionType mappedKeyUnion &&
+                        mappedKeyUnion.Types.All(static key => key is LiteralType);
+                    if (hasConcreteLiteralKeys &&
+                        !TypeRelations.IsAssignableTo(index, mappedConstraint))
+                    {
+                        break;
+                    }
+
+                    TsType template = mapped.ValueType is null
+                        ? PrimitiveType.Any
+                        : SubstituteMappedParameter(mapped, index);
+                    if (mapped.IsOptional && !mapped.RemoveOptional &&
+                        !(template is UnionType existing &&
+                          existing.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" })))
+                    {
+                        template = new UnionType([template, PrimitiveType.Undefined]);
+                    }
+
+                    parts.Add(template);
+                    break;
+                }
+                case ObjectType objectType when objectType.GetIndexValueType(index) is { } objectValue:
+                    parts.Add(objectValue);
+                    break;
+            }
+        }
+
+        return parts.Count switch
+        {
+            0 => null,
+            1 => parts[0],
+            _ => IntersectionType.CreateNormalized(parts),
+        };
+    }
+
+    private static bool IsExcludedMappedPropertyName(TsType rawConstraint, TsType keyType, int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        if (constraint is ConditionalType conditional &&
+            TypeRelations.Materialize(conditional.TrueType) is PrimitiveType { IsNever: true })
+        {
+            var checkType = TypeRelations.Materialize(conditional.CheckType);
+            var falseType = TypeRelations.Materialize(conditional.FalseType);
+            var sameCheckedBranch = ReferenceEquals(checkType, falseType) ||
+                checkType is KeyOfType checkKeyOf &&
+                falseType is KeyOfType falseKeyOf &&
+                (ReferenceEquals(checkKeyOf.Target, falseKeyOf.Target) ||
+                 TypeRelations.AreEqual(checkKeyOf.Target, falseKeyOf.Target));
+            if (sameCheckedBranch && TypeRelations.IsAssignableTo(keyType, conditional.ExtendsType))
+            {
+                return true;
+            }
+        }
+
+        if (constraint is IntersectionType intersection)
+        {
+            return intersection.Types.Any(member => IsExcludedMappedPropertyName(member, keyType, depth + 1));
+        }
+
+        return false;
+    }
+
+    private static TsType? GetMappedContextualBaseConstraint(TsType rawConstraint, int depth)
+    {
+        if (depth > 8)
+        {
+            return rawConstraint;
+        }
+
+        var constraint = TypeRelations.Materialize(rawConstraint);
+        switch (constraint)
+        {
+            case KeyOfType keyOf:
+                return ResolveKeyOf(keyOf) ?? new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+            case ConditionalType conditional:
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getDefaultConstraintOfConditionalType unions the non-any branch constraints.
+                var trueConstraint = TypeRelations.Materialize(conditional.TrueType);
+                var falseConstraint = TypeRelations.Materialize(conditional.FalseType);
+                if (trueConstraint is PrimitiveType { IsAny: true })
+                {
+                    return GetMappedContextualBaseConstraint(falseConstraint, depth + 1);
+                }
+
+                if (falseConstraint is PrimitiveType { IsAny: true })
+                {
+                    return GetMappedContextualBaseConstraint(trueConstraint, depth + 1);
+                }
+
+                var trueBase = GetMappedContextualBaseConstraint(trueConstraint, depth + 1);
+                var falseBase = GetMappedContextualBaseConstraint(falseConstraint, depth + 1);
+                return trueBase is null
+                    ? falseBase
+                    : falseBase is null ? trueBase : new UnionType([trueBase, falseBase]);
+            }
+            case IntersectionType intersection:
+            {
+                var bases = intersection.Types
+                    .Select(member => GetMappedContextualBaseConstraint(member, depth + 1))
+                    .Where(static member => member is not null)
+                    .Select(static member => member!)
+                    .ToArray();
+                return bases.Length == 0 ? null : IntersectionType.CreateNormalized(bases);
+            }
+            case TypeParameterType { ActualConstraint: { } actualConstraint } parameter when
+                !ReferenceEquals(actualConstraint, parameter):
+                return GetMappedContextualBaseConstraint(actualConstraint, depth + 1);
+            default:
+                return constraint;
+        }
+    }
+
     private static TsType SubstituteMappedParameter(MappedType mapped, TsType keyType, TypeMapper? templateMapper = null)
     {
         var mapper = templateMapper ?? TypeMapper.Simple(mapped.Parameter, keyType);
@@ -2491,6 +2925,16 @@ internal static class TypeOperations
                 case ConstructorType constructor:
                     return ContainsUnresolvedConstructor(constructor, active, baseIndex, boundTypeParameterIdentities, depth);
                 case ObjectType obj:
+                    if (obj.MappedIntersectionSource is { } mappedIntersectionSource)
+                    {
+                        return ContainsUnresolved(
+                            mappedIntersectionSource,
+                            active,
+                            baseIndex,
+                            boundTypeParameterIdentities,
+                            depth + 1);
+                    }
+
                     var properties = obj.Properties;
                     if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
                     {

@@ -30,4 +30,18 @@ public sealed class KeyedAccessAndSymbolForRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void TemplateLiteralIndexSignatureKeyIsAccepted()
+    {
+        const string source = """
+            type Imports = {
+              [key: `#${string}`]: number;
+            };
+            declare const imports: Imports;
+            const value: number | undefined = imports['#foo'];
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
 }
