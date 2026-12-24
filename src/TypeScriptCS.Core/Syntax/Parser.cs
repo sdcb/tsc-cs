@@ -2045,12 +2045,16 @@ public sealed class Parser
             return false;
         }
 
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/parser/parser.go canFollowModifier includes OpenBraceToken so a
+        // modifier before an object binding pattern is parsed on the parameter.
         return next.Kind switch
         {
             SyntaxKind.OpenParenToken or SyntaxKind.EqualsToken or SyntaxKind.SemicolonToken or SyntaxKind.ColonToken or
             SyntaxKind.QuestionToken or SyntaxKind.ExclamationToken or SyntaxKind.CommaToken or SyntaxKind.CloseBraceToken or
             SyntaxKind.CloseParenToken or SyntaxKind.CloseBracketToken or SyntaxKind.LessThanToken or SyntaxKind.EndOfFileToken => false,
-            _ => IsPropertyNameStart(next.Kind) || next.Kind is SyntaxKind.AsteriskToken or SyntaxKind.DotDotDotToken,
+            _ => next.Kind is SyntaxKind.OpenBraceToken or SyntaxKind.AsteriskToken or SyntaxKind.DotDotDotToken ||
+                IsPropertyNameStart(next.Kind),
         };
     }
 

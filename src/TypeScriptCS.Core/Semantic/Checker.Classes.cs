@@ -4036,6 +4036,7 @@ public sealed partial class Checker
         for (var i = 0; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
+            ReportInvalidParameterPropertyBindingPattern(parameter);
             if (parameter.IsRest && i != parameters.Count - 1 && !restNotLastReported)
             {
                 Report(

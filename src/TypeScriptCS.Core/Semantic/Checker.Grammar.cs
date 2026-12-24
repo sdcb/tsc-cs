@@ -6,6 +6,26 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/grammarchecks.go checkGrammarModifiers (TS1187) and
+    // internal/ast/modifierflags.go ModifierFlagsParameterPropertyModifier. The
+    // diagnostic is anchored on the parameter node, starting at its first modifier.
+    private void ReportInvalidParameterPropertyBindingPattern(ParameterSyntax parameter)
+    {
+        const SyntaxModifiers parameterPropertyModifiers =
+            SyntaxModifiers.Public |
+            SyntaxModifiers.Private |
+            SyntaxModifiers.Protected |
+            SyntaxModifiers.Readonly |
+            SyntaxModifiers.Override;
+
+        if ((parameter.Modifiers & parameterPropertyModifiers) != 0 &&
+            parameter.Name is (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax))
+        {
+            Report(parameter.Span, 1187, DiagnosticMessages.Format(1187));
+        }
+    }
+
     // Provenance: pinned typescript-go internal/checker/checker.go
     // checkNullishCoalesceOperands. The C# AST has no parent pointers, so the equivalent
     // parent/child relationship is detected while visiting each logical binary expression.
