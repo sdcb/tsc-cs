@@ -278,7 +278,19 @@ public sealed class InterfaceSymbol : TypeSymbol
         _instances?.Clear();
     }
 
-    public override TsType Type => _type ??= CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
+    public override TsType Type
+    {
+        get
+        {
+            if (_type is null)
+            {
+                _type = CreateObjectType(Name, _resolver.CreateTypeArgumentMap(_declaration.TypeParameters));
+                _type.GenericSymbol = this;
+            }
+
+            return _type;
+        }
+    }
 
     public TsType Instantiate(IReadOnlyList<TsType> arguments)
     {

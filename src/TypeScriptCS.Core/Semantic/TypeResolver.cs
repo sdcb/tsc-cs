@@ -6360,6 +6360,28 @@ public sealed class TypeResolver
                 }
             }
 
+            if (IsProvisionalOrIncompleteType(argument) || IsProvisionalOrIncompleteType(instantiatedConstraint))
+            {
+                continue;
+            }
+
+            if (argument is PrimitiveType { DisplayName: "unknown" } &&
+                i < typeArgumentSyntaxes.Count &&
+                typeArgumentSyntaxes[i] is TypeReferenceSyntax { TypeArguments.Count: > 0 } argumentReference &&
+                environment is not null &&
+                argumentReference.TypeArguments.Any(typeArgument =>
+                    typeArgument is TypeReferenceSyntax
+                    {
+                        TypeName: IdentifierNameSyntax typeParameterName,
+                        TypeArguments.Count: 0,
+                    } &&
+                    environment.ContainsKey(typeParameterName.Value)))
+            {
+                // A generic conditional alias such as `Output<T>` can remain unknown until
+                // T is instantiated; do not publish a speculative constraint failure here.
+                continue;
+            }
+
             if (TypeArgumentSatisfiesConstraint(argument, instantiatedConstraint, out var chain))
             {
                 continue;
@@ -6443,7 +6465,9 @@ public sealed class TypeResolver
             // diagnostic head (for example `Type 'U' does not satisfy...`).
             if (constrainedInfer.Constraint is null)
             {
-                return false;
+                // An unconstrained infer placeholder is not yet known to violate the target
+                // constraint while a conditional type declaration is resolved symbolically.
+                return true;
             }
 
             if (TypeRelations.TryCheckAssignable(constrainedInfer.Constraint, constraint, out var constraintFailure))
@@ -6464,9 +6488,9 @@ public sealed class TypeResolver
             return false;
         }
 
-        if (constraint is UnionType &&
-            TypeRelations.Materialize(argument) is IntersectionType argumentIntersection &&
-            argumentIntersection.Types.Any(member => TypeRelations.IsAssignableTo(member, constraint)))
+        if (TypeRelations.Materialize(argument) is IntersectionType argumentIntersection &&
+            argumentIntersection.Types.Any(member =>
+                TypeRelations.IsAssignableTo(member, constraint)))
         {
             return true;
         }
@@ -6480,6 +6504,65 @@ public sealed class TypeResolver
         return false;
     }
 
+    internal static bool IsProvisionalOrIncompleteType(TsType rawType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType obj => IsProvisionalOrIncompleteObject(obj) ||
+                obj.TypeArguments is { Count: > 0 } arguments &&
+                arguments.Values.Any(value => IsProvisionalOrIncompleteType(value, depth + 1)),
+            ArrayType array => IsProvisionalOrIncompleteType(array.ElementType, depth + 1),
+            TupleType tuple => tuple.ElementTypes.Any(element => IsProvisionalOrIncompleteType(element, depth + 1)),
+            UnionType union => union.Types.Any(member => IsProvisionalOrIncompleteType(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => IsProvisionalOrIncompleteType(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool IsProvisionalOrIncompleteObject(ObjectType obj)
+    {
+        var properties = obj.Properties;
+        if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            return true;
+        }
+
+        return obj.GenericSymbol switch
+        {
+            InterfaceSymbol interfaceSymbol => interfaceSymbol.Resolver.HasResolvingHeritageAlias(interfaceSymbol.Declaration) ||
+                properties.Count == 0 && interfaceSymbol.Declaration.Members.Count > 0,
+            ClassSymbol classSymbol => properties.Count == 0 && classSymbol.Declaration.Members.Count > 0,
+            _ => false,
+        };
+    }
+
+    internal bool HasResolvingHeritageAlias(InterfaceDeclarationSyntax declaration)
+    {
+        foreach (var heritage in declaration.Extends)
+        {
+            var name = heritage is TypeReferenceSyntax reference ? reference.TypeName : null;
+            while (name is QualifiedNameSyntax qualified)
+            {
+                name = qualified.Left;
+            }
+
+            if (name is IdentifierNameSyntax identifier &&
+                _types.TryGetValue(identifier.Value, out var symbol) &&
+                symbol is TypeAliasSymbol { IsResolving: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsUndecidedDeferredType(TsType rawType, int depth = 0)
     {
         if (depth > 8)
@@ -6488,6 +6571,11 @@ public sealed class TypeResolver
         }
 
         var type = TypeRelations.Materialize(rawType);
+        if (TypeMapper.IsThisTypeParameter(type))
+        {
+            return true;
+        }
+
         return type switch
         {
             DeferredType => true,
@@ -6503,6 +6591,8 @@ public sealed class TypeResolver
                 function.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
             ConstructorType constructor => IsUndecidedDeferredType(constructor.InstanceType, depth + 1) ||
                 constructor.Parameters.Any(parameter => IsUndecidedDeferredType(parameter.Type, depth + 1)),
+            ObjectType obj => obj.TypeArguments is { Count: > 0 } arguments &&
+                arguments.Values.Any(value => IsUndecidedDeferredType(value, depth + 1)),
             _ => false,
         };
     }
@@ -8381,7 +8471,7 @@ public sealed class TypeResolver
 
     private static bool IsSymbolicNarrowableBinding(TsType type) => type switch
     {
-        TypeParameterType => true,
+        TypeParameterType or InferTypePlaceholder => true,
         IntersectionType intersection => intersection.Types.Any(IsSymbolicNarrowableBinding),
         _ => false,
     };
