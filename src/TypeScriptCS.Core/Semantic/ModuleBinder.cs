@@ -2412,6 +2412,17 @@ internal sealed class ModuleBinder
                         new HashSet<ExportLookupKey>());
                     if (namespaceExport.Status == ExportLookupStatus.Found)
                     {
+                        // `BuildNamespaceProperties` is a runtime-shape projection and represents
+                        // functions as `any`. Reuse the namespace binder's actual declaration
+                        // binding for type-predicate functions so the lazy call signature and
+                        // its narrowing contract survive `export =` synthesis.
+                        if (namespaceExport.Binding is { ValueSymbol: { IsFunction: true } namespaceValue } namespaceBinding &&
+                            namespaceValue.FunctionDeclarations.Any(static declaration => declaration.ReturnType is TypePredicateSyntax))
+                        {
+                            AddDirectExport(property.Name, namespaceBinding);
+                            continue;
+                        }
+
                         propertyTypeSymbol = namespaceExport.Binding?.TypeSymbol;
                     }
                 }
@@ -3896,6 +3907,21 @@ internal sealed class ModuleBinder
 
         var exportName = IsDefaultExport(modifiers) ? "default" : (typeSymbol?.Name ?? valueSymbol!.Name);
         AddDirectExport(exportName, typeSymbol, valueSymbol);
+    }
+
+    private void AddDirectExport(string exportName, ExportBinding binding)
+    {
+        if (_directExports.TryGetValue(exportName, out var existing))
+        {
+            _directExports[exportName] = new ExportBinding(
+                existing.ValueSymbol is not null ? existing.Owner : binding.Owner,
+                existing.TypeSymbol ?? binding.TypeSymbol,
+                existing.ValueSymbol ?? binding.ValueSymbol,
+                existing.IsTypeOnly || binding.IsTypeOnly);
+            return;
+        }
+
+        _directExports[exportName] = binding;
     }
 
     private void AddDirectExport(string exportName, TypeSymbol? typeSymbol, ValueSymbol? valueSymbol, bool isTypeOnly = false)

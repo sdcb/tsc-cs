@@ -1,6 +1,7 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
 using TypeScriptCS.Project;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -3880,18 +3881,33 @@ public sealed partial class Checker
         }
 
         MarkJsxAliasReferenced(tagName, isOpeningFragment: false, elementSpan);
+        var jsxScope = GetJsxNamespaceScope(isOpeningFragment: false);
         JsxAttributesResult? rawAttributes = null;
         if (IsJsxIntrinsicTagName(tagName))
         {
             var intrinsicProps = ResolveJsxIntrinsicAttributesType(tagName, elementSpan, reportDiagnostics: true);
             var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
             CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
+            CheckJsxElementTypeConstraint(
+                tagName,
+                CreateJsxStringLiteralType(GetJsxTagNameText(tagName)),
+                jsxScope);
+
             return;
         }
 
         var rawTagType = CheckExpression(tagName);
         var tagType = TypeRelations.Materialize(rawTagType);
-        if (tagType is ErrorType || tagType.IsAny || tagType is PrimitiveType { DisplayName: "unknown" })
+        if (tagType is ErrorType || tagType.IsAny)
+        {
+            _ = BuildJsxAttributes(attributes);
+            return;
+        }
+
+        // Preserve the legacy untyped-signature handling when JSX.ElementType is absent;
+        // the pinned checker reports TS2604/TS2786 for unknown tags once that constraint exists.
+        if (tagType is PrimitiveType { DisplayName: "unknown" } &&
+            !TryGetJsxElementTypeConstraint(jsxScope, out _))
         {
             _ = BuildJsxAttributes(attributes);
             return;
@@ -3901,6 +3917,8 @@ public sealed partial class Checker
         {
             // Dynamic string-typed tag names have an untyped JSX signature in the pinned checker.
             _ = BuildJsxAttributes(attributes);
+            CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
+
             return;
         }
 
@@ -3910,6 +3928,8 @@ public sealed partial class Checker
             if (intrinsicElementsSymbol is null)
             {
                 _ = BuildJsxAttributes(attributes);
+                CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
+
                 return;
             }
 
@@ -3920,6 +3940,8 @@ public sealed partial class Checker
                 var intrinsicProps = GetJsxAssignablePropertyType(intrinsicProperty);
                 var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
                 CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
+                CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
+
                 return;
             }
 
@@ -3934,10 +3956,11 @@ public sealed partial class Checker
         if (signatures.Count == 0)
         {
             Report(tagName.Span, 2604, DiagnosticMessages.Format(2604, tagName.Text));
+            CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
+
             return;
         }
 
-        var jsxScope = GetJsxNamespaceScope(isOpeningFragment: false);
         var explicitTypeArguments = typeArguments.Select(type => _resolver.ResolveType(type, CurrentTypeEnvironment)).ToArray();
         var elementTypes = new List<TsType>();
         TsType? propsForCheck = null;
@@ -3988,7 +4011,14 @@ public sealed partial class Checker
             CheckJsxAttributes(tagName, rawAttributes, propsForCheck);
         }
 
-        CheckJsxReturnBound(tagName, rawTagType, elementType, jsxScope);
+        if (TryGetJsxElementTypeConstraint(jsxScope, out var elementTypeConstraint))
+        {
+            CheckJsxElementTypeBound(tagName, rawTagType, elementTypeConstraint);
+        }
+        else
+        {
+            CheckJsxReturnBound(tagName, rawTagType, elementType, jsxScope);
+        }
     }
 
     private JsxAttributesResult BuildJsxAttributes(
@@ -4829,6 +4859,124 @@ public sealed partial class Checker
             _flow = previousFlow;
             _currentThisType = previousThis;
             _typeEnvironments.Pop();
+        }
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/jsx.go checkJsxOpeningLikeElementOrOpeningFragment and
+    // getJsxElementTypeTypeAt. When JSX.ElementType exists it constrains the tag type
+    // directly and replaces the legacy return/instance bound check.
+    private bool TryGetJsxElementTypeConstraint(NamespaceScope? jsxScope, out TsType constraint)
+    {
+        var symbol = GetJsxNamespaceType(jsxScope, "ElementType");
+        if (symbol is not null)
+        {
+            var type = TypeRelations.Materialize(symbol.Type);
+            if (type is not ErrorType)
+            {
+                constraint = type;
+                return true;
+            }
+        }
+
+        constraint = ErrorType.Instance;
+        return false;
+    }
+
+    private static LiteralType CreateJsxStringLiteralType(string value) =>
+        new(new ExpressionSyntaxValue(JsStringCodec.Quote(value)), PrimitiveType.String);
+
+    private void CheckJsxElementTypeConstraint(ExpressionSyntax tagName, TsType tagType, NamespaceScope? jsxScope)
+    {
+        if (TryGetJsxElementTypeConstraint(jsxScope, out var constraint))
+        {
+            CheckJsxElementTypeBound(tagName, tagType, constraint);
+        }
+    }
+
+    private void CheckJsxElementTypeBound(ExpressionSyntax tagName, TsType tagType, TsType constraint)
+    {
+        var materializedTagType = TypeRelations.Materialize(tagType);
+        if (materializedTagType is ErrorType || materializedTagType.IsAny)
+        {
+            return;
+        }
+
+        if (TypeRelations.IsAssignableTo(materializedTagType, constraint))
+        {
+            return;
+        }
+
+        var failureTarget = SelectJsxElementTypeFailureTarget(materializedTagType, constraint);
+        var relativeLines = failureTarget is null
+            ? []
+            : BuildJsxElementTypeFailureLines(materializedTagType, failureTarget);
+        var message = $"'{tagName.Text}' cannot be used as a JSX component.\n  Its type '{materializedTagType.DisplayName}' is not a valid JSX element type.";
+        if (relativeLines.Count > 0)
+        {
+            message += "\n" + string.Join("\n", relativeLines.Select(static line => "  " + line));
+        }
+
+        Report(tagName.Span, 2786, message);
+    }
+
+    private static List<string> BuildJsxElementTypeFailureLines(TsType tagType, TsType target)
+    {
+        var lines = new List<string>();
+        if (TypeRelations.TryCheckAssignable(TypeRelations.Materialize(tagType), target, out var detail))
+        {
+            return lines;
+        }
+
+        lines.Add("  " + detail.Message);
+        lines.AddRange(detail.Chain.Select(static line => "  " + line));
+        return lines;
+    }
+
+    private static TsType? SelectJsxElementTypeFailureTarget(TsType rawTagType, TsType constraint)
+    {
+        var tagType = TypeRelations.Materialize(rawTagType);
+        TsType? callableTarget = null;
+        TsType? constructableTarget = null;
+        Collect(TypeRelations.Materialize(constraint), depth: 0);
+
+        if (tagType is ConstructorType || tagType is ObjectType { ConstructSignatures.Count: > 0 })
+        {
+            return constructableTarget ?? callableTarget;
+        }
+
+        if (tagType is FunctionType || tagType is ObjectType { CallSignatures.Count: > 0 })
+        {
+            return callableTarget ?? constructableTarget;
+        }
+
+        return null;
+
+        void Collect(TsType type, int depth)
+        {
+            if (depth > 8)
+            {
+                return;
+            }
+
+            if (type is UnionType union)
+            {
+                foreach (var member in union.Types)
+                {
+                    Collect(TypeRelations.Materialize(member), depth + 1);
+                }
+
+                return;
+            }
+
+            if (type is FunctionType function)
+            {
+                callableTarget ??= function;
+            }
+            else if (type is ConstructorType constructor)
+            {
+                constructableTarget ??= constructor;
+            }
         }
     }
 
