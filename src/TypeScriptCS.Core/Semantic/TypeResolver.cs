@@ -2322,6 +2322,13 @@ public sealed class TypeResolver
     [ThreadStatic]
     private static int t_typeParameterConstraintBoundaryDepth;
 
+    [ThreadStatic]
+    private static List<BranchDiagnosticAliasInstantiation>? t_branchDiagnosticAliasInstantiations;
+
+    private readonly record struct BranchDiagnosticAliasInstantiation(
+        TypeAliasSymbol Alias,
+        string ArgumentsKey);
+
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
 
@@ -7003,6 +7010,11 @@ public sealed class TypeResolver
                 arguments);
         }
 
+        if (ShouldInstantiateRecursiveConditionalAliasForBranchDiagnostics(alias, arguments))
+        {
+            return InstantiateRecursiveConditionalAliasForBranchDiagnostics(alias, arguments);
+        }
+
         var argumentsKey = TypeSymbol.BuildInstantiationKey(arguments);
         if (!IsArrayWrapperAliasDeclaration(alias.Declaration.Type))
         {
@@ -7046,6 +7058,154 @@ public sealed class TypeResolver
             {
                 activeSlots.Remove(argumentsKey);
             }
+        }
+    }
+
+    private bool ShouldInstantiateRecursiveConditionalAliasForBranchDiagnostics(
+        TypeAliasSymbol alias,
+        IReadOnlyList<TsType> arguments)
+    {
+        if (_conditionalBranchDiagnosticDepth <= 0 ||
+            !alias.Links.IsResolving ||
+            alias.Declaration.Type is not ConditionalTypeSyntax)
+        {
+            return false;
+        }
+
+        var resolutionStack = TypeAliasSymbol.ResolutionStack;
+        if (resolutionStack.Count == 0 ||
+            !ReferenceEquals(resolutionStack[^1].Alias, alias))
+        {
+            return false;
+        }
+
+        // A deferred or infer-placeholder argument keeps the conditional unresolved in the
+        // pinned checker. Preserve that lazy path instead of forcing speculative branch work.
+        if (arguments.Any(static argument =>
+                HasUnresolvedBranchDiagnosticArgument(
+                    argument,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0)))
+        {
+            return false;
+        }
+
+        // Provenance: pinned typescript-go checker.checkTypeReferenceNode resolves recursive
+        // references in conditional branches against the declaration's in-scope type parameters.
+        // Identity instantiations reuse the declared conditional type from the alias cache and do
+        // not evaluate the recursive branches.
+        if (arguments.Count == alias.Declaration.TypeParameters.Count)
+        {
+            var isIdentity = true;
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                if (arguments[i] is not TypeParameterType parameter ||
+                    !ReferenceEquals(parameter.Identity, alias.Declaration.TypeParameters[i]))
+                {
+                    isIdentity = false;
+                    break;
+                }
+            }
+
+            if (isIdentity)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private TsType InstantiateRecursiveConditionalAliasForBranchDiagnostics(
+        TypeAliasSymbol alias,
+        IReadOnlyList<TsType> arguments)
+    {
+        const int MaxDiagnosticInstantiationDepth = 100;
+        var argumentsKey = TypeSymbol.BuildInstantiationKey(arguments);
+        var active = t_branchDiagnosticAliasInstantiations ??= [];
+        for (var i = active.Count - 1; i >= 0; i--)
+        {
+            if (!ReferenceEquals(active[i].Alias, alias) ||
+                active[i].ArgumentsKey != argumentsKey)
+            {
+                continue;
+            }
+
+            ReportExcessiveInstantiation();
+            return ErrorType.Instance;
+        }
+
+        if (active.Count >= MaxDiagnosticInstantiationDepth)
+        {
+            ReportExcessiveInstantiation();
+            return ErrorType.Instance;
+        }
+
+        active.Add(new BranchDiagnosticAliasInstantiation(alias, argumentsKey));
+        try
+        {
+            var environment = CreateEnvironment(alias.Declaration.TypeParameters, arguments);
+            var resolved = ResolveTypeAlias(alias.Declaration, environment);
+            if (resolved is DeferredType)
+            {
+                var materialized = TypeRelations.MaterializeFresh(resolved);
+                if (materialized is not DeferredType)
+                {
+                    resolved = materialized;
+                }
+            }
+
+            return resolved;
+        }
+        finally
+        {
+            active.RemoveAt(active.Count - 1);
+        }
+    }
+
+    private static bool HasUnresolvedBranchDiagnosticArgument(
+        TsType type,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return true;
+        }
+
+        if (type is InferTypePlaceholder or DeferredType)
+        {
+            return true;
+        }
+
+        if (type is PrimitiveType or LiteralType or ErrorType or TypeParameterType or OpaqueType)
+        {
+            return false;
+        }
+
+        if (!active.Add(type))
+        {
+            return false;
+        }
+
+        try
+        {
+            return type switch
+            {
+                ArrayType array => HasUnresolvedBranchDiagnosticArgument(array.ElementType, active, depth + 1),
+                TupleType tuple => tuple.ElementTypes.Any(element =>
+                    HasUnresolvedBranchDiagnosticArgument(element, active, depth + 1)),
+                UnionType union => union.Types.Any(member =>
+                    HasUnresolvedBranchDiagnosticArgument(member, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Any(member =>
+                    HasUnresolvedBranchDiagnosticArgument(member, active, depth + 1)),
+                NoInferType noInfer => HasUnresolvedBranchDiagnosticArgument(noInfer.Inner, active, depth + 1),
+                _ => true,
+            };
+        }
+        finally
+        {
+            active.Remove(type);
         }
     }
 
