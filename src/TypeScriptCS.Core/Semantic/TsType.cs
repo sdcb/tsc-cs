@@ -2719,6 +2719,16 @@ public static class TypeRelations
         failure = null;
         var source = MaterializeIfDeferred(rawSource);
         var target = MaterializeIfDeferred(rawTarget);
+        // Compare identities before UnwrapMappedIntersectionObject below drops the mapped
+        // intersection view that carries them. Independently resolved instances of the same
+        // recursive alias can retain different deferred or defaulted argument shapes, so the
+        // structural fallback must not replace the identical-instantiation shortcut.
+        if (source.InstantiationIdentity is { } sourceIdentityBeforeUnwrap &&
+            target.InstantiationIdentity is { } targetIdentityBeforeUnwrap &&
+            InstantiationIdentitiesEqual(sourceIdentityBeforeUnwrap, targetIdentityBeforeUnwrap))
+        {
+            return true;
+        }
         // UnwrapMappedIntersectionObject drops the alias wrapper that carries the generic
         // instantiation identity. Keep the original target for union-member short-circuiting so
         // a constituent that is the same generic alias instantiation as the target still matches
