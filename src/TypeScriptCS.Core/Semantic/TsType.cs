@@ -1896,6 +1896,9 @@ public static class TypeRelations
     [ThreadStatic]
     private static Stack<Dictionary<object, int>>? t_relationFamilyCountPool;
 
+    [ThreadStatic]
+    private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
+
     private const int MaxRelationFamilyDepth = 5;
 
     private readonly struct RelationFamilyScope(Dictionary<object, int>? counts, object? key, bool exceeded) : IDisposable
@@ -1952,6 +1955,20 @@ public static class TypeRelations
             families.Clear();
             (t_relationFamilyCountPool ??= new Stack<Dictionary<object, int>>()).Push(families);
         }
+    }
+
+    private static HashSet<TsType> AcquireThisIdentityActiveSet()
+    {
+        var pool = t_thisIdentityActivePool;
+        return pool is { Count: > 0 }
+            ? pool.Pop()
+            : new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+    }
+
+    private static void ReleaseThisIdentityActiveSet(HashSet<TsType> active)
+    {
+        active.Clear();
+        (t_thisIdentityActivePool ??= new Stack<HashSet<TsType>>()).Push(active);
     }
 
     private static object? GetRelationFamilyKey(TsType type) => type switch
@@ -4236,11 +4253,24 @@ public static class TypeRelations
             return false;
         }
 
+        if (rawType is TypeParameterType parameter)
+        {
+            return TypeMapper.IsThisTypeParameter(parameter);
+        }
+
+        if (rawType is IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType)
+        {
+            return false;
+        }
+
         var active = t_thisOutsideIndexedActive ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
         return HasThisOutsideIndexedAccessCore(rawType, active, 0);
     }
 
-    private static bool HasThisOutsideIndexedAccessCore(TsType rawType, HashSet<TsType> active, int depth)
+    private static bool HasThisOutsideIndexedAccessCore(
+        TsType rawType,
+        HashSet<TsType> active,
+        int depth)
     {
         if (depth > 16)
         {
@@ -4252,7 +4282,8 @@ public static class TypeRelations
             return TypeMapper.IsThisTypeParameter(parameter);
         }
 
-        if (rawType is IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType)
+        if (rawType is PrimitiveType or LiteralType or EnumType or OpaqueType or ErrorType or InferTypePlaceholder or
+            IndexedAccessType or IntersectionAwareIndexedAccess or MappedIndexedAccessType)
         {
             return false;
         }
@@ -4265,8 +4296,7 @@ public static class TypeRelations
         try
         {
             if (rawType.InstantiationIdentity is { } instantiationIdentity &&
-                instantiationIdentity.Arguments.Any(argument =>
-                    HasThisOutsideIndexedAccessCore(argument, active, depth + 1)))
+                HasThisOutsideIndexedAccessInTypes(instantiationIdentity.Arguments, active, depth))
             {
                 return true;
             }
@@ -4287,13 +4317,11 @@ public static class TypeRelations
                     (conditional.ResolvedFalseType is { } resolvedFalse &&
                         HasThisOutsideIndexedAccessCore(resolvedFalse, active, depth + 1)),
                 DistributedConditionalType distributed =>
-                    distributed.Branches.Any(branch =>
-                        HasThisOutsideIndexedAccessCore(branch, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInTypes(distributed.Branches, active, depth),
                 InferenceConditionalType inferenceConditional =>
                     HasThisOutsideIndexedAccessCore(inferenceConditional.CheckType, active, depth + 1) ||
                     HasThisOutsideIndexedAccessCore(inferenceConditional.ExtendsType, active, depth + 1) ||
-                    inferenceConditional.Environment.Values.Any(value =>
-                        HasThisOutsideIndexedAccessCore(value, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInValues(inferenceConditional.Environment.Values, active, depth),
                 MappedType mapped =>
                     HasThisOutsideIndexedAccessCore(mapped.Constraint, active, depth + 1) ||
                     (mapped.NameType is not null &&
@@ -4305,48 +4333,36 @@ public static class TypeRelations
                     (mapped.HomomorphicConstraint is not null &&
                         HasThisOutsideIndexedAccessCore(mapped.HomomorphicConstraint, active, depth + 1)),
                 TypeAliasReference aliasReference =>
-                    aliasReference.Arguments.Any(argument =>
-                        HasThisOutsideIndexedAccessCore(argument, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInTypes(aliasReference.Arguments, active, depth),
                 ArrayType array =>
                     HasThisOutsideIndexedAccessCore(array.ElementType, active, depth + 1),
                 TupleType tuple =>
-                    tuple.ElementTypes.Any(element =>
-                        HasThisOutsideIndexedAccessCore(element, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInTypes(tuple.ElementTypes, active, depth),
                 UnionType union =>
-                    union.Types.Any(member =>
-                        HasThisOutsideIndexedAccessCore(member, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInTypes(union.Types, active, depth),
                 IntersectionType intersection =>
-                    intersection.Types.Any(member =>
-                        HasThisOutsideIndexedAccessCore(member, active, depth + 1)),
+                    HasThisOutsideIndexedAccessInTypes(intersection.Types, active, depth),
                 FunctionType function =>
                     HasThisOutsideIndexedAccessCore(function.ReturnType, active, depth + 1) ||
-                    function.Parameters.Any(parameter =>
-                        HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)) ||
+                    HasThisOutsideIndexedAccessInParameters(function.Parameters, active, depth) ||
                     (function.TypePredicate is { } predicate &&
                         HasThisOutsideIndexedAccessCore(predicate.AssertedType, active, depth + 1)),
                 ConstructorType constructor =>
                     HasThisOutsideIndexedAccessCore(constructor.InstanceType, active, depth + 1) ||
-                    constructor.Parameters.Any(parameter =>
-                        HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)),
-                ObjectType obj => obj.GenericArguments is { Count: > 0 } genericArguments
-                    ? genericArguments.Any(argument =>
-                        HasThisOutsideIndexedAccessCore(argument, active, depth + 1))
-                    : obj.TypeArguments is { Count: > 0 } typeArguments
-                        ? typeArguments.Values.Any(argument =>
-                            HasThisOutsideIndexedAccessCore(argument, active, depth + 1))
-                        : obj.Name is null &&
-                            (obj.Properties.Any(property =>
-                                HasThisOutsideIndexedAccessCore(property.Type, active, depth + 1)) ||
-                             obj.IndexSignatures.Any(signature =>
-                                HasThisOutsideIndexedAccessCore(signature.ValueType, active, depth + 1)) ||
-                             obj.CallSignatures.Any(signature =>
-                                HasThisOutsideIndexedAccessCore(signature.ReturnType, active, depth + 1) ||
-                                signature.Parameters.Any(parameter =>
-                                    HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1))) ||
-                             obj.ConstructSignatures.Any(signature =>
-                                HasThisOutsideIndexedAccessCore(signature.InstanceType, active, depth + 1) ||
-                                signature.Parameters.Any(parameter =>
-                                    HasThisOutsideIndexedAccessCore(parameter.Type, active, depth + 1)))),
+                    HasThisOutsideIndexedAccessInParameters(constructor.Parameters, active, depth),
+                ObjectType obj =>
+                    obj.GenericArguments is { Count: > 0 } genericArguments
+                        ? HasThisOutsideIndexedAccessInTypes(genericArguments, active, depth)
+                        : obj.TypeArguments is { Count: > 0 } typeArguments
+                            ? HasThisOutsideIndexedAccessInValues(typeArguments.Values, active, depth)
+                            : obj.Name is null &&
+                                (HasThisOutsideIndexedAccessInProperties(obj.Properties, active, depth) ||
+                                 HasThisOutsideIndexedAccessInIndexSignatures(obj.IndexSignatures, active, depth) ||
+                                 HasThisOutsideIndexedAccessInCallSignatures(obj.CallSignatures, active, depth) ||
+                                 HasThisOutsideIndexedAccessInConstructSignatures(
+                                     obj.ConstructSignatures,
+                                     active,
+                                     depth)),
                 _ => false,
             };
         }
@@ -4356,8 +4372,124 @@ public static class TypeRelations
         }
     }
 
+    private static bool HasThisOutsideIndexedAccessInTypes(
+        IReadOnlyList<TsType> types,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < types.Count; i++)
+        {
+            if (HasThisOutsideIndexedAccessCore(types[i], active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInValues(
+        IEnumerable<TsType> types,
+        HashSet<TsType> active,
+        int depth)
+    {
+        foreach (var type in types)
+        {
+            if (HasThisOutsideIndexedAccessCore(type, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInParameters(
+        IReadOnlyList<ParameterType> parameters,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (HasThisOutsideIndexedAccessCore(parameters[i].Type, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInProperties(
+        IReadOnlyList<TsProperty> properties,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (HasThisOutsideIndexedAccessCore(properties[i].Type, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInIndexSignatures(
+        IReadOnlyList<IndexSignatureType> signatures,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            if (HasThisOutsideIndexedAccessCore(signatures[i].ValueType, active, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInCallSignatures(
+        IReadOnlyList<FunctionType> signatures,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            if (HasThisOutsideIndexedAccessCore(signature.ReturnType, active, depth + 1) ||
+                HasThisOutsideIndexedAccessInParameters(signature.Parameters, active, depth))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasThisOutsideIndexedAccessInConstructSignatures(
+        IReadOnlyList<ConstructorType> signatures,
+        HashSet<TsType> active,
+        int depth)
+    {
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            if (HasThisOutsideIndexedAccessCore(signature.InstanceType, active, depth + 1) ||
+                HasThisOutsideIndexedAccessInParameters(signature.Parameters, active, depth))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static TsType BindMemberThis(TsType type, ObjectType receiver, bool bind) =>
-        bind && HasThisOutsideIndexedAccess(type) ? SubstituteThis(type, receiver) : type;
+        bind && HasThisOutsideIndexedAccess(type) ? SubstituteThisAfterProbe(type, receiver) : type;
 
     private static TsType GetRelationPropertyType(ObjectType owner, TsProperty property, bool bind)
     {
@@ -4656,50 +4788,68 @@ public static class TypeRelations
     private static IReadOnlyList<FunctionType> BindCallSignaturesForRelation(
         IReadOnlyList<FunctionType> signatures,
         ObjectType owner,
-        bool bind)
-    {
-        if (!bind || signatures.Count == 0)
-        {
-            return signatures;
-        }
-
-        FunctionType[]? bound = null;
-        for (var i = 0; i < signatures.Count; i++)
-        {
-            var substituted = (FunctionType)SubstituteThis(signatures[i], owner);
-            if (ReferenceEquals(substituted, signatures[i]))
-            {
-                continue;
-            }
-
-            bound ??= signatures.ToArray();
-            bound[i] = substituted;
-        }
-
-        return bound ?? signatures;
-    }
+        bool bind) =>
+        BindSignaturesForRelation(signatures, owner, bind);
 
     private static IReadOnlyList<ConstructorType> BindConstructSignaturesForRelation(
         IReadOnlyList<ConstructorType> signatures,
         ObjectType owner,
+        bool bind) =>
+        BindSignaturesForRelation(signatures, owner, bind);
+
+    private static IReadOnlyList<TSignature> BindSignaturesForRelation<TSignature>(
+        IReadOnlyList<TSignature> signatures,
+        ObjectType owner,
         bool bind)
+        where TSignature : TsType
     {
         if (!bind || signatures.Count == 0)
         {
             return signatures;
         }
 
-        ConstructorType[]? bound = null;
-        for (var i = 0; i < signatures.Count; i++)
+        TSignature[]? bound = null;
+        Dictionary<object, TsType>? mapping = null;
+        TypeSubstituter? substituter = null;
+        HashSet<TsType>? active = null;
+        try
         {
-            var substituted = (ConstructorType)SubstituteThis(signatures[i], owner);
-            if (ReferenceEquals(substituted, signatures[i]))
+            for (var i = 0; i < signatures.Count; i++)
             {
-                continue;
-            }
+                var signature = signatures[i];
+                TSignature substituted;
+                if (substituter is not null)
+                {
+                    substituted = (TSignature)substituter.Apply(signature);
+                }
+                else
+                {
+                    mapping ??= CreateThisMapping(owner);
+                    active ??= AcquireThisIdentityActiveSet();
+                    if (!TypeSubstitutionHelpers.ContainsIdentity(signature, mapping, active, 0))
+                    {
+                        continue;
+                    }
 
-            bound ??= signatures.ToArray();
-            bound[i] = substituted;
+                    substituter = new TypeSubstituter(mapping);
+                    substituted = (TSignature)substituter.ApplyKnownAffected(signature);
+                }
+
+                if (ReferenceEquals(substituted, signature))
+                {
+                    continue;
+                }
+
+                bound ??= signatures.ToArray();
+                bound[i] = substituted;
+            }
+        }
+        finally
+        {
+            if (active is not null)
+            {
+                ReleaseThisIdentityActiveSet(active);
+            }
         }
 
         return bound ?? signatures;
@@ -7291,12 +7441,33 @@ public static class TypeRelations
 
     internal static TsType SubstituteThis(TsType type, TsType receiver)
     {
-        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance)
+        var mapping = CreateThisMapping(receiver);
+        var active = AcquireThisIdentityActiveSet();
+        bool affected;
+        try
+        {
+            affected = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, active, 0);
+        }
+        finally
+        {
+            ReleaseThisIdentityActiveSet(active);
+        }
+
+        return affected
+            ? new TypeSubstituter(mapping).ApplyKnownAffected(type)
+            : type;
+    }
+
+    // HasThisOutsideIndexedAccess is only a negative gate. Apply still performs the exact
+    // ContainsIdentity check because indexed-access and depth boundaries differ.
+    private static TsType SubstituteThisAfterProbe(TsType type, TsType receiver) =>
+        new TypeSubstituter(CreateThisMapping(receiver)).Apply(type);
+
+    private static Dictionary<object, TsType> CreateThisMapping(TsType receiver) =>
+        new(ReferenceEqualityComparer.Instance)
         {
             [TypeResolver.ThisTypeIdentity] = receiver,
         };
-        return TypeSubstitutionHelpers.SubstituteIfAffected(type, mapping);
-    }
 
     internal sealed class TypeSubstituter(IReadOnlyDictionary<object, TsType> mapping)
     {
@@ -7388,9 +7559,14 @@ public static class TypeRelations
             private TsType Resolve(object key) => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException();
         }
 
-        public TsType Apply(TsType type)
+        public TsType Apply(TsType type) => Apply(type, skipIdentityPresenceCheck: false);
+
+        internal TsType ApplyKnownAffected(TsType type) =>
+            Apply(type, skipIdentityPresenceCheck: true);
+
+        private TsType Apply(TsType type, bool skipIdentityPresenceCheck)
         {
-            var substituted = ApplyCore(type);
+            var substituted = ApplyCore(type, skipIdentityPresenceCheck);
             if (ReferenceEquals(substituted, type) ||
                 type.InstantiationIdentity is not { } instantiationIdentity ||
                 substituted.InstantiationIdentity is not null ||
@@ -7417,21 +7593,28 @@ public static class TypeRelations
             }
         }
 
-        private TsType ApplyCore(TsType type)
+        private TsType ApplyCore(TsType type, bool skipIdentityPresenceCheck)
         {
             if (type is not TypeParameterType && type is not InferTypePlaceholder)
             {
                 var identityPresence = _identityPresence ??=
                     new Dictionary<TsType, bool>(ReferenceEqualityComparer.Instance);
-                if (!identityPresence.TryGetValue(type, out var containsIdentity))
+                if (skipIdentityPresenceCheck)
                 {
-                    containsIdentity = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, _identityActive, 0);
-                    identityPresence[type] = containsIdentity;
+                    identityPresence[type] = true;
                 }
-
-                if (!containsIdentity)
+                else
                 {
-                    return type;
+                    if (!identityPresence.TryGetValue(type, out var containsIdentity))
+                    {
+                        containsIdentity = TypeSubstitutionHelpers.ContainsIdentity(type, mapping, _identityActive, 0);
+                        identityPresence[type] = containsIdentity;
+                    }
+
+                    if (!containsIdentity)
+                    {
+                        return type;
+                    }
                 }
             }
 
