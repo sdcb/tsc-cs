@@ -13438,7 +13438,15 @@ public sealed partial class Checker
             return;
         }
 
-        Report(span, 2352, DiagnosticMessages.Format(2352, sourceType.DisplayName, targetType.DisplayName));
+        var message = DiagnosticMessages.Format(2352, sourceType.DisplayName, targetType.DisplayName);
+        if (TypeRelations.Materialize(targetType) is TypeParameterType { ActualConstraint: not null } &&
+            !TypeRelations.TryCheckAssignable(sourceType, targetType, out var relationFailure) &&
+            relationFailure.Chain.Count > 0)
+        {
+            message += "\n" + string.Join("\n", relationFailure.Chain);
+        }
+
+        Report(span, 2352, message);
     }
 
     private static bool TypesOverlapForAssertion(TsType rawSource, TsType rawTarget)
@@ -13470,6 +13478,20 @@ public sealed partial class Checker
         if (TypeRelations.IsAssignableTo(source, target) || TypeRelations.IsAssignableTo(target, source))
         {
             return true;
+        }
+
+        if (target is TypeParameterType { ActualConstraint: { } targetConstraint })
+        {
+            targetConstraint = TypeRelations.Materialize(targetConstraint);
+            return TypeRelations.IsAssignableTo(source, targetConstraint) &&
+                   TypeRelations.IsAssignableTo(targetConstraint, source);
+        }
+
+        if (source is TypeParameterType { ActualConstraint: { } sourceConstraint })
+        {
+            sourceConstraint = TypeRelations.Materialize(sourceConstraint);
+            return TypeRelations.IsAssignableTo(target, sourceConstraint) &&
+                   TypeRelations.IsAssignableTo(sourceConstraint, target);
         }
 
         return TypeRelations.AreComparable(source, target);
