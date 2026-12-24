@@ -6060,7 +6060,20 @@ public sealed partial class Checker
                     // return type parameter unspecified at this point; the parameter types
                     // (including unresolved call type parameters such as Eq<A>['equals']) are
                     // still valid contextual types for the callback parameters.
-                    parameterType = new FunctionType(functionContext.Parameters, PrimitiveType.Any);
+                    // Replace unresolved call type parameters in parameter positions with the
+                    // same constraint/default fallback used for aggregate contexts (upstream
+                    // getInferredType). Otherwise a raw inference variable can leak into the
+                    // contextually produced callback type and be compared after it has been
+                    // fixed to a different type (for example NoInfer<T> in mutate).
+                    var contextualParameters = functionContext.Parameters
+                        .Select(parameter => parameter with
+                        {
+                            Type = TypeRelations.Materialize(TypeRelations.Substitute(
+                                parameter.Type,
+                                CreateContextualFallbackMapping(mapping, typeParameters))),
+                        })
+                        .ToArray();
+                    parameterType = new FunctionType(contextualParameters, PrimitiveType.Any);
                 }
                 else if (UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                 {
@@ -6732,6 +6745,7 @@ public sealed partial class Checker
             // from an earlier argument in this call, merge the next argument through the
             // same common-supertype/nullish path instead of discarding it.
             if (argumentInferredIdentities is not null &&
+                parameterType is not NoInferType &&
                 TypeRelations.Materialize(parameterType) is TypeParameterType directTarget &&
                 argumentInferredIdentities.Contains(directTarget.Identity) &&
                 mapping.TryGetValue(directTarget.Identity, out var previousCandidate))
@@ -7144,6 +7158,7 @@ public sealed partial class Checker
 
             return type switch
             {
+                NoInferType noInfer => ContainsAnyTypeParameterIdentityCore(noInfer.Inner, matchesIdentity, active, depth + 1),
                 KeyOfType keyOf => ContainsAnyTypeParameterIdentityCore(keyOf.Target, matchesIdentity, active, depth + 1),
                 IndexedAccessType indexed => ContainsAnyTypeParameterIdentityCore(indexed.ObjectType, matchesIdentity, active, depth + 1) ||
                     ContainsAnyTypeParameterIdentityCore(indexed.IndexType, matchesIdentity, active, depth + 1),
@@ -9228,6 +9243,13 @@ public sealed partial class Checker
             return;
         }
 
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes skips
+        // NoInfer targets before descending into their substitution base type.
+        if (parameterType is NoInferType || parameterType is KeyOfType { Target: NoInferType })
+        {
+            return;
+        }
+
         state.RemainingSteps--;
         if (parameterType is TypeParameterType directParameter)
         {
@@ -10356,6 +10378,11 @@ public sealed partial class Checker
         InferenceState state,
         int depth)
     {
+        if (rawConstraint is NoInferType)
+        {
+            return false;
+        }
+
         var constraint = TypeRelations.Materialize(rawConstraint);
         switch (constraint)
         {
@@ -10765,6 +10792,11 @@ public sealed partial class Checker
         int depth)
     {
         if (depth > 8)
+        {
+            return;
+        }
+
+        if (rawType is NoInferType)
         {
             return;
         }

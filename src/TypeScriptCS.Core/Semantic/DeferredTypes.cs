@@ -501,6 +501,14 @@ internal static class TypeOperations
 
     public static TsType? ResolveKeyOf(KeyOfType keyOf)
     {
+        // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx keeps
+        // NoInfer around the resolved key type (keyof NoInfer<T> -> NoInfer<keyof T>).
+        if (keyOf.Target is NoInferType noInfer)
+        {
+            var innerKeyOf = new KeyOfType(noInfer.Inner);
+            return NoInferType.Create(ResolveKeyOf(innerKeyOf) ?? innerKeyOf);
+        }
+
         var target = TypeRelations.Materialize(keyOf.Target);
         if (target is DeferredType or TypeParameterType or InferTypePlaceholder)
         {
@@ -2180,6 +2188,8 @@ internal static class TypeOperations
                 return true;
             case InferTypePlaceholder:
                 return true;
+            case NoInferType noInfer:
+                return ContainsUnresolved(noInfer.Inner);
             case TemplateLiteralType:
                 break;
             case DeferredType:
@@ -2239,6 +2249,8 @@ internal static class TypeOperations
                 return boundTypeParameterIdentities is null || !boundTypeParameterIdentities.Contains(parameter.Identity);
             case InferTypePlaceholder:
                 return true;
+            case NoInferType noInfer:
+                return ContainsUnresolved(noInfer.Inner, active, baseIndex, boundTypeParameterIdentities, depth + 1);
             case TemplateLiteralType:
                 break;
             case DeferredType:

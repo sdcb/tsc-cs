@@ -891,7 +891,7 @@ public sealed class IntersectionType : TsType
                 continue;
             }
 
-            var flags = TypeFlagsClassifier.GetFlags(type) & TypeFlags.IncludesMask;
+            var flags = GetClassificationFlags(type) & TypeFlags.IncludesMask;
             includes |= flags;
             if ((flags & TypeFlags.Unit) != TypeFlags.None)
             {
@@ -964,7 +964,7 @@ public sealed class IntersectionType : TsType
             }
             else
             {
-                var flags = TypeFlagsClassifier.GetFlags(type);
+                var flags = GetClassificationFlags(type);
                 if (removeString && flags == TypeFlags.String ||
                     removeNumber && flags == TypeFlags.Number ||
                     removeBigInt && flags == TypeFlags.BigInt ||
@@ -1011,6 +1011,9 @@ public sealed class IntersectionType : TsType
     private static bool IsEmptyObjectType(TsType type) =>
         type is ObjectType { Name: null, IndexValueType: null, ArrayElementType: null, IsArrayDerived: false } obj &&
         obj.Properties.Count == 0 && obj.IndexSignatures.Count == 0 && obj.CallSignatures.Count == 0 && obj.ConstructSignatures.Count == 0;
+
+    private static TypeFlags GetClassificationFlags(TsType type) =>
+        TypeFlagsClassifier.GetFlags(type is NoInferType noInfer ? noInfer.Inner : type);
 }
 
 public sealed record TsProperty(
@@ -2031,7 +2034,7 @@ public static class TypeRelations
         CheckAssignable(source, target, out failure!);
 
     private static TsType MaterializeIfDeferred(TsType type) =>
-        type is DeferredType ? Materialize(type) : type;
+        type is DeferredType or NoInferType ? Materialize(type) : type;
 
     private static bool CheckAssignable(TsType source, TsType target, out RelationFailure? failure)
     {
@@ -3393,7 +3396,7 @@ public static class TypeRelations
 
     internal static TsType Materialize(TsType type)
     {
-        if (type is not DeferredType)
+        if (type is not DeferredType && type is not NoInferType)
         {
             return type;
         }
@@ -3413,9 +3416,11 @@ public static class TypeRelations
         t_materializeDepth++;
         try
         {
-            for (var i = 0; i < 32 && type is DeferredType deferred; i++)
+            for (var i = 0; i < 32 && type is DeferredType or NoInferType; i++)
             {
-                var next = deferred.Materialize();
+                var next = type is NoInferType noInfer
+                    ? noInfer.Inner
+                    : ((DeferredType)type).Materialize();
                 if (ReferenceEquals(next, type))
                 {
                     break;
@@ -5108,6 +5113,8 @@ public static class TypeRelations
 
             return rawType switch
             {
+                NoInferType noInfer =>
+                    HasThisOutsideIndexedAccessCore(noInfer.Inner, active, depth + 1),
                 NamedObjectReference reference =>
                     HasThisOutsideIndexedAccessCore(reference.Target, active, depth + 1),
                 DeferredTypeReference reference =>
@@ -6881,6 +6888,16 @@ public static class TypeRelations
             return true;
         }
 
+        if (left is NoInferType leftNoInfer)
+        {
+            return AreStructurallyEquivalent(leftNoInfer.Inner, right, active, depth, ref steps);
+        }
+
+        if (right is NoInferType rightNoInfer)
+        {
+            return AreStructurallyEquivalent(left, rightNoInfer.Inner, active, depth, ref steps);
+        }
+
         if (left is IntersectionType { Types.Count: 1 } leftSingletonIntersection &&
             !ReferenceEquals(leftSingletonIntersection.Types[0], leftSingletonIntersection))
         {
@@ -7280,6 +7297,8 @@ public static class TypeRelations
         {
             switch (rawType)
             {
+                case NoInferType noInfer:
+                    return MayContainUnmappedTypeParameter(noInfer.Inner, targetIdentities, mapping, active, depth + 1);
                 case TypeAliasReference aliasReference:
                     if (aliasReference.Arguments.Count == 0)
                     {
@@ -7605,6 +7624,13 @@ public static class TypeRelations
         int depth = 0)
     {
         if (depth > 64 || continuation.RemainingSteps <= 0 || AllTargetsMapped(targetIdentities, mapping))
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes skips
+        // NoInfer targets before materializing their substitution base type.
+        if (contextualType is NoInferType || contextualType is KeyOfType { Target: NoInferType })
         {
             return;
         }
@@ -8248,7 +8274,7 @@ public static class TypeRelations
 
     private static bool CanAttachInstantiationIdentity(TsType type) => type switch
     {
-        IntersectionType or UnionType or MappedType or DeferredType => true,
+        IntersectionType or UnionType or MappedType or NoInferType or DeferredType => true,
         ObjectType => true,
         ArrayType or TupleType => true,
         _ => false,
@@ -8560,6 +8586,8 @@ public static class TypeRelations
                     return templateChanged
                         ? TemplateLiteralTypes.Create(templateLiteral.Texts, substitutedTemplateTypes)
                         : templateLiteral;
+                case NoInferType noInfer:
+                    return noInfer.Substitute(this);
                 case DeferredType deferred:
                     if (_deferred.TryGetValue(deferred, out var substitutedDeferred))
                     {

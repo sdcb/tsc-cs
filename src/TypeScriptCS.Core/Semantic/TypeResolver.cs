@@ -393,6 +393,11 @@ internal static class TypeSubstitutionHelpers
 
         var type = UnwrapReferenceType(rawType);
 
+        if (type is NoInferType noInfer)
+        {
+            return ReferencesNamedTypeCore(noInfer.Inner, name, prefix, active, depth + 1);
+        }
+
         if (type is DeferredType)
         {
             return false;
@@ -757,6 +762,8 @@ internal static class TypeSubstitutionHelpers
                     }
 
                     return false;
+                case NoInferType noInfer:
+                    return ContainsIdentity(noInfer.Inner, mapping, active, depth + 1);
                 case ArrayType array:
                     return ContainsIdentity(array.ElementType, mapping, active, depth + 1);
                 case TupleType tuple:
@@ -2829,6 +2836,17 @@ public sealed class TypeResolver
 
     internal TsType ResolveTypeAlias(TypeAliasDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
     {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go getTypeAliasInstantiation handles IntrinsicTypeKindNoInfer
+        // by returning getNoInferType(typeArguments[0]). The bundled declaration is
+        // `type NoInfer<T> = intrinsic`, whose intrinsic keyword otherwise resolves as any.
+        if (IsNoInferIntrinsicDeclaration(declaration))
+        {
+            return environment.TryGetValue(declaration.TypeParameters[0].Name.Value, out var typeArgument)
+                ? NoInferType.Create(typeArgument)
+                : ErrorType.Instance;
+        }
+
         var pushed = PushDeclarationNamespace(declaration);
         try
         {
@@ -2841,6 +2859,22 @@ public sealed class TypeResolver
                 _namespaceScopes.Pop();
             }
         }
+    }
+
+    private static bool IsNoInferIntrinsicDeclaration(TypeAliasDeclarationSyntax declaration)
+    {
+        if (declaration.Name.Value != "NoInfer" || declaration.TypeParameters.Count != 1)
+        {
+            return false;
+        }
+
+        var declaredType = declaration.Type;
+        while (declaredType is ParenthesizedTypeSyntax parenthesized)
+        {
+            declaredType = parenthesized.Type;
+        }
+
+        return declaredType is KeywordTypeSyntax { Kind: SyntaxKind.IntrinsicKeyword };
     }
 
     public IReadOnlyDictionary<string, TsType> CreateTypeArgumentMap(
@@ -6518,6 +6552,13 @@ public sealed class TypeResolver
 
     private static TsType ResolveKeyOfType(TsType target)
     {
+        // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx maps
+        // keyof NoInfer<T> to NoInfer<keyof T>, preserving the inference barrier.
+        if (target is NoInferType noInfer)
+        {
+            return NoInferType.Create(ResolveKeyOfType(noInfer.Inner));
+        }
+
         var materializedTarget = TypeRelations.Materialize(target);
         // keyof only depends on property/index names, not on whether every property value has
         // finished resolving. Materializing these keys eagerly keeps conditional types such as
