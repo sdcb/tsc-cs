@@ -9,6 +9,11 @@ public sealed partial class JavaScriptEmitter
 {
     private readonly CodeWriter _writer = new();
     private readonly JavaScriptEmitOptions _options;
+    private readonly int _targetVersion;
+    private readonly bool _isCommonJs;
+    private readonly bool _isTargetEsNext;
+    private readonly bool _effectiveUseDefineForClassFields;
+    private readonly string _jsxMode;
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
     private int _sourceIndex;
@@ -40,7 +45,14 @@ public sealed partial class JavaScriptEmitter
     public JavaScriptEmitter(JavaScriptEmitOptions options)
     {
         _options = options;
+        _targetVersion = options.TargetVersion;
+        _isCommonJs = options.IsCommonJs;
+        _isTargetEsNext = options.IsTargetEsNext;
+        _effectiveUseDefineForClassFields = options.UseDefineForClassFields ?? _targetVersion >= 2022;
+        _jsxMode = (options.Jsx ?? "preserve").Trim().ToLowerInvariant();
     }
+
+    private bool IsTargetAtLeast(int year) => _targetVersion >= year;
 
     public string Emit(SourceFileSyntax sourceFile)
     {
@@ -51,7 +63,7 @@ public sealed partial class JavaScriptEmitter
         var emittedRuntimeStatement = false;
         var startIndex = 0;
         HashSet<string>? unusedImportIdentifiers = null;
-        if (sourceFile.IsExternalModule && !_options.IsCommonJs)
+        if (sourceFile.IsExternalModule && !_isCommonJs)
         {
             while (startIndex < sourceFile.Statements.Count &&
                    sourceFile.Statements[startIndex] is ExpressionStatementSyntax { Expression: LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } })
@@ -62,14 +74,14 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        var jsxRuntimeImport = _jsxAutoImport && !_options.IsCommonJs;
+        var jsxRuntimeImport = _jsxAutoImport && !_isCommonJs;
         var deferJsxRuntimeImport = jsxRuntimeImport && _usesExternalHelpers;
         if (jsxRuntimeImport && !deferJsxRuntimeImport)
         {
             EmitJsxRuntimeImportIfNeeded();
         }
 
-        if (sourceFile.IsExternalModule && _options.IsCommonJs)
+        if (sourceFile.IsExternalModule && _isCommonJs)
         {
             if (HasUseStrictDirective(sourceFile))
             {
@@ -226,7 +238,7 @@ public sealed partial class JavaScriptEmitter
 
         EmitCjsExportEqualsIfNeeded();
 
-        if (!emittedRuntimeStatement && sourceFile.IsExternalModule && !_options.IsCommonJs)
+        if (!emittedRuntimeStatement && sourceFile.IsExternalModule && !_isCommonJs)
         {
             _writer.WriteLine("export {};");
         }
@@ -1064,7 +1076,7 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                if (_hasUsingTransform && forOfStatement.InitializerDeclaration?.IsUsing == true && !_options.IsTargetEsNext)
+                if (_hasUsingTransform && forOfStatement.InitializerDeclaration?.IsUsing == true && !_isTargetEsNext)
                 {
                     EmitForOfUsing(forOfStatement);
                 }
@@ -1356,6 +1368,12 @@ public sealed partial class JavaScriptEmitter
     {
         WriteObjectLiteralPropertyName(property.Name);
         _writer.Write(": ");
+        if (!RangeContainsSlash(property.Source, property.Name.Span.End, property.Initializer.Span.Start))
+        {
+            WriteExpression(property.Initializer);
+            return;
+        }
+
         var colonPosition = SourceMapRanges.FindToken(
             property.Source,
             property.Name.Span.End,
@@ -1394,6 +1412,14 @@ public sealed partial class JavaScriptEmitter
         WriteExpression(property.Initializer);
     }
 
+    private static bool RangeContainsSlash(SourceText source, int start, int end)
+    {
+        var bytes = source.Bytes;
+        var lower = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(end, lower, bytes.Length);
+        return bytes.Slice(lower, upper - lower).IndexOf((byte)'/') >= 0;
+    }
+
     private void WriteEnumDeclaration(
         EnumDeclarationSyntax declaration,
         bool suppressExport = false,
@@ -1417,7 +1443,7 @@ public sealed partial class JavaScriptEmitter
                 EmitExportPrefix(declaration.Modifiers, declaration);
             }
 
-            _writer.Write(_blockScopedStatementDepth > 0 && _options.IsTargetAtLeast(2015) ? "let " : "var ");
+            _writer.Write(_blockScopedStatementDepth > 0 && IsTargetAtLeast(2015) ? "let " : "var ");
             WriteIdentifier(declaration.Name);
             MapSourcePosition(SourceMapRanges.GetEnd(declaration));
             _writer.WriteLine(";");
@@ -2034,7 +2060,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022) || _classStaticBlockAwaitDepth > 0) &&
+        if ((allowCompact || _forceCompactFunctionBodies || !IsTargetAtLeast(2022) || _classStaticBlockAwaitDepth > 0) &&
             !HasBlockComments(block) &&
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
@@ -2369,7 +2395,7 @@ public sealed partial class JavaScriptEmitter
                     EmitBindingName(statement.CatchClause.VariableDeclaration.Name);
                     _writer.Write(')');
                 }
-                else if (!_options.IsTargetAtLeast(2019))
+                else if (!IsTargetAtLeast(2019))
                 {
                     generatedCatchName = AllocateOptionalCatchName(statement.CatchClause);
                     _writer.Write(" (");
@@ -2380,7 +2406,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.Write(' ');
                 if (generatedCatchName is not null)
                 {
-                    _syntheticCatchScopes.Push(new HashSet<string>(StringComparer.Ordinal) { generatedCatchName });
+                    (_syntheticCatchScopes ??= new()).Push(new HashSet<string>(StringComparer.Ordinal) { generatedCatchName });
                 }
 
                 try
@@ -2391,7 +2417,7 @@ public sealed partial class JavaScriptEmitter
                 {
                     if (generatedCatchName is not null)
                     {
-                        _syntheticCatchScopes.Pop();
+                        _syntheticCatchScopes?.Pop();
                     }
                 }
             }
@@ -2669,7 +2695,8 @@ public sealed partial class JavaScriptEmitter
     private void EmitParameter(ParameterSyntax parameter)
     {
         EnterNode(parameter);
-        if (_hoistedParameterTempNames.TryGetValue(parameter, out var parameterTemp))
+        if (_hoistedParameterTempNamesStorage is { } hoistedTempNames &&
+            hoistedTempNames.TryGetValue(parameter, out var parameterTemp))
         {
             _writer.Write(parameterTemp);
             ExitNode(parameter);
@@ -2695,7 +2722,7 @@ public sealed partial class JavaScriptEmitter
 
             if (!rewrite.DropInitializer &&
                 parameter.Initializer is not null &&
-                !_hoistedParameterInitializers.Contains(parameter))
+                _hoistedParameterInitializersStorage?.Contains(parameter) != true)
             {
                 _writer.Write(" = ");
                 WriteExpression(parameter.Initializer);
@@ -2711,7 +2738,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         EmitBindingName(parameter.Name);
-        if (parameter.Initializer is not null && !_hoistedParameterInitializers.Contains(parameter))
+        if (parameter.Initializer is not null && _hoistedParameterInitializersStorage?.Contains(parameter) != true)
         {
             _writer.Write(" = ");
             WriteExpression(parameter.Initializer);
@@ -2781,7 +2808,8 @@ public sealed partial class JavaScriptEmitter
     {
         TryWritePureAnnotationBefore(expression);
         EnterNode(expression);
-        if (_legacy2020ExpressionPlans.TryGetValue(expression, out var legacy2020Plan))
+        if (_legacy2020ExpressionPlansStorage is { } legacyPlans &&
+            legacyPlans.TryGetValue(expression, out var legacy2020Plan))
         {
             WriteLegacy2020Ir(legacy2020Plan, needsValue);
             ExitNode(expression);
@@ -3081,7 +3109,7 @@ public sealed partial class JavaScriptEmitter
 
                 break;
             case CallExpressionSyntax call:
-                if (!_options.IsCommonJs && TryWriteDeepCallChain(call))
+                if (!_isCommonJs && TryWriteDeepCallChain(call))
                 {
                     break;
                 }
@@ -3369,7 +3397,7 @@ public sealed partial class JavaScriptEmitter
                 WriteExpression(nonNull.Expression, needsValue);
                 break;
             case InstantiationExpressionSyntax instantiation:
-                if (_options.IsTargetAtLeast(2020) && IsOptionalChainParticipant(instantiation.Expression))
+                if (IsTargetAtLeast(2020) && IsOptionalChainParticipant(instantiation.Expression))
                 {
                     _writer.Write('(');
                     WriteExpression(instantiation.Expression);
@@ -3602,14 +3630,24 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (literal.Properties.Any(static property => property is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax))
+        var hasMethodMembers = false;
+        for (var i = 0; i < literal.Properties.Count; i++)
+        {
+            if (literal.Properties[i] is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+            {
+                hasMethodMembers = true;
+                break;
+            }
+        }
+
+        if (hasMethodMembers)
         {
             WriteObjectLiteralWithMembers(literal);
             return;
         }
 
         var endOffset = literal.Span.Length > 0 ? literal.Span.End - 1 : literal.Span.Start;
-        if (literal.Source.GetLinePosition(literal.Span.Start).Line != literal.Source.GetLinePosition(endOffset).Line)
+        if (SourceRangeSpansMultipleLines(literal.Source, literal.Span.Start, endOffset))
         {
             WriteMultilineObjectLiteral(literal);
             return;
@@ -3666,6 +3704,41 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write(" }");
+    }
+
+    private static bool SourceRangeSpansMultipleLines(SourceText source, int start, int end)
+    {
+        var bytes = source.Bytes;
+        var lower = Math.Clamp(start, 0, bytes.Length);
+        var upper = Math.Clamp(end, lower, bytes.Length);
+        for (var position = lower; position < upper; position++)
+        {
+            var value = bytes[position];
+            if (value == (byte)'\n')
+            {
+                return true;
+            }
+
+            if (value == (byte)'\r')
+            {
+                if (position + 1 < bytes.Length && bytes[position + 1] == (byte)'\n')
+                {
+                    return position + 2 <= upper;
+                }
+
+                return true;
+            }
+
+            if (value == 0xE2 &&
+                position + 2 < upper &&
+                bytes[position + 1] == 0x80 &&
+                bytes[position + 2] is 0xA8 or 0xA9)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void WriteMultilineObjectLiteral(ObjectLiteralExpressionSyntax literal)

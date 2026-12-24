@@ -11,7 +11,7 @@ public sealed partial class JavaScriptEmitter
     {
         _hasUsingTransform = false;
         _hasUsingInSource = false;
-        if (_options.IsTargetEsNext)
+        if (_isTargetEsNext)
         {
             return;
         }

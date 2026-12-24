@@ -18,7 +18,7 @@ public sealed partial class JavaScriptEmitter
             _needsAwaiterHelper = true;
         }
 
-        if (_options.IsCommonJs && scan.NeedsDynamicImport)
+        if (_isCommonJs && scan.NeedsDynamicImport)
         {
             RequestImportStarHelpers();
         }
@@ -44,7 +44,7 @@ public sealed partial class JavaScriptEmitter
 
     private bool TryWriteDownleveledDynamicImport(CallExpressionSyntax call)
     {
-        if (!_options.IsCommonJs || !IsDynamicImportCall(call))
+        if (!_isCommonJs || !IsDynamicImportCall(call))
         {
             return false;
         }

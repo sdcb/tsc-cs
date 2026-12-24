@@ -1,7 +1,30 @@
+using System.Runtime.CompilerServices;
+
 namespace TypeScriptCS.Emit;
 
 public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string Target = "es2022")
 {
+    private sealed record ParsedOptions(
+        bool IsCommonJs,
+        bool IsTargetEsNext,
+        int TargetVersion,
+        bool EffectiveUseDefineForClassFields);
+
+    private static readonly ConditionalWeakTable<JavaScriptEmitOptions, ParsedOptions> ParsedOptionsCache = new();
+
+    private static readonly ConditionalWeakTable<JavaScriptEmitOptions, ParsedOptions>.CreateValueCallback ParsedOptionsFactory =
+        static options =>
+        {
+            var targetVersion = ParseTargetVersion(options.Target);
+            return new ParsedOptions(
+                string.Equals(options.ModuleKind, "commonjs", StringComparison.OrdinalIgnoreCase),
+                string.Equals(options.Target, "esnext", StringComparison.OrdinalIgnoreCase),
+                targetVersion,
+                options.UseDefineForClassFields ?? targetVersion >= 2022);
+        };
+
+    private ParsedOptions Parsed => ParsedOptionsCache.GetValue(this, ParsedOptionsFactory);
+
     public bool? UseDefineForClassFields { get; init; }
 
     public string Jsx { get; init; } = "preserve";
@@ -30,15 +53,17 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public string MapRoot { get; init; } = "";
 
-    public bool IsCommonJs => string.Equals(ModuleKind, "commonjs", StringComparison.OrdinalIgnoreCase);
+    public bool IsCommonJs => Parsed.IsCommonJs;
 
-    public bool IsTargetEsNext => string.Equals(Target, "esnext", StringComparison.OrdinalIgnoreCase);
+    public bool IsTargetEsNext => Parsed.IsTargetEsNext;
 
-    public bool EffectiveUseDefineForClassFields => UseDefineForClassFields ?? IsTargetAtLeast(2022);
+    public bool EffectiveUseDefineForClassFields => Parsed.EffectiveUseDefineForClassFields;
 
-    public bool IsTargetAtLeast(int year) => TargetVersion >= year;
+    public bool IsTargetAtLeast(int year) => Parsed.TargetVersion >= year;
 
-    public int TargetVersion => Target.Trim().ToLowerInvariant() switch
+    public int TargetVersion => Parsed.TargetVersion;
+
+    private static int ParseTargetVersion(string target) => target.Trim().ToLowerInvariant() switch
     {
         "esnext" => int.MaxValue,
         "es6" => 2015,

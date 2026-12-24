@@ -14,7 +14,7 @@ public sealed partial class JavaScriptEmitter
     {
         _legacyDecorators = _options.ExperimentalDecorators;
         _standardDecoratorsTransform = !_legacyDecorators &&
-            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields);
+            !(_isTargetEsNext && _effectiveUseDefineForClassFields);
         _preserveDecorators = !_legacyDecorators && !_standardDecoratorsTransform;
         _legacyDefaultCounter = 0;
         _standardOuterThisIndex = 0;

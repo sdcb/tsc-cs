@@ -22,7 +22,8 @@ public sealed partial class DeclarationEmitter
     private SourceFileSyntax _sourceFile = null!;
     private SourceMapBuilder? _sourceMap;
     private int _sourceIndex;
-    private readonly List<MappingFrame> _mappingFrames = [];
+    private List<MappingFrame>? _mappingFramesStorage;
+    private List<MappingFrame> _mappingFrames => _mappingFramesStorage ??= [];
 
     private sealed class MappingFrame(SyntaxNode node, int line, int column, int indentLevel)
     {
@@ -35,23 +36,121 @@ public sealed partial class DeclarationEmitter
         public List<MappingFrame> Children { get; } = [];
     }
 
-    private readonly Dictionary<string, List<IndexedDeclaration>> _declarationsByName = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ImportBinding> _importBindingsByName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DeclarationEntry> _declarationsByName = new(StringComparer.Ordinal);
+    private Dictionary<string, ImportBinding>? _importBindingsByNameStorage;
     private readonly HashSet<string> _exportedNames = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _localExportNames = new(StringComparer.Ordinal);
+    private HashSet<string>? _localExportNamesStorage;
     private readonly HashSet<StatementSyntax> _selectedStatements = [];
-    private readonly HashSet<string> _usedImportLocals = new(StringComparer.Ordinal);
-    private readonly Dictionary<FunctionDeclarationSyntax, DeclaredType> _functionReturnCache = [];
-    private readonly Dictionary<(SourceFileSyntax File, string Name), DeclaredType> _topLevelTypes = [];
-    private readonly HashSet<(SourceFileSyntax File, string Name)> _inferringTopLevel = [];
+    private HashSet<string>? _usedImportLocalsStorage;
+    private HashSet<string>? _statementReferencesStorage;
+    private Dictionary<FunctionDeclarationSyntax, DeclaredType>? _functionReturnCacheStorage;
+    private Dictionary<(SourceFileSyntax File, string Name), DeclaredType>? _topLevelTypesStorage;
+    private HashSet<(SourceFileSyntax File, string Name)>? _inferringTopLevelStorage;
     private readonly Dictionary<string, SourceFileSyntax> _projectFilesByPath;
-    private readonly Dictionary<string, string> _normalizedProjectPathCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<SourceFileSyntax, FileDeclarationIndex> _fileIndexCache = [];
+    private string? _lastNormalizedProjectPathInput;
+    private string? _lastNormalizedProjectPathResult;
+    private Dictionary<SourceFileSyntax, FileDeclarationIndex>? _fileIndexCacheStorage;
+    private Dictionary<string, ImportBinding> _importBindingsByName => _importBindingsByNameStorage ??= new(StringComparer.Ordinal);
+    private HashSet<string> _localExportNames => _localExportNamesStorage ??= new(StringComparer.Ordinal);
+    private HashSet<string> _usedImportLocals => _usedImportLocalsStorage ??= new(StringComparer.Ordinal);
+    private HashSet<string> _statementReferences => _statementReferencesStorage ??= new(StringComparer.Ordinal);
+    private Dictionary<FunctionDeclarationSyntax, DeclaredType> _functionReturnCache => _functionReturnCacheStorage ??= [];
+    private Dictionary<(SourceFileSyntax File, string Name), DeclaredType> _topLevelTypes => _topLevelTypesStorage ??= [];
+    private HashSet<(SourceFileSyntax File, string Name)> _inferringTopLevel => _inferringTopLevelStorage ??= [];
+    private Dictionary<SourceFileSyntax, FileDeclarationIndex> _fileIndexCache => _fileIndexCacheStorage ??= [];
     private bool _sawNonExportedDeclaration;
     private bool _hasExternalModuleIndicator;
     private bool _hasScopeMarker;
 
     private readonly record struct IndexedDeclaration(string Name, StatementSyntax Statement, VariableDeclarationSyntax? VariableDeclaration = null);
+
+    private struct DeclarationEntry
+    {
+        private StatementSyntax? _first;
+        private List<StatementSyntax>? _additional;
+
+        public DeclarationEntry(StatementSyntax first)
+        {
+            _first = first;
+        }
+
+        public void Add(StatementSyntax statement)
+        {
+            if (_first is null)
+            {
+                _first = statement;
+                return;
+            }
+
+            (_additional ??= new List<StatementSyntax>(2)).Add(statement);
+        }
+
+        public void SelectStatements(HashSet<StatementSyntax> selected)
+        {
+            if (_first is not null)
+            {
+                selected.Add(_first);
+            }
+
+            if (_additional is null)
+            {
+                return;
+            }
+
+            for (var index = 0; index < _additional.Count; index++)
+            {
+                selected.Add(_additional[index]);
+            }
+        }
+
+        public bool AllStatementsSelectedAndPure(HashSet<StatementSyntax> selected)
+        {
+            if (_first is not null &&
+                (!selected.Contains(_first) || !IsPureReferenceClosureStatement(_first)))
+            {
+                return false;
+            }
+
+            if (_additional is not null)
+            {
+                for (var index = 0; index < _additional.Count; index++)
+                {
+                    if (!selected.Contains(_additional[index]) ||
+                        !IsPureReferenceClosureStatement(_additional[index]))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private static bool IsPureReferenceClosureStatement(StatementSyntax statement)
+    {
+        switch (statement)
+        {
+            case InterfaceDeclarationSyntax:
+            case TypeAliasDeclarationSyntax:
+            case EnumDeclarationSyntax:
+            case ImportEqualsDeclarationSyntax:
+                return true;
+            case VariableStatementSyntax variable:
+                var declarations = variable.DeclarationList.Declarations;
+                for (var index = 0; index < declarations.Count; index++)
+                {
+                    if (declarations[index].Type is null)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            default:
+                return false;
+        }
+    }
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
@@ -121,12 +220,14 @@ public sealed partial class DeclarationEmitter
 
     private string NormalizeProjectPathCached(string path)
     {
-        if (!_normalizedProjectPathCache.TryGetValue(path, out var normalized))
+        if (string.Equals(_lastNormalizedProjectPathInput, path, StringComparison.OrdinalIgnoreCase))
         {
-            normalized = NormalizeProjectPath(path);
-            _normalizedProjectPathCache[path] = normalized;
+            return _lastNormalizedProjectPathResult!;
         }
 
+        var normalized = NormalizeProjectPath(path);
+        _lastNormalizedProjectPathInput = path;
+        _lastNormalizedProjectPathResult = normalized;
         return normalized;
     }
 
@@ -278,9 +379,12 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        foreach (var exportName in _localExportNames)
+        if (_localExportNamesStorage is { } localExportNames)
         {
-            SelectName(exportName);
+            foreach (var exportName in localExportNames)
+            {
+                SelectName(exportName);
+            }
         }
 
         foreach (var selected in _selectedStatements.ToArray())
@@ -300,33 +404,52 @@ public sealed partial class DeclarationEmitter
             }
         }
 
-        var queue = new Queue<StatementSyntax>();
-        _queuedStatements.Clear();
-        foreach (var selected in _selectedStatements)
+        var needsReferenceClosure = _importBindingsByNameStorage is not null;
+        if (!needsReferenceClosure)
         {
-            if (_queuedStatements.Add(selected))
+            foreach (var entry in _declarationsByName.Values)
             {
-                queue.Enqueue(selected);
+                if (!entry.AllStatementsSelectedAndPure(_selectedStatements))
+                {
+                    needsReferenceClosure = true;
+                    break;
+                }
             }
         }
 
-        while (queue.Count > 0)
+        if (needsReferenceClosure)
         {
-            var statement = queue.Dequeue();
-            foreach (var reference in CollectStatementReferences(statement))
+            var queue = new Queue<StatementSyntax>();
+            _queuedStatements.Clear();
+            foreach (var selected in _selectedStatements)
             {
-                var before = _selectedStatements.Count;
-                SelectName(reference);
-                if (_selectedStatements.Count == before)
+                if (_queuedStatements.Add(selected))
                 {
-                    continue;
+                    queue.Enqueue(selected);
                 }
+            }
 
-                foreach (var added in _selectedStatements)
+            var statementReferences = _statementReferences;
+            while (queue.Count > 0)
+            {
+                var statement = queue.Dequeue();
+                statementReferences.Clear();
+                CollectStatementReferences(statement, statementReferences);
+                foreach (var reference in statementReferences)
                 {
-                    if (_queuedStatements.Add(added))
+                    var before = _selectedStatements.Count;
+                    SelectName(reference);
+                    if (_selectedStatements.Count == before)
                     {
-                        queue.Enqueue(added);
+                        continue;
+                    }
+
+                    foreach (var added in _selectedStatements)
+                    {
+                        if (_queuedStatements.Add(added))
+                        {
+                            queue.Enqueue(added);
+                        }
                     }
                 }
             }
@@ -402,8 +525,8 @@ public sealed partial class DeclarationEmitter
         var statementCount = sourceFile.Statements.Count;
         _declarationsByName.EnsureCapacity(statementCount);
         _exportedNames.EnsureCapacity(statementCount);
-        _importBindingsByName.EnsureCapacity(Math.Max(4, statementCount / 4));
-        _localExportNames.EnsureCapacity(Math.Max(4, statementCount / 4));
+        _importBindingsByNameStorage?.EnsureCapacity(Math.Max(4, statementCount / 4));
+        _localExportNamesStorage?.EnsureCapacity(Math.Max(4, statementCount / 4));
         for (var statementIndex = 0; statementIndex < statementCount; statementIndex++)
         {
             var statement = sourceFile.Statements[statementIndex];
@@ -439,7 +562,7 @@ public sealed partial class DeclarationEmitter
                         var declaration = variableDeclarations[declarationIndex];
                         if (declaration.Name is IdentifierNameSyntax identifier)
                         {
-                            AddDeclaration(identifier.Value, statement, declaration);
+                            AddDeclaration(identifier.Value, statement);
                         }
                     }
 
@@ -519,15 +642,16 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void AddDeclaration(string name, StatementSyntax statement, VariableDeclarationSyntax? variableDeclaration = null)
+    private void AddDeclaration(string name, StatementSyntax statement)
     {
-        if (!_declarationsByName.TryGetValue(name, out var entries))
+        if (!_declarationsByName.TryGetValue(name, out var entry))
         {
-            entries = new List<IndexedDeclaration>(1);
-            _declarationsByName[name] = entries;
+            _declarationsByName[name] = new DeclarationEntry(statement);
+            return;
         }
 
-        entries.Add(new IndexedDeclaration(name, statement, variableDeclaration));
+        entry.Add(statement);
+        _declarationsByName[name] = entry;
     }
 
     private void SelectStatement(StatementSyntax statement)
@@ -537,21 +661,19 @@ public sealed partial class DeclarationEmitter
 
     private void SelectName(string name)
     {
-        if (_importBindingsByName.TryGetValue(name, out var importBinding))
+        if (_importBindingsByNameStorage is { } importBindings &&
+            importBindings.TryGetValue(name, out var importBinding))
         {
             _usedImportLocals.Add(importBinding.LocalName);
             return;
         }
 
-        if (!_declarationsByName.TryGetValue(name, out var entries))
+        if (!_declarationsByName.TryGetValue(name, out var entry))
         {
             return;
         }
 
-        foreach (var entry in entries)
-        {
-            SelectStatement(entry.Statement);
-        }
+        entry.SelectStatements(_selectedStatements);
     }
 
     private void SelectNames(IEnumerable<string> names)
@@ -562,24 +684,31 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private readonly HashSet<StatementSyntax> _queuedStatements = [];
+    private HashSet<StatementSyntax>? _queuedStatementsStorage;
+    private HashSet<StatementSyntax> _queuedStatements => _queuedStatementsStorage ??= [];
 
     private static bool IsSideEffectImport(ImportDeclarationSyntax import) =>
         import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0;
 
     private bool HasUsedImportBinding(ImportDeclarationSyntax import)
     {
-        if (import.DefaultImport is not null && _usedImportLocals.Contains(import.DefaultImport.Value))
+        var usedImportLocals = _usedImportLocalsStorage;
+        if (usedImportLocals is null)
+        {
+            return false;
+        }
+
+        if (import.DefaultImport is not null && usedImportLocals.Contains(import.DefaultImport.Value))
         {
             return true;
         }
 
-        if (import.NamespaceImport is not null && _usedImportLocals.Contains(import.NamespaceImport.Value))
+        if (import.NamespaceImport is not null && usedImportLocals.Contains(import.NamespaceImport.Value))
         {
             return true;
         }
 
-        return import.NamedImports.Any(specifier => _usedImportLocals.Contains(specifier.LocalName.Value));
+        return import.NamedImports.Any(specifier => usedImportLocals.Contains(specifier.LocalName.Value));
     }
 
     private static bool HasExportModifier(StatementSyntax statement) => GetModifiers(statement) is SyntaxModifiers modifiers &&
@@ -735,9 +864,9 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private static int FindDeclareEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
+    private int FindDeclareEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
     {
-        if ((modifiers & SyntaxModifiers.Declare) == 0)
+        if (_sourceMap is null || (modifiers & SyntaxModifiers.Declare) == 0)
         {
             return -1;
         }
@@ -746,9 +875,9 @@ public sealed partial class DeclarationEmitter
         return declarePosition >= 0 ? declarePosition + 7 : -1;
     }
 
-    private static int FindDefaultEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
+    private int FindDefaultEnd(SourceText source, int start, int limit, SyntaxModifiers modifiers)
     {
-        if ((modifiers & SyntaxModifiers.Default) == 0)
+        if (_sourceMap is null || (modifiers & SyntaxModifiers.Default) == 0)
         {
             return -1;
         }
@@ -757,15 +886,19 @@ public sealed partial class DeclarationEmitter
         return defaultPosition >= 0 ? defaultPosition + 7 : -1;
     }
 
-    private static int FindExportEnd(InterfaceDeclarationSyntax declaration) =>
-        FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
+    private int FindExportEnd(InterfaceDeclarationSyntax declaration) =>
+        _sourceMap is null
+            ? -1
+            : FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
 
-    private static int FindExportEnd(TypeAliasDeclarationSyntax declaration) =>
-        FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
+    private int FindExportEnd(TypeAliasDeclarationSyntax declaration) =>
+        _sourceMap is null
+            ? -1
+            : FindExportEnd(declaration.Source, declaration.Span.Start, declaration.Name.Span.Start, declaration.Modifiers);
 
-    private static int FindExportEnd(SourceText source, int start, int nameStart, SyntaxModifiers modifiers)
+    private int FindExportEnd(SourceText source, int start, int nameStart, SyntaxModifiers modifiers)
     {
-        if ((modifiers & SyntaxModifiers.Export) == 0)
+        if (_sourceMap is null || (modifiers & SyntaxModifiers.Export) == 0)
         {
             return -1;
         }
@@ -1030,9 +1163,10 @@ public sealed partial class DeclarationEmitter
                 continue;
             }
 
-            var inferred = declaration.Type is not null
-                ? new SyntaxDeclaredType(declaration.Type)
-                : InferVariableDeclarationType(declaration, scope: null);
+            var explicitType = declaration.Type;
+            var inferred = explicitType is null
+                ? InferVariableDeclarationType(declaration, scope: null)
+                : null;
             _writer.Write(": ");
             var previousDiagnosticContext = _diagnosticContext;
             _diagnosticContext = new DeclarationDiagnosticContext(
@@ -1040,7 +1174,14 @@ public sealed partial class DeclarationEmitter
                 declaration.Name.Span);
             try
             {
-                _declaredTypePrinter.Print(inferred, parentContext);
+                if (explicitType is not null)
+                {
+                    _declaredTypePrinter.Print(explicitType, parentContext);
+                }
+                else
+                {
+                    _declaredTypePrinter.Print(inferred!, parentContext);
+                }
             }
             finally
             {
@@ -2160,9 +2301,12 @@ public sealed partial class DeclarationEmitter
             return;
         }
 
-        var keepDefault = import.DefaultImport is not null && _usedImportLocals.Contains(import.DefaultImport.Value);
-        var keepNamespace = import.NamespaceImport is not null && _usedImportLocals.Contains(import.NamespaceImport.Value);
-        var keptSpecifiers = import.NamedImports.Where(specifier => _usedImportLocals.Contains(specifier.LocalName.Value)).ToArray();
+        var usedImportLocals = _usedImportLocalsStorage;
+        var keepDefault = import.DefaultImport is not null && usedImportLocals?.Contains(import.DefaultImport.Value) == true;
+        var keepNamespace = import.NamespaceImport is not null && usedImportLocals?.Contains(import.NamespaceImport.Value) == true;
+        var keptSpecifiers = usedImportLocals is null
+            ? []
+            : import.NamedImports.Where(specifier => usedImportLocals.Contains(specifier.LocalName.Value)).ToArray();
         if (!keepDefault && !keepNamespace && keptSpecifiers.Length == 0)
         {
             return;

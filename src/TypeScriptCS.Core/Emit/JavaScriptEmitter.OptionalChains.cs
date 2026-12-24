@@ -63,34 +63,35 @@ public sealed partial class JavaScriptEmitter
 
     private readonly record struct PlannedLegacy2020Value(Legacy2020Ir Expression, Legacy2020Ir? ThisArg);
 
-    private readonly Dictionary<object, LegacyTempScopeSequence> _legacyTempSequences =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly Dictionary<ExpressionSyntax, Legacy2020Ir> _legacy2020ExpressionPlans =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly List<string> _optionalChainTempDeclarations = [];
-
-    private readonly Dictionary<object, List<string>> _scopedOptionalChainTempDeclarations =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly Dictionary<object, IReadOnlyList<ParameterSyntax>> _legacyParameterListsByScope =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly HashSet<object> _legacyScopesNeedingParameterHoist =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly HashSet<ParameterSyntax> _hoistedParameterInitializers =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly Dictionary<ParameterSyntax, string> _hoistedParameterTempNames =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly HashSet<object> _legacyHoistCommittedScopes =
-        new(ReferenceEqualityComparer.Instance);
-
-    private readonly Dictionary<object, List<ParameterSyntax>> _hoistedParameterProloguesByScope =
-        new(ReferenceEqualityComparer.Instance);
+    private Dictionary<object, LegacyTempScopeSequence>? _legacyTempSequencesStorage;
+    private Dictionary<ExpressionSyntax, Legacy2020Ir>? _legacy2020ExpressionPlansStorage;
+    private List<string>? _optionalChainTempDeclarationsStorage;
+    private Dictionary<object, List<string>>? _scopedOptionalChainTempDeclarationsStorage;
+    private Dictionary<object, IReadOnlyList<ParameterSyntax>>? _legacyParameterListsByScopeStorage;
+    private HashSet<object>? _legacyScopesNeedingParameterHoistStorage;
+    private HashSet<ParameterSyntax>? _hoistedParameterInitializersStorage;
+    private Dictionary<ParameterSyntax, string>? _hoistedParameterTempNamesStorage;
+    private HashSet<object>? _legacyHoistCommittedScopesStorage;
+    private Dictionary<object, List<ParameterSyntax>>? _hoistedParameterProloguesByScopeStorage;
+    private Dictionary<object, LegacyTempScopeSequence> _legacyTempSequences =>
+        _legacyTempSequencesStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<ExpressionSyntax, Legacy2020Ir> _legacy2020ExpressionPlans =>
+        _legacy2020ExpressionPlansStorage ??= new(ReferenceEqualityComparer.Instance);
+    private List<string> _optionalChainTempDeclarations => _optionalChainTempDeclarationsStorage ??= [];
+    private Dictionary<object, List<string>> _scopedOptionalChainTempDeclarations =>
+        _scopedOptionalChainTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<object, IReadOnlyList<ParameterSyntax>> _legacyParameterListsByScope =>
+        _legacyParameterListsByScopeStorage ??= new(ReferenceEqualityComparer.Instance);
+    private HashSet<object> _legacyScopesNeedingParameterHoist =>
+        _legacyScopesNeedingParameterHoistStorage ??= new(ReferenceEqualityComparer.Instance);
+    private HashSet<ParameterSyntax> _hoistedParameterInitializers =>
+        _hoistedParameterInitializersStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<ParameterSyntax, string> _hoistedParameterTempNames =>
+        _hoistedParameterTempNamesStorage ??= new(ReferenceEqualityComparer.Instance);
+    private HashSet<object> _legacyHoistCommittedScopes =>
+        _legacyHoistCommittedScopesStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<object, List<ParameterSyntax>> _hoistedParameterProloguesByScope =>
+        _hoistedParameterProloguesByScopeStorage ??= new(ReferenceEqualityComparer.Instance);
 
     private object _currentLegacyTempScope = TopLevelLegacyTempScope;
     private bool _planningParameterInitializer;
@@ -177,19 +178,19 @@ public sealed partial class JavaScriptEmitter
 
     private void ResetOptionalChainNullishFeatures()
     {
-        _legacy2020ExpressionPlans.Clear();
-        _optionalChainTempDeclarations.Clear();
-        _scopedOptionalChainTempDeclarations.Clear();
-        _nullishTempDeclarations.Clear();
-        _scopedNullishTempDeclarations.Clear();
-        _logicalResultTemps.Clear();
-        _legacyTempSequences.Clear();
-        _legacyParameterListsByScope.Clear();
-        _legacyScopesNeedingParameterHoist.Clear();
-        _hoistedParameterInitializers.Clear();
-        _hoistedParameterTempNames.Clear();
-        _legacyHoistCommittedScopes.Clear();
-        _hoistedParameterProloguesByScope.Clear();
+        _legacy2020ExpressionPlansStorage?.Clear();
+        _optionalChainTempDeclarationsStorage?.Clear();
+        _scopedOptionalChainTempDeclarationsStorage?.Clear();
+        _nullishTempDeclarationsStorage?.Clear();
+        _scopedNullishTempDeclarationsStorage?.Clear();
+        _logicalResultTempsStorage?.Clear();
+        _legacyTempSequencesStorage?.Clear();
+        _legacyParameterListsByScopeStorage?.Clear();
+        _legacyScopesNeedingParameterHoistStorage?.Clear();
+        _hoistedParameterInitializersStorage?.Clear();
+        _hoistedParameterTempNamesStorage?.Clear();
+        _legacyHoistCommittedScopesStorage?.Clear();
+        _hoistedParameterProloguesByScopeStorage?.Clear();
         _currentLegacyTempScope = TopLevelLegacyTempScope;
         _planningParameterInitializer = false;
     }
@@ -197,7 +198,7 @@ public sealed partial class JavaScriptEmitter
     private void PrepareOptionalChainNullish(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
         ResetOptionalChainNullishFeatures();
-        if (_options.IsTargetAtLeast(2020))
+        if (IsTargetAtLeast(2020))
         {
             return;
         }
@@ -238,8 +239,8 @@ public sealed partial class JavaScriptEmitter
             }
 
             var name = FormatTempVariableName(index);
-            if (_reservedIdentifiers.Contains(name) ||
-                (ReferenceEquals(key, TopLevelLegacyTempScope) && _objectRestFileHoistedTempNames.Contains(name)) ||
+            if (_reservedIdentifiersStorage?.Contains(name) == true ||
+                (ReferenceEquals(key, TopLevelLegacyTempScope) && _objectRestFileHoistedTempNamesStorage?.Contains(name) == true) ||
                 !sequence.GeneratedNames.Add(name))
             {
                 continue;
@@ -306,7 +307,7 @@ public sealed partial class JavaScriptEmitter
         object scopeKey,
         IReadOnlyList<ParameterSyntax> parameters)
     {
-        if (_legacyHoistCommittedScopes.Contains(scopeKey))
+        if (_legacyHoistCommittedScopesStorage?.Contains(scopeKey) == true)
         {
             return null;
         }
@@ -384,7 +385,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (_legacyScopesNeedingParameterHoist.Contains(scopeKey))
+        if (_legacyScopesNeedingParameterHoistStorage?.Contains(scopeKey) == true)
         {
             _legacyHoistCommittedScopes.Add(scopeKey);
             foreach (var (parameter, name) in reservation.Names)
@@ -430,11 +431,17 @@ public sealed partial class JavaScriptEmitter
 
     private void FinalizeHoistedParameterPlans()
     {
-        _hoistedParameterInitializers.Clear();
-        _hoistedParameterProloguesByScope.Clear();
-        foreach (var scopeKey in _legacyScopesNeedingParameterHoist)
+        _hoistedParameterInitializersStorage?.Clear();
+        _hoistedParameterProloguesByScopeStorage?.Clear();
+        if (_legacyScopesNeedingParameterHoistStorage is not { Count: > 0 } scopes ||
+            _legacyParameterListsByScopeStorage is not { } parameterLists)
         {
-            if (!_legacyParameterListsByScope.TryGetValue(scopeKey, out var parameters))
+            return;
+        }
+
+        foreach (var scopeKey in scopes)
+        {
+            if (!parameterLists.TryGetValue(scopeKey, out var parameters))
             {
                 continue;
             }
@@ -471,11 +478,13 @@ public sealed partial class JavaScriptEmitter
 
     private bool HasScopeLegacyTemps(object scopeKey)
     {
-        return (ReferenceEquals(scopeKey, TopLevelLegacyTempScope)
-                   ? _optionalChainTempDeclarations.Count > 0 || _nullishTempDeclarations.Count > 0
-                   : (_scopedOptionalChainTempDeclarations.TryGetValue(scopeKey, out var optional) && optional.Count > 0) ||
-                     (_scopedNullishTempDeclarations.TryGetValue(scopeKey, out var nullish) && nullish.Count > 0)) ||
-               _hoistedParameterProloguesByScope.ContainsKey(scopeKey);
+        var hasTemps = ReferenceEquals(scopeKey, TopLevelLegacyTempScope)
+            ? _optionalChainTempDeclarationsStorage is { Count: > 0 } || _nullishTempDeclarationsStorage is { Count: > 0 }
+            : (_scopedOptionalChainTempDeclarationsStorage is { } optional &&
+               optional.TryGetValue(scopeKey, out var optionalNames) && optionalNames.Count > 0) ||
+              (_scopedNullishTempDeclarationsStorage is { } scopedNullish &&
+               scopedNullish.TryGetValue(scopeKey, out var nullish) && nullish.Count > 0);
+        return hasTemps || _hoistedParameterProloguesByScopeStorage?.ContainsKey(scopeKey) == true;
     }
 
     private static Legacy2020Ir MakeNotNullCondition(Legacy2020Ir left, Legacy2020Ir right, bool invert)
@@ -501,7 +510,7 @@ public sealed partial class JavaScriptEmitter
 
     private bool ExpressionEmitsLoweredConditional(ExpressionSyntax expression)
     {
-        if (_legacy2020ExpressionPlans.TryGetValue(expression, out var plan))
+        if (_legacy2020ExpressionPlansStorage is { } plans && plans.TryGetValue(expression, out var plan))
         {
             return plan.ProducesConditional;
         }
@@ -1833,7 +1842,7 @@ public sealed partial class JavaScriptEmitter
             case AssignmentExpressionSyntax
                 {
                     OperatorToken: SyntaxKind.QuestionQuestionEqualsToken,
-                } assignment when !_options.IsTargetAtLeast(2020):
+                } assignment when !IsTargetAtLeast(2020):
                 PlanNullishExpression(assignment.Left);
                 if (!IsSimpleCopiableExpression(UnwrapParentheses(assignment.Left)) &&
                     !_logicalResultTemps.ContainsKey(assignment))
@@ -2030,14 +2039,19 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitOptionalChainTempDeclarations()
     {
-        WriteTempDeclarationLine(_optionalChainTempDeclarations);
+        if (_optionalChainTempDeclarationsStorage is { Count: > 0 } declarations)
+        {
+            WriteTempDeclarationLine(declarations);
+        }
     }
 
     private void EmitScopeTempDeclarations(object scopeKey, bool singleLine = false)
     {
-        EmitTempDeclarationGroupForScope(scopeKey, _scopedOptionalChainTempDeclarations, singleLine);
-        EmitTempDeclarationGroupForScope(scopeKey, _scopedNullishTempDeclarations, singleLine);
-        if (scopeKey is BlockSyntax block && _scopedLogicalTempDeclarations.TryGetValue(block, out var logical))
+        EmitTempDeclarationGroupForScope(scopeKey, _scopedOptionalChainTempDeclarationsStorage, singleLine);
+        EmitTempDeclarationGroupForScope(scopeKey, _scopedNullishTempDeclarationsStorage, singleLine);
+        if (scopeKey is BlockSyntax block &&
+            _scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
+            scopedLogical.TryGetValue(block, out var logical))
         {
             WriteTempDeclarationGroupInline(logical, singleLine);
         }
@@ -2045,10 +2059,10 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitTempDeclarationGroupForScope(
         object scopeKey,
-        Dictionary<object, List<string>> groups,
+        Dictionary<object, List<string>>? groups,
         bool singleLine)
     {
-        if (groups.TryGetValue(scopeKey, out var names) && names.Count > 0)
+        if (groups is not null && groups.TryGetValue(scopeKey, out var names) && names.Count > 0)
         {
             WriteTempDeclarationGroupInline(names, singleLine);
         }
@@ -2080,14 +2094,17 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitHoistedParameterPrologues(object scopeKey, bool singleLine = false)
     {
-        if (!_hoistedParameterProloguesByScope.TryGetValue(scopeKey, out var parameters) || parameters.Count == 0)
+        if (_hoistedParameterProloguesByScopeStorage is not { } prologues ||
+            !prologues.TryGetValue(scopeKey, out var parameters) ||
+            parameters.Count == 0)
         {
             return;
         }
 
         foreach (var parameter in parameters)
         {
-            if (_hoistedParameterTempNames.TryGetValue(parameter, out var tempName))
+            if (_hoistedParameterTempNamesStorage is { } tempNames &&
+                tempNames.TryGetValue(parameter, out var tempName))
             {
                 _writer.Write("var ");
                 EmitBindingName(parameter.Name);

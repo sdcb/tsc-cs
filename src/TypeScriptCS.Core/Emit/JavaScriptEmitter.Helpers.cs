@@ -1,3 +1,4 @@
+using System.Buffers;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
@@ -41,8 +42,11 @@ public sealed partial class JavaScriptEmitter
         bool HasNamespaceDeclaration,
         bool NeedsReservedIdentifiers);
 
-    private readonly List<EmitHelperKind> _requestedHelpers = [];
-    private readonly HashSet<EmitHelperKind> _requestedHelperSet = [];
+    private static readonly List<EmitHelperKind> EmptyRequestedHelpers = [];
+    private static readonly SearchValues<byte> PreAnalyzeTriggerBytes =
+        SearchValues.Create("@<&|?cnuaim"u8);
+    private List<EmitHelperKind>? _requestedHelpersStorage;
+    private ulong _requestedHelperMask;
     private bool _usesExternalHelpers;
     private string? _externalHelpersModuleName;
     private Dictionary<string, string>? _esmHelperReferences;
@@ -50,9 +54,11 @@ public sealed partial class JavaScriptEmitter
 
     private void RequestHelper(EmitHelperKind helper)
     {
-        if (_requestedHelperSet.Add(helper))
+        var bit = 1UL << (int)helper;
+        if ((_requestedHelperMask & bit) == 0)
         {
-            _requestedHelpers.Add(helper);
+            _requestedHelperMask |= bit;
+            (_requestedHelpersStorage ??= []).Add(helper);
         }
     }
 
@@ -67,7 +73,7 @@ public sealed partial class JavaScriptEmitter
             return importName;
         }
 
-        if (_options.IsCommonJs)
+        if (_isCommonJs)
         {
             var moduleName = _externalHelpersModuleName
                 ?? throw new InvalidOperationException("External helpers module name was not allocated.");
@@ -86,25 +92,28 @@ public sealed partial class JavaScriptEmitter
     {
         _usesExternalHelpers = _options.ImportHelpers &&
             sourceFile.IsExternalModule &&
-            (_requestedHelpers.Count > 0 || _needsAwaiterHelper);
+            (_requestedHelpersStorage is { Count: > 0 } || _needsAwaiterHelper);
         if (!_usesExternalHelpers)
         {
             return;
         }
 
-        if (_options.IsCommonJs)
+        if (_isCommonJs)
         {
             _externalHelpersModuleName ??= AllocateFileLevelSuffixedName("tslib");
             return;
         }
 
         var importNames = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var helper in _requestedHelpers)
+        if (_requestedHelpersStorage is { } requestedHelpers)
         {
-            var importName = EmitHelperTexts.GetImportName(helper);
-            if (importName.Length > 0)
+            foreach (var helper in requestedHelpers)
             {
-                importNames.Add(importName);
+                var importName = EmitHelperTexts.GetImportName(helper);
+                if (importName.Length > 0)
+                {
+                    importNames.Add(importName);
+                }
             }
         }
 
@@ -152,7 +161,7 @@ public sealed partial class JavaScriptEmitter
         HashSet<string> usedImportNames,
         bool allowUnusedImportElision)
     {
-        if (_requestedHelpers.Count > 0 || _needsAwaiterHelper)
+        if (_requestedHelpersStorage is { Count: > 0 } || _needsAwaiterHelper)
         {
             return true;
         }
@@ -227,7 +236,7 @@ public sealed partial class JavaScriptEmitter
 
     private bool IsFileLevelNameAvailable(string name)
     {
-        if (_reservedIdentifiers.Contains(name))
+        if (_reservedIdentifiersStorage?.Contains(name) == true)
         {
             return false;
         }
@@ -278,7 +287,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitExternalHelpersRequireIfNeeded()
     {
-        if (!_usesExternalHelpers || !_options.IsCommonJs || _externalHelpersModuleName is null)
+        if (!_usesExternalHelpers || !_isCommonJs || _externalHelpersModuleName is null)
         {
             return;
         }
@@ -290,7 +299,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitExternalHelpersImportIfNeeded()
     {
-        if (!_usesExternalHelpers || _options.IsCommonJs || _esmHelperReferences is null || _esmHelperReferences.Count == 0)
+        if (!_usesExternalHelpers || _isCommonJs || _esmHelperReferences is null || _esmHelperReferences.Count == 0)
         {
             return;
         }
@@ -321,8 +330,8 @@ public sealed partial class JavaScriptEmitter
 
     private void PreAnalyzeSourceFile(SourceFileSyntax sourceFile)
     {
-        _requestedHelpers.Clear();
-        _requestedHelperSet.Clear();
+        _requestedHelpersStorage?.Clear();
+        _requestedHelperMask = 0;
         _usesExternalHelpers = false;
         _externalHelpersModuleName = null;
         _esmHelperReferences = null;
@@ -378,7 +387,7 @@ public sealed partial class JavaScriptEmitter
 
         PrepareCommonJsModule(sourceFile);
         if ((features.HasAsyncSyntax && ShouldDownlevelAsyncFunctions) ||
-            (features.HasImportSyntax && _options.IsCommonJs))
+            (features.HasImportSyntax && _isCommonJs))
         {
             PrepareLegacyTransforms(sourceFile);
         }
@@ -389,7 +398,7 @@ public sealed partial class JavaScriptEmitter
 
         PrepareOptionalChainNullish(sourceFile, features);
 
-        if (features.HasLogicalAssignmentSyntax && !_options.IsTargetAtLeast(2021))
+        if (features.HasLogicalAssignmentSyntax && !IsTargetAtLeast(2021))
         {
             PrepareLogicalAssignments(sourceFile);
         }
@@ -418,8 +427,16 @@ public sealed partial class JavaScriptEmitter
         var hasLogicalAssignment = false;
         var mayHaveNamespace = false;
 
-        for (var index = 0; index < bytes.Length; index++)
+        var offset = 0;
+        while (offset < bytes.Length)
         {
+            var relativeIndex = bytes[offset..].IndexOfAny(PreAnalyzeTriggerBytes);
+            if (relativeIndex < 0)
+            {
+                break;
+            }
+
+            var index = offset + relativeIndex;
             switch (bytes[index])
             {
                 case (byte)'@':
@@ -508,6 +525,8 @@ public sealed partial class JavaScriptEmitter
 
                     break;
             }
+
+            offset = index + 1;
         }
 
         var hasNamespace = mayHaveNamespace && HasTopLevelModuleDeclaration(sourceFile);
@@ -515,11 +534,11 @@ public sealed partial class JavaScriptEmitter
             hasClass ||
             hasDecorator ||
             (_options.ImportHelpers && sourceFile.IsExternalModule) ||
-            hasUsing && !_options.IsTargetEsNext ||
-            _options.IsCommonJs && sourceFile.IsExternalModule ||
-            hasOptionalChain && !_options.IsTargetAtLeast(2020) ||
-            hasNullishCoalescing && !_options.IsTargetAtLeast(2020) ||
-            hasLogicalAssignment && !_options.IsTargetAtLeast(2021) ||
+            hasUsing && !_isTargetEsNext ||
+            _isCommonJs && sourceFile.IsExternalModule ||
+            hasOptionalChain && !IsTargetAtLeast(2020) ||
+            hasNullishCoalescing && !IsTargetAtLeast(2020) ||
+            hasLogicalAssignment && !IsTargetAtLeast(2021) ||
             hasAsync && ShouldDownlevelAsyncFunctions;
         return new PreAnalyzeFeatures(
             hasClass,
@@ -554,12 +573,12 @@ public sealed partial class JavaScriptEmitter
 
     private void ResetNamespaceFeatures()
     {
-        _namespaceBlocks.Clear();
-        _namespaceSymbols.Clear();
-        _namespaceScopes.Clear();
-        _namespaceShadowScopes.Clear();
-        _reservedGeneratedNamespaceNames.Clear();
-        _topLevelValueNames.Clear();
+        _namespaceBlocksStorage?.Clear();
+        _namespaceSymbolsStorage?.Clear();
+        _namespaceScopesStorage?.Clear();
+        _namespaceShadowScopesStorage?.Clear();
+        _reservedGeneratedNamespaceNamesStorage?.Clear();
+        _topLevelValueNamesStorage?.Clear();
         _namespaceFunctionBodyDepth = 0;
     }
 
@@ -567,7 +586,7 @@ public sealed partial class JavaScriptEmitter
     {
         _legacyDecorators = _options.ExperimentalDecorators;
         _standardDecoratorsTransform = !_legacyDecorators &&
-            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields);
+            !(_isTargetEsNext && _effectiveUseDefineForClassFields);
         _preserveDecorators = !_legacyDecorators && !_standardDecoratorsTransform;
         _legacyDefaultCounter = 0;
         _standardOuterThisIndex = 0;
@@ -592,9 +611,9 @@ public sealed partial class JavaScriptEmitter
         _jsxFragmentFactoryEntity = "React.Fragment";
         _jsxImportBase = "react";
         _jsxRuntimePath = "react/jsx-runtime";
-        _jsxImportGroupOrder.Clear();
+        _jsxImportGroupOrderStorage?.Clear();
 
-        var mode = (_options.Jsx ?? "preserve").Trim().ToLowerInvariant();
+        var mode = _jsxMode;
         _jsxAutomaticMode = mode is "react-jsx" or "react-jsxdev";
         _jsxTransformEnabled = mode is "react" or "react-jsx" or "react-jsxdev";
     }
@@ -607,13 +626,13 @@ public sealed partial class JavaScriptEmitter
 
     private void ResetLogicalAssignmentFeatures()
     {
-        _logicalCaptureTemps.Clear();
-        _logicalAssignmentTempDeclarations.Clear();
-        _pendingNullishAssignments.Clear();
-        _pendingLogicalCaptures.Clear();
-        _pendingLogicalCaptureSet.Clear();
-        _logicalPendingScopes.Clear();
-        _scopedLogicalTempDeclarations.Clear();
+        _logicalCaptureTempsStorage?.Clear();
+        _logicalAssignmentTempDeclarationsStorage?.Clear();
+        _pendingNullishAssignmentsStorage?.Clear();
+        _pendingLogicalCapturesStorage?.Clear();
+        _pendingLogicalCaptureSetStorage?.Clear();
+        _logicalPendingScopesStorage?.Clear();
+        _scopedLogicalTempDeclarationsStorage?.Clear();
         _logicalFunctionScope = null;
     }
 
@@ -621,19 +640,20 @@ public sealed partial class JavaScriptEmitter
     {
         if (_usesExternalHelpers ||
             _options.NoEmitHelpers ||
-            (_requestedHelpers.Count == 0 && !_needsAwaiterHelper))
+            (_requestedHelpersStorage is not { Count: > 0 } && !_needsAwaiterHelper))
         {
             return;
         }
 
         EmitDetachedLeadingFileComments();
 
-        var entries = _requestedHelpers
+        var requestedHelpers = _requestedHelpersStorage ?? EmptyRequestedHelpers;
+        var entries = requestedHelpers
             .Select((helper, index) => (helper, index, priority: GetHelperPriority(helper)))
             .ToList();
         if (_needsAwaiterHelper)
         {
-            entries.Add((EmitHelperKind.Awaiter, _requestedHelpers.Count, GetHelperPriority(EmitHelperKind.Awaiter)));
+            entries.Add((EmitHelperKind.Awaiter, requestedHelpers.Count, GetHelperPriority(EmitHelperKind.Awaiter)));
         }
 
         var ordered = entries

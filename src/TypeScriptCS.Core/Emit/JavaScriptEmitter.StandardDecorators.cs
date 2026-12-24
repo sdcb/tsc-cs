@@ -192,7 +192,7 @@ public sealed partial class JavaScriptEmitter
     }
 
     private bool IsStandardGeneratedNameTaken(StandardClassPlan plan, string name) =>
-        _reservedIdentifiers.Contains(name) || plan.GeneratedNames.Contains(name);
+        _reservedIdentifiersStorage?.Contains(name) == true || plan.GeneratedNames.Contains(name);
 
     private string AllocateStandardName(StandardClassPlan plan, string baseName)
     {
@@ -293,7 +293,7 @@ public sealed partial class JavaScriptEmitter
         var publicAutoAccessorFirst = false;
         var privateBodyReadFirst = false;
         var privateBodyWriteFirst = false;
-        var native2022 = _options.IsTargetAtLeast(2022);
+        var native2022 = IsTargetAtLeast(2022);
         foreach (var plan in _classPlans.Values)
         {
             if (!plan.HasStandardDecorators)
@@ -373,7 +373,7 @@ public sealed partial class JavaScriptEmitter
             RequestHelper(EmitHelperKind.SetFunctionName);
         }
 
-        if (_options.IsTargetAtLeast(2022))
+        if (IsTargetAtLeast(2022))
         {
             if (needsPrivateIn) RequestHelper(EmitHelperKind.ClassPrivateFieldIn);
             if (needsPrivateGet) RequestHelper(EmitHelperKind.ClassPrivateFieldGet);
@@ -535,7 +535,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if ((allowCompact || _forceCompactFunctionBodies || !_options.IsTargetAtLeast(2022)) &&
+        if ((allowCompact || _forceCompactFunctionBodies || !IsTargetAtLeast(2022)) &&
             ShouldEmitFunctionBodyOnSingleLine(block))
         {
             _writer.Write("{ ");
@@ -943,7 +943,7 @@ public sealed partial class JavaScriptEmitter
         bool isExpression,
         string? nameOverride)
     {
-        var native2022 = _options.IsTargetAtLeast(2022);
+        var native2022 = IsTargetAtLeast(2022);
         var hasClassDecorators = node.HasDecorators;
         var isAnonymousClassExpression = isExpression && (nameOverride ?? name?.Value) is null;
         var className = nameOverride ?? name?.Value ?? (isAnonymousClassExpression ? "class_anonymous" : AllocateTempName());
@@ -1018,7 +1018,7 @@ public sealed partial class JavaScriptEmitter
         {
             plan.ClassSuperName = AllocateStandardName(plan, "_classSuper");
             plan.ClassSuperExpression = heritageClause.Types[0];
-            if (!_options.IsTargetAtLeast(2020))
+            if (!IsTargetAtLeast(2020))
             {
                 plan.MetadataTempName = AllocateStandardTempName(plan);
             }

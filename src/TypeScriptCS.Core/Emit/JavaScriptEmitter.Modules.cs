@@ -95,8 +95,8 @@ public sealed partial class JavaScriptEmitter
     private CjsModulePlan? _cjsPlan;
     private readonly IReadOnlySet<ExportSpecifierSyntax>? _runtimeExportSpecifiers;
     private HashSet<string>? _valueImportUsageNames;
-    private readonly Stack<HashSet<string>> _cjsShadowScopes = new();
-    private readonly Dictionary<string, CjsBindingRecord> _cjsBindings = new(StringComparer.Ordinal);
+    private Stack<HashSet<string>>? _cjsShadowScopes;
+    private Dictionary<string, CjsBindingRecord>? _cjsBindings;
 
     /// <summary>
     /// Compilation passes the module binder's resolved runtime-export specifiers through the
@@ -111,15 +111,16 @@ public sealed partial class JavaScriptEmitter
 
     private void PrepareCommonJsModule(SourceFileSyntax sourceFile)
     {
-        _cjsPlan = new CjsModulePlan { IsActive = _options.IsCommonJs && sourceFile.IsExternalModule };
-        _cjsBindings.Clear();
-        if (!_cjsPlan.IsActive)
+        _cjsPlan = null;
+        if (!_isCommonJs || !sourceFile.IsExternalModule)
         {
             return;
         }
 
-        var plan = _cjsPlan;
-        var declarationsByName = new Dictionary<string, CjsBindingRecord>(StringComparer.Ordinal);
+        var plan = new CjsModulePlan { IsActive = true };
+        _cjsPlan = plan;
+        var cjsBindings = _cjsBindings ??= new Dictionary<string, CjsBindingRecord>(StringComparer.Ordinal);
+        cjsBindings.Clear();
         var importBindingToInfo = new Dictionary<string, (ImportDeclarationSyntax Import, string BindingKey)>(StringComparer.Ordinal);
 
         foreach (var statement in sourceFile.Statements)
@@ -127,7 +128,7 @@ public sealed partial class JavaScriptEmitter
             switch (statement)
             {
                 case FunctionDeclarationSyntax function when function.Name.Span.Length > 0:
-                    declarationsByName[function.Name.Value] = new CjsBindingRecord
+                    cjsBindings[function.Name.Value] = new CjsBindingRecord
                     {
                         LocalName = function.Name.Value,
                         Kind = SyntaxKind.FunctionDeclaration,
@@ -135,7 +136,7 @@ public sealed partial class JavaScriptEmitter
                     };
                     break;
                 case ClassDeclarationSyntax classDeclaration when classDeclaration.Name is not null:
-                    declarationsByName[classDeclaration.Name.Value] = new CjsBindingRecord
+                    cjsBindings[classDeclaration.Name.Value] = new CjsBindingRecord
                     {
                         LocalName = classDeclaration.Name.Value,
                         Kind = SyntaxKind.ClassDeclaration,
@@ -147,7 +148,7 @@ public sealed partial class JavaScriptEmitter
                     {
                         if (declaration.Name is IdentifierNameSyntax identifier)
                         {
-                            declarationsByName[identifier.Value] = new CjsBindingRecord
+                            cjsBindings[identifier.Value] = new CjsBindingRecord
                             {
                                 LocalName = identifier.Value,
                                 Kind = SyntaxKind.VariableDeclaration,
@@ -158,12 +159,6 @@ public sealed partial class JavaScriptEmitter
 
                     break;
             }
-        }
-
-        _cjsBindings.Clear();
-        foreach (var pair in declarationsByName)
-        {
-            _cjsBindings[pair.Key] = pair.Value;
         }
 
         var usedImportNames = GetValueIdentifierNamesOutsideImports(sourceFile);
@@ -318,7 +313,7 @@ public sealed partial class JavaScriptEmitter
                             continue;
                         }
 
-                        if (_cjsBindings.TryGetValue(localName, out var binding))
+                        if (cjsBindings.TryGetValue(localName, out var binding))
                         {
                             if (binding.FunctionDeclaration is not null)
                             {
@@ -379,7 +374,7 @@ public sealed partial class JavaScriptEmitter
                         else if (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax &&
                                  NameContainsObjectRest(declaration.Name))
                         {
-                            var bindingNames = _objectRestExportedVariablePlans.TryGetValue(declaration, out var flattened)
+                            var bindingNames = TryGetObjectRestExportedVariablePlan(declaration, out var flattened)
                                 ? EnumerateObjectRestExportedPlanNames(flattened)
                                 : EnumerateBindingNames(declaration.Name);
                             foreach (var bindingName in bindingNames)
@@ -1083,9 +1078,9 @@ public sealed partial class JavaScriptEmitter
     private void EmitCommonJsExportedVariableStatement(VariableStatementSyntax variable, CjsModulePlan plan)
     {
         if (variable.DeclarationList.Declarations.Any(declaration =>
-                _objectRestExportedVariablePlans.ContainsKey(declaration)) &&
+                ContainsObjectRestExportedVariablePlan(declaration)) &&
             variable.DeclarationList.Declarations.All(declaration =>
-                _objectRestExportedVariablePlans.ContainsKey(declaration) ||
+                ContainsObjectRestExportedVariablePlan(declaration) ||
                 (declaration.Name is IdentifierNameSyntax &&
                  declaration.Initializer is not null &&
                  declaration.Initializer is not (ArrowFunctionSyntax or FunctionExpressionSyntax or ClassExpressionSyntax))))
@@ -1099,7 +1094,7 @@ public sealed partial class JavaScriptEmitter
         {
             if (declaration.Name is not IdentifierNameSyntax identifier)
             {
-                if (_objectRestExportedVariablePlans.TryGetValue(declaration, out var flattened))
+                if (TryGetObjectRestExportedVariablePlan(declaration, out var flattened))
                 {
                     EmitCommonJsExportedObjectRestDeclaration(flattened);
                 }
@@ -1270,6 +1265,11 @@ public sealed partial class JavaScriptEmitter
 
     private void PushCjsShadowScope(IReadOnlyList<ParameterSyntax> parameters)
     {
+        if (_cjsPlan?.IsActive != true)
+        {
+            return;
+        }
+
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var parameter in parameters)
         {
@@ -1279,25 +1279,35 @@ public sealed partial class JavaScriptEmitter
             }
         }
 
-        _cjsShadowScopes.Push(names);
+        (_cjsShadowScopes ??= new Stack<HashSet<string>>()).Push(names);
     }
 
     private void PushCjsShadowScope(IEnumerable<string> names)
     {
-        _cjsShadowScopes.Push(new HashSet<string>(names, StringComparer.Ordinal));
+        if (_cjsPlan?.IsActive != true)
+        {
+            return;
+        }
+
+        (_cjsShadowScopes ??= new Stack<HashSet<string>>()).Push(new HashSet<string>(names, StringComparer.Ordinal));
     }
 
     private void PopCjsShadowScope()
     {
-        if (_cjsShadowScopes.Count > 0)
+        if (_cjsShadowScopes is { Count: > 0 } scopes)
         {
-            _cjsShadowScopes.Pop();
+            scopes.Pop();
         }
     }
 
     private bool IsCjsShadowed(string name)
     {
-        foreach (var scope in _cjsShadowScopes)
+        if (_cjsShadowScopes is not { } scopes)
+        {
+            return false;
+        }
+
+        foreach (var scope in scopes)
         {
             if (scope.Contains(name))
             {

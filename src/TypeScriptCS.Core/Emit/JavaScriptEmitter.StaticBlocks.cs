@@ -21,10 +21,10 @@ public sealed partial class JavaScriptEmitter
         "    });\n" +
         "};";
 
-    private bool ShouldDownlevelAsyncFunctions => _options.TargetVersion < 2017;
+    private bool ShouldDownlevelAsyncFunctions => _targetVersion < 2017;
 
     private bool ShouldDownlevelAwaitExpression() =>
-        _options.TargetVersion < 2017 &&
+        _targetVersion < 2017 &&
         (_asyncAwaitDownlevelDepth > 0 || _classStaticBlockAwaitDepth > 0);
 
     private void ScanForAwaiterHelper(SourceFileSyntax sourceFile)

@@ -69,9 +69,12 @@ public sealed partial class JavaScriptEmitter
         public Dictionary<string, PrivateFieldPlan> PrivateFields { get; } = new(StringComparer.Ordinal);
     }
 
-    private readonly Dictionary<SyntaxNode, ClassFieldPlan> _classPlans = [];
-    private readonly List<string> _hoistedTempDeclarations = [];
-    private readonly HashSet<string> _reservedIdentifiers = new(StringComparer.Ordinal);
+    private Dictionary<SyntaxNode, ClassFieldPlan>? _classPlansStorage;
+    private List<string>? _hoistedTempDeclarationsStorage;
+    private HashSet<string>? _reservedIdentifiersStorage;
+    private Dictionary<SyntaxNode, ClassFieldPlan> _classPlans => _classPlansStorage ??= [];
+    private List<string> _hoistedTempDeclarations => _hoistedTempDeclarationsStorage ??= [];
+    private HashSet<string> _reservedIdentifiers => _reservedIdentifiersStorage ??= new(StringComparer.Ordinal);
     private ClassFieldPlan? _currentClassPlan;
     private string? _replaceThisWith;
     private bool _suppressClassAliasSubstitution;
@@ -83,9 +86,9 @@ public sealed partial class JavaScriptEmitter
 
     private void PrepareClassFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
-        _classPlans.Clear();
-        _hoistedTempDeclarations.Clear();
-        _reservedIdentifiers.Clear();
+        _classPlansStorage?.Clear();
+        _hoistedTempDeclarationsStorage?.Clear();
+        _reservedIdentifiersStorage?.Clear();
         _nextTempIndex = 0;
         _deferredClassPostStatements = null;
         _needsAwaiterHelper = false;
@@ -116,10 +119,10 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitHoistedTempDeclarations()
     {
-        if (_hoistedTempDeclarations.Count > 0)
+        if (_hoistedTempDeclarationsStorage is { Count: > 0 } declarations)
         {
             _writer.Write("var ");
-            _writer.Write(string.Join(", ", _hoistedTempDeclarations));
+            _writer.Write(string.Join(", ", declarations));
             _writer.WriteLine(";");
         }
 
@@ -471,8 +474,8 @@ public sealed partial class JavaScriptEmitter
 
     private void RegisterClassPlan(SyntaxNode node, string? className, IReadOnlyList<ClassElementSyntax> members)
     {
-        var targetAtLeast2022 = _options.IsTargetAtLeast(2022);
-        var useDefine = _options.EffectiveUseDefineForClassFields;
+        var targetAtLeast2022 = IsTargetAtLeast(2022);
+        var useDefine = _effectiveUseDefineForClassFields;
         var explicitUseDefine = _options.UseDefineForClassFields;
         var privateFields = members.OfType<PropertyDeclarationSyntax>().Where(static property => IsPrivateProperty(property)).ToArray();
         var publicFields = members.OfType<PropertyDeclarationSyntax>().Where(static property => !IsPrivateProperty(property)).ToArray();
@@ -631,7 +634,7 @@ public sealed partial class JavaScriptEmitter
 
         if (hasDecorators &&
             !_options.ExperimentalDecorators &&
-            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields))
+            !(_isTargetEsNext && _effectiveUseDefineForClassFields))
         {
             _classPlans[node] = plan;
             return;
@@ -1933,7 +1936,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (plan?.UseDefine == true && !_options.IsTargetAtLeast(2022))
+        if (plan?.UseDefine == true && !IsTargetAtLeast(2022))
         {
             EmitDefineProperty("this", field.Name, field.Initializer, isStatic: false);
             return;

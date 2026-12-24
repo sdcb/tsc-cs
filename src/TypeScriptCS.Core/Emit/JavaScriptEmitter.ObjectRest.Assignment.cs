@@ -36,14 +36,21 @@ public sealed partial class JavaScriptEmitter
 
     private sealed record ObjectRestAssignmentPlan(IReadOnlyList<ObjectRestAssignmentStep> Steps);
 
-    private readonly Dictionary<AssignmentExpressionSyntax, ObjectRestAssignmentPlan> _objectRestAssignmentPlans = [];
-    private readonly Dictionary<VariableDeclarationSyntax, IReadOnlyList<ObjectRestBindingDeclaration>> _objectRestExportedVariablePlans = [];
+    private Dictionary<AssignmentExpressionSyntax, ObjectRestAssignmentPlan>? _objectRestAssignmentPlansStorage;
+    private Dictionary<VariableDeclarationSyntax, IReadOnlyList<ObjectRestBindingDeclaration>>? _objectRestExportedVariablePlansStorage;
     private bool _objectRestExportedVariablesPlanned;
-    private readonly HashSet<BlockSyntax> _objectRestAssignmentPlannedBlocks = [];
-    private readonly Dictionary<BlockSyntax, List<string>> _objectRestHoistedTempsByBlock = [];
-    private readonly HashSet<ArrowFunctionSyntax> _objectRestAssignmentPlannedArrows = [];
-    private readonly Dictionary<ArrowFunctionSyntax, List<string>> _objectRestHoistedTempsByArrow = [];
-    private readonly List<string> _objectRestFileHoistedTempNames = [];
+    private HashSet<BlockSyntax>? _objectRestAssignmentPlannedBlocksStorage;
+    private Dictionary<BlockSyntax, List<string>>? _objectRestHoistedTempsByBlockStorage;
+    private HashSet<ArrowFunctionSyntax>? _objectRestAssignmentPlannedArrowsStorage;
+    private Dictionary<ArrowFunctionSyntax, List<string>>? _objectRestHoistedTempsByArrowStorage;
+    private List<string>? _objectRestFileHoistedTempNamesStorage;
+    private Dictionary<AssignmentExpressionSyntax, ObjectRestAssignmentPlan> _objectRestAssignmentPlans => _objectRestAssignmentPlansStorage ??= [];
+    private Dictionary<VariableDeclarationSyntax, IReadOnlyList<ObjectRestBindingDeclaration>> _objectRestExportedVariablePlans => _objectRestExportedVariablePlansStorage ??= [];
+    private HashSet<BlockSyntax> _objectRestAssignmentPlannedBlocks => _objectRestAssignmentPlannedBlocksStorage ??= [];
+    private Dictionary<BlockSyntax, List<string>> _objectRestHoistedTempsByBlock => _objectRestHoistedTempsByBlockStorage ??= [];
+    private HashSet<ArrowFunctionSyntax> _objectRestAssignmentPlannedArrows => _objectRestAssignmentPlannedArrowsStorage ??= [];
+    private Dictionary<ArrowFunctionSyntax, List<string>> _objectRestHoistedTempsByArrow => _objectRestHoistedTempsByArrowStorage ??= [];
+    private List<string> _objectRestFileHoistedTempNames => _objectRestFileHoistedTempNamesStorage ??= [];
     private bool _objectRestFileAssignmentsPlanned;
 
     private sealed class ObjectRestAssignmentFlattener(
@@ -842,7 +849,7 @@ public sealed partial class JavaScriptEmitter
 
         _objectRestFileAssignmentsPlanned = true;
         PrepareObjectRestExportedVariables(sourceFile);
-        var planner = new ObjectRestAssignmentPlanner(this, _objectRestFileScope, _objectRestFileHoistedTempNames);
+        var planner = new ObjectRestAssignmentPlanner(this, _objectRestFileScope ??= new ObjectRestTempScope(), _objectRestFileHoistedTempNames);
         planner.PlanStatements(sourceFile.Statements);
     }
 
@@ -873,7 +880,7 @@ public sealed partial class JavaScriptEmitter
 
                 var flattener = new ObjectRestBindingFlattener(
                     this,
-                    _objectRestFileScope,
+                    _objectRestFileScope ??= new ObjectRestTempScope(),
                     ObjectRestFlattenLevel.ObjectRest,
                     hoistTemps: true,
                     onHoistTemp: _objectRestFileHoistedTempNames.Add);
@@ -1004,10 +1011,15 @@ public sealed partial class JavaScriptEmitter
     }
 
     private List<string>? GetObjectRestHoistedTemps(BlockSyntax block) =>
-        _objectRestHoistedTempsByBlock.TryGetValue(block, out var names) ? names : null;
+        _objectRestHoistedTempsByBlockStorage is { } temps && temps.TryGetValue(block, out var names) ? names : null;
 
-    private void EmitObjectRestFileHoistedTemps() =>
-        EmitObjectRestHoistedTempDeclaration(_objectRestFileHoistedTempNames);
+    private void EmitObjectRestFileHoistedTemps()
+    {
+        if (_objectRestFileHoistedTempNamesStorage is { Count: > 0 } names)
+        {
+            EmitObjectRestHoistedTempDeclaration(names);
+        }
+    }
 
     private void WriteObjectRestAssignment(AssignmentExpressionSyntax assignment, bool needsValue)
     {
@@ -1220,7 +1232,7 @@ public sealed partial class JavaScriptEmitter
         IReadOnlyList<VariableDeclarationSyntax> declarations)
     {
         var parenthesize = false;
-        if (_objectRestExportedVariablePlans.TryGetValue(declarations[0], out var firstPlan) &&
+        if (TryGetObjectRestExportedVariablePlan(declarations[0], out var firstPlan) &&
             firstPlan.Count > 0)
         {
             parenthesize = firstPlan[0].Target is ObjectRestObjectGroupBindingTarget ||
@@ -1234,7 +1246,7 @@ public sealed partial class JavaScriptEmitter
         var wroteAny = false;
         foreach (var declaration in declarations)
         {
-            if (_objectRestExportedVariablePlans.TryGetValue(declaration, out var plan))
+            if (TryGetObjectRestExportedVariablePlan(declaration, out var plan))
             {
                 foreach (var flatDeclaration in plan)
                 {
@@ -1270,6 +1282,23 @@ public sealed partial class JavaScriptEmitter
 
         _writer.WriteLine(";");
     }
+
+    private bool TryGetObjectRestExportedVariablePlan(
+        VariableDeclarationSyntax declaration,
+        out IReadOnlyList<ObjectRestBindingDeclaration> plan)
+    {
+        if (_objectRestExportedVariablePlansStorage is { } plans &&
+            plans.TryGetValue(declaration, out plan!))
+        {
+            return true;
+        }
+
+        plan = null!;
+        return false;
+    }
+
+    private bool ContainsObjectRestExportedVariablePlan(VariableDeclarationSyntax declaration) =>
+        _objectRestExportedVariablePlansStorage?.ContainsKey(declaration) == true;
 
     private void WriteObjectRestCjsExportBindingTarget(ObjectRestBindingTarget target)
     {

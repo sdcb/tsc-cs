@@ -202,6 +202,8 @@ internal sealed class DeclaredTypePrinter(
     TypePrinter typePrinter,
     Func<NamedDeclaredType, string>? resolveNamedType = null)
 {
+    public void Print(TypeSyntax syntax, TypePrintContext? context = null) => typePrinter.Print(syntax, context);
+
     public void Print(DeclaredType type, TypePrintContext? context = null)
     {
         switch (type)

@@ -4,32 +4,42 @@ namespace TypeScriptCS.Emit;
 
 public sealed partial class JavaScriptEmitter
 {
-    private readonly Dictionary<SyntaxNode, string> _logicalCaptureTemps = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<SyntaxNode, string> _logicalResultTemps = new(ReferenceEqualityComparer.Instance);
-    private readonly List<string> _logicalAssignmentTempDeclarations = [];
-    private readonly List<string> _nullishTempDeclarations = [];
-    private readonly List<AssignmentExpressionSyntax> _pendingNullishAssignments = [];
-    private readonly List<ExpressionSyntax> _pendingLogicalCaptures = [];
-    private readonly HashSet<SyntaxNode> _pendingLogicalCaptureSet = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<object, List<string>> _scopedNullishTempDeclarations = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations = new(ReferenceEqualityComparer.Instance);
+    private Dictionary<SyntaxNode, string>? _logicalCaptureTempsStorage;
+    private Dictionary<SyntaxNode, string>? _logicalResultTempsStorage;
+    private List<string>? _logicalAssignmentTempDeclarationsStorage;
+    private List<string>? _nullishTempDeclarationsStorage;
+    private List<AssignmentExpressionSyntax>? _pendingNullishAssignmentsStorage;
+    private List<ExpressionSyntax>? _pendingLogicalCapturesStorage;
+    private HashSet<SyntaxNode>? _pendingLogicalCaptureSetStorage;
+    private Dictionary<SyntaxNode, BlockSyntax?>? _logicalPendingScopesStorage;
+    private Dictionary<object, List<string>>? _scopedNullishTempDeclarationsStorage;
+    private Dictionary<BlockSyntax, List<string>>? _scopedLogicalTempDeclarationsStorage;
+    private Dictionary<SyntaxNode, string> _logicalCaptureTemps => _logicalCaptureTempsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<SyntaxNode, string> _logicalResultTemps => _logicalResultTempsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private List<string> _logicalAssignmentTempDeclarations => _logicalAssignmentTempDeclarationsStorage ??= [];
+    private List<string> _nullishTempDeclarations => _nullishTempDeclarationsStorage ??= [];
+    private List<AssignmentExpressionSyntax> _pendingNullishAssignments => _pendingNullishAssignmentsStorage ??= [];
+    private List<ExpressionSyntax> _pendingLogicalCaptures => _pendingLogicalCapturesStorage ??= [];
+    private HashSet<SyntaxNode> _pendingLogicalCaptureSet => _pendingLogicalCaptureSetStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<SyntaxNode, BlockSyntax?> _logicalPendingScopes => _logicalPendingScopesStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<object, List<string>> _scopedNullishTempDeclarations => _scopedNullishTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
+    private Dictionary<BlockSyntax, List<string>> _scopedLogicalTempDeclarations => _scopedLogicalTempDeclarationsStorage ??= new(ReferenceEqualityComparer.Instance);
     private BlockSyntax? _logicalFunctionScope;
 
     private void PrepareLogicalAssignments(SourceFileSyntax sourceFile)
     {
-        _logicalCaptureTemps.Clear();
-        _logicalAssignmentTempDeclarations.Clear();
-        _pendingNullishAssignments.Clear();
-        _pendingLogicalCaptures.Clear();
-        _pendingLogicalCaptureSet.Clear();
-        _logicalPendingScopes.Clear();
-        _scopedLogicalTempDeclarations.Clear();
+        _logicalCaptureTempsStorage?.Clear();
+        _logicalAssignmentTempDeclarationsStorage?.Clear();
+        _pendingNullishAssignmentsStorage?.Clear();
+        _pendingLogicalCapturesStorage?.Clear();
+        _pendingLogicalCaptureSetStorage?.Clear();
+        _logicalPendingScopesStorage?.Clear();
+        _scopedLogicalTempDeclarationsStorage?.Clear();
         _logicalFunctionScope = null;
 
         // The pinned estransforms chain applies the ES2021 logical-assignment transformer for
         // targets below ES2021, so &&=, ||=, and ??= all need lowering in that range.
-        if (_options.IsTargetAtLeast(2021))
+        if (IsTargetAtLeast(2021))
         {
             return;
         }
@@ -42,7 +52,7 @@ public sealed partial class JavaScriptEmitter
         // The ES2020 nullish pass allocates names ahead of logical-assignment captures.
         // Normal planning already populated these entries; keep a fallback for malformed or
         // synthetic trees that bypassed the nullish pre-pass.
-        if (!_options.IsTargetAtLeast(2020))
+        if (!IsTargetAtLeast(2020))
         {
             foreach (var assignment in _pendingNullishAssignments)
             {
@@ -96,13 +106,20 @@ public sealed partial class JavaScriptEmitter
     private void EmitLogicalTempDeclarations()
     {
         EmitOptionalChainTempDeclarations();
-        WriteTempDeclarationLine(_nullishTempDeclarations);
-        WriteTempDeclarationLine(_logicalAssignmentTempDeclarations);
+        if (_nullishTempDeclarationsStorage is { Count: > 0 } nullish)
+        {
+            WriteTempDeclarationLine(nullish);
+        }
+
+        if (_logicalAssignmentTempDeclarationsStorage is { Count: > 0 } logical)
+        {
+            WriteTempDeclarationLine(logical);
+        }
     }
 
     private bool TryWriteLoweredLogicalAssignment(AssignmentExpressionSyntax assignment)
     {
-        if (_options.IsTargetAtLeast(2021) ||
+        if (IsTargetAtLeast(2021) ||
             assignment.OperatorToken is not (
                 SyntaxKind.AmpersandAmpersandEqualsToken or
                 SyntaxKind.BarBarEqualsToken or
@@ -130,7 +147,7 @@ public sealed partial class JavaScriptEmitter
             _ => "??",
         };
 
-        if (assignment.OperatorToken == SyntaxKind.QuestionQuestionEqualsToken && !_options.IsTargetAtLeast(2020))
+        if (assignment.OperatorToken == SyntaxKind.QuestionQuestionEqualsToken && !IsTargetAtLeast(2020))
         {
             if (IsSimpleCopiableExpression(left))
             {
@@ -701,7 +718,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         if (assignment.OperatorToken == SyntaxKind.QuestionQuestionEqualsToken &&
-            !_options.IsTargetAtLeast(2020) &&
+            !IsTargetAtLeast(2020) &&
             !IsSimpleCopiableExpression(left))
         {
             _pendingNullishAssignments.Add(assignment);

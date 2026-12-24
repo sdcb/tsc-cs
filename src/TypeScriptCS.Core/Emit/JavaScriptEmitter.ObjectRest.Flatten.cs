@@ -79,24 +79,24 @@ public sealed partial class JavaScriptEmitter
 
     private PreAnalyzeFeatures PrepareObjectRestFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
-        _objectRestTransformActive = !_options.IsTargetAtLeast(2018);
-        _objectRestFileScope = new ObjectRestTempScope();
-        _objectRestScopeStack.Clear();
-        _objectRestScopesByBlock.Clear();
-        _objectRestScopesByArrow.Clear();
-        _objectRestParameterPlansByBlock.Clear();
-        _objectRestParameterPlansByArrow.Clear();
-        _objectRestParameterRewrites.Clear();
-        _objectRestParameterScopes.Clear();
-        _objectRestParameterTemps.Clear();
-        _objectRestAssignmentPlans.Clear();
-        _objectRestExportedVariablePlans.Clear();
+        _objectRestTransformActive = !IsTargetAtLeast(2018);
+        _objectRestFileScope = null;
+        _objectRestScopeStackStorage?.Clear();
+        _objectRestScopesByBlockStorage?.Clear();
+        _objectRestScopesByArrowStorage?.Clear();
+        _objectRestParameterPlansByBlockStorage?.Clear();
+        _objectRestParameterPlansByArrowStorage?.Clear();
+        _objectRestParameterRewritesStorage?.Clear();
+        _objectRestParameterScopesStorage?.Clear();
+        _objectRestParameterTempsStorage?.Clear();
+        _objectRestAssignmentPlansStorage?.Clear();
+        _objectRestExportedVariablePlansStorage?.Clear();
         _objectRestExportedVariablesPlanned = false;
-        _objectRestAssignmentPlannedBlocks.Clear();
-        _objectRestHoistedTempsByBlock.Clear();
-        _objectRestAssignmentPlannedArrows.Clear();
-        _objectRestHoistedTempsByArrow.Clear();
-        _objectRestFileHoistedTempNames.Clear();
+        _objectRestAssignmentPlannedBlocksStorage?.Clear();
+        _objectRestHoistedTempsByBlockStorage?.Clear();
+        _objectRestAssignmentPlannedArrowsStorage?.Clear();
+        _objectRestHoistedTempsByArrowStorage?.Clear();
+        _objectRestFileHoistedTempNamesStorage?.Clear();
         _objectRestFileAssignmentsPlanned = false;
 
         if (!_objectRestTransformActive)
@@ -104,6 +104,7 @@ public sealed partial class JavaScriptEmitter
             return features;
         }
 
+        _objectRestFileScope = new ObjectRestTempScope();
         var scanner = new ObjectRestSyntaxScanner(this);
         scanner.ScanSourceFile(sourceFile);
         if (!scanner.HasObjectRest)
@@ -116,7 +117,9 @@ public sealed partial class JavaScriptEmitter
     }
 
     private ObjectRestTempScope CurrentObjectRestScope() =>
-        _objectRestScopeStack.Count > 0 ? _objectRestScopeStack.Peek() : _objectRestFileScope;
+        _objectRestScopeStackStorage is { Count: > 0 } stack
+            ? stack.Peek()
+            : _objectRestFileScope ??= new ObjectRestTempScope();
 
     private ObjectRestTempScope? PushObjectRestScope(ObjectRestTempScope? scope)
     {
@@ -167,7 +170,7 @@ public sealed partial class JavaScriptEmitter
             }
 
             var name = FormatTempVariableName(index);
-            if (_reservedIdentifiers.Contains(name) ||
+            if (_reservedIdentifiersStorage?.Contains(name) == true ||
                 IsObjectRestNameUsedByLogicalTemp(scope, name) ||
                 !scope.Used.Add(name))
             {
@@ -184,14 +187,17 @@ public sealed partial class JavaScriptEmitter
     {
         if (scope.LogicalScopeBlock is { } block)
         {
-            return (_scopedLogicalTempDeclarations.TryGetValue(block, out var logicalNames) && logicalNames.Contains(name)) ||
-                (_scopedOptionalChainTempDeclarations.TryGetValue(block, out var optionalNames) && optionalNames.Contains(name)) ||
-                (_scopedNullishTempDeclarations.TryGetValue(block, out var nullishNames) && nullishNames.Contains(name));
+            return (_scopedLogicalTempDeclarationsStorage is { } scopedLogical &&
+                    scopedLogical.TryGetValue(block, out var logicalNames) && logicalNames.Contains(name)) ||
+                (_scopedOptionalChainTempDeclarationsStorage is { } scopedOptional &&
+                 scopedOptional.TryGetValue(block, out var optionalNames) && optionalNames.Contains(name)) ||
+                (_scopedNullishTempDeclarationsStorage is { } scopedNullish &&
+                 scopedNullish.TryGetValue(block, out var nullishNames) && nullishNames.Contains(name));
         }
 
-        return _logicalAssignmentTempDeclarations.Contains(name) ||
-            _optionalChainTempDeclarations.Contains(name) ||
-            _nullishTempDeclarations.Contains(name);
+        return _logicalAssignmentTempDeclarationsStorage?.Contains(name) == true ||
+            _optionalChainTempDeclarationsStorage?.Contains(name) == true ||
+            _nullishTempDeclarationsStorage?.Contains(name) == true;
     }
 
     private string GetObjectRestParameterTemp(ParameterSyntax parameter)
@@ -904,7 +910,7 @@ public sealed partial class JavaScriptEmitter
         VariableDeclarationSyntax? previousInlineDeclaration = null;
         foreach (var declaration in declarations)
         {
-            if (_objectRestExportedVariablePlans.TryGetValue(declaration, out var plannedExportedDeclaration))
+            if (TryGetObjectRestExportedVariablePlan(declaration, out var plannedExportedDeclaration))
             {
                 foreach (var flatDeclaration in plannedExportedDeclaration)
                 {

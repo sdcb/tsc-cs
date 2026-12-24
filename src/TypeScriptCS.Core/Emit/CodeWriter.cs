@@ -5,7 +5,7 @@ namespace TypeScriptCS.Emit;
 
 public sealed class CodeWriter
 {
-    private readonly StringBuilder _builder = new(1024);
+    private readonly StringBuilder _builder = new();
     private bool _atStartOfLine = true;
     private int _line;
     private int _column;

@@ -82,22 +82,28 @@ public sealed partial class JavaScriptEmitter
         public NamespaceEmitScope? Parent { get; }
     }
 
-    private readonly Dictionary<ModuleDeclarationSyntax, NamespaceBlock> _namespaceBlocks = [];
-    private readonly List<NamespaceSymbol> _namespaceSymbols = [];
-    private readonly Stack<NamespaceEmitScope> _namespaceScopes = [];
-    private readonly Stack<HashSet<string>> _namespaceShadowScopes = [];
-    private readonly HashSet<string> _reservedGeneratedNamespaceNames = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _topLevelValueNames = new(StringComparer.Ordinal);
+    private Dictionary<ModuleDeclarationSyntax, NamespaceBlock>? _namespaceBlocksStorage;
+    private List<NamespaceSymbol>? _namespaceSymbolsStorage;
+    private Stack<NamespaceEmitScope>? _namespaceScopesStorage;
+    private Stack<HashSet<string>>? _namespaceShadowScopesStorage;
+    private HashSet<string>? _reservedGeneratedNamespaceNamesStorage;
+    private HashSet<string>? _topLevelValueNamesStorage;
+    private Dictionary<ModuleDeclarationSyntax, NamespaceBlock> _namespaceBlocks => _namespaceBlocksStorage ??= [];
+    private List<NamespaceSymbol> _namespaceSymbols => _namespaceSymbolsStorage ??= [];
+    private Stack<NamespaceEmitScope> _namespaceScopes => _namespaceScopesStorage ??= new();
+    private Stack<HashSet<string>> _namespaceShadowScopes => _namespaceShadowScopesStorage ??= new();
+    private HashSet<string> _reservedGeneratedNamespaceNames => _reservedGeneratedNamespaceNamesStorage ??= new(StringComparer.Ordinal);
+    private HashSet<string> _topLevelValueNames => _topLevelValueNamesStorage ??= new(StringComparer.Ordinal);
     private int _namespaceFunctionBodyDepth;
 
     private void PrepareNamespaceFeatures(SourceFileSyntax sourceFile)
     {
-        _namespaceBlocks.Clear();
-        _namespaceSymbols.Clear();
-        _namespaceScopes.Clear();
-        _namespaceShadowScopes.Clear();
-        _reservedGeneratedNamespaceNames.Clear();
-        _topLevelValueNames.Clear();
+        _namespaceBlocksStorage?.Clear();
+        _namespaceSymbolsStorage?.Clear();
+        _namespaceScopesStorage?.Clear();
+        _namespaceShadowScopesStorage?.Clear();
+        _reservedGeneratedNamespaceNamesStorage?.Clear();
+        _topLevelValueNamesStorage?.Clear();
         _namespaceFunctionBodyDepth = 0;
 
         CollectTopLevelValueNames(sourceFile, _topLevelValueNames);
@@ -1194,6 +1200,11 @@ public sealed partial class JavaScriptEmitter
 
     private void PushNamespaceShadowScope(IEnumerable<string> names)
     {
+        if (_namespaceScopesStorage is not { Count: > 0 })
+        {
+            return;
+        }
+
         _namespaceShadowScopes.Push(new HashSet<string>(names, StringComparer.Ordinal));
     }
 
@@ -1258,15 +1269,15 @@ public sealed partial class JavaScriptEmitter
 
     private void PopNamespaceShadowScope()
     {
-        if (_namespaceShadowScopes.Count > 0)
+        if (_namespaceShadowScopesStorage is { Count: > 0 } shadowScopes)
         {
-            _namespaceShadowScopes.Pop();
+            shadowScopes.Pop();
         }
     }
 
     private bool TryGetNamespaceQualifiedReference(string name, out string prefix)
     {
-        if (_namespaceScopes.Count == 0)
+        if (_namespaceScopesStorage is not { Count: > 0 } namespaceScopes)
         {
             prefix = string.Empty;
             return false;
@@ -1278,16 +1289,19 @@ public sealed partial class JavaScriptEmitter
             return false;
         }
 
-        foreach (var shadowScope in _namespaceShadowScopes)
+        if (_namespaceShadowScopesStorage is { } shadowScopes)
         {
-            if (shadowScope.Contains(name))
+            foreach (var shadowScope in shadowScopes)
             {
-                prefix = string.Empty;
-                return false;
+                if (shadowScope.Contains(name))
+                {
+                    prefix = string.Empty;
+                    return false;
+                }
             }
         }
 
-        foreach (var scope in _namespaceScopes)
+        foreach (var scope in namespaceScopes)
         {
             if (scope.Block.LocalBindings.Contains(name))
             {

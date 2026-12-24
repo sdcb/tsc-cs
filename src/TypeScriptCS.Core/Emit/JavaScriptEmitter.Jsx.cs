@@ -44,7 +44,8 @@ public sealed partial class JavaScriptEmitter
     private string _jsxFragmentFactoryEntity = "React.Fragment";
     private string _jsxImportBase = "react";
     private string _jsxRuntimePath = "react/jsx-runtime";
-    private readonly List<JsxImportGroup> _jsxImportGroupOrder = [];
+    private List<JsxImportGroup>? _jsxImportGroupOrderStorage;
+    private List<JsxImportGroup> _jsxImportGroupOrder => _jsxImportGroupOrderStorage ??= [];
 
     private void PrepareJsxFeatures(SourceFileSyntax sourceFile)
     {
@@ -67,7 +68,7 @@ public sealed partial class JavaScriptEmitter
         _jsxRuntimePath = "react/jsx-runtime";
         _jsxImportGroupOrder.Clear();
 
-        var mode = (_options.Jsx ?? "preserve").Trim().ToLowerInvariant();
+        var mode = _jsxMode;
         // GetJSXTransformEnabled: only react / react-jsx / react-jsxdev transform JSX;
         // preserve and react-native leave the JSX syntax untouched.
         _jsxTransformEnabled = mode is "react" or "react-jsx" or "react-jsxdev";
@@ -153,7 +154,7 @@ public sealed partial class JavaScriptEmitter
 
         _jsxAutoImport = _jsxUsesJsx || _jsxUsesJsxs || _jsxUsesJsxDev || _jsxUsesFragment || _jsxUsesCreateElement;
         _jsxUsesFileName = _jsxUsesJsxDev;
-        if (_jsxAutoImport && _options.IsCommonJs && sourceFile.IsExternalModule)
+        if (_jsxAutoImport && _isCommonJs && sourceFile.IsExternalModule)
         {
             // CommonJS emit replaces the synthetic JSX runtime import with require bindings and
             // (0, runtime.helper)(...) calls, as the module transformer does for the oracle's
@@ -629,7 +630,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitJsxRuntimeImportIfNeeded()
     {
-        if (!_jsxAutoImport || _options.IsCommonJs)
+        if (!_jsxAutoImport || _isCommonJs)
         {
             return;
         }
@@ -661,7 +662,7 @@ public sealed partial class JavaScriptEmitter
 
     private void EmitJsxRuntimeRequireIfNeeded()
     {
-        if (!_jsxAutoImport || !_options.IsCommonJs || !_jsxCjsModuleAutomatic)
+        if (!_jsxAutoImport || !_isCommonJs || !_jsxCjsModuleAutomatic)
         {
             return;
         }
@@ -1290,7 +1291,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (_options.IsTargetAtLeast(2018))
+        if (IsTargetAtLeast(2018))
         {
             if (!hasAnyProperties)
             {
@@ -1556,7 +1557,7 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
-        if (!_options.IsTargetAtLeast(2018) &&
+        if (!IsTargetAtLeast(2018) &&
             expression is ObjectLiteralExpressionSyntax literal &&
             HasJsxSpreadAssignment(literal))
         {

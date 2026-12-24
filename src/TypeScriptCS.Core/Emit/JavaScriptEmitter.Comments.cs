@@ -9,14 +9,17 @@ public sealed partial class JavaScriptEmitter
 
     private SourceText? _allCommentsSource;
     private Dictionary<int, int>? _blockCommentStartByEnd;
-    private readonly Stack<HashSet<string>> _syntheticCatchScopes = new();
+    private Stack<HashSet<string>>? _syntheticCatchScopes;
 
     private string AllocateOptionalCatchName(CatchClauseSyntax catchClause)
     {
         var active = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var scope in _syntheticCatchScopes)
+        if (_syntheticCatchScopes is { } scopes)
         {
-            active.UnionWith(scope);
+            foreach (var scope in scopes)
+            {
+                active.UnionWith(scope);
+            }
         }
 
         for (var index = 0; ; index++)

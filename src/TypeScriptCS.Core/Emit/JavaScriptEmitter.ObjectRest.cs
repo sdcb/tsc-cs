@@ -40,15 +40,23 @@ public sealed partial class JavaScriptEmitter
         IReadOnlyList<ObjectRestParameterAction> Actions);
 
     private bool _objectRestTransformActive;
-    private ObjectRestTempScope _objectRestFileScope = new();
-    private readonly Stack<ObjectRestTempScope> _objectRestScopeStack = new();
-    private readonly Dictionary<BlockSyntax, ObjectRestTempScope> _objectRestScopesByBlock = [];
-    private readonly Dictionary<ArrowFunctionSyntax, ObjectRestTempScope> _objectRestScopesByArrow = [];
-    private readonly Dictionary<BlockSyntax, ObjectRestParameterPlan> _objectRestParameterPlansByBlock = [];
-    private readonly Dictionary<ArrowFunctionSyntax, ObjectRestParameterPlan> _objectRestParameterPlansByArrow = [];
-    private readonly Dictionary<ParameterSyntax, ObjectRestParameterRewrite> _objectRestParameterRewrites = [];
-    private readonly Dictionary<ParameterSyntax, ObjectRestTempScope> _objectRestParameterScopes = [];
-    private readonly Dictionary<ParameterSyntax, string> _objectRestParameterTemps = [];
+    private ObjectRestTempScope? _objectRestFileScope;
+    private Stack<ObjectRestTempScope>? _objectRestScopeStackStorage;
+    private Dictionary<BlockSyntax, ObjectRestTempScope>? _objectRestScopesByBlockStorage;
+    private Dictionary<ArrowFunctionSyntax, ObjectRestTempScope>? _objectRestScopesByArrowStorage;
+    private Dictionary<BlockSyntax, ObjectRestParameterPlan>? _objectRestParameterPlansByBlockStorage;
+    private Dictionary<ArrowFunctionSyntax, ObjectRestParameterPlan>? _objectRestParameterPlansByArrowStorage;
+    private Dictionary<ParameterSyntax, ObjectRestParameterRewrite>? _objectRestParameterRewritesStorage;
+    private Dictionary<ParameterSyntax, ObjectRestTempScope>? _objectRestParameterScopesStorage;
+    private Dictionary<ParameterSyntax, string>? _objectRestParameterTempsStorage;
+    private Stack<ObjectRestTempScope> _objectRestScopeStack => _objectRestScopeStackStorage ??= new();
+    private Dictionary<BlockSyntax, ObjectRestTempScope> _objectRestScopesByBlock => _objectRestScopesByBlockStorage ??= [];
+    private Dictionary<ArrowFunctionSyntax, ObjectRestTempScope> _objectRestScopesByArrow => _objectRestScopesByArrowStorage ??= [];
+    private Dictionary<BlockSyntax, ObjectRestParameterPlan> _objectRestParameterPlansByBlock => _objectRestParameterPlansByBlockStorage ??= [];
+    private Dictionary<ArrowFunctionSyntax, ObjectRestParameterPlan> _objectRestParameterPlansByArrow => _objectRestParameterPlansByArrowStorage ??= [];
+    private Dictionary<ParameterSyntax, ObjectRestParameterRewrite> _objectRestParameterRewrites => _objectRestParameterRewritesStorage ??= [];
+    private Dictionary<ParameterSyntax, ObjectRestTempScope> _objectRestParameterScopes => _objectRestParameterScopesStorage ??= [];
+    private Dictionary<ParameterSyntax, string> _objectRestParameterTemps => _objectRestParameterTempsStorage ??= [];
 
     private sealed class ObjectRestSyntaxScanner(JavaScriptEmitter emitter)
     {

@@ -9,10 +9,17 @@ namespace TypeScriptCS.Emit;
 
 public sealed partial class DeclarationEmitter
 {
-    private readonly Dictionary<MethodDeclarationSyntax, DeclaredType> _methodReturnCache = [];
-    private readonly Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType> _classMemberTypeCache = [];
-    private readonly HashSet<(ClassDeclarationSyntax Class, string Name, bool IsStatic)> _inferringClassMembers = [];
-    private readonly Dictionary<string, JsonModuleShape?> _jsonModuleShapeCache = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<MethodDeclarationSyntax, DeclaredType>? _methodReturnCacheStorage;
+    private Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType>? _classMemberTypeCacheStorage;
+    private HashSet<(ClassDeclarationSyntax Class, string Name, bool IsStatic)>? _inferringClassMembersStorage;
+    private Dictionary<string, JsonModuleShape?>? _jsonModuleShapeCacheStorage;
+    private Dictionary<MethodDeclarationSyntax, DeclaredType> _methodReturnCache => _methodReturnCacheStorage ??= [];
+    private Dictionary<(ClassDeclarationSyntax Class, string Name, bool IsStatic), DeclaredType> _classMemberTypeCache =>
+        _classMemberTypeCacheStorage ??= [];
+    private HashSet<(ClassDeclarationSyntax Class, string Name, bool IsStatic)> _inferringClassMembers =>
+        _inferringClassMembersStorage ??= [];
+    private Dictionary<string, JsonModuleShape?> _jsonModuleShapeCache =>
+        _jsonModuleShapeCacheStorage ??= new(StringComparer.OrdinalIgnoreCase);
 
     private sealed class InferenceScope
     {

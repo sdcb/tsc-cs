@@ -27,6 +27,12 @@ public sealed partial class DeclarationEmitter
     private HashSet<string> CollectStatementReferences(StatementSyntax statement)
     {
         var references = new HashSet<string>(StringComparer.Ordinal);
+        CollectStatementReferences(statement, references);
+        return references;
+    }
+
+    private void CollectStatementReferences(StatementSyntax statement, HashSet<string> references)
+    {
         switch (statement)
         {
             case InterfaceDeclarationSyntax interfaceDeclaration:
@@ -54,6 +60,16 @@ public sealed partial class DeclarationEmitter
             case VariableStatementSyntax variable:
                 foreach (var declaration in variable.DeclarationList.Declarations)
                 {
+                    if (declaration.Type is { } declaredType)
+                    {
+                        var owner = SourceFileForNode(declaration) ?? _sourceFile;
+                        if (owner is not null && _sourceFile is not null && IsSameSourceFile(owner, _sourceFile))
+                        {
+                            CollectTypeReferences(declaredType, references, EmptyNameSet, EmptyNameSet);
+                            continue;
+                        }
+                    }
+
                     var type = InferVariableDeclarationType(declaration, scope: null);
                     CollectDeclaredTypeReferences(type, references, EmptyNameSet, EmptyNameSet);
                 }
@@ -64,17 +80,17 @@ public sealed partial class DeclarationEmitter
                 {
                     if (IsDeclarationStatement(member))
                     {
-                        references.UnionWith(CollectStatementReferences(member));
+                        CollectStatementReferences(member, references);
                     }
                 }
 
                 break;
-                case ExportAssignmentSyntax assignment:
-                    if (!(assignment.Expression is PropertyAccessExpressionSyntax &&
-                          ShouldExpandDefaultExport(assignment.Expression, out _)))
-                    {
-                        references.UnionWith(CollectExpressionReferences(assignment.Expression));
-                    }
+            case ExportAssignmentSyntax assignment:
+                if (!(assignment.Expression is PropertyAccessExpressionSyntax &&
+                      ShouldExpandDefaultExport(assignment.Expression, out _)))
+                {
+                    CollectExpressionReferences(assignment.Expression, references, EmptyNameSet, EmptyNameSet);
+                }
 
                 break;
             case ExportDeclarationSyntax exportDeclaration when exportDeclaration.ModuleSpecifier is null:
@@ -85,8 +101,6 @@ public sealed partial class DeclarationEmitter
 
                 break;
         }
-
-        return references;
     }
 
     private void CollectInterfaceReferences(InterfaceDeclarationSyntax declaration, HashSet<string> references)
