@@ -2240,6 +2240,21 @@ public static class TypeRelations
             return RelateKeyOfTarget(source, targetKeyOfBeforeUnion, active, out failure);
         }
 
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/relater.go reportRelationError. A target indexed access over an
+        // unconstrained type parameter reports the arbitrary-instantiation message when the
+        // source is not itself an indexed access.
+        if (target is IndexedAccessType targetIndexedAccessForSource &&
+            source is not (IndexedAccessType or IntersectionAwareIndexedAccess) &&
+            targetIndexedAccessForSource.ObjectType is TypeParameterType targetIndexedParameter &&
+            GetBaseConstraintOfTypeForRelation(targetIndexedParameter) is null)
+        {
+            failure = new RelationFailure(
+                $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
+                [$"  '{target.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
+            return false;
+        }
+
         if (source is UnionType unionToTypeParameter && target is TypeParameterType targetTypeParameterForUnion)
         {
             var allMembersRelated = true;
@@ -2319,6 +2334,12 @@ public static class TypeRelations
                 }
             }
 
+            if (source is IndexedAccessType sourceIndexedInUnion &&
+                IsUnconstrainedIndexedAccessObject(sourceIndexedInUnion.ObjectType))
+            {
+                return RelateSourceIndexedAccessToTarget(sourceIndexedInUnion, targetUnion, active, out failure);
+            }
+
             failure = Mismatch(source, target);
             return false;
         }
@@ -2378,21 +2399,18 @@ public static class TypeRelations
             return RelateSourceToGenericMappedTarget(source, targetRawMapped, active, out failure);
         }
 
-        if (source is IndexedAccessType sourceIndexed && target is IndexedAccessType targetIndexed)
+        if (source is IndexedAccessType or IntersectionAwareIndexedAccess &&
+            target is IndexedAccessType or IntersectionAwareIndexedAccess)
         {
-            return RelateIndexedAccess(sourceIndexed, targetIndexed, active, out failure);
-        }
-
-        if (source is IntersectionAwareIndexedAccess sourceIntersectionIndexed &&
-            target is IntersectionAwareIndexedAccess targetIntersectionIndexed)
-        {
+            TryGetIndexedAccessParts(source, out var sourceIndexedObject, out var sourceIndexedType);
+            TryGetIndexedAccessParts(target, out var targetIndexedObject, out var targetIndexedType);
             return RelateIndexedAccessParts(
-                sourceIntersectionIndexed,
-                targetIntersectionIndexed,
-                sourceIntersectionIndexed.ObjectType,
-                sourceIntersectionIndexed.IndexType,
-                targetIntersectionIndexed.ObjectType,
-                targetIntersectionIndexed.IndexType,
+                source,
+                target,
+                sourceIndexedObject,
+                sourceIndexedType,
+                targetIndexedObject,
+                targetIndexedType,
                 active,
                 out failure);
         }
@@ -2476,6 +2494,16 @@ public static class TypeRelations
         // universally compatible: that masks rejected overloads and creates unrelated
         // type-parameter identities downstream. Structurally equivalent deferred types
         // still relate coinductively.
+        // Provenance: pinned typescript-go internal/checker/relater.go
+        // structuredTypeRelatedToWorker source TypeFlagsIndexedAccess constraint fallback.
+        // A deferred indexed access over an unconstrained type parameter relates to its
+        // base constraint (for example T[keyof T] -> T[string] | T[number] | T[symbol]).
+        if (source is IndexedAccessType sourceIndexedDeferred &&
+            IsUnconstrainedIndexedAccessObject(sourceIndexedDeferred.ObjectType))
+        {
+            return RelateSourceIndexedAccessToTarget(sourceIndexedDeferred, target, active, out failure);
+        }
+
         if ((source is DeferredType && source is not TemplateLiteralType) ||
             (target is DeferredType && target is not TemplateLiteralType))
         {
@@ -2483,6 +2511,15 @@ public static class TypeRelations
                 AreStructurallyEquivalent(source, target))
             {
                 return true;
+            }
+
+            if ((source is IndexedAccessType { ObjectType: TypeParameterType sourceDeferredParameter } &&
+                 GetBaseConstraintOfTypeForRelation(sourceDeferredParameter) is null) ||
+                (target is IndexedAccessType { ObjectType: TypeParameterType targetDeferredParameter } &&
+                 GetBaseConstraintOfTypeForRelation(targetDeferredParameter) is null))
+            {
+                failure = Mismatch(source, target);
+                return false;
             }
 
             return true;
@@ -3610,7 +3647,7 @@ public static class TypeRelations
     }
 
     private static bool IsGenericMappedTargetOverTypeParameter(MappedType mapped) =>
-        Materialize(mapped.Constraint) is KeyOfType { Target: TypeParameterType };
+        Materialize(mapped.Constraint) is KeyOfType { Target: TypeParameterType or DeferredType };
 
     private static TsType GetKeyOfTypeWithoutIndexSignatures(TsType source)
     {
@@ -4376,6 +4413,147 @@ public static class TypeRelations
         HashSet<ComparisonPair> active,
         out RelationFailure? failure) =>
         RelateIndexedAccessParts(source, target, source.ObjectType, source.IndexType, target.ObjectType, target.IndexType, active, out failure);
+
+    private static bool IsUnconstrainedIndexedAccessObject(TsType objectType) =>
+        objectType is TypeParameterType parameter &&
+        GetBaseConstraintOfTypeForRelation(parameter) is null;
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getConstraintOfIndexedAccess / getConstraintFromIndexedAccess
+    // and internal/checker/relater.go structuredTypeRelatedToWorker source
+    // TypeFlagsIndexedAccess constraint fallback.
+    private static TsType? GetConstraintOfIndexedAccessForRelation(IndexedAccessType access, int depth = 0)
+    {
+        if (depth > 6)
+        {
+            return null;
+        }
+
+        var indexConstraint = GetConstraintOfIndexTypeForRelation(access.IndexType, depth + 1);
+        var materializedIndex = Materialize(access.IndexType);
+        if (indexConstraint is not null &&
+            !ReferenceEquals(indexConstraint, materializedIndex) &&
+            !AreStructurallyEquivalent(indexConstraint, materializedIndex))
+        {
+            if (indexConstraint is UnionType union)
+            {
+                if (union.Types.Count == 0)
+                {
+                    return PrimitiveType.Never;
+                }
+
+                if (union.Types.Count == 1)
+                {
+                    return new IndexedAccessType(access.ObjectType, union.Types[0]);
+                }
+
+                var members = new TsType[union.Types.Count];
+                for (var i = 0; i < members.Length; i++)
+                {
+                    members[i] = new IndexedAccessType(access.ObjectType, union.Types[i]);
+                }
+
+                return UnionType.CreateFromResolvedTypes(members);
+            }
+
+            return new IndexedAccessType(access.ObjectType, indexConstraint);
+        }
+
+        var objectConstraint = GetBaseConstraintOfTypeForRelation(access.ObjectType);
+        if (objectConstraint is not null &&
+            objectConstraint is not TypeParameterType &&
+            !ReferenceEquals(objectConstraint, access.ObjectType) &&
+            !AreStructurallyEquivalent(objectConstraint, access.ObjectType))
+        {
+            return new IndexedAccessType(objectConstraint, access.IndexType);
+        }
+
+        return null;
+    }
+
+    private static TsType? GetConstraintOfIndexTypeForRelation(TsType rawIndexType, int depth)
+    {
+        if (depth > 6)
+        {
+            return null;
+        }
+
+        var indexType = Materialize(rawIndexType);
+        if (indexType is TypeParameterType { ActualConstraint: { } declared } parameter &&
+            !ReferenceEquals(declared, parameter))
+        {
+            return Materialize(declared);
+        }
+
+        if (indexType is KeyOfType keyOf)
+        {
+            return GetBaseConstraintOfTypeForRelation(keyOf) ??
+                new UnionType([PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
+        }
+
+        return GetBaseConstraintOfTypeForRelation(indexType);
+    }
+
+    private static bool RelateSourceIndexedAccessToTarget(
+        IndexedAccessType source,
+        TsType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        var constraint = GetConstraintOfIndexedAccessForRelation(source);
+        if (constraint is not null)
+        {
+            if (RelateIndexedAccessConstraintToTarget(constraint, target, active, out var constraintFailure))
+            {
+                return true;
+            }
+
+            var outer = Mismatch(source, target);
+            failure = constraintFailure is null ? outer : NestFailure(outer, constraintFailure);
+            return false;
+        }
+
+        if (target is TypeParameterType targetParameter)
+        {
+            failure = TypeParameterTargetFailure(source, targetParameter, active);
+            return false;
+        }
+
+        failure = Mismatch(source, target);
+        return false;
+    }
+
+    private static bool RelateIndexedAccessConstraintToTarget(
+        TsType constraint,
+        TsType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        if (constraint is UnionType union)
+        {
+            foreach (var member in union.Types)
+            {
+                if (!IsAssignableTo(member, target, active, out var memberFailure))
+                {
+                    var outer = Mismatch(constraint, target);
+                    failure = memberFailure is null ? outer : NestFailure(outer, memberFailure);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (IsAssignableTo(constraint, target, active, out var singleFailure))
+        {
+            return true;
+        }
+
+        failure = singleFailure;
+        return false;
+    }
 
     private static bool RelateIndexedAccessParts(
         TsType sourceDisplay,

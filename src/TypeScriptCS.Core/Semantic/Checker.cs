@@ -14782,7 +14782,10 @@ public sealed partial class Checker
             flowPath.Property is not null &&
             _flow.Paths.TryGetValue(flowPath, out var narrowedPathType))
         {
-            return narrowedPathType;
+            // Provenance: checkElementAccessExpression always runs checkIndexedAccessIndexType on
+            // the access expression; a narrowed flow path must not suppress generic index errors.
+            var validatedType = CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+            return validatedType is ErrorType ? validatedType : narrowedPathType;
         }
 
         if (StrictNullChecks && TryGetPossiblyNullishAccessCode(expressionType, out var nullishCode))
@@ -14800,7 +14803,7 @@ public sealed partial class Checker
             return tupleElementType;
         }
 
-        return ResolveElementAccessType(expressionType, indexType);
+        return CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
     }
 
     private bool TryResolveFlowNarrowedTupleElement(
@@ -14937,6 +14940,28 @@ public sealed partial class Checker
             return members.Length == 0 ? PrimitiveType.Any : members.Length == 1 ? members[0] : new UnionType(members);
         }
 
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go shouldDeferIndexedAccessType / getIndexedAccessTypeOrUndefined
+        // and getSimplifiedIndexedAccessTypeWorker. Generic type parameters and generic
+        // homomorphic mapped types retain an indexed-access type instead of collapsing to any;
+        // homomorphic mapped accesses such as Partial<T>[K] are simplified through the mapped
+        // template (for example T[K] | undefined).
+        if (IsGenericIndexTypeForElementAccess(indexType))
+        {
+            if (expressionType is TypeParameterType genericParameter && !HasConcreteTypeParameterConstraint(genericParameter))
+            {
+                return new IndexedAccessType(genericParameter, indexType);
+            }
+
+            if (expressionType is MappedType genericMapped &&
+                TryGetHomomorphicTypeParameter(genericMapped, out _) &&
+                genericMapped.NameType is null &&
+                genericMapped.ValueType is not null)
+            {
+                return ResolveGenericMappedElementAccess(genericMapped, indexType);
+            }
+        }
+
         if (expressionType is TypeParameterType { Constraint: not null } parameter)
         {
             var constraintResult = ResolveElementAccessType(parameter.Constraint, indexType);
@@ -14959,6 +14984,145 @@ public sealed partial class Checker
             PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
             _ => PrimitiveType.Any,
         };
+    }
+
+    private static bool IsGenericIndexTypeForElementAccess(TsType rawIndexType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawIndexType);
+        return type switch
+        {
+            KeyOfType or TypeParameterType or InferTypePlaceholder or DeferredType => true,
+            UnionType union => union.Types.Any(member => IsGenericIndexTypeForElementAccess(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => IsGenericIndexTypeForElementAccess(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool HasConcreteTypeParameterConstraint(TypeParameterType parameter)
+    {
+        var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var current = parameter;
+        while (true)
+        {
+            if (!active.Add(current.Identity))
+            {
+                return false;
+            }
+
+            if (current.ActualConstraint is null || ReferenceEquals(current.ActualConstraint, current))
+            {
+                return false;
+            }
+
+            var next = TypeRelations.Materialize(current.ActualConstraint);
+            if (next is TypeParameterType nextParameter)
+            {
+                current = nextParameter;
+                continue;
+            }
+
+            return true;
+        }
+    }
+
+    private static bool TryGetHomomorphicTypeParameter(MappedType mapped, out TypeParameterType sourceParameter)
+    {
+        sourceParameter = null!;
+        if (mapped.NameType is not null)
+        {
+            return false;
+        }
+
+        if (mapped.HomomorphicSource is TypeParameterType homomorphic)
+        {
+            sourceParameter = homomorphic;
+            return true;
+        }
+
+        if (TypeRelations.Materialize(mapped.Constraint) is KeyOfType { Target: TypeParameterType targetParameter })
+        {
+            sourceParameter = targetParameter;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static TsType ResolveGenericMappedElementAccess(MappedType mapped, TsType indexType)
+    {
+        var substituted = TypeRelations.Substitute(
+            mapped.ValueType!,
+            TypeMapper.Simple(mapped.Parameter, indexType));
+        var materialized = TypeRelations.Materialize(substituted);
+        if (mapped.IsOptional && !mapped.RemoveOptional &&
+            !(materialized is UnionType existingUnion &&
+              existingUnion.Types.Any(static type => type is PrimitiveType { DisplayName: "undefined" })))
+        {
+            return UnionType.CreateFromResolvedTypes([materialized, PrimitiveType.Undefined]);
+        }
+
+        return materialized;
+    }
+
+    private static TsType GetObjectIndexTypeForGenericAccess(TsType baseType)
+    {
+        if (baseType is MappedType mapped && TryGetHomomorphicTypeParameter(mapped, out _))
+        {
+            return TypeRelations.Materialize(mapped.Constraint);
+        }
+
+        return new KeyOfType(baseType);
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkElementAccessExpression / checkIndexedAccessIndexType.
+    // Element access expressions resolve to deferred indexed-access types for generic object
+    // and index types, validate the index against keyof objectType (TS2536), and report writes
+    // through a readonly mapped type (TS2542).
+    private TsType CheckElementAccessType(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        TextSpan span,
+        bool isAssignmentTarget)
+    {
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        var elementType = ResolveElementAccessType(rawBaseType, rawIndexType);
+        if (elementType is ErrorType)
+        {
+            return elementType;
+        }
+
+        var isGenericMappedAccess = baseType is MappedType mapped &&
+            TryGetHomomorphicTypeParameter(mapped, out _) &&
+            mapped.NameType is null;
+        var isGenericParameterAccess = baseType is TypeParameterType parameter &&
+            !HasConcreteTypeParameterConstraint(parameter);
+        if (!IsGenericIndexTypeForElementAccess(rawIndexType) ||
+            (!isGenericMappedAccess && !isGenericParameterAccess))
+        {
+            return elementType;
+        }
+
+        var objectIndexType = GetObjectIndexTypeForGenericAccess(baseType);
+        if (!TypeRelations.IsAssignableTo(indexType, objectIndexType))
+        {
+            Report(span, 2536, DiagnosticMessages.Format(2536, indexType.DisplayName, baseType.DisplayName));
+            return ErrorType.Instance;
+        }
+
+        if (isAssignmentTarget &&
+            baseType is MappedType { IsReadonly: true, RemoveReadonly: false } readonlyMapped)
+        {
+            Report(span, 2542, DiagnosticMessages.Format(2542, readonlyMapped.DisplayName));
+        }
+
+        return elementType;
     }
 
     private static TsType ResolveObjectIndexAccess(ObjectType objectType, TsType indexType)
@@ -15664,7 +15828,7 @@ public sealed partial class Checker
         {
             var baseType = CheckExpression(element.Expression);
             var indexType = CheckExpression(element.ArgumentExpression);
-            var targetType = ResolveElementAccessType(baseType, indexType);
+            var targetType = CheckElementAccessType(baseType, indexType, element.Span, isAssignmentTarget: true);
             if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
             {
                 Report(element.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
