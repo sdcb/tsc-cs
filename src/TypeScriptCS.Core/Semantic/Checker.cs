@@ -11374,6 +11374,16 @@ public sealed partial class Checker
 
         private readonly Dictionary<object, InferenceCandidateSet>? _candidateSets;
 
+        // Eager inference normally stops when every target is bound. A target bound to a
+        // literal can still acquire more candidates from repeated occurrences in the same
+        // argument shape, so track locally bound priorities and keep traversal open for it.
+        private readonly Dictionary<object, InferencePriority> _locallyBoundPriorities =
+            new(ReferenceEqualityComparer.Instance);
+
+        private bool _collectFurtherLiteralCandidates;
+
+        private IReadOnlyDictionary<object, TsType> _reachabilityMapping;
+
         private readonly bool _recordBoundPriorities;
 
         private Dictionary<object, InferencePriority>? _boundPriorities;
@@ -11389,6 +11399,7 @@ public sealed partial class Checker
             bool recordBoundPriorities = false)
         {
             Mapping = mapping;
+            _reachabilityMapping = mapping;
             _targetParameterList = typeParameters;
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
             DeferWidening = deferWidening;
@@ -11417,6 +11428,8 @@ public sealed partial class Checker
         }
 
         public Dictionary<object, TsType> Mapping { get; }
+
+        public IReadOnlyDictionary<object, TsType> ReachabilityMapping => _reachabilityMapping;
 
         /// <summary>
         /// Identities for which an argument-derived candidate was discarded because it failed
@@ -11495,10 +11508,11 @@ public sealed partial class Checker
 
         public int RemainingSteps { get; set; }
 
-        public bool IsComplete => _remainingTargets == 0;
+        public bool IsComplete => _remainingTargets == 0 && !_collectFurtherLiteralCandidates;
 
-        public InferenceState CreateBranch(int remainingSteps, bool recordBoundPriorities = false) =>
-            new(
+        public InferenceState CreateBranch(int remainingSteps, bool recordBoundPriorities = false)
+        {
+            var branch = new InferenceState(
                 new Dictionary<object, TsType>(Mapping, ReferenceEqualityComparer.Instance),
                 _targetParameterList,
                 Math.Max(1, remainingSteps),
@@ -11506,6 +11520,24 @@ public sealed partial class Checker
                 deferWidening: true,
                 priority: Priority,
                 recordBoundPriorities: recordBoundPriorities);
+            foreach (var pair in _locallyBoundPriorities)
+            {
+                if (Mapping.TryGetValue(pair.Key, out var candidate) &&
+                    MayNeedFurtherLiteralCandidates(candidate))
+                {
+                    branch._locallyBoundPriorities[pair.Key] = pair.Value;
+                    if (branch._recordBoundPriorities)
+                    {
+                        branch._boundPriorities ??=
+                            new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
+                        branch._boundPriorities[pair.Key] = pair.Value;
+                    }
+                }
+            }
+
+            branch.RefreshLiteralCandidateCollection();
+            return branch;
+        }
 
         public void TryBind(
             object identity,
@@ -11534,7 +11566,8 @@ public sealed partial class Checker
                 MinRecordedPriority = effectivePriority;
             }
 
-            if (Mapping.ContainsKey(identity))
+            var alreadyBound = Mapping.TryGetValue(identity, out var existingCandidate);
+            if (alreadyBound && !_locallyBoundPriorities.ContainsKey(identity))
             {
                 return;
             }
@@ -11601,13 +11634,68 @@ public sealed partial class Checker
                 return;
             }
 
+            if (alreadyBound)
+            {
+                var previousPriority = _locallyBoundPriorities[identity];
+                if (effectivePriority < previousPriority)
+                {
+                    Mapping[identity] = argumentType;
+                    _locallyBoundPriorities[identity] = effectivePriority;
+                }
+                else if (effectivePriority == previousPriority)
+                {
+                    // Upstream inference accumulates every same-priority candidate for a
+                    // target type variable before finalizing. Eagerly-bound targets still
+                    // need to merge repeated occurrences (for example the outer and nested
+                    // `id` properties in a recursive readonly tuple).
+                    Mapping[identity] = CombineInferenceCandidates([existingCandidate!, argumentType]);
+                }
+
+                RefreshLiteralCandidateCollection();
+                return;
+            }
+
             Mapping[identity] = argumentType;
+            _locallyBoundPriorities[identity] = effectivePriority;
+            RefreshLiteralCandidateCollection();
             if (_recordBoundPriorities)
             {
                 _boundPriorities ??= new Dictionary<object, InferencePriority>(ReferenceEqualityComparer.Instance);
                 _boundPriorities[identity] = effectivePriority;
             }
             _remainingTargets--;
+        }
+
+        private void RefreshLiteralCandidateCollection()
+        {
+            _collectFurtherLiteralCandidates = _locallyBoundPriorities.Keys.Any(identity =>
+                Mapping.TryGetValue(identity, out var candidate) &&
+                MayNeedFurtherLiteralCandidates(candidate));
+            if (!_collectFurtherLiteralCandidates)
+            {
+                _reachabilityMapping = Mapping;
+                return;
+            }
+
+            var reachabilityMapping = new Dictionary<object, TsType>(Mapping, ReferenceEqualityComparer.Instance);
+            foreach (var identity in _locallyBoundPriorities.Keys)
+            {
+                if (Mapping.TryGetValue(identity, out var candidate) &&
+                    MayNeedFurtherLiteralCandidates(candidate))
+                {
+                    reachabilityMapping.Remove(identity);
+                }
+            }
+
+            _reachabilityMapping = reachabilityMapping;
+        }
+
+        private static bool MayNeedFurtherLiteralCandidates(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            return type is LiteralType ||
+                type is UnionType union &&
+                union.Types.All(static member => TypeRelations.Materialize(member) is LiteralType);
         }
 
         // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes /
@@ -11739,7 +11827,7 @@ public sealed partial class Checker
         if (!TypeRelations.MayContainUnmappedTypeParameter(
                 parameterType,
                 state.TargetIdentities,
-                state.Mapping,
+                state.ReachabilityMapping,
                 state.ActiveChecks))
         {
             return;
@@ -11760,7 +11848,7 @@ public sealed partial class Checker
         if (!TypeRelations.MayContainUnmappedTypeParameter(
                 parameterType,
                 state.TargetIdentities,
-                state.Mapping,
+                state.ReachabilityMapping,
                 state.ActiveChecks))
         {
             return;
@@ -11902,7 +11990,7 @@ public sealed partial class Checker
                     if (!TypeRelations.MayContainUnmappedTypeParameter(
                             parameterMember,
                             state.TargetIdentities,
-                            state.Mapping,
+                            state.ReachabilityMapping,
                             state.ActiveChecks))
                     {
                         continue;
@@ -12091,7 +12179,7 @@ public sealed partial class Checker
                         if (!TypeRelations.MayContainUnmappedTypeParameter(
                                 parameterProperty.Type,
                                 state.TargetIdentities,
-                                state.Mapping,
+                                state.ReachabilityMapping,
                                 state.ActiveChecks))
                         {
                             continue;
@@ -12115,7 +12203,7 @@ public sealed partial class Checker
                     if (!TypeRelations.MayContainUnmappedTypeParameter(
                             parameterIndex.ValueType,
                             state.TargetIdentities,
-                            state.Mapping,
+                            state.ReachabilityMapping,
                             state.ActiveChecks))
                     {
                         continue;
@@ -12177,7 +12265,7 @@ public sealed partial class Checker
                     TypeRelations.MayContainUnmappedTypeParameter(
                         parameterIndexValue,
                         state.TargetIdentities,
-                        state.Mapping,
+                        state.ReachabilityMapping,
                         state.ActiveChecks))
                 {
                     var argumentValueType = argumentObject.GetIndexValueType(PrimitiveType.String) ??
@@ -12774,7 +12862,8 @@ public sealed partial class Checker
         {
             foreach (var pair in branch.Mapping)
             {
-                if (parentMapping.ContainsKey(pair.Key))
+                if (parentMapping.TryGetValue(pair.Key, out var parentCandidate) &&
+                    ReferenceEquals(pair.Value, parentCandidate))
                 {
                     continue;
                 }
@@ -12846,7 +12935,8 @@ public sealed partial class Checker
             state.RemainingSteps = Math.Max(0, state.RemainingSteps - Math.Max(1, branchBudget - branch.RemainingSteps));
             foreach (var pair in branch.Mapping)
             {
-                if (baseMapping.ContainsKey(pair.Key))
+                if (baseMapping.TryGetValue(pair.Key, out var baseCandidate) &&
+                    ReferenceEquals(pair.Value, baseCandidate))
                 {
                     continue;
                 }

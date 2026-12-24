@@ -777,6 +777,46 @@ public sealed partial class Checker
     }
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // getRegularTypeOfLiteralType / checkExpressionForMutableLocation. Object
+    // properties asserted `as const` retain their literal values as regular
+    // (non-fresh) types so later mutable widening does not turn them into their
+    // primitive base types.
+    private static TsType GetRegularTypeOfLiteralType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            LiteralType { IsFresh: true } literal =>
+                new LiteralType(new ExpressionSyntaxValue(literal.Value), literal.BaseType),
+            UnionType union => RegularizeLiteralUnion(union),
+            _ => type,
+        };
+    }
+
+    private static TsType RegularizeLiteralUnion(UnionType union)
+    {
+        var members = union.Types.Select(GetRegularTypeOfLiteralType).ToArray();
+        var changed = false;
+        for (var i = 0; i < members.Length; i++)
+        {
+            changed |= !ReferenceEquals(members[i], union.Types[i]);
+        }
+
+        if (!changed)
+        {
+            return union;
+        }
+
+        var rebuilt = CreateCollapsedUnion(members);
+        if (rebuilt is UnionType rebuiltUnion)
+        {
+            rebuiltUnion.AliasDisplayName = union.AliasDisplayName;
+        }
+
+        return rebuilt;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
     // getWidenedLiteralTypeForInitializer / getWidenedTypeOfObjectLiteral. A
     // top-level const object initializer widens fresh mutable properties (including
     // nested object literals) while `as const` and asserted/freshness-preserved
@@ -5223,10 +5263,15 @@ public sealed partial class Checker
             {
                 valueResult = targetType is not null && context is not null
                     ? CheckExpressionWithContextResult(valueExpression, targetType, effectiveReportMemberErrors)
-                    : new ContextCheckResult(CheckExpression(valueExpression), false);
+                    : new ContextCheckResult(
+                        CheckExpression(
+                            valueExpression,
+                            contextualType: null,
+                            inConstContext: inConstContext),
+                        false);
             }
             var effectiveValueType = inConstContext
-                ? valueResult.Type
+                ? GetRegularTypeOfLiteralType(valueResult.Type)
                 : targetType is not null && !ShouldPreserveLiteral(targetType) &&
                     valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                     ? WidenType(valueResult.Type)
@@ -5423,9 +5468,10 @@ public sealed partial class Checker
                     var validationType = targetProperty is not null
                         ? GetAssignablePropertyType(targetProperty)
                         : targetType;
-                    var effectiveShorthandType = inConstContext ||
-                        targetType is not null && ShouldPreserveLiteral(targetType)
-                        ? shorthandType
+                    var effectiveShorthandType = inConstContext
+                        ? GetRegularTypeOfLiteralType(shorthandType)
+                        : targetType is not null && ShouldPreserveLiteral(targetType)
+                            ? shorthandType
                         : targetType is not null
                             ? WidenType(shorthandType)
                             : shorthandType;
