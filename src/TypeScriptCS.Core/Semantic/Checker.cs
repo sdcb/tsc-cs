@@ -2840,6 +2840,14 @@ public sealed partial class Checker
 
     private TsType CheckExpression(ExpressionSyntax expression, TsType? contextualType)
     {
+        // Unwrap arbitrarily deep parenthesized chains iteratively so malformed or generated
+        // inputs cannot exhaust the checker stack. Contextual-type registration already
+        // stores the innermost expression key, so stripping here preserves lookup behavior.
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
         if (contextualType is null &&
             CanUseRegisteredContextualType(expression) &&
             _contextualExpressionTypes.TryGetValue(expression, out var registeredContext))
@@ -2860,8 +2868,7 @@ public sealed partial class Checker
                 ? CheckObjectLiteralWithContext(objectLiteral, objectContext).Type
                 : CheckObjectLiteral(objectLiteral),
             ArrayLiteralExpressionSyntax arrayLiteral => CheckArrayLiteral(arrayLiteral),
-            ParenthesizedExpressionSyntax parenthesized => CheckExpression(parenthesized.Expression, contextualType),
-            PrefixUnaryExpressionSyntax prefix => CheckPrefixUnary(prefix),
+            PrefixUnaryExpressionSyntax prefix => CheckPrefixUnaryOrChain(prefix),
             PostfixUnaryExpressionSyntax postfix => CheckPostfixUnary(postfix),
             BinaryExpressionSyntax binary => CheckBinary(binary, contextualType),
             ConditionalExpressionSyntax conditional => CheckConditionalExpression(conditional, contextualType),
