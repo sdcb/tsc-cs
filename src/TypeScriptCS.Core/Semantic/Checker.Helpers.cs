@@ -2931,21 +2931,34 @@ public sealed partial class Checker
 
     private static bool TryGetContextualArrayType(TsType rawContext, out ArrayType arrayContext)
     {
-        var candidates = new List<ArrayType>();
-        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
-        Collect(rawContext);
-        if (candidates.Count == 1)
+        var initial = TypeRelations.Materialize(rawContext);
+        if (initial is ArrayType directArray)
         {
-            arrayContext = candidates[0];
+            arrayContext = directArray;
+            return true;
+        }
+
+        if (initial is not (UnionType or TypeParameterType { Constraint: not null }))
+        {
+            arrayContext = null!;
+            return false;
+        }
+
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var candidateCount = 0;
+        ArrayType? onlyCandidate = null;
+        Collect(initial);
+        if (candidateCount == 1)
+        {
+            arrayContext = onlyCandidate!;
             return true;
         }
 
         arrayContext = null!;
         return false;
 
-        void Collect(TsType rawType)
+        void Collect(TsType type)
         {
-            var type = TypeRelations.Materialize(rawType);
             if (!active.Add(type))
             {
                 return;
@@ -2956,15 +2969,16 @@ public sealed partial class Checker
                 switch (type)
                 {
                     case ArrayType array:
-                        candidates.Add(array);
+                        candidateCount++;
+                        onlyCandidate ??= array;
                         return;
                     case TypeParameterType { Constraint: { } constraint }:
-                        Collect(constraint);
+                        Collect(TypeRelations.Materialize(constraint));
                         return;
                     case UnionType union:
                         foreach (var member in union.Types)
                         {
-                            Collect(member);
+                            Collect(TypeRelations.Materialize(member));
                         }
 
                         return;
@@ -3156,8 +3170,8 @@ public sealed partial class Checker
         // diagnostics are emitted.
         if (literal.Properties.Any(static element => element is SpreadAssignmentSyntax))
         {
-            spreadTypes = new Dictionary<SpreadAssignmentSyntax, TsType>(ReferenceEqualityComparer.Instance);
-            spreadProperties = new Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>(ReferenceEqualityComparer.Instance);
+            spreadTypes = new Dictionary<SpreadAssignmentSyntax, TsType>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
+            spreadProperties = new Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>(SyntaxIdentityComparer<SpreadAssignmentSyntax>.Instance);
             foreach (var element in literal.Properties)
             {
                 if (element is not SpreadAssignmentSyntax spread)

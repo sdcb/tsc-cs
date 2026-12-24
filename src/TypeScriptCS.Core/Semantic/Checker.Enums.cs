@@ -36,18 +36,18 @@ public sealed partial class Checker
         public IReadOnlyList<EnumDeclarationSyntax> Declarations { get; } = declarations;
 
         public Dictionary<EnumDeclarationSyntax, Dictionary<string, CheckerEnumValue>> Values { get; } =
-            new(ReferenceEqualityComparer.Instance);
+            new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
 
-        public HashSet<EnumDeclarationSyntax> Computing { get; } = new(ReferenceEqualityComparer.Instance);
+        public HashSet<EnumDeclarationSyntax> Computing { get; } = new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
 
         public Dictionary<string, EnumDeclarationSyntax> MembersByName { get; } = new(StringComparer.Ordinal);
     }
 
     private readonly Dictionary<EnumDeclarationSyntax, EnumEvaluationGroup> _enumEvaluationGroups =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
     private readonly HashSet<EnumSymbol> _checkedMergedEnumSymbols = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<EnumDeclarationSyntax, EnumSymbol> _localEnumSymbols =
-        new(ReferenceEqualityComparer.Instance);
+        new(SyntaxIdentityComparer<EnumDeclarationSyntax>.Instance);
 
     private void RegisterBlockEnumDeclaration(
         EnumDeclarationSyntax declaration,
