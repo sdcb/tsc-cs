@@ -4311,8 +4311,60 @@ public sealed partial class Checker
             return NarrowTypeForTypePredicateTrue(type, assertedType);
         }
 
+        if (type is PrimitiveType { DisplayName: "unknown" } &&
+            CoversAllPrimitiveAndNullish(assertedType))
+        {
+            return PrimitiveType.Object;
+        }
+
         var trueType = NarrowTypeForTypePredicateTrue(type, assertedType);
         return FilterFlowType(type, member => !IsFlowTypeSubsetOf(member, trueType));
+    }
+
+    private static bool CoversAllPrimitiveAndNullish(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var members = type is UnionType union
+            ? FlattenUnionMembers(union)
+            : [type];
+        var covered = 0;
+        foreach (var rawMember in members)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is not PrimitiveType primitive)
+            {
+                return false;
+            }
+
+            switch (primitive.DisplayName)
+            {
+                case "string":
+                    covered |= 1;
+                    break;
+                case "number":
+                    covered |= 2;
+                    break;
+                case "boolean":
+                    covered |= 4;
+                    break;
+                case "bigint":
+                    covered |= 8;
+                    break;
+                case "symbol":
+                    covered |= 16;
+                    break;
+                case "null":
+                    covered |= 32;
+                    break;
+                case "undefined":
+                    covered |= 64;
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return covered == 127;
     }
 
     // Provenance: internal/checker/flow.go getNarrowedTypeWorker. First retain or select the
