@@ -2845,6 +2845,7 @@ internal static class TypeOperations
             case NoInferType noInfer:
                 return ContainsUnresolved(noInfer.Inner);
             case TemplateLiteralType:
+            case ConditionalType:
                 break;
             case DeferredType:
             case PrimitiveType:
@@ -2906,6 +2907,7 @@ internal static class TypeOperations
             case NoInferType noInfer:
                 return ContainsUnresolved(noInfer.Inner, active, baseIndex, boundTypeParameterIdentities, depth + 1);
             case TemplateLiteralType:
+            case ConditionalType:
                 break;
             case DeferredType:
             case PrimitiveType:
@@ -2971,6 +2973,25 @@ internal static class TypeOperations
                     }
 
                     return false;
+                case ConditionalType conditional:
+                    // A conditional stays deferred when an operand still references a free type
+                    // parameter (for example the mapped key K in Exclude<keyof T, K>).
+                    // Do not treat that deferred wrapper as resolved merely because it is nested
+                    // inside a union key constraint.
+                    if (ContainsUnresolved(conditional.CheckType, active, baseIndex, boundTypeParameterIdentities, depth + 1) ||
+                        ContainsUnresolved(conditional.ExtendsType, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                    {
+                        return true;
+                    }
+
+                    if (conditional.ResolvedTrueType is { } trueType &&
+                        ContainsUnresolved(trueType, active, baseIndex, boundTypeParameterIdentities, depth + 1))
+                    {
+                        return true;
+                    }
+
+                    return conditional.ResolvedFalseType is { } falseType &&
+                        ContainsUnresolved(falseType, active, baseIndex, boundTypeParameterIdentities, depth + 1);
                 case FunctionType function:
                     return ContainsUnresolvedFunction(function, active, baseIndex, boundTypeParameterIdentities, depth);
                 case ConstructorType constructor:
