@@ -12,7 +12,7 @@ public sealed partial class Checker
 
     private void CheckClassDeclarations()
     {
-        CheckInterfaceMethodImplicitAnyReturnTypes(_sourceFile.Statements);
+        CheckInterfaceImplicitAnyDeclarations(_sourceFile.Statements);
 
         if (_module?.IsDeclarationFile == true ||
             _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
@@ -26,7 +26,7 @@ public sealed partial class Checker
         }
     }
 
-    private void CheckInterfaceMethodImplicitAnyReturnTypes(IReadOnlyList<StatementSyntax> statements)
+    private void CheckInterfaceImplicitAnyDeclarations(IReadOnlyList<StatementSyntax> statements)
     {
         if (!Strict)
         {
@@ -38,22 +38,31 @@ public sealed partial class Checker
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
-                    foreach (var method in interfaceDeclaration.Members.OfType<MethodSignatureSyntax>())
+                    foreach (var member in interfaceDeclaration.Members)
                     {
-                        if (method.ReturnType is not null || method.AccessorKind == AccessorKind.Set)
+                        if (member is PropertySignatureSyntax property && property.Type is null)
                         {
+                            Report(
+                                property.Name.Span,
+                                7008,
+                                DiagnosticMessages.Format(7008, property.Name.Value, "any"));
                             continue;
                         }
 
-                        Report(
-                            method.Name.Span,
-                            7010,
-                            DiagnosticMessages.Format(7010, method.Name.Value, "any"));
+                        if (member is MethodSignatureSyntax method &&
+                            method.ReturnType is null &&
+                            method.AccessorKind != AccessorKind.Set)
+                        {
+                            Report(
+                                method.Name.Span,
+                                7010,
+                                DiagnosticMessages.Format(7010, method.Name.Value, "any"));
+                        }
                     }
 
                     break;
                 case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
-                    CheckInterfaceMethodImplicitAnyReturnTypes(moduleBlock.Statements);
+                    CheckInterfaceImplicitAnyDeclarations(moduleBlock.Statements);
                     break;
             }
         }
