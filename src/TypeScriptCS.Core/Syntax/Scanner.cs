@@ -1935,14 +1935,10 @@ public sealed class Scanner
         }
 
         var start = _position;
-        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(_position), out var rune, out var consumed);
+        var status = Rune.DecodeFromUtf8(_bytes.AsSpan(_position), out _, out var consumed);
         var size = status == OperationStatus.Done ? consumed : 1;
-        var value = status == OperationStatus.Done ? rune.Value : _bytes[_position];
         _position += size;
-        var display = value >= 0x20 && value < 0x7F
-            ? ((char)value).ToString()
-            : string.Create(CultureInfo.InvariantCulture, $"U+{value:X4}");
-        ReportError(1127, new TextSpan(start, size), $"Invalid character '{display}'.");
+        ReportError(1127, new TextSpan(start, size), DiagnosticMessages.Format(1127));
     }
 
     private void ReportError(int code, TextSpan span, string message)

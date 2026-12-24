@@ -17,6 +17,8 @@ public sealed class Parser
     private bool _disallowIn;
     private int _functionBodyDepth;
     private bool _inModuleElementContext;
+    private bool _inNamespaceBlock;
+    private bool _currentClassIsAbstract;
     private int _diagnosticCountAtStart;
     private List<TextSpan>? _pendingReservedWordDiagnostics;
     private bool _hasBufferedNext;
@@ -54,7 +56,9 @@ public sealed class Parser
         var hasAnyExport = false;
 
         var previousModuleElementContext = _inModuleElementContext;
+        var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = true;
+        _inNamespaceBlock = false;
         try
         {
             while (!At(SyntaxKind.EndOfFileToken))
@@ -87,6 +91,7 @@ public sealed class Parser
         finally
         {
             _inModuleElementContext = previousModuleElementContext;
+            _inNamespaceBlock = previousNamespaceBlock;
         }
 
         FlushReservedWordDiagnostics();
@@ -163,7 +168,9 @@ public sealed class Parser
     private StatementSyntax ParseEmbeddedStatement()
     {
         var previousModuleElementContext = _inModuleElementContext;
+        var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = false;
+        _inNamespaceBlock = false;
         try
         {
             return ParseStatement();
@@ -171,6 +178,7 @@ public sealed class Parser
         finally
         {
             _inModuleElementContext = previousModuleElementContext;
+            _inNamespaceBlock = previousNamespaceBlock;
         }
     }
 
@@ -269,7 +277,12 @@ public sealed class Parser
         var firstTokenSpan = _current.Span;
         var parsedModifiers = ParseModifiers();
         var statement = ParseDeclarationAfterModifiers(start, parsedModifiers);
-        ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
+        var reportedContextError = ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
+        if (!reportedContextError)
+        {
+            ValidateDeclarationModifiers(statement, firstTokenSpan, parsedModifiers);
+        }
+
         return statement;
     }
 
@@ -278,7 +291,7 @@ public sealed class Parser
         var modifiers = parsedModifiers.Modifiers;
         var decorators = parsedModifiers.Decorators;
 
-        if (At(SyntaxKind.ImportKeyword) && (modifiers == SyntaxModifiers.None || (modifiers & SyntaxModifiers.Export) != 0))
+        if (At(SyntaxKind.ImportKeyword))
         {
             return WithDecorators(ParseImportDeclarationOrEquals(start, modifiers), decorators);
         }
@@ -359,43 +372,43 @@ public sealed class Parser
 
     // Mirrors the pinned checker's module-element context and first-illegal-modifier rules,
     // using the parser's current statement-list context instead of AST parent pointers.
-    private void ReportModuleElementContextErrorIfNeeded(
+    private bool ReportModuleElementContextErrorIfNeeded(
         StatementSyntax statement,
         TextSpan firstTokenSpan,
         ModifierParseResult parsedModifiers)
     {
         if (_inModuleElementContext)
         {
-            return;
+            return false;
         }
 
         switch (statement)
         {
             case ImportDeclarationSyntax or ImportEqualsDeclarationSyntax:
                 _diagnostics.ReportError(_source, firstTokenSpan, 1232, DiagnosticMessages.Format(1232));
-                return;
+                return true;
             case ExportDeclarationSyntax:
                 _diagnostics.ReportError(_source, firstTokenSpan, 1233, DiagnosticMessages.Format(1233));
-                return;
+                return true;
             case ExportAssignmentSyntax { IsExportEquals: true }:
                 _diagnostics.ReportError(_source, firstTokenSpan, 1231, DiagnosticMessages.Format(1231));
-                return;
+                return true;
             case ExportAssignmentSyntax:
                 _diagnostics.ReportError(_source, firstTokenSpan, 1258, DiagnosticMessages.Format(1258));
-                return;
+                return true;
             case ModuleDeclarationSyntax module:
                 var code = module.Keyword == SyntaxKind.GlobalKeyword || module.Name is LiteralExpressionSyntax ? 1234 : 1235;
                 _diagnostics.ReportError(_source, firstTokenSpan, code, DiagnosticMessages.Format(code));
-                return;
+                return true;
             // The pinned parser represents `export as namespace` without an `export` modifier,
             // so it does not enter the module-element or illegal-modifier diagnostics.
             case NamespaceExportDeclarationSyntax:
-                return;
+                return false;
         }
 
         if (parsedModifiers.Modifiers == SyntaxModifiers.None)
         {
-            return;
+            return false;
         }
 
         var illegalModifierSpan = statement switch
@@ -407,13 +420,515 @@ public sealed class Parser
         if (illegalModifierSpan is { } span)
         {
             _diagnostics.ReportError(_source, span, 1184, DiagnosticMessages.Format(1184));
+            return true;
         }
+
+        return false;
     }
+
+    private void ValidateDeclarationModifiers(
+        StatementSyntax statement,
+        TextSpan firstTokenSpan,
+        ModifierParseResult parsedModifiers)
+    {
+        if (parsedModifiers.Decorators.Count != 0 || parsedModifiers.ModifierList.Count == 0)
+        {
+            return;
+        }
+
+        if (statement is ExportAssignmentSyntax assignment)
+        {
+            // Mirrors checkExportAssignment: a misplaced assignment reports the module-element
+            // context error first (handled by ReportModuleElementContextErrorIfNeeded), and an
+            // export-default assignment directly contained by a namespace reports TS1319 at the node start
+            // instead of running modifier grammar checks.
+            if (_inNamespaceBlock && !assignment.IsExportEquals)
+            {
+                _diagnostics.ReportError(_source, firstTokenSpan, 1319, DiagnosticMessages.Format(1319));
+                return;
+            }
+
+            // In the pinned AST, `export` and `export default` belong to the export assignment
+            // syntax itself rather than its modifier list.
+            var modifiers = new List<ParsedModifier>(parsedModifiers.ModifierList.Count);
+            foreach (var modifier in parsedModifiers.ModifierList)
+            {
+                if (modifier.Kind is SyntaxKind.ExportKeyword or SyntaxKind.DefaultKeyword)
+                {
+                    continue;
+                }
+
+                modifiers.Add(modifier);
+            }
+
+            if (modifiers.Count != 0)
+            {
+                ValidateModifierGrammar(
+                    statement.Kind,
+                    modifiers,
+                    ModifierParentKind.ModuleOrSource,
+                    isNamespaceContainer: false,
+                    isAbstractClass: false,
+                    isPrivateIdentifierMember: false);
+            }
+
+            return;
+        }
+
+        // The pinned parser attaches modifiers to `export as namespace` for grammar checking,
+        // but C# already reports the module-element context error for it in other contexts.
+        if (statement is NamespaceExportDeclarationSyntax)
+        {
+            return;
+        }
+
+        ValidateModifierGrammar(
+            statement.Kind,
+            parsedModifiers.ModifierList,
+            ModifierParentKind.ModuleOrSource,
+            _inNamespaceBlock,
+            isAbstractClass: false,
+            isPrivateIdentifierMember: false);
+    }
+
+    // Mirrors the non-decorator subset of checkGrammarModifiers in the pinned checker.
+    // The parser owns the modifier token list, so these pure grammar checks stay in the
+    // parser alongside the module-element context checks.
+    private bool ValidateModifierGrammar(
+        SyntaxKind nodeKind,
+        IReadOnlyList<ParsedModifier> modifiers,
+        ModifierParentKind parentKind,
+        bool isNamespaceContainer,
+        bool isAbstractClass,
+        bool isPrivateIdentifierMember)
+    {
+        var flags = SyntaxModifiers.None;
+        TextSpan? lastStatic = null;
+        TextSpan? lastDeclare = null;
+        TextSpan? lastAsync = null;
+        TextSpan? lastOverride = null;
+        const SyntaxModifiers accessibilityMask =
+            SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected;
+
+        foreach (var modifier in modifiers)
+        {
+            var kind = modifier.Kind;
+            var span = modifier.Span;
+            if (kind != SyntaxKind.ReadonlyKeyword)
+            {
+                if (nodeKind is SyntaxKind.PropertySignature or SyntaxKind.MethodSignature)
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        span,
+                        1070,
+                        DiagnosticMessages.Format(1070, ModifierTokenText(kind)));
+                    return true;
+                }
+
+                if (nodeKind == SyntaxKind.IndexSignature &&
+                    (kind != SyntaxKind.StaticKeyword || parentKind != ModifierParentKind.ClassLike))
+                {
+                    _diagnostics.ReportError(
+                        _source,
+                        span,
+                        1071,
+                        DiagnosticMessages.Format(1071, ModifierTokenText(kind)));
+                    return true;
+                }
+            }
+
+            switch (kind)
+            {
+                case SyntaxKind.OverrideKeyword:
+                    if ((flags & SyntaxModifiers.Override) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "override");
+                    }
+
+                    if ((flags & SyntaxModifiers.Declare) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "override", "declare");
+                    }
+
+                    if ((flags & SyntaxModifiers.Readonly) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "override", "readonly");
+                    }
+
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "override", "accessor");
+                    }
+
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "override", "async");
+                    }
+
+                    flags |= SyntaxModifiers.Override;
+                    lastOverride = span;
+                    break;
+                case SyntaxKind.PublicKeyword:
+                case SyntaxKind.PrivateKeyword:
+                case SyntaxKind.ProtectedKeyword:
+                    var visibility = ModifierTokenText(kind);
+                    if ((flags & accessibilityMask) != 0)
+                    {
+                        _diagnostics.ReportError(_source, span, 1028, DiagnosticMessages.Format(1028));
+                        return true;
+                    }
+
+                    if ((flags & SyntaxModifiers.Override) != 0)
+                    {
+                        return ReportModifierError(span, 1029, visibility, "override");
+                    }
+
+                    if ((flags & SyntaxModifiers.Static) != 0)
+                    {
+                        return ReportModifierError(span, 1029, visibility, "static");
+                    }
+
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1029, visibility, "accessor");
+                    }
+
+                    if ((flags & SyntaxModifiers.Readonly) != 0)
+                    {
+                        return ReportModifierError(span, 1029, visibility, "readonly");
+                    }
+
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1029, visibility, "async");
+                    }
+
+                    if (parentKind == ModifierParentKind.ModuleOrSource)
+                    {
+                        return ReportModifierError(span, 1044, visibility);
+                    }
+
+                    if ((flags & SyntaxModifiers.Abstract) != 0)
+                    {
+                        if (kind == SyntaxKind.PrivateKeyword)
+                        {
+                            return ReportModifierError(span, 1243, visibility, "abstract");
+                        }
+
+                        return ReportModifierError(span, 1029, visibility, "abstract");
+                    }
+
+                    if (isPrivateIdentifierMember)
+                    {
+                        _diagnostics.ReportError(_source, span, 18010, DiagnosticMessages.Format(18010));
+                        return true;
+                    }
+
+                    flags |= modifier.Flag;
+                    break;
+                case SyntaxKind.StaticKeyword:
+                    if ((flags & SyntaxModifiers.Static) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "static");
+                    }
+
+                    if ((flags & SyntaxModifiers.Readonly) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "static", "readonly");
+                    }
+
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "static", "async");
+                    }
+
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "static", "accessor");
+                    }
+
+                    if (parentKind == ModifierParentKind.ModuleOrSource)
+                    {
+                        return ReportModifierError(span, 1044, "static");
+                    }
+
+                    if ((flags & SyntaxModifiers.Abstract) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "static", "abstract");
+                    }
+
+                    if ((flags & SyntaxModifiers.Override) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "static", "override");
+                    }
+
+                    flags |= SyntaxModifiers.Static;
+                    lastStatic = span;
+                    break;
+                case SyntaxKind.AccessorKeyword:
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "accessor");
+                    }
+
+                    if ((flags & SyntaxModifiers.Readonly) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "accessor", "readonly");
+                    }
+
+                    if ((flags & SyntaxModifiers.Declare) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "accessor", "declare");
+                    }
+
+                    if (nodeKind != SyntaxKind.PropertyDeclaration)
+                    {
+                        _diagnostics.ReportError(_source, span, 1275, DiagnosticMessages.Format(1275));
+                        return true;
+                    }
+
+                    flags |= SyntaxModifiers.Accessor;
+                    break;
+                case SyntaxKind.ReadonlyKeyword:
+                    if ((flags & SyntaxModifiers.Readonly) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "readonly");
+                    }
+
+                    if (nodeKind is not (SyntaxKind.PropertyDeclaration or SyntaxKind.PropertySignature or
+                        SyntaxKind.IndexSignature or SyntaxKind.Parameter))
+                    {
+                        _diagnostics.ReportError(_source, span, 1024, DiagnosticMessages.Format(1024));
+                        return true;
+                    }
+
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "readonly", "accessor");
+                    }
+
+                    flags |= SyntaxModifiers.Readonly;
+                    break;
+                case SyntaxKind.ExportKeyword:
+                    if ((flags & SyntaxModifiers.Export) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "export");
+                    }
+
+                    if ((flags & SyntaxModifiers.Declare) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "export", "declare");
+                    }
+
+                    if ((flags & SyntaxModifiers.Abstract) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "export", "abstract");
+                    }
+
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1029, "export", "async");
+                    }
+
+                    if (parentKind == ModifierParentKind.ClassLike)
+                    {
+                        return ReportModifierError(span, 1031, "export");
+                    }
+
+                    flags |= SyntaxModifiers.Export;
+                    break;
+                case SyntaxKind.DefaultKeyword:
+                    if (isNamespaceContainer)
+                    {
+                        _diagnostics.ReportError(_source, span, 1319, DiagnosticMessages.Format(1319));
+                        return true;
+                    }
+
+                    if ((flags & SyntaxModifiers.Export) == 0)
+                    {
+                        return ReportModifierError(span, 1029, "export", "default");
+                    }
+
+                    flags |= SyntaxModifiers.Default;
+                    break;
+                case SyntaxKind.DeclareKeyword:
+                    if ((flags & SyntaxModifiers.Declare) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "declare");
+                    }
+
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1040, "async");
+                    }
+
+                    if ((flags & SyntaxModifiers.Override) != 0)
+                    {
+                        return ReportModifierError(span, 1040, "override");
+                    }
+
+                    if (parentKind == ModifierParentKind.ClassLike && nodeKind != SyntaxKind.PropertyDeclaration)
+                    {
+                        return ReportModifierError(span, 1031, "declare");
+                    }
+
+                    if (isPrivateIdentifierMember)
+                    {
+                        return ReportModifierError(span, 18019, "declare");
+                    }
+
+                    if ((flags & SyntaxModifiers.Accessor) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "declare", "accessor");
+                    }
+
+                    flags |= SyntaxModifiers.Declare;
+                    lastDeclare = span;
+                    break;
+                case SyntaxKind.AbstractKeyword:
+                    if ((flags & SyntaxModifiers.Abstract) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "abstract");
+                    }
+
+                    if (nodeKind is not (SyntaxKind.ClassDeclaration or SyntaxKind.ConstructorType))
+                    {
+                        if (nodeKind is not (SyntaxKind.MethodDeclaration or SyntaxKind.PropertyDeclaration or
+                            SyntaxKind.GetAccessor or SyntaxKind.SetAccessor))
+                        {
+                            _diagnostics.ReportError(_source, span, 1242, DiagnosticMessages.Format(1242));
+                            return true;
+                        }
+
+                        if (!isAbstractClass)
+                        {
+                            var code = nodeKind == SyntaxKind.PropertyDeclaration ? 1253 : 1244;
+                            _diagnostics.ReportError(_source, span, code, DiagnosticMessages.Format(code));
+                            return true;
+                        }
+
+                        if ((flags & SyntaxModifiers.Static) != 0)
+                        {
+                            return ReportModifierError(span, 1243, "static", "abstract");
+                        }
+
+                        if ((flags & SyntaxModifiers.Private) != 0)
+                        {
+                            return ReportModifierError(span, 1243, "private", "abstract");
+                        }
+
+                        if ((flags & SyntaxModifiers.Async) != 0)
+                        {
+                            return ReportModifierError(lastAsync ?? span, 1243, "async", "abstract");
+                        }
+
+                        if ((flags & SyntaxModifiers.Override) != 0)
+                        {
+                            return ReportModifierError(span, 1029, "abstract", "override");
+                        }
+
+                        if ((flags & SyntaxModifiers.Accessor) != 0)
+                        {
+                            return ReportModifierError(span, 1029, "abstract", "accessor");
+                        }
+                    }
+
+                    if (isPrivateIdentifierMember)
+                    {
+                        return ReportModifierError(span, 18019, "abstract");
+                    }
+
+                    flags |= SyntaxModifiers.Abstract;
+                    break;
+                case SyntaxKind.AsyncKeyword:
+                    if ((flags & SyntaxModifiers.Async) != 0)
+                    {
+                        return ReportModifierError(span, 1030, "async");
+                    }
+
+                    if ((flags & SyntaxModifiers.Declare) != 0)
+                    {
+                        return ReportModifierError(span, 1040, "async");
+                    }
+
+                    if ((flags & SyntaxModifiers.Abstract) != 0)
+                    {
+                        return ReportModifierError(span, 1243, "async", "abstract");
+                    }
+
+                    flags |= SyntaxModifiers.Async;
+                    lastAsync = span;
+                    break;
+            }
+        }
+
+        if (nodeKind == SyntaxKind.Constructor)
+        {
+            if ((flags & SyntaxModifiers.Static) != 0)
+            {
+                return ReportModifierError(lastStatic ?? default, 1089, "static");
+            }
+
+            if ((flags & SyntaxModifiers.Override) != 0)
+            {
+                return ReportModifierError(lastOverride ?? default, 1089, "override");
+            }
+
+            if ((flags & SyntaxModifiers.Async) != 0)
+            {
+                return ReportModifierError(lastAsync ?? default, 1089, "async");
+            }
+
+            return false;
+        }
+
+        if (nodeKind is SyntaxKind.ImportDeclaration or SyntaxKind.ImportEqualsDeclaration &&
+            (flags & SyntaxModifiers.Declare) != 0)
+        {
+            return ReportModifierError(lastDeclare ?? default, 1079, "declare");
+        }
+
+        if ((flags & SyntaxModifiers.Async) != 0 &&
+            nodeKind is not (SyntaxKind.FunctionDeclaration or SyntaxKind.MethodDeclaration))
+        {
+            return ReportModifierError(lastAsync ?? default, 1042, "async");
+        }
+
+        return false;
+    }
+
+    private bool ReportModifierError(TextSpan span, int code, params object?[] arguments)
+    {
+        _diagnostics.ReportError(_source, span, code, DiagnosticMessages.Format(code, arguments));
+        return true;
+    }
+
+    private static string ModifierTokenText(SyntaxKind kind) => kind switch
+    {
+        SyntaxKind.ExportKeyword => "export",
+        SyntaxKind.DefaultKeyword => "default",
+        SyntaxKind.DeclareKeyword => "declare",
+        SyntaxKind.AbstractKeyword => "abstract",
+        SyntaxKind.AsyncKeyword => "async",
+        SyntaxKind.PublicKeyword => "public",
+        SyntaxKind.PrivateKeyword => "private",
+        SyntaxKind.ProtectedKeyword => "protected",
+        SyntaxKind.ReadonlyKeyword => "readonly",
+        SyntaxKind.StaticKeyword => "static",
+        SyntaxKind.ConstKeyword => "const",
+        SyntaxKind.OverrideKeyword => "override",
+        SyntaxKind.AccessorKeyword => "accessor",
+        SyntaxKind.InKeyword => "in",
+        SyntaxKind.OutKeyword => "out",
+        _ => kind.GetText(),
+    };
 
     private ModifierParseResult ParseModifiers()
     {
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
+        List<ParsedModifier>? modifierNodes = null;
         TextSpan? firstModifierSpan = null;
         TextSpan? firstNonAsyncModifierSpan = null;
         TextSpan? firstNonAbstractModifierSpan = null;
@@ -447,8 +962,10 @@ public sealed class Parser
                 break;
             }
 
+            var modifierKind = _current.Kind;
             var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
+            (modifierNodes ??= []).Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
             firstModifierSpan ??= modifierSpan;
             if (modifier != SyntaxModifiers.Async)
             {
@@ -466,7 +983,8 @@ public sealed class Parser
             decorators is null ? [] : decorators,
             firstModifierSpan,
             firstNonAsyncModifierSpan,
-            firstNonAbstractModifierSpan);
+            firstNonAbstractModifierSpan,
+            modifierNodes);
     }
 
     private DecoratorSyntax ParseDecorator()
@@ -732,6 +1250,15 @@ public sealed class Parser
         {
             while (!At(SyntaxKind.CloseParenToken) && !At(SyntaxKind.EndOfFileToken))
             {
+                if (!IsStartOfParameter())
+                {
+                    // Mirrors parsingContextErrors(PCParameters): a token that cannot start a
+                    // parameter reports TS1138 and is skipped during list recovery.
+                    _diagnostics.ReportError(_source, _current.Span, 1138, DiagnosticMessages.Format(1138));
+                    NextToken();
+                    continue;
+                }
+
                 var before = _current.Start;
                 result.Add(ParseParameter());
                 if (!Take(SyntaxKind.CommaToken))
@@ -767,7 +1294,7 @@ public sealed class Parser
         var isRest = Take(SyntaxKind.DotDotDotToken);
         var name = At(SyntaxKind.ThisKeyword)
             ? new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: true)
-            : ParseBindingNameOrPattern("parameter name");
+            : ParseParameterName();
         var isOptional = Take(SyntaxKind.QuestionToken);
         TypeSyntax? type = null;
         ExpressionSyntax? initializer = null;
@@ -784,6 +1311,40 @@ public sealed class Parser
         return WithDecorators(
             new ParameterSyntax(_source, SpanFrom(start), modifiers, isRest, name, isOptional, type, initializer),
             parsedModifiers.Decorators);
+    }
+
+    private NameSyntax ParseParameterName()
+    {
+        if (At(SyntaxKind.OpenBraceToken))
+        {
+            return ParseObjectBindingPattern();
+        }
+
+        if (At(SyntaxKind.OpenBracketToken))
+        {
+            return ParseArrayBindingPattern();
+        }
+
+        if (IsIdentifierToken(_current.Kind))
+        {
+            return ParseBindingIdentifier("parameter name", recordReservedAwait: true);
+        }
+
+        if (At(SyntaxKind.PrivateIdentifier))
+        {
+            _diagnostics.ReportError(_source, _current.Span, 18009, DiagnosticMessages.Format(18009));
+            return new IdentifierNameSyntax(_source, ConsumeToken().Span, isKeyword: false);
+        }
+
+        if (_current.Kind.IsReservedWord())
+        {
+            var text = _source.ToString(_current.Span);
+            _diagnostics.ReportError(_source, _current.Span, 1359, DiagnosticMessages.Format(1359, text));
+            return new IdentifierNameSyntax(_source, new TextSpan(_current.Start, 0));
+        }
+
+        _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1003, DiagnosticMessages.Format(1003));
+        return new IdentifierNameSyntax(_source, new TextSpan(_current.Start, 0));
     }
 
     private ClassDeclarationSyntax ParseClassDeclaration(int start, SyntaxModifiers modifiers)
@@ -804,7 +1365,18 @@ public sealed class Parser
 
         var typeParameters = ParseTypeParameters();
         var heritageClauses = ParseHeritageClauses();
-        var members = ParseClassMembers();
+        var previousClassIsAbstract = _currentClassIsAbstract;
+        _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
+        IReadOnlyList<ClassElementSyntax> members;
+        try
+        {
+            members = ParseClassMembers();
+        }
+        finally
+        {
+            _currentClassIsAbstract = previousClassIsAbstract;
+        }
+
         return new ClassDeclarationSyntax(_source, SpanFrom(start), modifiers, name, typeParameters, heritageClauses, members);
     }
 
@@ -821,7 +1393,18 @@ public sealed class Parser
 
         var typeParameters = ParseTypeParameters();
         var heritageClauses = ParseHeritageClauses();
-        var members = ParseClassMembers();
+        var previousClassIsAbstract = _currentClassIsAbstract;
+        _currentClassIsAbstract = (modifiers & SyntaxModifiers.Abstract) != 0;
+        IReadOnlyList<ClassElementSyntax> members;
+        try
+        {
+            members = ParseClassMembers();
+        }
+        finally
+        {
+            _currentClassIsAbstract = previousClassIsAbstract;
+        }
+
         return new ClassExpressionSyntax(_source, SpanFrom(start), name, typeParameters, heritageClauses, members, modifiers);
     }
 
@@ -945,7 +1528,7 @@ public sealed class Parser
 
     private bool LooksLikeClassElementStart()
     {
-        // Simplified port of Parser.scanClassMemberStart in internal/parser/parser.go.
+        // Mirrors Parser.scanClassMemberStart in internal/parser/parser.go.
         if (At(SyntaxKind.SemicolonToken) || At(SyntaxKind.AtToken))
         {
             return true;
@@ -954,26 +1537,24 @@ public sealed class Parser
         var state = CaptureState();
         try
         {
-            if (_current.Kind is SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or SyntaxKind.ProtectedKeyword or
-                SyntaxKind.StaticKeyword or SyntaxKind.ReadonlyKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.AccessorKeyword or
-                SyntaxKind.AsyncKeyword)
-            {
-                return true;
-            }
-
             var idKind = SyntaxKind.Unknown;
-            while (_current.Kind is SyntaxKind.AbstractKeyword or SyntaxKind.DeclareKeyword or SyntaxKind.AsyncKeyword)
+            while (IsModifierKind(_current.Kind))
             {
                 idKind = _current.Kind;
+                if (IsClassMemberModifier(idKind))
+                {
+                    return true;
+                }
+
                 NextToken();
             }
 
-            if (At(SyntaxKind.AsteriskToken) || At(SyntaxKind.OpenBracketToken))
+            if (At(SyntaxKind.AsteriskToken))
             {
                 return true;
             }
 
-            if (IsPropertyNameStart(_current.Kind))
+            if (IsLiteralPropertyName(_current.Kind))
             {
                 idKind = _current.Kind;
                 NextToken();
@@ -997,8 +1578,7 @@ public sealed class Parser
                     return true;
                 }
 
-                return _current.Kind is SyntaxKind.SemicolonToken or SyntaxKind.CloseBraceToken or SyntaxKind.EndOfFileToken ||
-                    _current.PrecedingLineBreak;
+                return CanParseSemicolon();
             }
 
             return false;
@@ -1055,6 +1635,12 @@ public sealed class Parser
             ClassElementSyntax accessor = accessorKind == SyntaxKind.GetKeyword
                 ? new GetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body)
                 : new SetAccessorDeclarationSyntax(_source, SpanFrom(start), modifiers, name, parameters, returnType, body);
+            ValidateMemberModifiers(
+                accessor.Kind,
+                parsedModifiers,
+                ModifierParentKind.ClassLike,
+                IsPrivateIdentifierName(name),
+                _currentClassIsAbstract);
             return WithDecorators(accessor, decorators);
         }
 
@@ -1070,7 +1656,14 @@ public sealed class Parser
             }
 
             var body = ParseClassFunctionBody(isGenerator: false);
-            return WithDecorators(new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body), decorators);
+            var constructor = new ConstructorDeclarationSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType, body);
+            ValidateMemberModifiers(
+                SyntaxKind.Constructor,
+                parsedModifiers,
+                ModifierParentKind.ClassLike,
+                isPrivateIdentifierMember: false,
+                _currentClassIsAbstract);
+            return WithDecorators(constructor, decorators);
         }
 
         if (At(SyntaxKind.OpenBracketToken) && LooksLikeIndexSignature())
@@ -1082,11 +1675,20 @@ public sealed class Parser
             Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
             var valueType = ParseIndexSignatureValueType();
             ConsumeMemberTerminator();
-            return WithDecorators(new ClassIndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators);
+            var indexSignature = new ClassIndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType);
+            ValidateMemberModifiers(
+                SyntaxKind.IndexSignature,
+                parsedModifiers,
+                ModifierParentKind.ClassLike,
+                isPrivateIdentifierMember: false,
+                _currentClassIsAbstract);
+            return WithDecorators(indexSignature, decorators);
         }
 
         var isGenerator = Take(SyntaxKind.AsteriskToken);
         var memberName = ParsePropertyName();
+        var isPrivateMember = IsPrivateIdentifierName(memberName);
+        var questionTokenSpan = At(SyntaxKind.QuestionToken) ? _current.Span : (TextSpan?)null;
         var isOptional = Take(SyntaxKind.QuestionToken);
         var hasExclamation = !isOptional && !_current.PrecedingLineBreak && Take(SyntaxKind.ExclamationToken);
         if (isGenerator || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken))
@@ -1101,7 +1703,14 @@ public sealed class Parser
             }
 
             var body = ParseClassFunctionBody(isGenerator, isAsync);
-            return WithDecorators(new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body), decorators);
+            var method = new MethodDeclarationSyntax(_source, SpanFrom(start), modifiers, isGenerator, memberName, isOptional, typeParameters, parameters, returnType, body);
+            ValidateMemberModifiers(
+                SyntaxKind.MethodDeclaration,
+                parsedModifiers,
+                ModifierParentKind.ClassLike,
+                isPrivateMember,
+                _currentClassIsAbstract);
+            return WithDecorators(method, decorators);
         }
 
         TypeSyntax? type = null;
@@ -1133,8 +1742,23 @@ public sealed class Parser
             }
         }
 
-        ConsumeMemberTerminator();
-        return WithDecorators(new PropertyDeclarationSyntax(_source, SpanFrom(start), modifiers, memberName, isOptional, hasExclamation, type, initializer), decorators);
+        ParseSemicolonAfterPropertyName(memberName, type, initializer);
+        var property = new PropertyDeclarationSyntax(_source, SpanFrom(start), modifiers, memberName, isOptional, hasExclamation, type, initializer);
+        var hadModifierError = ValidateMemberModifiers(
+            SyntaxKind.PropertyDeclaration,
+            parsedModifiers,
+            ModifierParentKind.ClassLike,
+            isPrivateMember,
+            _currentClassIsAbstract);
+        if (!hadModifierError &&
+            (modifiers & SyntaxModifiers.Accessor) != 0 &&
+            isOptional &&
+            questionTokenSpan is { } optionalSpan)
+        {
+            _diagnostics.ReportError(_source, optionalSpan, 1276, DiagnosticMessages.Format(1276));
+        }
+
+        return WithDecorators(property, decorators);
     }
 
     private BlockSyntax? ParseClassFunctionBody(bool isGenerator, bool isAsync = false)
@@ -1158,10 +1782,80 @@ public sealed class Parser
         _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
     }
 
+    // Mirrors parseSemicolonAfterPropertyName in internal/parser/parser.go.
+    private void ParseSemicolonAfterPropertyName(NameSyntax name, TypeSyntax? type, ExpressionSyntax? initializer)
+    {
+        if (At(SyntaxKind.AtToken) && !_current.PrecedingLineBreak)
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1436, DiagnosticMessages.Format(1436));
+            return;
+        }
+
+        if (At(SyntaxKind.OpenParenToken))
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1441, DiagnosticMessages.Format(1441));
+            NextToken();
+            return;
+        }
+
+        if (type is not null && !CanParseSemicolon())
+        {
+            if (initializer is not null)
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1442, DiagnosticMessages.Format(1442));
+            }
+
+            return;
+        }
+
+        if (TryParseSemicolon())
+        {
+            return;
+        }
+
+        if (initializer is not null)
+        {
+            _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
+            return;
+        }
+
+        ReportErrorForMissingSemicolonAfter(name);
+    }
+
+    private static bool IsPrivateIdentifierName(NameSyntax name) =>
+        name is LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier };
+
+    private bool ValidateMemberModifiers(
+        SyntaxKind nodeKind,
+        ModifierParseResult parsedModifiers,
+        ModifierParentKind parentKind,
+        bool isPrivateIdentifierMember,
+        bool isAbstractClass)
+    {
+        if (parsedModifiers.Decorators.Count != 0 || parsedModifiers.ModifierList.Count == 0)
+        {
+            return false;
+        }
+
+        return ValidateModifierGrammar(
+            nodeKind,
+            parsedModifiers.ModifierList,
+            parentKind,
+            isNamespaceContainer: false,
+            isAbstractClass,
+            isPrivateIdentifierMember);
+    }
+
     private ModifierParseResult ParseClassMemberModifiers()
     {
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
+        List<ParsedModifier>? modifierNodes = null;
+        var hasSeenStaticModifier = false;
         while (true)
         {
             if (At(SyntaxKind.AtToken))
@@ -1190,20 +1884,31 @@ public sealed class Parser
                 break;
             }
 
-            if (_current.Kind == SyntaxKind.StaticKeyword && PeekKind(1) == SyntaxKind.OpenBraceToken)
+            var modifierKind = _current.Kind;
+            if (modifierKind == SyntaxKind.StaticKeyword &&
+                (PeekKind(1) == SyntaxKind.OpenBraceToken || hasSeenStaticModifier))
             {
                 break;
             }
 
-            if (!CanFollowModifier(PeekToken(1)))
+            if (!NextTokenCanFollowClassMemberModifier(modifierKind))
             {
                 break;
             }
 
+            var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
+            (modifierNodes ??= []).Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
+            if (modifierKind == SyntaxKind.StaticKeyword)
+            {
+                hasSeenStaticModifier = true;
+            }
         }
 
-        return new ModifierParseResult(modifiers, decorators is null ? [] : decorators);
+        return new ModifierParseResult(
+            modifiers,
+            decorators is null ? [] : decorators,
+            ModifierNodes: modifierNodes);
     }
 
     private ModifierParseResult ParseParameterModifiers()
@@ -1253,6 +1958,18 @@ public sealed class Parser
             SyntaxKind.CloseParenToken or SyntaxKind.CloseBracketToken or SyntaxKind.LessThanToken or SyntaxKind.EndOfFileToken => false,
             _ => IsPropertyNameStart(next.Kind) || next.Kind is SyntaxKind.AsteriskToken or SyntaxKind.DotDotDotToken,
         };
+    }
+
+    private bool NextTokenCanFollowClassMemberModifier(SyntaxKind modifierKind)
+    {
+        var next = PeekToken(1);
+        if (modifierKind != SyntaxKind.StaticKeyword && next.PrecedingLineBreak)
+        {
+            return false;
+        }
+
+        return next.Kind is SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or SyntaxKind.AsteriskToken or
+            SyntaxKind.DotDotDotToken || IsLiteralPropertyName(next.Kind);
     }
 
     private bool LooksLikeAccessorDeclaration()
@@ -1423,7 +2140,7 @@ public sealed class Parser
         {
             var globalToken = ConsumeToken();
             var globalName = new IdentifierNameSyntax(_source, globalToken.Span, isKeyword: true);
-            var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock() : null;
+            var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock(inNamespaceBlock: false) : null;
             if (body is null)
             {
                 MatchSemicolon();
@@ -1437,7 +2154,7 @@ public sealed class Parser
         if (keyword == SyntaxKind.ModuleKeyword && At(SyntaxKind.StringLiteral))
         {
             var literal = (LiteralExpressionSyntax)ParseLiteralExpression(allowNull: false);
-            var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock() : null;
+            var body = At(SyntaxKind.OpenBraceToken) ? ParseModuleBlock(inNamespaceBlock: false) : null;
             if (body is null)
             {
                 MatchSemicolon();
@@ -1470,7 +2187,7 @@ public sealed class Parser
         SyntaxNode? body;
         if (At(SyntaxKind.OpenBraceToken))
         {
-            body = ParseModuleBlock();
+            body = ParseModuleBlock(inNamespaceBlock: true);
         }
         else
         {
@@ -1495,13 +2212,15 @@ public sealed class Parser
         return declaration;
     }
 
-    private ModuleBlockSyntax ParseModuleBlock()
+    private ModuleBlockSyntax ParseModuleBlock(bool inNamespaceBlock)
     {
         var start = _current.Start;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
+        var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = true;
+        _inNamespaceBlock = inNamespaceBlock;
         try
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -1517,6 +2236,7 @@ public sealed class Parser
         finally
         {
             _inModuleElementContext = previousModuleElementContext;
+            _inNamespaceBlock = previousNamespaceBlock;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -1534,7 +2254,10 @@ public sealed class Parser
         return new VariableStatementSyntax(_source, SpanFrom(start), modifiers, declarationList);
     }
 
-    private VariableDeclarationListSyntax ParseVariableDeclarationList()
+    private VariableDeclarationListSyntax ParseVariableDeclarationList() =>
+        ParseVariableDeclarationList(out _);
+
+    private VariableDeclarationListSyntax ParseVariableDeclarationList(out bool hadTrailingComma)
     {
         // Mirrors PCVariableDeclarations list termination (ASI and comma tracking)
         // from internal/parser/parser.go, plus TS1009 trailing-comma grammar validation.
@@ -1605,6 +2328,7 @@ public sealed class Parser
             _diagnostics.ReportError(_source, new TextSpan(commaStart, 1), 1009, DiagnosticMessages.Format(1009));
         }
 
+        hadTrailingComma = trailingCommaStart is not null;
         return new VariableDeclarationListSyntax(_source, SpanFrom(start), declarationKind, declarations.ToList(), isAwaitUsing);
     }
 
@@ -1642,7 +2366,9 @@ public sealed class Parser
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
+        var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = false;
+        _inNamespaceBlock = false;
         try
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -1669,6 +2395,7 @@ public sealed class Parser
         finally
         {
             _inModuleElementContext = previousModuleElementContext;
+            _inNamespaceBlock = previousNamespaceBlock;
         }
 
         Expect(SyntaxKind.CloseBraceToken, 1005, "'}' expected.");
@@ -1736,6 +2463,7 @@ public sealed class Parser
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         VariableDeclarationListSyntax? initializerDeclaration = null;
         ExpressionSyntax? initializerExpression = null;
+        var initializerHadTrailingComma = false;
         var previousDisallowIn = _disallowIn;
         _disallowIn = true;
         try
@@ -1744,7 +2472,7 @@ public sealed class Parser
                 At(SyntaxKind.UsingKeyword) && IsUsingDeclarationAt(0, disallowOf: true) ||
                 At(SyntaxKind.AwaitKeyword) && IsAwaitUsingDeclarationAt(0, disallowOf: true))
             {
-                initializerDeclaration = ParseVariableDeclarationList();
+                initializerDeclaration = ParseVariableDeclarationList(out initializerHadTrailingComma);
             }
             else if (!At(SyntaxKind.SemicolonToken))
             {
@@ -1760,6 +2488,7 @@ public sealed class Parser
         {
             var isOf = At(SyntaxKind.OfKeyword);
             NextToken();
+            ReportForInOrForOfDeclarationErrors(initializerDeclaration, isOf, initializerHadTrailingComma);
             var expression = isOf ? ParseAssignmentExpression() : ParseExpression();
             Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
             var body = ParseEmbeddedStatement();
@@ -1784,6 +2513,45 @@ public sealed class Parser
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
         return new ForStatementSyntax(_source, SpanFrom(start), initializerDeclaration, initializerExpression, condition, incrementor, ParseEmbeddedStatement());
+    }
+
+    // Mirrors the declaration-list checks in checkGrammarForInOrForOfStatement
+    // (internal/checker/grammarchecks.go). These checks only inspect the parsed
+    // initializer syntax, so they live with the parser.
+    private void ReportForInOrForOfDeclarationErrors(
+        VariableDeclarationListSyntax? declarationList,
+        bool isForOf,
+        bool hadTrailingComma)
+    {
+        if (declarationList is null || hadTrailingComma || declarationList.Declarations.Count == 0)
+        {
+            return;
+        }
+
+        if (declarationList.Declarations.Count > 1)
+        {
+            var code = isForOf ? 1188 : 1091;
+            _diagnostics.ReportError(
+                _source,
+                declarationList.Declarations[1].Span,
+                code,
+                DiagnosticMessages.Format(code));
+            return;
+        }
+
+        var first = declarationList.Declarations[0];
+        if (first.Initializer is not null)
+        {
+            var code = isForOf ? 1190 : 1189;
+            _diagnostics.ReportError(_source, first.Name.Span, code, DiagnosticMessages.Format(code));
+            return;
+        }
+
+        if (first.Type is not null)
+        {
+            var code = isForOf ? 2483 : 2404;
+            _diagnostics.ReportError(_source, first.Span, code, DiagnosticMessages.Format(code));
+        }
     }
 
     private DoStatementSyntax ParseDoStatement()
@@ -1927,7 +2695,9 @@ public sealed class Parser
     {
         var statements = new SyntaxListBuilder<StatementSyntax>();
         var previousModuleElementContext = _inModuleElementContext;
+        var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = false;
+        _inNamespaceBlock = false;
         try
         {
             while (!At(SyntaxKind.CaseKeyword) && !At(SyntaxKind.DefaultKeyword) &&
@@ -1945,6 +2715,7 @@ public sealed class Parser
         finally
         {
             _inModuleElementContext = previousModuleElementContext;
+            _inNamespaceBlock = previousNamespaceBlock;
         }
 
         return statements.ToList();
@@ -2045,39 +2816,56 @@ public sealed class Parser
     {
         if (expression is IdentifierExpressionSyntax identifier)
         {
-            switch (identifier.Value)
-            {
-                case "const":
-                case "let":
-                case "var":
-                    _diagnostics.ReportError(_source, identifier.Span, 1440, DiagnosticMessages.Format(1440));
-                    return;
-                case "declare":
-                    return;
-                case "interface":
-                    ReportErrorForInvalidDeclarationName(2427, 1438, SyntaxKind.OpenBraceToken);
-                    return;
-                case "is":
-                    _diagnostics.ReportError(
-                        _source,
-                        TextSpan.FromBounds(identifier.Span.Start, _current.Start),
-                        1228,
-                        DiagnosticMessages.Format(1228));
-                    return;
-                case "module":
-                case "namespace":
-                    ReportErrorForInvalidDeclarationName(2819, 1437, SyntaxKind.OpenBraceToken);
-                    return;
-                case "type":
-                    ReportErrorForInvalidDeclarationName(2457, 1439, SyntaxKind.EqualsToken);
-                    return;
-                default:
-                    _diagnostics.ReportError(_source, identifier.Span, 1434, DiagnosticMessages.Format(1434));
-                    return;
-            }
+            ReportErrorForMissingSemicolonAfterIdentifier(identifier.Value, identifier.Span);
+            return;
         }
 
         _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
+    }
+
+    private void ReportErrorForMissingSemicolonAfter(NameSyntax name)
+    {
+        if (name is IdentifierNameSyntax identifier)
+        {
+            ReportErrorForMissingSemicolonAfterIdentifier(identifier.Value, identifier.Span);
+            return;
+        }
+
+        _diagnostics.ReportError(_source, new TextSpan(_current.Start, 0), 1005, "';' expected.");
+    }
+
+    private void ReportErrorForMissingSemicolonAfterIdentifier(string value, TextSpan span)
+    {
+        switch (value)
+        {
+            case "const":
+            case "let":
+            case "var":
+                _diagnostics.ReportError(_source, span, 1440, DiagnosticMessages.Format(1440));
+                return;
+            case "declare":
+                return;
+            case "interface":
+                ReportErrorForInvalidDeclarationName(2427, 1438, SyntaxKind.OpenBraceToken);
+                return;
+            case "is":
+                _diagnostics.ReportError(
+                    _source,
+                    TextSpan.FromBounds(span.Start, _current.Start),
+                    1228,
+                    DiagnosticMessages.Format(1228));
+                return;
+            case "module":
+            case "namespace":
+                ReportErrorForInvalidDeclarationName(2819, 1437, SyntaxKind.OpenBraceToken);
+                return;
+            case "type":
+                ReportErrorForInvalidDeclarationName(2457, 1439, SyntaxKind.EqualsToken);
+                return;
+            default:
+                _diagnostics.ReportError(_source, span, 1434, DiagnosticMessages.Format(1434));
+                return;
+        }
     }
 
     private void ReportErrorForInvalidDeclarationName(
@@ -2991,6 +3779,12 @@ public sealed class Parser
                 Expect(SyntaxKind.CloseBracketToken, 1005, "']' expected.");
                 var valueType = ParseIndexSignatureValueType();
                 ConsumeTypeMemberTerminator(closeToken);
+                ValidateMemberModifiers(
+                    SyntaxKind.IndexSignature,
+                    parsedModifiers,
+                    ModifierParentKind.TypeMember,
+                    isPrivateIdentifierMember: false,
+                    isAbstractClass: false);
                 members.Add(WithDecorators(new IndexSignatureSyntax(_source, SpanFrom(start), modifiers, parameterName, keyType, valueType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
@@ -3008,6 +3802,12 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
+                ValidateMemberModifiers(
+                    SyntaxKind.ConstructSignature,
+                    parsedModifiers,
+                    ModifierParentKind.TypeMember,
+                    isPrivateIdentifierMember: false,
+                    isAbstractClass: false);
                 members.Add(WithDecorators(new ConstructSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
@@ -3024,6 +3824,12 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
+                ValidateMemberModifiers(
+                    SyntaxKind.CallSignature,
+                    parsedModifiers,
+                    ModifierParentKind.TypeMember,
+                    isPrivateIdentifierMember: false,
+                    isAbstractClass: false);
                 members.Add(WithDecorators(new CallSignatureSyntax(_source, SpanFrom(start), modifiers, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
@@ -3042,6 +3848,12 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
+                ValidateMemberModifiers(
+                    SyntaxKind.MethodSignature,
+                    parsedModifiers,
+                    ModifierParentKind.TypeMember,
+                    IsPrivateIdentifierName(accessorName),
+                    isAbstractClass: false);
                 members.Add(WithDecorators(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, accessorName, false, accessorKind, [], parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
@@ -3061,6 +3873,12 @@ public sealed class Parser
                 }
 
                 ConsumeTypeMemberTerminator(closeToken);
+                ValidateMemberModifiers(
+                    SyntaxKind.MethodSignature,
+                    parsedModifiers,
+                    ModifierParentKind.TypeMember,
+                    IsPrivateIdentifierName(name),
+                    isAbstractClass: false);
                 members.Add(WithDecorators(new MethodSignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, AccessorKind.None, typeParameters, parameters, returnType), decorators));
                 EnsureTypeMemberProgress(start);
                 continue;
@@ -3073,6 +3891,12 @@ public sealed class Parser
             }
 
             ConsumeTypeMemberTerminator(closeToken);
+            ValidateMemberModifiers(
+                SyntaxKind.PropertySignature,
+                parsedModifiers,
+                ModifierParentKind.TypeMember,
+                IsPrivateIdentifierName(name),
+                isAbstractClass: false);
             members.Add(WithDecorators(new PropertySignatureSyntax(_source, SpanFrom(start), modifiers, name, optional, type), decorators));
             EnsureTypeMemberProgress(start);
         }
@@ -5358,6 +6182,38 @@ public sealed class Parser
         kind == SyntaxKind.PrivateIdentifier || kind is SyntaxKind.StringLiteral or SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral ||
         kind == SyntaxKind.OpenBracketToken || kind.IsKeyword();
 
+    private static bool IsLiteralPropertyName(SyntaxKind kind) =>
+        kind is SyntaxKind.Identifier or SyntaxKind.PrivateIdentifier or SyntaxKind.StringLiteral or
+            SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral || kind.IsKeyword();
+
+    private static bool IsModifierKind(SyntaxKind kind) => kind is
+        SyntaxKind.AbstractKeyword or SyntaxKind.AccessorKeyword or SyntaxKind.AsyncKeyword or
+        SyntaxKind.ConstKeyword or SyntaxKind.DeclareKeyword or SyntaxKind.DefaultKeyword or
+        SyntaxKind.ExportKeyword or SyntaxKind.InKeyword or SyntaxKind.PrivateKeyword or
+        SyntaxKind.ProtectedKeyword or SyntaxKind.PublicKeyword or SyntaxKind.ReadonlyKeyword or
+        SyntaxKind.OutKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.StaticKeyword;
+
+    private static bool IsClassMemberModifier(SyntaxKind kind) => kind is
+        SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or SyntaxKind.ProtectedKeyword or
+        SyntaxKind.ReadonlyKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.StaticKeyword or
+        SyntaxKind.AccessorKeyword;
+
+    // Mirrors isStartOfParameter(false) / isStartOfType(inStartOfParameter: true) from
+    // internal/parser/parser.go.
+    private bool IsStartOfParameter() => _current.Kind is
+        SyntaxKind.DotDotDotToken or SyntaxKind.OpenBraceToken or SyntaxKind.OpenBracketToken or
+        SyntaxKind.PrivateIdentifier or SyntaxKind.AtToken or
+        SyntaxKind.AnyKeyword or SyntaxKind.UnknownKeyword or SyntaxKind.StringKeyword or SyntaxKind.NumberKeyword or
+        SyntaxKind.BigIntKeyword or SyntaxKind.BooleanKeyword or SyntaxKind.ReadonlyKeyword or SyntaxKind.SymbolKeyword or
+        SyntaxKind.UniqueKeyword or SyntaxKind.VoidKeyword or SyntaxKind.UndefinedKeyword or SyntaxKind.NullKeyword or
+        SyntaxKind.ThisKeyword or SyntaxKind.TypeOfKeyword or SyntaxKind.NeverKeyword or SyntaxKind.LessThanToken or
+        SyntaxKind.BarToken or SyntaxKind.AmpersandToken or SyntaxKind.NewKeyword or SyntaxKind.StringLiteral or
+        SyntaxKind.NumericLiteral or SyntaxKind.BigIntLiteral or SyntaxKind.TrueKeyword or SyntaxKind.FalseKeyword or
+        SyntaxKind.ObjectKeyword or SyntaxKind.AsteriskToken or SyntaxKind.QuestionToken or SyntaxKind.ExclamationToken or
+        SyntaxKind.InferKeyword or SyntaxKind.ImportKeyword or SyntaxKind.AssertsKeyword or
+        SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead ||
+        IsIdentifier(_current.Kind) || IsModifierKind(_current.Kind);
+
     private static string UnquoteSimpleString(string text) =>
         text.Length >= 2 && text[0] == text[^1] && text[0] is '\'' or '"' ? text[1..^1] : text;
 
@@ -5556,12 +6412,25 @@ public sealed class Parser
 
     private readonly record struct ParserState(ScannerState ScannerState, Token Current, int LastEnd);
 
+    private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
+
+    private enum ModifierParentKind
+    {
+        ModuleOrSource,
+        ClassLike,
+        TypeMember,
+    }
+
     private readonly record struct ModifierParseResult(
         SyntaxModifiers Modifiers,
         IReadOnlyList<DecoratorSyntax> Decorators,
         TextSpan? FirstModifierSpan = null,
         TextSpan? FirstNonAsyncModifierSpan = null,
-        TextSpan? FirstNonAbstractModifierSpan = null);
+        TextSpan? FirstNonAbstractModifierSpan = null,
+        IReadOnlyList<ParsedModifier>? ModifierNodes = null)
+    {
+        public IReadOnlyList<ParsedModifier> ModifierList => ModifierNodes ?? [];
+    }
 
     // Mirrors the pinned parser's diagnostic deduplication in parseErrorAtRange:
     // another diagnostic at the exact previous position is suppressed. Speculative
