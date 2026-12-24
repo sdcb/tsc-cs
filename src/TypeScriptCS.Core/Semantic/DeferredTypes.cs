@@ -1609,16 +1609,7 @@ internal static class TypeOperations
     {
         var value = SubstituteMappedParameter(mapped, indexKey);
         var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
-        var indexSignatures = new List<IndexSignatureType> { new(indexKey, value, isReadonly) };
-        if (indexKey is PrimitiveType { DisplayName: "string" } && mapped.Parameter is not null)
-        {
-            indexSignatures.Add(new IndexSignatureType(
-                PrimitiveType.Number,
-                SubstituteMappedParameter(mapped, PrimitiveType.Number),
-                isReadonly));
-        }
-
-        return indexSignatures;
+        return [new IndexSignatureType(indexKey, value, isReadonly)];
     }
 
     private static TsType ResolveHomomorphicArrayAny(MappedType mapped, TsType constraint)
