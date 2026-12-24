@@ -84,6 +84,7 @@ public sealed partial class Checker
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
     private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, List<VariableDeclarationSyntax>> _secondaryTopLevelVarDeclarations = new(ReferenceEqualityComparer.Instance);
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -215,6 +216,7 @@ public sealed partial class Checker
             var isBundledLibrary = _sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
             if (!isBundledLibrary)
             {
+                CollectSecondaryTopLevelVarDeclarations();
                 ResolveTopLevelTypeAliases();
                 EnsureTopLevelBindingPatternValuesRegistered();
                 ResolveTopLevelValueTypes();
@@ -609,6 +611,54 @@ public sealed partial class Checker
         _values[symbol.Name] = symbol;
     }
 
+    // Same-scope top-level var declarations merge into one primary symbol in both the script
+    // binder path and the module binder path. Reconstruct the secondary declaration list from
+    // the source file so TS2403 and flow assignment work uniformly for both paths.
+    private void CollectSecondaryTopLevelVarDeclarations()
+    {
+        _secondaryTopLevelVarDeclarations.Clear();
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in _sourceFile.Statements)
+        {
+            if (statement is not VariableStatementSyntax
+                {
+                    DeclarationList.DeclarationKind: SyntaxKind.VarKeyword,
+                } variableStatement)
+            {
+                continue;
+            }
+
+            foreach (var declaration in variableStatement.DeclarationList.Declarations)
+            {
+                if (declaration.Name is not IdentifierNameSyntax identifier ||
+                    !_values.TryGetValue(identifier.Value, out var symbol))
+                {
+                    continue;
+                }
+
+                if (seenNames.Add(identifier.Value))
+                {
+                    continue;
+                }
+
+                if (symbol.DeclarationKind != SyntaxKind.VarKeyword ||
+                    symbol.VariableDeclaration is not { } primaryDeclaration ||
+                    !ReferenceEquals(primaryDeclaration.Source, _sourceFile.Source) ||
+                    ReferenceEquals(primaryDeclaration, declaration))
+                {
+                    continue;
+                }
+
+                if (!_secondaryTopLevelVarDeclarations.TryGetValue(symbol, out var declarations))
+                {
+                    _secondaryTopLevelVarDeclarations[symbol] = declarations = [];
+                }
+
+                declarations.Add(declaration);
+            }
+        }
+    }
+
     private void ResolveTopLevelValueTypes()
     {
         foreach (var symbol in _values.Values)
@@ -619,7 +669,107 @@ public sealed partial class Checker
             }
 
             ResolveValueSymbolType(symbol, topLevel: true);
+            if (_secondaryTopLevelVarDeclarations.TryGetValue(symbol, out var secondaryDeclarations))
+            {
+                foreach (var declaration in secondaryDeclarations)
+                {
+                    ResolveSecondaryTopLevelVarDeclaration(symbol, declaration);
+                }
+            }
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkVariableLikeDeclaration
+    // secondary-declaration branch. Same-scope var declarations share one primary symbol, but each
+    // secondary declaration still computes its own widened type for TS2403 and checks its own
+    // initializer. The primary declaration's type remains the symbol type used by reads.
+    private void ResolveSecondaryTopLevelVarDeclaration(
+        ValueSymbol primarySymbol,
+        VariableDeclarationSyntax declaration)
+    {
+        if (declaration.Name is not IdentifierNameSyntax identifier)
+        {
+            return;
+        }
+
+        var declaredType = declaration.Type is null
+            ? null
+            : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
+        TsType? initializerType = null;
+        var hadContextualError = false;
+        if (declaration.Initializer is { } initializer)
+        {
+            if (declaredType is not null)
+            {
+                var contextual = CheckExpressionWithContextPropagated(initializer, declaredType);
+                initializerType = contextual.Type;
+                hadContextualError = contextual.HadError;
+            }
+            else
+            {
+                initializerType = CheckExpression(initializer);
+            }
+        }
+
+        var nullishInitializedEvolvingAny = declaredType is null &&
+            !primarySymbol.IsConst &&
+            IsNullishFlowInitializer(declaration.Initializer);
+        var declarationType = declaredType ?? (initializerType is null || nullishInitializedEvolvingAny
+            ? PrimitiveType.Any
+            : WidenInferredVariableType(declaration.Initializer, initializerType, primarySymbol.IsConst));
+
+        var primaryType = TypeRelations.Materialize(primarySymbol.Type);
+        var nextType = TypeRelations.Materialize(declarationType);
+        if (primaryType is not ErrorType &&
+            nextType is not ErrorType &&
+            !AreSecondaryDeclarationTypesIdentical(primaryType, nextType))
+        {
+            Report(
+                identifier.Span,
+                2403,
+                DiagnosticMessages.Format(2403, identifier.Value, primaryType.DisplayName, nextType.DisplayName));
+        }
+
+        var checkedInitializerType = declaredType is not null && initializerType is not null
+            ? WidenForAssignment(initializerType, declaredType)
+            : initializerType;
+        if (declaredType is not null && checkedInitializerType is not null && !hadContextualError &&
+            !TypeRelations.IsAssignableTo(checkedInitializerType, declaredType))
+        {
+            var displayedInitializerType = GetFreshLiteralRelationDisplayType(
+                checkedInitializerType,
+                declaredType,
+                declaration.Initializer);
+            ReportRelationFailure(displayedInitializerType, declaredType, identifier.Span, 2322);
+        }
+
+        if (initializerType is not null)
+        {
+            var targetType = primaryType;
+            var flowType = WidenFlowInitializerType(initializerType, targetType, preserveInitializer: false);
+            if (TypeRelations.Materialize(initializerType).IsAny ||
+                !TypeRelations.IsAssignableTo(initializerType, targetType))
+            {
+                flowType = targetType;
+            }
+
+            _precheckedTopLevelInitializerTypes[declaration] = (initializerType, flowType);
+        }
+    }
+
+    private static bool AreSecondaryDeclarationTypesIdentical(TsType primaryType, TsType nextType)
+    {
+        if (AreKnownIdentical(primaryType, nextType))
+        {
+            return true;
+        }
+
+        // Array and generic Array<T> spellings can materialize as different internal
+        // representations while printing identically (for example augmented interface Array).
+        // Treat mutually assignable types with the same printed name as identical here.
+        return string.Equals(primaryType.DisplayName, nextType.DisplayName, StringComparison.Ordinal) &&
+            TypeRelations.IsAssignableTo(primaryType, nextType) &&
+            TypeRelations.IsAssignableTo(nextType, primaryType);
     }
 
     private void ResolveTopLevelTypeAliases()
@@ -1197,11 +1347,15 @@ public sealed partial class Checker
             {
                 ValueSymbol? symbol = null;
                 TsType? declaredType = null;
+                var isSecondaryVarDeclaration = false;
                 if (declaration.Name is IdentifierNameSyntax declaredIdentifier &&
                     _values.TryGetValue(declaredIdentifier.Value, out var declaredSymbol) &&
-                    ReferenceEquals(declaredSymbol.VariableDeclaration, declaration))
+                    (ReferenceEquals(declaredSymbol.VariableDeclaration, declaration) ||
+                     (_secondaryTopLevelVarDeclarations.TryGetValue(declaredSymbol, out var mergedVarDeclarations) &&
+                      mergedVarDeclarations.Contains(declaration))))
                 {
                     symbol = declaredSymbol;
+                    isSecondaryVarDeclaration = !ReferenceEquals(declaredSymbol.VariableDeclaration, declaration);
                     if (!symbol.IsTypeResolved)
                     {
                         ResolveValueSymbolType(symbol, topLevel: false);
@@ -1234,6 +1388,13 @@ public sealed partial class Checker
                     var assigned = declaration.Initializer is not null ||
                         declaration.HasExclamation ||
                         (symbol.Modifiers & SyntaxModifiers.Declare) != 0;
+                    if (isSecondaryVarDeclaration && !assigned)
+                    {
+                        // A secondary var declaration without an initializer does not clear a
+                        // prior assignment in the flow graph.
+                        continue;
+                    }
+
                     _flow.Assigned[symbol] = assigned;
                     if (assigned && initializerType is not null)
                     {
@@ -5129,12 +5290,44 @@ public sealed partial class Checker
             }
         }
 
+        var useTwoPassInference = false;
+        var firstPassApplicable = false;
+        HashSet<int>? firstPassExcludedArguments = null;
+        if (!isNew &&
+            callee is FunctionType { TypeParameters.Count: > 0 } &&
+            typeParameters.Count > 0 &&
+            parameters.LastOrDefault()?.IsRest != true &&
+            !arguments.Any(static argument => argument is SpreadElementSyntax) &&
+            contextualReturnMapping.Count == 0 &&
+            mapping.Count < typeParameters.Count &&
+            TryPreInferFirstPassArguments(
+                parameters,
+                typeParameters,
+                returnType,
+                arguments,
+                mapping,
+                out var firstPassMapping,
+                out var excludedArguments,
+                out var applicable))
+        {
+            useTwoPassInference = true;
+            firstPassApplicable = applicable;
+            firstPassExcludedArguments = excludedArguments;
+            foreach (var pair in firstPassMapping)
+            {
+                if (!mapping.ContainsKey(pair.Key))
+                {
+                    mapping[pair.Key] = pair.Value;
+                }
+            }
+        }
+
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         var inferenceIdentities = typeParameters.Count > 0
             ? new HashSet<object>(typeParameters.Select(static parameter => parameter.Identity), ReferenceEqualityComparer.Instance)
             : null;
-        if (inferenceIdentities is not null)
+        if (!useTwoPassInference && inferenceIdentities is not null)
         {
             // Contextual callbacks can mention an unresolved callee type parameter in both
             // their parameters and inferred return type (for example reduce's accumulator U).
@@ -5214,6 +5407,18 @@ public sealed partial class Checker
                 }
 
                 break;
+            }
+
+            if (useTwoPassInference &&
+                firstPassApplicable &&
+                firstPassExcludedArguments is not null &&
+                firstPassExcludedArguments.Contains(i) &&
+                parameter is not null)
+            {
+                // Provenance: upstream instantiateType / contextuallyCheckFunctionExpression...
+                // fixes type parameters referenced by the contextual signature when checking the
+                // deferred argument. Fixing widens fresh literal candidates before substitution.
+                WidenFixedTypeParametersInContext(parameter.Type, mapping, typeParameters);
             }
 
             TsType? parameterType = parameter is null
@@ -5487,6 +5692,375 @@ public sealed partial class Checker
         }
 
         return (argumentTypes, mapping);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go isContextSensitive and
+    // ast.HasContextSensitiveParameters. During the first inference pass, arguments that
+    // depend on contextual typing (or generic functions whose signature must be instantiated
+    // in the context of the parameter type) are skipped so later passes can supply their
+    // contextual types from the fully inferred type argument mapping.
+    private static bool IsContextSensitiveArgument(ExpressionSyntax rawExpression, int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var expression = UnwrapParentheses(rawExpression);
+        switch (expression)
+        {
+            case ArrowFunctionSyntax arrow:
+                if (arrow.TypeParameters.Count != 0)
+                {
+                    return false;
+                }
+
+                if (arrow.Parameters.Any(static parameter => parameter.Type is null))
+                {
+                    return true;
+                }
+
+                return arrow.ReturnType is null &&
+                    arrow.Body is ExpressionSyntax arrowBody &&
+                    IsContextSensitiveArgument(arrowBody, depth + 1);
+            case FunctionExpressionSyntax function:
+                var functionDeclaration = function.Declaration;
+                if (functionDeclaration.TypeParameters.Count != 0)
+                {
+                    return false;
+                }
+
+                if (functionDeclaration.Parameters.Any(static parameter => parameter.Type is null))
+                {
+                    return true;
+                }
+
+                return functionDeclaration.ReturnType is null &&
+                    StatementContainsContextSensitiveReturn(functionDeclaration.Body, depth + 1);
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment when IsContextSensitiveArgument(assignment.Initializer, depth + 1):
+                            return true;
+                        case MethodDeclarationSyntax method:
+                            if (method.TypeParameters.Count == 0 &&
+                                (method.Parameters.Any(static parameter => parameter.Type is null) ||
+                                 method.ReturnType is null && StatementContainsContextSensitiveReturn(method.Body, depth + 1)))
+                            {
+                                return true;
+                            }
+
+                            break;
+                    }
+                }
+
+                return false;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                return arrayLiteral.Elements.Any(element => element switch
+                {
+                    SpreadElementSyntax spread => IsContextSensitiveArgument(spread.Expression, depth + 1),
+                    OmittedExpressionSyntax => false,
+                    _ => IsContextSensitiveArgument(element, depth + 1),
+                });
+            case ConditionalExpressionSyntax conditional:
+                return IsContextSensitiveArgument(conditional.WhenTrue, depth + 1) ||
+                    IsContextSensitiveArgument(conditional.WhenFalse, depth + 1);
+            case BinaryExpressionSyntax binary when binary.OperatorToken is
+                SyntaxKind.BarBarToken or SyntaxKind.QuestionQuestionToken:
+                return IsContextSensitiveArgument(binary.Left, depth + 1) ||
+                    IsContextSensitiveArgument(binary.Right, depth + 1);
+            case SpreadElementSyntax spreadElement:
+                return IsContextSensitiveArgument(spreadElement.Expression, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    private static bool StatementContainsContextSensitiveReturn(StatementSyntax? statement, int depth)
+    {
+        if (statement is null || depth > 32)
+        {
+            return false;
+        }
+
+        switch (statement)
+        {
+            case ReturnStatementSyntax { Expression: { } expression }:
+                return IsContextSensitiveArgument(expression, depth + 1);
+            case BlockSyntax block:
+                return block.Statements.Any(child => StatementContainsContextSensitiveReturn(child, depth + 1));
+            case IfStatementSyntax ifStatement:
+                return StatementContainsContextSensitiveReturn(ifStatement.ThenStatement, depth + 1) ||
+                    StatementContainsContextSensitiveReturn(ifStatement.ElseStatement, depth + 1);
+            case WhileStatementSyntax whileStatement:
+                return StatementContainsContextSensitiveReturn(whileStatement.Statement, depth + 1);
+            case ForStatementSyntax forStatement:
+                return StatementContainsContextSensitiveReturn(forStatement.Statement, depth + 1);
+            case ForInStatementSyntax forInStatement:
+                return StatementContainsContextSensitiveReturn(forInStatement.Statement, depth + 1);
+            case ForOfStatementSyntax forOfStatement:
+                return StatementContainsContextSensitiveReturn(forOfStatement.Statement, depth + 1);
+            case DoStatementSyntax doStatement:
+                return StatementContainsContextSensitiveReturn(doStatement.Statement, depth + 1);
+            case LabeledStatementSyntax labeledStatement:
+                return StatementContainsContextSensitiveReturn(labeledStatement.Statement, depth + 1);
+            case WithStatementSyntax withStatement:
+                return StatementContainsContextSensitiveReturn(withStatement.Statement, depth + 1);
+            case SwitchStatementSyntax switchStatement:
+                return switchStatement.Clauses.Any(clause =>
+                    clause.Statements.Any(child => StatementContainsContextSensitiveReturn(child, depth + 1)));
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsSingleGenericCallSignatureValue(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            FunctionType function => function.TypeParameters.Count > 0,
+            ConstructorType constructor => constructor.TypeParameters.Count > 0,
+            ObjectType { CallSignatures.Count: 1 } callable => callable.CallSignatures[0].TypeParameters.Count > 0,
+            ObjectType { ConstructSignatures.Count: 1 } constructable => constructable.ConstructSignatures[0].TypeParameters.Count > 0,
+            _ => false,
+        };
+    }
+
+    private static bool HasNonGenericContextualSignature(TsType rawParameterType)
+    {
+        var parameterType = TypeRelations.Materialize(rawParameterType);
+        if (parameterType is TypeParameterType { Constraint: { } constraint })
+        {
+            parameterType = TypeRelations.Materialize(constraint);
+        }
+
+        return parameterType switch
+        {
+            FunctionType function => function.TypeParameters.Count == 0,
+            ConstructorType constructor => constructor.TypeParameters.Count == 0,
+            ObjectType { CallSignatures.Count: 1 } callable => callable.CallSignatures[0].TypeParameters.Count == 0,
+            ObjectType { ConstructSignatures.Count: 1 } constructable => constructable.ConstructSignatures[0].TypeParameters.Count == 0,
+            _ => false,
+        };
+    }
+
+    private static bool IsTypeParameterAtTopLevel(TsType? rawType, TypeParameterType target, int depth = 0)
+    {
+        if (rawType is null || depth > 4)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TypeParameterType parameter && ReferenceEquals(parameter.Identity, target.Identity))
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(member => IsTypeParameterAtTopLevel(member, target, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member => IsTypeParameterAtTopLevel(member, target, depth + 1)),
+            ConditionalType conditional =>
+                (conditional.ResolvedTrueType is { } trueType && IsTypeParameterAtTopLevel(trueType, target, depth + 1)) ||
+                (conditional.ResolvedFalseType is { } falseType && IsTypeParameterAtTopLevel(falseType, target, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private bool IsFirstPassArgumentAssignable(ParameterType parameter, TsType rawArgumentType, TsType rawTarget)
+    {
+        var argumentType = TypeRelations.Materialize(rawArgumentType);
+        var target = TypeRelations.Materialize(rawTarget);
+        return AcceptsOptionalUndefinedArgument(parameter, argumentType, target) ||
+            IsAssignableToConsideringUnconstrainedTypeParameter(argumentType, target) ||
+            AreKnownIdentical(argumentType, target) ||
+            IsGenericFunctionAssignableToTarget(argumentType, target) ||
+            IsDiscriminatedObjectAssignableToUnion(argumentType, target);
+    }
+
+    private bool TryPreInferFirstPassArguments(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        TsType returnType,
+        IReadOnlyList<ExpressionSyntax> arguments,
+        Dictionary<object, TsType> baseMapping,
+        out Dictionary<object, TsType> firstPassMapping,
+        out HashSet<int> excludedArguments,
+        out bool firstPassApplicable)
+    {
+        firstPassMapping = new Dictionary<object, TsType>(baseMapping, ReferenceEqualityComparer.Instance);
+        excludedArguments = [];
+        firstPassApplicable = true;
+        if (baseMapping.Count >= typeParameters.Count)
+        {
+            return false;
+        }
+
+        var candidateMapping = new Dictionary<object, TsType>(baseMapping, ReferenceEqualityComparer.Instance);
+        var state = new InferenceState(
+            candidateMapping,
+            typeParameters,
+            stepBudget: 8192,
+            collectCandidates: true);
+        var includedArgumentTypes = new Dictionary<int, TsType>();
+        var foundExcludedArgument = false;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var parameter = i < parameters.Count ? parameters[i] : null;
+            if (parameter is null || parameter.IsRest)
+            {
+                return false;
+            }
+
+            if (IsContextSensitiveArgument(arguments[i]))
+            {
+                excludedArguments.Add(i);
+                foundExcludedArgument = true;
+                continue;
+            }
+
+            TsType argumentType;
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                argumentType = CheckExpression(arguments[i]);
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+            }
+
+            if (IsSingleGenericCallSignatureValue(argumentType) &&
+                HasNonGenericContextualSignature(parameter.Type))
+            {
+                // Provenance: upstream instantiateTypeWithSingleGenericCallSignature with
+                // CheckModeSkipGenericFunctions returns the non-inferrable anyFunctionType.
+                excludedArguments.Add(i);
+                foundExcludedArgument = true;
+                continue;
+            }
+
+            state.Visited.Clear();
+            state.ActiveChecks.Clear();
+            InferTypeArgumentsCore(parameter.Type, argumentType, state, 0);
+            includedArgumentTypes[i] = argumentType;
+        }
+
+        if (!foundExcludedArgument)
+        {
+            return false;
+        }
+
+        state.FinalizeCollectedCandidates(returnType, firstPassMapping);
+
+        var completedMapping = new Dictionary<object, TsType>(
+            firstPassMapping,
+            ReferenceEqualityComparer.Instance);
+        CompleteGenericMapping(completedMapping, typeParameters);
+        foreach (var pair in includedArgumentTypes)
+        {
+            var parameter = parameters[pair.Key];
+            var target = TypeRelations.Materialize(
+                TypeRelations.Substitute(parameter.Type, completedMapping));
+            if (!IsFirstPassArgumentAssignable(parameter, pair.Value, target))
+            {
+                firstPassApplicable = false;
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    private static void WidenFixedTypeParametersInContext(
+        TsType rawContextType,
+        Dictionary<object, TsType> mapping,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (mapping.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var typeParameter in typeParameters)
+        {
+            if (!mapping.TryGetValue(typeParameter.Identity, out var value) ||
+                !ContainsAnyTypeParameterIdentityCore(
+                    rawContextType,
+                    candidate => ReferenceEquals(candidate, typeParameter.Identity),
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0))
+            {
+                continue;
+            }
+
+            var widened = WidenType(value);
+            if (!ReferenceEquals(widened, value))
+            {
+                mapping[typeParameter.Identity] = widened;
+            }
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // inferSignatureInstantiationForOverloadFailure. When overload resolution fails, type
+    // arguments are re-inferred while skipping context-sensitive and generic-function
+    // arguments; unmapped type parameters then fall back to unknown/default.
+    private Dictionary<object, TsType>? InferFallbackTypeArguments(
+        FunctionType function,
+        IReadOnlyList<ExpressionSyntax> argumentExpressions,
+        IReadOnlyList<TsType> argumentTypes)
+    {
+        if (function.TypeParameters.Count == 0 ||
+            function.Parameters.LastOrDefault()?.IsRest == true ||
+            argumentExpressions.Count != argumentTypes.Count ||
+            argumentExpressions.Any(static argument => argument is SpreadElementSyntax))
+        {
+            return null;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        var state = new InferenceState(
+            mapping,
+            function.TypeParameters,
+            stepBudget: 8192,
+            collectCandidates: true);
+        var foundSkippedArgument = false;
+        for (var i = 0; i < argumentExpressions.Count && i < function.Parameters.Count; i++)
+        {
+            var parameter = function.Parameters[i];
+            if (IsContextSensitiveArgument(argumentExpressions[i]))
+            {
+                foundSkippedArgument = true;
+                continue;
+            }
+
+            var argumentType = argumentTypes[i];
+            if (IsSingleGenericCallSignatureValue(argumentType) &&
+                HasNonGenericContextualSignature(parameter.Type))
+            {
+                foundSkippedArgument = true;
+                continue;
+            }
+
+            state.Visited.Clear();
+            state.ActiveChecks.Clear();
+            InferTypeArgumentsCore(parameter.Type, argumentType, state, 0);
+        }
+
+        if (!foundSkippedArgument)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        state.FinalizeCollectedCandidates(function.ReturnType, result);
+        CompleteGenericMapping(result, function.TypeParameters);
+        return result;
     }
 
     private static void InferArgumentTypeArguments(
@@ -6550,7 +7124,19 @@ public sealed partial class Checker
             returnType = SubstituteFunctionResultType(returnType, returnMapping);
         }
 
-        CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode);
+        var argumentsMatched = CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode);
+        if (!argumentsMatched &&
+            function.TypeParameters.Count > 0 &&
+            explicitTypeArguments.Count == 0 &&
+            InferFallbackTypeArguments(function, argumentExpressions, argumentTypes) is { } fallbackMapping)
+        {
+            // Provenance: pinned typescript-go getCandidateForOverloadFailure ->
+            // inferSignatureInstantiationForOverloadFailure. A failed generic call reports
+            // diagnostics against the inferred candidate, while its expression type comes
+            // from a re-inference that skips context-sensitive and generic-function arguments.
+            returnType = SubstituteFunctionResultType(function.ReturnType, fallbackMapping);
+        }
+
         return returnType;
     }
 
@@ -7625,19 +8211,26 @@ public sealed partial class Checker
 
         private readonly Dictionary<object, TypeParameterType> _targetParameters = new(ReferenceEqualityComparer.Instance);
 
+        private readonly Dictionary<object, InferenceCandidateSet>? _candidateSets;
+
         public InferenceState(
             Dictionary<object, TsType> mapping,
             IReadOnlyList<TypeParameterType> typeParameters,
             int stepBudget,
             bool preserveGenericFunctionParameters = false,
             bool deferWidening = false,
-            InferencePriority priority = InferencePriority.None)
+            InferencePriority priority = InferencePriority.None,
+            bool collectCandidates = false)
         {
             Mapping = mapping;
             _targetParameterList = typeParameters;
             PreserveGenericFunctionParameters = preserveGenericFunctionParameters;
             DeferWidening = deferWidening;
             Priority = priority;
+            if (collectCandidates)
+            {
+                _candidateSets = new Dictionary<object, InferenceCandidateSet>(ReferenceEqualityComparer.Instance);
+            }
             TargetIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             foreach (var parameter in typeParameters)
             {
@@ -7669,6 +8262,8 @@ public sealed partial class Checker
         public bool PreserveGenericFunctionParameters { get; }
 
         public bool DeferWidening { get; }
+
+        public bool CollectsCandidates => _candidateSets is not null;
 
         /// <summary>
         /// Priority of the current inference traversal, mirroring upstream
@@ -7785,7 +8380,7 @@ public sealed partial class Checker
                 }
             }
 
-            if (!DeferWidening && !deferWidening &&
+            if (_candidateSets is null && !DeferWidening && !deferWidening &&
                 (argumentType is LiteralType || argumentType is ObjectType { Name: null }) &&
                 _targetParameters.TryGetValue(identity, out var targetParameter) &&
                 targetParameter.Constraint is null)
@@ -7793,8 +8388,78 @@ public sealed partial class Checker
                 argumentType = WidenType(argumentType);
             }
 
+            if (_candidateSets is not null)
+            {
+                if (!_candidateSets.TryGetValue(identity, out var candidateSet))
+                {
+                    _candidateSets[identity] = candidateSet = new InferenceCandidateSet();
+                }
+
+                candidateSet.Add(argumentType, Priority);
+                return;
+            }
+
             Mapping[identity] = argumentType;
             _remainingTargets--;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes /
+        // getCovariantInference. Candidate targets accumulate every same-priority candidate
+        // instead of binding on the first one, and literal candidates widen only when the
+        // type parameter is fixed or is not at top level in the signature's return type.
+        public void FinalizeCollectedCandidates(
+            TsType? returnType,
+            Dictionary<object, TsType> destination,
+            bool fixedWiden = false)
+        {
+            if (_candidateSets is null)
+            {
+                return;
+            }
+
+            foreach (var pair in _candidateSets)
+            {
+                if (destination.ContainsKey(pair.Key) ||
+                    !_targetParameters.TryGetValue(pair.Key, out var targetParameter))
+                {
+                    continue;
+                }
+
+                var candidates = new List<TsType>();
+                foreach (var candidate in pair.Value.Candidates)
+                {
+                    if (!candidates.Any(existing =>
+                            ReferenceEquals(existing, candidate) || AreKnownIdentical(existing, candidate)))
+                    {
+                        candidates.Add(candidate);
+                    }
+                }
+
+                if (candidates.Count == 0)
+                {
+                    continue;
+                }
+
+                var primitiveConstraint = targetParameter.ActualConstraint is { } constraint &&
+                    IsLiteralLikeConstraint(TypeRelations.Materialize(constraint));
+                var widenLiterals = fixedWiden ||
+                    pair.Value.IsFixed ||
+                    !primitiveConstraint && !IsTypeParameterAtTopLevel(returnType, targetParameter);
+                var normalized = new List<TsType>(candidates.Count);
+                foreach (var candidate in candidates)
+                {
+                    var value = widenLiterals ? WidenType(candidate) : candidate;
+                    if (!normalized.Any(existing =>
+                            ReferenceEquals(existing, value) || AreKnownIdentical(existing, value)))
+                    {
+                        normalized.Add(value);
+                    }
+                }
+
+                destination[pair.Key] = InferencePriorityMasks.ImpliesCombination(pair.Value.Priority)
+                    ? CombineInferenceCandidatesAsUnion(normalized)
+                    : CombineInferenceCandidates(normalized);
+            }
         }
     }
 
@@ -10503,7 +11168,7 @@ public sealed partial class Checker
         return elementType;
     }
 
-    private void CheckArguments(
+    private bool CheckArguments(
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyList<TsType> argumentTypes,
         IReadOnlyList<ExpressionSyntax> argumentExpressions,
@@ -10512,11 +11177,13 @@ public sealed partial class Checker
         int mismatchCode,
         bool elaborateArrayLiterals = true)
     {
+        var hadError = false;
         var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
         {
+            hadError = true;
             if (argumentTypes.Count < required && hasRest)
             {
                 Report(calleeSpan, 2555, DiagnosticMessages.Format(2555, required, argumentTypes.Count));
@@ -10565,6 +11232,7 @@ public sealed partial class Checker
                 TypeRelations.Materialize(argumentTypes[i]) is ObjectType sourceObject)
             {
                 contextualError = ValidateObjectLiteralArgument(literal, sourceObject, targetObject);
+                hadError |= contextualError;
             }
 
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
@@ -10575,6 +11243,7 @@ public sealed partial class Checker
                 !AreKnownIdentical(argumentTypes[i], target) &&
                 !IsGenericFunctionAssignableToTarget(argumentTypes[i], target))
             {
+                hadError = true;
                 // Provenance: internal/checker/relater.go elaborateArrayLiteral. Fresh array
                 // literal arguments are reported at their mismatching elements instead of as
                 // a top-level TS2345 when the target is an array or tuple type.
@@ -10589,6 +11258,8 @@ public sealed partial class Checker
                 }
             }
         }
+
+        return !hadError;
     }
 
     private static bool IsDiscriminatedObjectAssignableToUnion(TsType rawSource, TsType rawTarget)
