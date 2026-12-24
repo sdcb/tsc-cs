@@ -26,6 +26,18 @@ public sealed class ForOfIterableElementWaveTests
               const text: string = value;
               void text;
             }
+
+            type Primitive = string | number | symbol | bigint | boolean | null | undefined;
+            declare const primitives: Set<Primitive>;
+            for (const key of primitives) {
+              if (typeof key === "string" || typeof key === "number" || typeof key === "symbol") {
+                const capture = () => {
+                  const propertyKey: PropertyKey = key;
+                  void propertyKey;
+                };
+                void capture;
+              }
+            }
             """);
 
         Assert.Equal([2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());

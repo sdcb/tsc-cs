@@ -2348,6 +2348,8 @@ public sealed partial class Checker
                     {
                         Type = type,
                         IsTypeResolved = true,
+                        IsConst = declarationList.DeclarationKind == SyntaxKind.ConstKeyword,
+                        DeclarationKind = declarationList.DeclarationKind,
                         VariableDeclaration = declaration,
                     };
                     DeclareLocal(symbol);
@@ -2421,6 +2423,8 @@ public sealed partial class Checker
                     {
                         Type = declaredType,
                         IsTypeResolved = true,
+                        IsConst = declarationList.DeclarationKind == SyntaxKind.ConstKeyword,
+                        DeclarationKind = declarationList.DeclarationKind,
                         VariableDeclaration = declaration,
                     };
                     DeclareLocal(symbol);
