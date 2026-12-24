@@ -3693,10 +3693,11 @@ public sealed class Parser
     {
         var start = _current.Start;
         Expect(SyntaxKind.OpenBraceToken, 1005, "'{' expected.");
-        if (At(SyntaxKind.OpenBracketToken) && PeekKind(1) == SyntaxKind.Identifier && PeekKind(2) == SyntaxKind.InKeyword ||
-            At(SyntaxKind.ReadonlyKeyword) && PeekKind(1) == SyntaxKind.OpenBracketToken && PeekKind(2) == SyntaxKind.Identifier && PeekKind(3) == SyntaxKind.InKeyword ||
-            At(SyntaxKind.PlusToken) && PeekKind(1) == SyntaxKind.ReadonlyKeyword && PeekKind(2) == SyntaxKind.OpenBracketToken && PeekKind(3) == SyntaxKind.Identifier && PeekKind(4) == SyntaxKind.InKeyword ||
-            At(SyntaxKind.MinusToken) && PeekKind(1) == SyntaxKind.ReadonlyKeyword && PeekKind(2) == SyntaxKind.OpenBracketToken && PeekKind(3) == SyntaxKind.Identifier && PeekKind(4) == SyntaxKind.InKeyword)
+        // Mirrors nextIsStartOfMappedType: contextual type keywords are identifiers here.
+        if (At(SyntaxKind.OpenBracketToken) && IsIdentifier(PeekKind(1)) && PeekKind(2) == SyntaxKind.InKeyword ||
+            At(SyntaxKind.ReadonlyKeyword) && PeekKind(1) == SyntaxKind.OpenBracketToken && IsIdentifier(PeekKind(2)) && PeekKind(3) == SyntaxKind.InKeyword ||
+            At(SyntaxKind.PlusToken) && PeekKind(1) == SyntaxKind.ReadonlyKeyword && PeekKind(2) == SyntaxKind.OpenBracketToken && IsIdentifier(PeekKind(3)) && PeekKind(4) == SyntaxKind.InKeyword ||
+            At(SyntaxKind.MinusToken) && PeekKind(1) == SyntaxKind.ReadonlyKeyword && PeekKind(2) == SyntaxKind.OpenBracketToken && IsIdentifier(PeekKind(3)) && PeekKind(4) == SyntaxKind.InKeyword)
         {
             return ParseMappedType(start);
         }

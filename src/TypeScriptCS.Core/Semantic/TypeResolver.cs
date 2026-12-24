@@ -1794,7 +1794,7 @@ public sealed class TypeResolver
 
     private static readonly IReadOnlyDictionary<string, TsType> EmptyEnvironment = ImmutableDictionary<string, TsType>.Empty;
     private readonly SourceText _source;
-    private readonly DiagnosticBag _diagnostics;
+    private DiagnosticBag _diagnostics;
     private readonly IReadOnlyDictionary<string, TypeSymbol> _types;
     private readonly IReadOnlyDictionary<string, ValueSymbol> _values;
     private readonly Func<ValueSymbol, TsType>? _resolveValueType;
@@ -1894,6 +1894,42 @@ public sealed class TypeResolver
             ImportTypeSyntax => ErrorType.Instance,
             _ => new OpaqueType(type.Text),
         };
+    }
+
+    // Grammar checks (for example TS2370) need the declared parameter type, but they
+    // must not introduce type-resolution diagnostics of their own. Swap in a throwaway
+    // bag so an unresolved type behaves like the checker's error type without leaking
+    // a second diagnostic for names that normal checking reports elsewhere.
+    internal TsType ResolveTypeForGrammarCheck(
+        TypeSyntax type,
+        IReadOnlyDictionary<string, TsType>? environment = null)
+    {
+        var previousDiagnostics = _diagnostics;
+        _diagnostics = new DiagnosticBag();
+        try
+        {
+            return ResolveType(type, environment);
+        }
+        finally
+        {
+            _diagnostics = previousDiagnostics;
+        }
+    }
+
+    internal IReadOnlyDictionary<string, TsType> CreateTypeArgumentMapForGrammarCheck(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? outerEnvironment = null)
+    {
+        var previousDiagnostics = _diagnostics;
+        _diagnostics = new DiagnosticBag();
+        try
+        {
+            return CreateTypeArgumentMap(parameters, outerEnvironment);
+        }
+        finally
+        {
+            _diagnostics = previousDiagnostics;
+        }
     }
 
     private static TsType ResolveReadonlyType(TsType type) => type switch

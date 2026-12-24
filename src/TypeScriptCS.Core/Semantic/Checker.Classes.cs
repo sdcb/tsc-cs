@@ -1,5 +1,6 @@
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
+using TypeScriptCS.Text;
 
 namespace TypeScriptCS.Semantic;
 
@@ -17,6 +18,7 @@ public sealed partial class Checker
     {
         CheckInterfaceImplicitAnyDeclarations(_sourceFile.Statements);
         CheckForInOfTypeAnnotationGrammar(_sourceFile.Statements);
+        CheckDeclarationGrammar(_sourceFile.Statements);
 
         if (_module?.IsDeclarationFile == true ||
             _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
@@ -2637,5 +2639,1131 @@ public sealed partial class Checker
 
                 break;
         }
+    }
+
+    private static readonly ArrayType AnyReadonlyArrayType = new(PrimitiveType.Any, isReadonly: true);
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkTypeNameIsReserved,
+    // checkParameter/checkVariableLikeDeclaration, and internal/checker/grammarchecks.go
+    // checkGrammarParameterList. This pass lives here because Checker.cs is in another
+    // workstream's write domain; it is still skipped for files with parse diagnostics because
+    // Compilation does not run the checker for syntax-error modules.
+    private static bool IsReservedTypeName(string name) => name is
+        "any" or "unknown" or "never" or "number" or "bigint" or "boolean" or
+        "string" or "symbol" or "void" or "object" or "undefined";
+
+    private void CheckReservedTypeName(IdentifierNameSyntax? name, int code)
+    {
+        if (name is not null && IsReservedTypeName(name.Value))
+        {
+            Report(name.Span, code, DiagnosticMessages.Format(code, name.Value));
+        }
+    }
+
+    private void CheckDeclarationGrammar(IReadOnlyList<StatementSyntax> statements)
+    {
+        CheckStatementsGrammar(statements, EmptyTypeEnvironment, []);
+    }
+
+    private void CheckStatementsGrammar(
+        IReadOnlyList<StatementSyntax> statements,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        for (var i = 0; i < statements.Count; i++)
+        {
+            CheckStatementGrammar(statements[i], environment, namespacePath);
+        }
+    }
+
+    private void CheckStatementGrammar(
+        StatementSyntax statement,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        switch (statement)
+        {
+            case BlockSyntax block:
+                CheckStatementsGrammar(block.Statements, environment, namespacePath);
+                break;
+            case VariableStatementSyntax variableStatement:
+                CheckDecoratorsGrammar(variableStatement.Decorators, environment, namespacePath);
+                CheckVariableDeclarationListGrammar(variableStatement.DeclarationList, environment, namespacePath);
+                break;
+            case ExpressionStatementSyntax expressionStatement:
+                CheckExpressionGrammar(expressionStatement.Expression, environment, namespacePath);
+                break;
+            case ReturnStatementSyntax { Expression: { } returnExpression }:
+                CheckExpressionGrammar(returnExpression, environment, namespacePath);
+                break;
+            case IfStatementSyntax ifStatement:
+                CheckExpressionGrammar(ifStatement.Condition, environment, namespacePath);
+                CheckStatementGrammar(ifStatement.ThenStatement, environment, namespacePath);
+                if (ifStatement.ElseStatement is not null)
+                {
+                    CheckStatementGrammar(ifStatement.ElseStatement, environment, namespacePath);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                CheckExpressionGrammar(whileStatement.Condition, environment, namespacePath);
+                CheckStatementGrammar(whileStatement.Statement, environment, namespacePath);
+                break;
+            case ForStatementSyntax forStatement:
+                if (forStatement.InitializerDeclaration is not null)
+                {
+                    CheckVariableDeclarationListGrammar(forStatement.InitializerDeclaration, environment, namespacePath);
+                }
+
+                if (forStatement.InitializerExpression is not null)
+                {
+                    CheckExpressionGrammar(forStatement.InitializerExpression, environment, namespacePath);
+                }
+
+                if (forStatement.Condition is not null)
+                {
+                    CheckExpressionGrammar(forStatement.Condition, environment, namespacePath);
+                }
+
+                if (forStatement.Incrementor is not null)
+                {
+                    CheckExpressionGrammar(forStatement.Incrementor, environment, namespacePath);
+                }
+
+                CheckStatementGrammar(forStatement.Statement, environment, namespacePath);
+                break;
+            case ForInStatementSyntax forInStatement:
+                if (forInStatement.InitializerDeclaration is not null)
+                {
+                    CheckVariableDeclarationListGrammar(forInStatement.InitializerDeclaration, environment, namespacePath);
+                }
+
+                if (forInStatement.InitializerExpression is not null)
+                {
+                    CheckExpressionGrammar(forInStatement.InitializerExpression, environment, namespacePath);
+                }
+
+                CheckExpressionGrammar(forInStatement.Expression, environment, namespacePath);
+                CheckStatementGrammar(forInStatement.Statement, environment, namespacePath);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                if (forOfStatement.InitializerDeclaration is not null)
+                {
+                    CheckVariableDeclarationListGrammar(forOfStatement.InitializerDeclaration, environment, namespacePath);
+                }
+
+                if (forOfStatement.InitializerExpression is not null)
+                {
+                    CheckExpressionGrammar(forOfStatement.InitializerExpression, environment, namespacePath);
+                }
+
+                CheckExpressionGrammar(forOfStatement.Expression, environment, namespacePath);
+                CheckStatementGrammar(forOfStatement.Statement, environment, namespacePath);
+                break;
+            case DoStatementSyntax doStatement:
+                CheckStatementGrammar(doStatement.Statement, environment, namespacePath);
+                CheckExpressionGrammar(doStatement.Condition, environment, namespacePath);
+                break;
+            case ThrowStatementSyntax throwStatement:
+                CheckExpressionGrammar(throwStatement.Expression, environment, namespacePath);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CheckStatementGrammar(labeledStatement.Statement, environment, namespacePath);
+                break;
+            case WithStatementSyntax withStatement:
+                CheckExpressionGrammar(withStatement.Expression, environment, namespacePath);
+                CheckStatementGrammar(withStatement.Statement, environment, namespacePath);
+                break;
+            case SwitchStatementSyntax switchStatement:
+                CheckExpressionGrammar(switchStatement.Expression, environment, namespacePath);
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    if (clause is CaseClauseSyntax caseClause)
+                    {
+                        CheckExpressionGrammar(caseClause.Expression, environment, namespacePath);
+                    }
+
+                    CheckStatementsGrammar(clause.Statements, environment, namespacePath);
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                CheckStatementsGrammar(tryStatement.TryBlock.Statements, environment, namespacePath);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    if (catchClause.VariableDeclaration is { } catchDeclaration)
+                    {
+                        CheckVariableDeclarationGrammar(catchDeclaration, environment, namespacePath);
+                    }
+
+                    CheckStatementsGrammar(catchClause.Block.Statements, environment, namespacePath);
+                }
+
+                if (tryStatement.FinallyBlock is not null)
+                {
+                    CheckStatementsGrammar(tryStatement.FinallyBlock.Statements, environment, namespacePath);
+                }
+
+                break;
+            case FunctionDeclarationSyntax functionDeclaration:
+                CheckFunctionDeclarationGrammar(functionDeclaration, environment, namespacePath);
+                break;
+            case ClassDeclarationSyntax classDeclaration:
+                CheckClassLikeGrammar(
+                    classDeclaration.Name,
+                    classDeclaration.TypeParameters,
+                    classDeclaration.HeritageClauses,
+                    classDeclaration.Members,
+                    classDeclaration.Decorators,
+                    environment,
+                    namespacePath);
+                break;
+            case InterfaceDeclarationSyntax interfaceDeclaration:
+                CheckReservedTypeName(interfaceDeclaration.Name, 2427);
+                CheckDecoratorsGrammar(interfaceDeclaration.Decorators, environment, namespacePath);
+                var interfaceEnvironment = CheckTypeParametersGrammar(
+                    interfaceDeclaration.TypeParameters,
+                    environment,
+                    namespacePath);
+                foreach (var extendedType in interfaceDeclaration.Extends)
+                {
+                    CheckTypeGrammar(extendedType, interfaceEnvironment, namespacePath);
+                }
+
+                foreach (var member in interfaceDeclaration.Members)
+                {
+                    CheckTypeElementGrammar(member, interfaceEnvironment, namespacePath);
+                }
+
+                break;
+            case TypeAliasDeclarationSyntax typeAlias:
+                CheckReservedTypeName(typeAlias.Name, 2457);
+                CheckDecoratorsGrammar(typeAlias.Decorators, environment, namespacePath);
+                var typeAliasEnvironment = CheckTypeParametersGrammar(
+                    typeAlias.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckTypeGrammar(typeAlias.Type, typeAliasEnvironment, namespacePath);
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                CheckReservedTypeName(enumDeclaration.Name, 2431);
+                CheckDecoratorsGrammar(enumDeclaration.Decorators, environment, namespacePath);
+                foreach (var member in enumDeclaration.Members)
+                {
+                    if (member.Initializer is not null)
+                    {
+                        CheckExpressionGrammar(member.Initializer, environment, namespacePath);
+                    }
+                }
+
+                break;
+            case ModuleDeclarationSyntax moduleDeclaration:
+                CheckDecoratorsGrammar(moduleDeclaration.Decorators, environment, namespacePath);
+                var nestedNamespacePath = moduleDeclaration.Name is IdentifierNameSyntax moduleName
+                    ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
+                    : namespacePath;
+                var pushedScopes = nestedNamespacePath.Count == 0
+                    ? 0
+                    : _resolver.PushNamespaceScopes(nestedNamespacePath);
+                try
+                {
+                    if (moduleDeclaration.ModuleBlock is { } moduleBlock)
+                    {
+                        CheckStatementsGrammar(moduleBlock.Statements, environment, nestedNamespacePath);
+                    }
+                    else if (moduleDeclaration.Body is StatementSyntax nestedStatement)
+                    {
+                        CheckStatementGrammar(nestedStatement, environment, nestedNamespacePath);
+                    }
+                }
+                finally
+                {
+                    if (pushedScopes > 0)
+                    {
+                        _resolver.PopNamespaceScopes(pushedScopes);
+                    }
+                }
+
+                break;
+            case ImportEqualsDeclarationSyntax importEquals:
+                CheckDecoratorsGrammar(importEquals.Decorators, environment, namespacePath);
+                if (importEquals.ModuleReference is ExternalModuleReferenceSyntax externalReference)
+                {
+                    CheckExpressionGrammar(externalReference.Expression, environment, namespacePath);
+                }
+
+                break;
+            case ExportAssignmentSyntax exportAssignment:
+                CheckExpressionGrammar(exportAssignment.Expression, environment, namespacePath);
+                break;
+        }
+    }
+
+    private void CheckVariableDeclarationListGrammar(
+        VariableDeclarationListSyntax declarationList,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        foreach (var declaration in declarationList.Declarations)
+        {
+            CheckVariableDeclarationGrammar(declaration, environment, namespacePath);
+        }
+    }
+
+    private void CheckVariableDeclarationGrammar(
+        VariableDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        CheckNameGrammar(declaration.Name, environment, namespacePath);
+        if (declaration.Type is not null)
+        {
+            CheckTypeGrammar(declaration.Type, environment, namespacePath);
+        }
+
+        if (declaration.Initializer is not null)
+        {
+            CheckExpressionGrammar(declaration.Initializer, environment, namespacePath);
+        }
+    }
+
+    private void CheckDecoratorsGrammar(
+        IReadOnlyList<DecoratorSyntax> decorators,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        for (var i = 0; i < decorators.Count; i++)
+        {
+            CheckExpressionGrammar(decorators[i].Expression, environment, namespacePath);
+        }
+    }
+
+    private void CheckNameGrammar(
+        NameSyntax name,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        switch (name)
+        {
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    CheckBindingElementGrammar(element, environment, namespacePath);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    CheckBindingElementGrammar(element, environment, namespacePath);
+                }
+
+                break;
+            case ComputedPropertyNameSyntax computedName:
+                CheckExpressionGrammar(computedName.Expression, environment, namespacePath);
+                break;
+            case QualifiedNameSyntax qualifiedName:
+                CheckNameGrammar(qualifiedName.Left, environment, namespacePath);
+                break;
+        }
+    }
+
+    private void CheckBindingElementGrammar(
+        BindingElementSyntax element,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (element.PropertyName is not null)
+        {
+            CheckNameGrammar(element.PropertyName, environment, namespacePath);
+        }
+
+        CheckNameGrammar(element.Name, environment, namespacePath);
+        if (element.Initializer is not null)
+        {
+            CheckExpressionGrammar(element.Initializer, environment, namespacePath);
+        }
+    }
+
+    private IReadOnlyDictionary<string, TsType> CheckTypeParametersGrammar(
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        IReadOnlyDictionary<string, TsType> outerEnvironment,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return outerEnvironment;
+        }
+
+        var environment = _resolver.CreateTypeArgumentMapForGrammarCheck(typeParameters, outerEnvironment);
+        foreach (var typeParameter in typeParameters)
+        {
+            CheckReservedTypeName(typeParameter.Name, 2368);
+            if (typeParameter.Constraint is not null)
+            {
+                CheckTypeGrammar(typeParameter.Constraint, environment, namespacePath);
+            }
+
+            if (typeParameter.Default is not null)
+            {
+                CheckTypeGrammar(typeParameter.Default, environment, namespacePath);
+            }
+        }
+
+        return environment;
+    }
+
+    private void CheckFunctionDeclarationGrammar(
+        FunctionDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        CheckDecoratorsGrammar(declaration.Decorators, environment, namespacePath);
+        var functionEnvironment = CheckTypeParametersGrammar(
+            declaration.TypeParameters,
+            environment,
+            namespacePath);
+        CheckParametersGrammar(
+            declaration.Parameters,
+            hasBody: declaration.Body is not null,
+            functionEnvironment,
+            namespacePath);
+        if (declaration.ReturnType is not null)
+        {
+            CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath);
+        }
+
+        if (declaration.Body is not null)
+        {
+            CheckStatementsGrammar(declaration.Body.Statements, functionEnvironment, namespacePath);
+        }
+    }
+
+    private void CheckParametersGrammar(
+        IReadOnlyList<ParameterSyntax> parameters,
+        bool hasBody,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        var restNotLastReported = false;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            if (parameter.IsRest && i != parameters.Count - 1 && !restNotLastReported)
+            {
+                Report(
+                    GetRestParameterDotDotDotSpan(parameter),
+                    1014,
+                    DiagnosticMessages.Format(1014));
+                restNotLastReported = true;
+            }
+
+            if (parameter.Initializer is not null && !hasBody)
+            {
+                Report(parameter.Span, 2371, DiagnosticMessages.Format(2371));
+            }
+
+            if (parameter.IsRest &&
+                parameter.Name is not (ObjectBindingPatternSyntax or ArrayBindingPatternSyntax) &&
+                parameter.Type is not null)
+            {
+                var parameterType = _resolver.ResolveTypeForGrammarCheck(parameter.Type, environment);
+                if (!TypeRelations.IsAssignableTo(
+                        TypeRelations.Materialize(parameterType),
+                        AnyReadonlyArrayType))
+                {
+                    Report(parameter.Span, 2370, DiagnosticMessages.Format(2370));
+                }
+            }
+
+            CheckDecoratorsGrammar(parameter.Decorators, environment, namespacePath);
+            CheckNameGrammar(parameter.Name, environment, namespacePath);
+            if (parameter.Type is not null)
+            {
+                CheckTypeGrammar(parameter.Type, environment, namespacePath);
+            }
+
+            if (parameter.Initializer is not null)
+            {
+                CheckExpressionGrammar(parameter.Initializer, environment, namespacePath);
+            }
+        }
+    }
+
+    private static TextSpan GetRestParameterDotDotDotSpan(ParameterSyntax parameter)
+    {
+        // TS1014 is reported on DotDotDotToken, while TS2370/TS2371 start at the parameter node.
+        var searchStart = parameter.Span.Start;
+        var searchEnd = parameter.Name.Span.Start;
+        if (searchEnd > searchStart)
+        {
+            var prefix = parameter.Source.ToString(TextSpan.FromBounds(searchStart, searchEnd));
+            var index = prefix.LastIndexOf("...", StringComparison.Ordinal);
+            if (index >= 0)
+            {
+                return new TextSpan(searchStart + index, 3);
+            }
+        }
+
+        return parameter.Span;
+    }
+
+    private void CheckClassLikeGrammar(
+        IdentifierNameSyntax? name,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+        IReadOnlyList<ClassElementSyntax> members,
+        IReadOnlyList<DecoratorSyntax> decorators,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        CheckReservedTypeName(name, 2414);
+        CheckDecoratorsGrammar(decorators, environment, namespacePath);
+        var classEnvironment = CheckTypeParametersGrammar(typeParameters, environment, namespacePath);
+        foreach (var heritageClause in heritageClauses)
+        {
+            foreach (var heritageType in heritageClause.Types)
+            {
+                CheckExpressionGrammar(heritageType.Expression, classEnvironment, namespacePath);
+                foreach (var typeArgument in heritageType.TypeArguments)
+                {
+                    CheckTypeGrammar(typeArgument, classEnvironment, namespacePath);
+                }
+            }
+        }
+
+        foreach (var member in members)
+        {
+            CheckClassElementGrammar(member, classEnvironment, namespacePath);
+        }
+    }
+
+    private void CheckClassElementGrammar(
+        ClassElementSyntax member,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        switch (member)
+        {
+            case ConstructorDeclarationSyntax constructorDeclaration:
+                CheckDecoratorsGrammar(constructorDeclaration.Decorators, environment, namespacePath);
+                var constructorEnvironment = CheckTypeParametersGrammar(
+                    constructorDeclaration.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    constructorDeclaration.Parameters,
+                    hasBody: constructorDeclaration.Body is not null,
+                    constructorEnvironment,
+                    namespacePath);
+                if (constructorDeclaration.ReturnType is not null)
+                {
+                    CheckTypeGrammar(constructorDeclaration.ReturnType, constructorEnvironment, namespacePath);
+                }
+
+                if (constructorDeclaration.Body is not null)
+                {
+                    CheckStatementsGrammar(
+                        constructorDeclaration.Body.Statements,
+                        constructorEnvironment,
+                        namespacePath);
+                }
+
+                break;
+            case MethodDeclarationSyntax methodDeclaration:
+                CheckDecoratorsGrammar(methodDeclaration.Decorators, environment, namespacePath);
+                CheckNameGrammar(methodDeclaration.Name, environment, namespacePath);
+                var methodEnvironment = CheckTypeParametersGrammar(
+                    methodDeclaration.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    methodDeclaration.Parameters,
+                    hasBody: methodDeclaration.Body is not null,
+                    methodEnvironment,
+                    namespacePath);
+                if (methodDeclaration.ReturnType is not null)
+                {
+                    CheckTypeGrammar(methodDeclaration.ReturnType, methodEnvironment, namespacePath);
+                }
+
+                if (methodDeclaration.Body is not null)
+                {
+                    CheckStatementsGrammar(methodDeclaration.Body.Statements, methodEnvironment, namespacePath);
+                }
+
+                break;
+            case GetAccessorDeclarationSyntax getterDeclaration:
+                CheckDecoratorsGrammar(getterDeclaration.Decorators, environment, namespacePath);
+                CheckNameGrammar(getterDeclaration.Name, environment, namespacePath);
+                CheckParametersGrammar(
+                    getterDeclaration.Parameters,
+                    hasBody: getterDeclaration.Body is not null,
+                    environment,
+                    namespacePath);
+                if (getterDeclaration.ReturnType is not null)
+                {
+                    CheckTypeGrammar(getterDeclaration.ReturnType, environment, namespacePath);
+                }
+
+                if (getterDeclaration.Body is not null)
+                {
+                    CheckStatementsGrammar(getterDeclaration.Body.Statements, environment, namespacePath);
+                }
+
+                break;
+            case SetAccessorDeclarationSyntax setterDeclaration:
+                CheckDecoratorsGrammar(setterDeclaration.Decorators, environment, namespacePath);
+                CheckNameGrammar(setterDeclaration.Name, environment, namespacePath);
+                CheckParametersGrammar(
+                    setterDeclaration.Parameters,
+                    hasBody: setterDeclaration.Body is not null,
+                    environment,
+                    namespacePath);
+                if (setterDeclaration.ReturnType is not null)
+                {
+                    CheckTypeGrammar(setterDeclaration.ReturnType, environment, namespacePath);
+                }
+
+                if (setterDeclaration.Body is not null)
+                {
+                    CheckStatementsGrammar(setterDeclaration.Body.Statements, environment, namespacePath);
+                }
+
+                break;
+            case PropertyDeclarationSyntax propertyDeclaration:
+                CheckDecoratorsGrammar(propertyDeclaration.Decorators, environment, namespacePath);
+                CheckNameGrammar(propertyDeclaration.Name, environment, namespacePath);
+                if (propertyDeclaration.Type is not null)
+                {
+                    CheckTypeGrammar(propertyDeclaration.Type, environment, namespacePath);
+                }
+
+                if (propertyDeclaration.Initializer is not null)
+                {
+                    CheckExpressionGrammar(propertyDeclaration.Initializer, environment, namespacePath);
+                }
+
+                break;
+            case ClassStaticBlockDeclarationSyntax staticBlock:
+                CheckDecoratorsGrammar(staticBlock.Decorators, environment, namespacePath);
+                CheckStatementsGrammar(staticBlock.Body.Statements, environment, namespacePath);
+                break;
+            case ClassIndexSignatureSyntax indexSignature:
+                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath);
+                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath);
+                break;
+        }
+    }
+
+    private void CheckTypeElementGrammar(
+        TypeElementSyntax member,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        switch (member)
+        {
+            case PropertySignatureSyntax propertySignature:
+                CheckNameGrammar(propertySignature.Name, environment, namespacePath);
+                if (propertySignature.Type is not null)
+                {
+                    CheckTypeGrammar(propertySignature.Type, environment, namespacePath);
+                }
+
+                break;
+            case MethodSignatureSyntax methodSignature:
+                CheckNameGrammar(methodSignature.Name, environment, namespacePath);
+                var methodEnvironment = CheckTypeParametersGrammar(
+                    methodSignature.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    methodSignature.Parameters,
+                    hasBody: false,
+                    methodEnvironment,
+                    namespacePath);
+                if (methodSignature.ReturnType is not null)
+                {
+                    CheckTypeGrammar(methodSignature.ReturnType, methodEnvironment, namespacePath);
+                }
+
+                break;
+            case CallSignatureSyntax callSignature:
+                var callEnvironment = CheckTypeParametersGrammar(
+                    callSignature.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    callSignature.Parameters,
+                    hasBody: false,
+                    callEnvironment,
+                    namespacePath);
+                if (callSignature.ReturnType is not null)
+                {
+                    CheckTypeGrammar(callSignature.ReturnType, callEnvironment, namespacePath);
+                }
+
+                break;
+            case ConstructSignatureSyntax constructSignature:
+                var constructEnvironment = CheckTypeParametersGrammar(
+                    constructSignature.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    constructSignature.Parameters,
+                    hasBody: false,
+                    constructEnvironment,
+                    namespacePath);
+                if (constructSignature.ReturnType is not null)
+                {
+                    CheckTypeGrammar(constructSignature.ReturnType, constructEnvironment, namespacePath);
+                }
+
+                break;
+            case IndexSignatureSyntax indexSignature:
+                CheckTypeGrammar(indexSignature.KeyType, environment, namespacePath);
+                CheckTypeGrammar(indexSignature.ValueType, environment, namespacePath);
+                break;
+        }
+    }
+
+    private void CheckTypeGrammar(
+        TypeSyntax type,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        switch (type)
+        {
+            case LiteralTypeSyntax literalType:
+                CheckExpressionGrammar(literalType.Literal, environment, namespacePath);
+                break;
+            case TypeReferenceSyntax typeReference:
+                CheckNameGrammar(typeReference.TypeName, environment, namespacePath);
+                foreach (var typeArgument in typeReference.TypeArguments)
+                {
+                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                }
+
+                break;
+            case ArrayTypeSyntax arrayType:
+                CheckTypeGrammar(arrayType.ElementType, environment, namespacePath);
+                break;
+            case TupleTypeSyntax tupleType:
+                foreach (var element in tupleType.Elements)
+                {
+                    CheckTypeGrammar(element, environment, namespacePath);
+                }
+
+                break;
+            case UnionTypeSyntax unionType:
+                foreach (var member in unionType.Types)
+                {
+                    CheckTypeGrammar(member, environment, namespacePath);
+                }
+
+                break;
+            case IntersectionTypeSyntax intersectionType:
+                foreach (var member in intersectionType.Types)
+                {
+                    CheckTypeGrammar(member, environment, namespacePath);
+                }
+
+                break;
+            case ParenthesizedTypeSyntax parenthesizedType:
+                CheckTypeGrammar(parenthesizedType.Type, environment, namespacePath);
+                break;
+            case ObjectTypeSyntax objectType:
+                foreach (var member in objectType.Members)
+                {
+                    CheckTypeElementGrammar(member, environment, namespacePath);
+                }
+
+                break;
+            case ConditionalTypeSyntax conditionalType:
+                CheckTypeGrammar(conditionalType.CheckType, environment, namespacePath);
+                CheckTypeGrammar(conditionalType.ExtendsType, environment, namespacePath);
+                CheckTypeGrammar(conditionalType.TrueType, environment, namespacePath);
+                CheckTypeGrammar(conditionalType.FalseType, environment, namespacePath);
+                break;
+            case InferTypeSyntax inferType:
+                CheckReservedTypeName(inferType.Name, 2368);
+                if (inferType.Constraint is not null)
+                {
+                    CheckTypeGrammar(inferType.Constraint, environment, namespacePath);
+                }
+
+                break;
+            case MappedTypeSyntax mappedType:
+                CheckReservedTypeName(mappedType.TypeParameterName, 2368);
+                CheckTypeGrammar(mappedType.Constraint, environment, namespacePath);
+                if (mappedType.NameType is not null)
+                {
+                    CheckTypeGrammar(mappedType.NameType, environment, namespacePath);
+                }
+
+                if (mappedType.Type is not null)
+                {
+                    CheckTypeGrammar(mappedType.Type, environment, namespacePath);
+                }
+
+                break;
+            case IndexedAccessTypeSyntax indexedAccessType:
+                CheckTypeGrammar(indexedAccessType.ObjectType, environment, namespacePath);
+                CheckTypeGrammar(indexedAccessType.IndexType, environment, namespacePath);
+                break;
+            case KeyOfTypeSyntax keyOfType:
+                CheckTypeGrammar(keyOfType.Type, environment, namespacePath);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CheckTypeGrammar(typeOperator.Type, environment, namespacePath);
+                break;
+            case TypeQuerySyntax typeQuery:
+                CheckNameGrammar(typeQuery.ExpressionName, environment, namespacePath);
+                foreach (var typeArgument in typeQuery.TypeArguments)
+                {
+                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                }
+
+                break;
+            case TypePredicateSyntax { Type: { } predicateType }:
+                CheckTypeGrammar(predicateType, environment, namespacePath);
+                break;
+            case FunctionTypeSyntax functionType:
+                var functionEnvironment = CheckTypeParametersGrammar(
+                    functionType.TypeParameters,
+                    environment,
+                    namespacePath);
+                CheckParametersGrammar(
+                    functionType.Parameters,
+                    hasBody: false,
+                    functionEnvironment,
+                    namespacePath);
+                if (functionType.ReturnType is not null)
+                {
+                    CheckTypeGrammar(functionType.ReturnType, functionEnvironment, namespacePath);
+                }
+
+                break;
+            case RestTypeSyntax restType:
+                CheckTypeGrammar(restType.Type, environment, namespacePath);
+                break;
+            case OptionalTypeSyntax optionalType:
+                CheckTypeGrammar(optionalType.Type, environment, namespacePath);
+                break;
+            case NamedTupleMemberSyntax namedTupleMember:
+                CheckTypeGrammar(namedTupleMember.Type, environment, namespacePath);
+                break;
+            case ImportTypeSyntax importType:
+                CheckTypeGrammar(importType.Argument, environment, namespacePath);
+                if (importType.Attributes is not null)
+                {
+                    CheckTypeGrammar(importType.Attributes, environment, namespacePath);
+                }
+
+                foreach (var typeArgument in importType.TypeArguments)
+                {
+                    CheckTypeGrammar(typeArgument, environment, namespacePath);
+                }
+
+                break;
+            case TemplateLiteralTypeSyntax templateLiteralType:
+                foreach (var span in templateLiteralType.Spans)
+                {
+                    CheckTypeGrammar(span.Type, environment, namespacePath);
+                }
+
+                break;
+        }
+    }
+
+    private void CheckExpressionGrammar(
+        ExpressionSyntax root,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath)
+    {
+        var stack = new Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)>();
+        stack.Push((root, environment));
+        while (stack.Count > 0)
+        {
+            var (expression, currentEnvironment) = stack.Pop();
+            switch (expression)
+            {
+                case IdentifierExpressionSyntax or LiteralExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or
+                    MetaPropertySyntax or RegularExpressionLiteralSyntax or OmittedExpressionSyntax or JsxTextSyntax or
+                    JsxOpeningFragmentSyntax or JsxClosingFragmentSyntax:
+                    break;
+                case ComputedPropertyNameSyntax computedName:
+                    stack.Push((computedName.Expression, currentEnvironment));
+                    break;
+                case ParenthesizedExpressionSyntax parenthesizedExpression:
+                    stack.Push((parenthesizedExpression.Expression, currentEnvironment));
+                    break;
+                case PrefixUnaryExpressionSyntax prefixUnaryExpression:
+                    stack.Push((prefixUnaryExpression.Operand, currentEnvironment));
+                    break;
+                case PostfixUnaryExpressionSyntax postfixUnaryExpression:
+                    stack.Push((postfixUnaryExpression.Operand, currentEnvironment));
+                    break;
+                case BinaryExpressionSyntax binaryExpression:
+                    stack.Push((binaryExpression.Right, currentEnvironment));
+                    stack.Push((binaryExpression.Left, currentEnvironment));
+                    break;
+                case AssignmentExpressionSyntax assignmentExpression:
+                    stack.Push((assignmentExpression.Right, currentEnvironment));
+                    stack.Push((assignmentExpression.Left, currentEnvironment));
+                    break;
+                case ConditionalExpressionSyntax conditionalExpression:
+                    stack.Push((conditionalExpression.WhenFalse, currentEnvironment));
+                    stack.Push((conditionalExpression.WhenTrue, currentEnvironment));
+                    stack.Push((conditionalExpression.Condition, currentEnvironment));
+                    break;
+                case CallExpressionSyntax callExpression:
+                    foreach (var typeArgument in callExpression.TypeArguments)
+                    {
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                    }
+
+                    for (var i = callExpression.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((callExpression.Arguments[i], currentEnvironment));
+                    }
+
+                    stack.Push((callExpression.Expression, currentEnvironment));
+                    break;
+                case NewExpressionSyntax newExpression:
+                    foreach (var typeArgument in newExpression.TypeArguments)
+                    {
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                    }
+
+                    for (var i = newExpression.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((newExpression.Arguments[i], currentEnvironment));
+                    }
+
+                    stack.Push((newExpression.Expression, currentEnvironment));
+                    break;
+                case PropertyAccessExpressionSyntax propertyAccess:
+                    stack.Push((propertyAccess.Expression, currentEnvironment));
+                    break;
+                case ElementAccessExpressionSyntax elementAccess:
+                    stack.Push((elementAccess.ArgumentExpression, currentEnvironment));
+                    stack.Push((elementAccess.Expression, currentEnvironment));
+                    break;
+                case ArrayLiteralExpressionSyntax arrayLiteral:
+                    for (var i = arrayLiteral.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((arrayLiteral.Elements[i], currentEnvironment));
+                    }
+
+                    break;
+                case ObjectLiteralExpressionSyntax objectLiteral:
+                    CheckObjectLiteralGrammar(objectLiteral, currentEnvironment, namespacePath, stack);
+                    break;
+                case TemplateExpressionSyntax templateExpression:
+                    for (var i = templateExpression.Spans.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((templateExpression.Spans[i].Expression, currentEnvironment));
+                    }
+
+                    break;
+                case TaggedTemplateExpressionSyntax taggedTemplate:
+                    foreach (var typeArgument in taggedTemplate.TypeArguments)
+                    {
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                    }
+
+                    stack.Push((taggedTemplate.Template, currentEnvironment));
+                    stack.Push((taggedTemplate.Tag, currentEnvironment));
+                    break;
+                case ArrowFunctionSyntax arrowFunction:
+                    var arrowEnvironment = CheckTypeParametersGrammar(
+                        arrowFunction.TypeParameters,
+                        currentEnvironment,
+                        namespacePath);
+                    CheckParametersGrammar(
+                        arrowFunction.Parameters,
+                        hasBody: true,
+                        arrowEnvironment,
+                        namespacePath);
+                    if (arrowFunction.ReturnType is not null)
+                    {
+                        CheckTypeGrammar(arrowFunction.ReturnType, arrowEnvironment, namespacePath);
+                    }
+
+                    if (arrowFunction.Body is BlockSyntax arrowBlock)
+                    {
+                        CheckStatementsGrammar(arrowBlock.Statements, arrowEnvironment, namespacePath);
+                    }
+                    else if (arrowFunction.Body is ExpressionSyntax arrowExpression)
+                    {
+                        stack.Push((arrowExpression, arrowEnvironment));
+                    }
+
+                    break;
+                case FunctionExpressionSyntax functionExpression:
+                    CheckFunctionDeclarationGrammar(functionExpression.Declaration, currentEnvironment, namespacePath);
+                    break;
+                case ClassExpressionSyntax classExpression:
+                    CheckClassLikeGrammar(
+                        classExpression.Name,
+                        classExpression.TypeParameters,
+                        classExpression.HeritageClauses,
+                        classExpression.Members,
+                        classExpression.Decorators,
+                        currentEnvironment,
+                        namespacePath);
+                    break;
+                case AsExpressionSyntax asExpression:
+                    CheckTypeGrammar(asExpression.Type, currentEnvironment, namespacePath);
+                    stack.Push((asExpression.Expression, currentEnvironment));
+                    break;
+                case NonNullExpressionSyntax nonNullExpression:
+                    stack.Push((nonNullExpression.Expression, currentEnvironment));
+                    break;
+                case InstantiationExpressionSyntax instantiationExpression:
+                    foreach (var typeArgument in instantiationExpression.TypeArguments)
+                    {
+                        CheckTypeGrammar(typeArgument, currentEnvironment, namespacePath);
+                    }
+
+                    stack.Push((instantiationExpression.Expression, currentEnvironment));
+                    break;
+                case TypeAssertionExpressionSyntax typeAssertion:
+                    CheckTypeGrammar(typeAssertion.Type, currentEnvironment, namespacePath);
+                    stack.Push((typeAssertion.Expression, currentEnvironment));
+                    break;
+                case YieldExpressionSyntax { Expression: { } yieldExpression }:
+                    stack.Push((yieldExpression, currentEnvironment));
+                    break;
+                case SpreadElementSyntax spreadElement:
+                    stack.Push((spreadElement.Expression, currentEnvironment));
+                    break;
+                case JsxAttributesSyntax jsxAttributes:
+                    CheckJsxAttributesGrammar(jsxAttributes, currentEnvironment, namespacePath, stack);
+                    break;
+                case JsxOpeningElementSyntax jsxOpeningElement:
+                    CheckJsxOpeningElementGrammar(jsxOpeningElement, currentEnvironment, namespacePath, stack);
+                    break;
+                case JsxSelfClosingElementSyntax jsxSelfClosingElement:
+                    CheckJsxOpeningElementGrammar(
+                        jsxSelfClosingElement.TagName,
+                        jsxSelfClosingElement.TypeArguments,
+                        jsxSelfClosingElement.Attributes,
+                        currentEnvironment,
+                        namespacePath,
+                        stack);
+                    break;
+                case JsxClosingElementSyntax jsxClosingElement:
+                    stack.Push((jsxClosingElement.TagName, currentEnvironment));
+                    break;
+                case JsxElementSyntax jsxElement:
+                    CheckJsxOpeningElementGrammar(jsxElement.OpeningElement, currentEnvironment, namespacePath, stack);
+                    for (var i = jsxElement.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((jsxElement.Children[i], currentEnvironment));
+                    }
+
+                    stack.Push((jsxElement.ClosingElement, currentEnvironment));
+                    break;
+                case JsxFragmentSyntax jsxFragment:
+                    for (var i = jsxFragment.Children.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push((jsxFragment.Children[i], currentEnvironment));
+                    }
+
+                    break;
+                case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                    stack.Push((jsxExpression, currentEnvironment));
+                    break;
+                case QualifiedNameSyntax qualifiedName:
+                    stack.Push((qualifiedName.Left, currentEnvironment));
+                    break;
+            }
+        }
+    }
+
+    private void CheckObjectLiteralGrammar(
+        ObjectLiteralExpressionSyntax objectLiteral,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+    {
+        foreach (var property in objectLiteral.Properties)
+        {
+            switch (property)
+            {
+                case PropertyAssignmentSyntax propertyAssignment:
+                    CheckNameGrammar(propertyAssignment.Name, environment, namespacePath);
+                    stack.Push((propertyAssignment.Initializer, environment));
+                    break;
+                case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                    stack.Push((shorthandInitializer, environment));
+                    break;
+                case SpreadAssignmentSyntax spreadAssignment:
+                    stack.Push((spreadAssignment.Expression, environment));
+                    break;
+                case ClassElementSyntax classElement:
+                    CheckClassElementGrammar(classElement, environment, namespacePath);
+                    break;
+            }
+        }
+    }
+
+    private void CheckJsxAttributesGrammar(
+        JsxAttributesSyntax attributes,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+    {
+        foreach (var property in attributes.Properties)
+        {
+            switch (property)
+            {
+                case JsxAttributeSyntax jsxAttribute:
+                    CheckNameGrammar(jsxAttribute.Name, environment, namespacePath);
+                    if (jsxAttribute.Initializer is not null)
+                    {
+                        stack.Push((jsxAttribute.Initializer, environment));
+                    }
+
+                    break;
+                case JsxSpreadAttributeSyntax jsxSpreadAttribute:
+                    stack.Push((jsxSpreadAttribute.Expression, environment));
+                    break;
+            }
+        }
+    }
+
+    private void CheckJsxOpeningElementGrammar(
+        JsxOpeningElementSyntax openingElement,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+    {
+        CheckJsxOpeningElementGrammar(
+            openingElement.TagName,
+            openingElement.TypeArguments,
+            openingElement.Attributes,
+            environment,
+            namespacePath,
+            stack);
+    }
+
+    private void CheckJsxOpeningElementGrammar(
+        ExpressionSyntax tagName,
+        IReadOnlyList<TypeSyntax> typeArguments,
+        JsxAttributesSyntax attributes,
+        IReadOnlyDictionary<string, TsType> environment,
+        IReadOnlyList<string> namespacePath,
+        Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)> stack)
+    {
+        stack.Push((tagName, environment));
+        foreach (var typeArgument in typeArguments)
+        {
+            CheckTypeGrammar(typeArgument, environment, namespacePath);
+        }
+
+        CheckJsxAttributesGrammar(attributes, environment, namespacePath, stack);
     }
 }
