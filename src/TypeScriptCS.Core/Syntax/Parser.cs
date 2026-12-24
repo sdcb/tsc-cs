@@ -299,12 +299,12 @@ public sealed class Parser
     {
         var start = _current.Start;
         var firstTokenSpan = _current.Span;
-        var parsedModifiers = ParseModifiers();
+        var parsedModifiers = ParseModifiers(out var modifierNodes);
         var statement = ParseDeclarationAfterModifiers(start, parsedModifiers);
         var reportedContextError = ReportModuleElementContextErrorIfNeeded(statement, firstTokenSpan, parsedModifiers);
         if (!reportedContextError)
         {
-            ValidateDeclarationModifiers(statement, firstTokenSpan, parsedModifiers);
+            ValidateDeclarationModifiers(statement, firstTokenSpan, parsedModifiers, in modifierNodes);
         }
 
         return statement;
@@ -453,9 +453,10 @@ public sealed class Parser
     private void ValidateDeclarationModifiers(
         StatementSyntax statement,
         TextSpan firstTokenSpan,
-        ModifierParseResult parsedModifiers)
+        ModifierParseResult parsedModifiers,
+        in ParsedModifierList modifierNodes)
     {
-        if (parsedModifiers.Decorators.Count != 0 || parsedModifiers.ModifierList.Count == 0)
+        if (parsedModifiers.Decorators.Count != 0 || modifierNodes.Count == 0)
         {
             return;
         }
@@ -470,27 +471,14 @@ public sealed class Parser
 
             // In the pinned AST, `export` and `export default` belong to the export assignment
             // syntax itself rather than its modifier list.
-            var modifiers = new List<ParsedModifier>(parsedModifiers.ModifierList.Count);
-            foreach (var modifier in parsedModifiers.ModifierList)
-            {
-                if (modifier.Kind is SyntaxKind.ExportKeyword or SyntaxKind.DefaultKeyword)
-                {
-                    continue;
-                }
-
-                modifiers.Add(modifier);
-            }
-
-            if (modifiers.Count != 0)
-            {
-                ValidateModifierGrammar(
-                    statement.Kind,
-                    modifiers,
-                    ModifierParentKind.ModuleOrSource,
-                    isNamespaceContainer: false,
-                    isAbstractClass: false,
-                    isPrivateIdentifierMember: false);
-            }
+            ValidateModifierGrammar(
+                statement.Kind,
+                in modifierNodes,
+                ModifierParentKind.ModuleOrSource,
+                isNamespaceContainer: false,
+                isAbstractClass: false,
+                isPrivateIdentifierMember: false,
+                ignoreExportAndDefault: true);
 
             return;
         }
@@ -504,7 +492,7 @@ public sealed class Parser
 
         ValidateModifierGrammar(
             statement.Kind,
-            parsedModifiers.ModifierList,
+            in modifierNodes,
             ModifierParentKind.ModuleOrSource,
             _inNamespaceBlock,
             isAbstractClass: false,
@@ -516,11 +504,12 @@ public sealed class Parser
     // parser alongside the module-element context checks.
     private bool ValidateModifierGrammar(
         SyntaxKind nodeKind,
-        IReadOnlyList<ParsedModifier> modifiers,
+        in ParsedModifierList modifiers,
         ModifierParentKind parentKind,
         bool isNamespaceContainer,
         bool isAbstractClass,
-        bool isPrivateIdentifierMember)
+        bool isPrivateIdentifierMember,
+        bool ignoreExportAndDefault = false)
     {
         var flags = SyntaxModifiers.None;
         TextSpan? lastStatic = null;
@@ -530,9 +519,15 @@ public sealed class Parser
         const SyntaxModifiers accessibilityMask =
             SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected;
 
-        foreach (var modifier in modifiers)
+        for (var i = 0; i < modifiers.Count; i++)
         {
+            var modifier = modifiers[i];
             var kind = modifier.Kind;
+            if (ignoreExportAndDefault && kind is SyntaxKind.ExportKeyword or SyntaxKind.DefaultKeyword)
+            {
+                continue;
+            }
+
             var span = modifier.Span;
             if (kind != SyntaxKind.ReadonlyKeyword)
             {
@@ -944,11 +939,22 @@ public sealed class Parser
         _ => kind.GetText(),
     };
 
-    private ModifierParseResult ParseModifiers()
+    private ModifierParseResult ParseModifiers(out ParsedModifierList modifierNodes)
     {
+        if (!At(SyntaxKind.AtToken) && DeclarationModifierFlag(_current.Kind) == SyntaxModifiers.None)
+        {
+            modifierNodes = default;
+            return new ModifierParseResult(SyntaxModifiers.None, []);
+        }
+
+        return ParseModifiersCore(out modifierNodes);
+    }
+
+    private ModifierParseResult ParseModifiersCore(out ParsedModifierList modifierNodes)
+    {
+        modifierNodes = default;
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
-        List<ParsedModifier>? modifierNodes = null;
         TextSpan? firstModifierSpan = null;
         TextSpan? firstNonAsyncModifierSpan = null;
         TextSpan? firstNonAbstractModifierSpan = null;
@@ -960,22 +966,7 @@ public sealed class Parser
                 continue;
             }
 
-            var modifier = _current.Kind switch
-            {
-                SyntaxKind.ExportKeyword => SyntaxModifiers.Export,
-                SyntaxKind.DefaultKeyword => SyntaxModifiers.Default,
-                SyntaxKind.DeclareKeyword => SyntaxModifiers.Declare,
-                SyntaxKind.AbstractKeyword => SyntaxModifiers.Abstract,
-                SyntaxKind.AsyncKeyword => SyntaxModifiers.Async,
-                SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
-                SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
-                SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
-                SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
-                SyntaxKind.StaticKeyword => SyntaxModifiers.Static,
-                SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
-                SyntaxKind.AccessorKeyword => SyntaxModifiers.Accessor,
-                _ => SyntaxModifiers.None,
-            };
+            var modifier = DeclarationModifierFlag(_current.Kind);
 
             if (modifier == SyntaxModifiers.None)
             {
@@ -985,7 +976,7 @@ public sealed class Parser
             var modifierKind = _current.Kind;
             var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
-            (modifierNodes ??= []).Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
+            modifierNodes.Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
             firstModifierSpan ??= modifierSpan;
             if (modifier != SyntaxModifiers.Async)
             {
@@ -1003,9 +994,25 @@ public sealed class Parser
             decorators is null ? [] : decorators,
             firstModifierSpan,
             firstNonAsyncModifierSpan,
-            firstNonAbstractModifierSpan,
-            modifierNodes);
+            firstNonAbstractModifierSpan);
     }
+
+    private static SyntaxModifiers DeclarationModifierFlag(SyntaxKind kind) => kind switch
+    {
+        SyntaxKind.ExportKeyword => SyntaxModifiers.Export,
+        SyntaxKind.DefaultKeyword => SyntaxModifiers.Default,
+        SyntaxKind.DeclareKeyword => SyntaxModifiers.Declare,
+        SyntaxKind.AbstractKeyword => SyntaxModifiers.Abstract,
+        SyntaxKind.AsyncKeyword => SyntaxModifiers.Async,
+        SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
+        SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
+        SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
+        SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
+        SyntaxKind.StaticKeyword => SyntaxModifiers.Static,
+        SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
+        SyntaxKind.AccessorKeyword => SyntaxModifiers.Accessor,
+        _ => SyntaxModifiers.None,
+    };
 
     private DecoratorSyntax ParseDecorator()
     {
@@ -1618,7 +1625,7 @@ public sealed class Parser
             return new SemicolonClassElementSyntax(_source, token.Span);
         }
 
-        var parsedModifiers = ParseClassMemberModifiers();
+        var parsedModifiers = ParseClassMemberModifiers(out var modifierNodes);
         var modifiers = parsedModifiers.Modifiers;
         var decorators = parsedModifiers.Decorators;
 
@@ -1658,6 +1665,7 @@ public sealed class Parser
             ValidateMemberModifiers(
                 accessor.Kind,
                 parsedModifiers,
+                in modifierNodes,
                 ModifierParentKind.ClassLike,
                 IsPrivateIdentifierName(name),
                 _currentClassIsAbstract);
@@ -1680,6 +1688,7 @@ public sealed class Parser
             ValidateMemberModifiers(
                 SyntaxKind.Constructor,
                 parsedModifiers,
+                in modifierNodes,
                 ModifierParentKind.ClassLike,
                 isPrivateIdentifierMember: false,
                 _currentClassIsAbstract);
@@ -1699,6 +1708,7 @@ public sealed class Parser
             ValidateMemberModifiers(
                 SyntaxKind.IndexSignature,
                 parsedModifiers,
+                in modifierNodes,
                 ModifierParentKind.ClassLike,
                 isPrivateIdentifierMember: false,
                 _currentClassIsAbstract);
@@ -1727,6 +1737,7 @@ public sealed class Parser
             ValidateMemberModifiers(
                 SyntaxKind.MethodDeclaration,
                 parsedModifiers,
+                in modifierNodes,
                 ModifierParentKind.ClassLike,
                 isPrivateMember,
                 _currentClassIsAbstract);
@@ -1767,6 +1778,7 @@ public sealed class Parser
         var hadModifierError = ValidateMemberModifiers(
             SyntaxKind.PropertyDeclaration,
             parsedModifiers,
+            in modifierNodes,
             ModifierParentKind.ClassLike,
             isPrivateMember,
             _currentClassIsAbstract);
@@ -1852,18 +1864,19 @@ public sealed class Parser
     private bool ValidateMemberModifiers(
         SyntaxKind nodeKind,
         ModifierParseResult parsedModifiers,
+        in ParsedModifierList modifierNodes,
         ModifierParentKind parentKind,
         bool isPrivateIdentifierMember,
         bool isAbstractClass)
     {
-        if (parsedModifiers.Decorators.Count != 0 || parsedModifiers.ModifierList.Count == 0)
+        if (parsedModifiers.Decorators.Count != 0 || modifierNodes.Count == 0)
         {
             return false;
         }
 
         return ValidateModifierGrammar(
             nodeKind,
-            parsedModifiers.ModifierList,
+            in modifierNodes,
             parentKind,
             isNamespaceContainer: false,
             isAbstractClass,
@@ -1872,9 +1885,30 @@ public sealed class Parser
 
     private ModifierParseResult ParseClassMemberModifiers()
     {
+        if (!At(SyntaxKind.AtToken) && ClassMemberModifierFlag(_current.Kind) == SyntaxModifiers.None)
+        {
+            return new ModifierParseResult(SyntaxModifiers.None, []);
+        }
+
+        return ParseClassMemberModifiersCore(out _);
+    }
+
+    private ModifierParseResult ParseClassMemberModifiers(out ParsedModifierList modifierNodes)
+    {
+        if (!At(SyntaxKind.AtToken) && ClassMemberModifierFlag(_current.Kind) == SyntaxModifiers.None)
+        {
+            modifierNodes = default;
+            return new ModifierParseResult(SyntaxModifiers.None, []);
+        }
+
+        return ParseClassMemberModifiersCore(out modifierNodes);
+    }
+
+    private ModifierParseResult ParseClassMemberModifiersCore(out ParsedModifierList modifierNodes)
+    {
+        modifierNodes = default;
         var modifiers = SyntaxModifiers.None;
         List<DecoratorSyntax>? decorators = null;
-        List<ParsedModifier>? modifierNodes = null;
         var hasSeenStaticModifier = false;
         while (true)
         {
@@ -1884,20 +1918,7 @@ public sealed class Parser
                 continue;
             }
 
-            var modifier = _current.Kind switch
-            {
-                SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
-                SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
-                SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
-                SyntaxKind.StaticKeyword => SyntaxModifiers.Static,
-                SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
-                SyntaxKind.AbstractKeyword => SyntaxModifiers.Abstract,
-                SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
-                SyntaxKind.DeclareKeyword => SyntaxModifiers.Declare,
-                SyntaxKind.AccessorKeyword => SyntaxModifiers.Accessor,
-                SyntaxKind.AsyncKeyword => SyntaxModifiers.Async,
-                _ => SyntaxModifiers.None,
-            };
+            var modifier = ClassMemberModifierFlag(_current.Kind);
 
             if (modifier == SyntaxModifiers.None)
             {
@@ -1918,7 +1939,7 @@ public sealed class Parser
 
             var modifierSpan = _current.Span;
             modifiers |= ConsumeModifier(modifier);
-            (modifierNodes ??= []).Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
+            modifierNodes.Add(new ParsedModifier(modifierKind, modifier, modifierSpan));
             if (modifierKind == SyntaxKind.StaticKeyword)
             {
                 hasSeenStaticModifier = true;
@@ -1927,9 +1948,23 @@ public sealed class Parser
 
         return new ModifierParseResult(
             modifiers,
-            decorators is null ? [] : decorators,
-            ModifierNodes: modifierNodes);
+            decorators is null ? [] : decorators);
     }
+
+    private static SyntaxModifiers ClassMemberModifierFlag(SyntaxKind kind) => kind switch
+    {
+        SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
+        SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
+        SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
+        SyntaxKind.StaticKeyword => SyntaxModifiers.Static,
+        SyntaxKind.ReadonlyKeyword => SyntaxModifiers.Readonly,
+        SyntaxKind.AbstractKeyword => SyntaxModifiers.Abstract,
+        SyntaxKind.OverrideKeyword => SyntaxModifiers.Override,
+        SyntaxKind.DeclareKeyword => SyntaxModifiers.Declare,
+        SyntaxKind.AccessorKeyword => SyntaxModifiers.Accessor,
+        SyntaxKind.AsyncKeyword => SyntaxModifiers.Async,
+        _ => SyntaxModifiers.None,
+    };
 
     private ModifierParseResult ParseParameterModifiers()
     {
@@ -3806,7 +3841,7 @@ public sealed class Parser
             }
 
             var start = _current.Start;
-            var parsedModifiers = ParseClassMemberModifiers();
+            var parsedModifiers = ParseClassMemberModifiers(out var modifierNodes);
             var modifiers = parsedModifiers.Modifiers;
             var decorators = parsedModifiers.Decorators;
             var startsWithIdentifier = At(SyntaxKind.Identifier);
@@ -3822,6 +3857,7 @@ public sealed class Parser
                 ValidateMemberModifiers(
                     SyntaxKind.IndexSignature,
                     parsedModifiers,
+                    in modifierNodes,
                     ModifierParentKind.TypeMember,
                     isPrivateIdentifierMember: false,
                     isAbstractClass: false);
@@ -3845,6 +3881,7 @@ public sealed class Parser
                 ValidateMemberModifiers(
                     SyntaxKind.ConstructSignature,
                     parsedModifiers,
+                    in modifierNodes,
                     ModifierParentKind.TypeMember,
                     isPrivateIdentifierMember: false,
                     isAbstractClass: false);
@@ -3883,6 +3920,7 @@ public sealed class Parser
                 ValidateMemberModifiers(
                     SyntaxKind.CallSignature,
                     parsedModifiers,
+                    in modifierNodes,
                     ModifierParentKind.TypeMember,
                     isPrivateIdentifierMember: false,
                     isAbstractClass: false);
@@ -3907,6 +3945,7 @@ public sealed class Parser
                 ValidateMemberModifiers(
                     SyntaxKind.MethodSignature,
                     parsedModifiers,
+                    in modifierNodes,
                     ModifierParentKind.TypeMember,
                     IsPrivateIdentifierName(accessorName),
                     isAbstractClass: false);
@@ -3932,6 +3971,7 @@ public sealed class Parser
                 ValidateMemberModifiers(
                     SyntaxKind.MethodSignature,
                     parsedModifiers,
+                    in modifierNodes,
                     ModifierParentKind.TypeMember,
                     IsPrivateIdentifierName(name),
                     isAbstractClass: false);
@@ -3950,6 +3990,7 @@ public sealed class Parser
             ValidateMemberModifiers(
                 SyntaxKind.PropertySignature,
                 parsedModifiers,
+                in modifierNodes,
                 ModifierParentKind.TypeMember,
                 IsPrivateIdentifierName(name),
                 isAbstractClass: false);
@@ -5216,7 +5257,7 @@ public sealed class Parser
 
     private ExpressionSyntax ParseDecoratedExpression()
     {
-        var parsedModifiers = ParseModifiers();
+        var parsedModifiers = ParseModifiers(out _);
         if (At(SyntaxKind.ClassKeyword))
         {
             return WithDecorators(ParseClassExpression(parsedModifiers.Modifiers), parsedModifiers.Decorators);
@@ -6530,6 +6571,53 @@ public sealed class Parser
 
     private readonly record struct ParsedModifier(SyntaxKind Kind, SyntaxModifiers Flag, TextSpan Span);
 
+    // Most declaration and member modifier lists contain one to three entries. Keep those
+    // entries inline in the caller frame so validation does not allocate and grow a List<T>.
+    private struct ParsedModifierList
+    {
+        private ParsedModifier _first;
+        private ParsedModifier _second;
+        private ParsedModifier _third;
+        private List<ParsedModifier>? _overflow;
+        private int _count;
+
+        public readonly int Count => _count;
+
+        public readonly ParsedModifier this[int index] => index switch
+        {
+            0 => _first,
+            1 => _second,
+            2 => _third,
+            _ => _overflow![index],
+        };
+
+        public void Add(ParsedModifier modifier)
+        {
+            switch (_count)
+            {
+                case 0:
+                    _first = modifier;
+                    break;
+                case 1:
+                    _second = modifier;
+                    break;
+                case 2:
+                    _third = modifier;
+                    break;
+                default:
+                    if (_overflow is null)
+                    {
+                        _overflow = new List<ParsedModifier>(4) { _first, _second, _third };
+                    }
+
+                    _overflow.Add(modifier);
+                    break;
+            }
+
+            _count++;
+        }
+    }
+
     private enum ModifierParentKind
     {
         ModuleOrSource,
@@ -6542,11 +6630,7 @@ public sealed class Parser
         IReadOnlyList<DecoratorSyntax> Decorators,
         TextSpan? FirstModifierSpan = null,
         TextSpan? FirstNonAsyncModifierSpan = null,
-        TextSpan? FirstNonAbstractModifierSpan = null,
-        IReadOnlyList<ParsedModifier>? ModifierNodes = null)
-    {
-        public IReadOnlyList<ParsedModifier> ModifierList => ModifierNodes ?? [];
-    }
+        TextSpan? FirstNonAbstractModifierSpan = null);
 
     // Mirrors the pinned parser's diagnostic deduplication in parseErrorAtRange:
     // another diagnostic at the exact previous position is suppressed. Speculative
