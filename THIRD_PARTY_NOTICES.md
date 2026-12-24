@@ -2,7 +2,7 @@
 
 ## TypeScript / typescript-go standard library declarations
 
-TypeScriptCS embeds standard-library declaration files copied without modification from
+tsc# (`tscs`) embeds standard-library declaration files copied without modification from
 the pinned `microsoft/typescript-go` checkout recorded in `upstream.lock.json`:
 
 - `typescript-go` commit `89d5d5b2849a0db0957065889ca58536fa6d2e4a`
@@ -11,7 +11,7 @@ the pinned `microsoft/typescript-go` checkout recorded in `upstream.lock.json`:
 
 Those files and the upstream compiler are distributed by Microsoft and contributors under
 the Apache License, Version 2.0. The repository-level `LICENSE` is the upstream Apache
-License text. TypeScript and Microsoft are trademarks of Microsoft Corporation. TypeScriptCS
+License text. TypeScript and Microsoft are trademarks of Microsoft Corporation. tsc# (`tscs`)
 is an independent project and is not sponsored or endorsed by Microsoft.
 
 ## Cascadia Code (icon lettering)

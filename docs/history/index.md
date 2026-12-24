@@ -1,6 +1,6 @@
-# TypeScriptCS history and documentation map
+# tsc# (tscs) history and documentation map
 
-This is the chronological entry point for TypeScriptCS work records. It is intended for
+This is the chronological entry point for tsc# (`tscs`) work records. It is intended for
 people and AI agents who want to understand what happened in what order and which document
 to read next.
 
@@ -26,6 +26,8 @@ are Asia/Shanghai.
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented
 in the repository root and [`STATE.md`](../../STATE.md), not as a numbered experiment.
+The public `v0.2.0` release (`dd18e6e`, 2026-12-24) packaged the wave 0016 snapshot and
+introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs` names.
 
 ## Experiment records (chronological)
 

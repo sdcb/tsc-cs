@@ -1,6 +1,6 @@
-# Contributing to TypeScriptCS
+# Contributing to tsc# (tscs)
 
-Thanks for your interest in TypeScriptCS (`tsc-cs`). The project is an early-stage, independent C#
+Thanks for your interest in tsc# (`tscs`). The project is an early-stage, independent C#
 implementation of the TypeScript compiler. Contributions that improve correctness, real-world
 coverage, performance, robustness or documentation are welcome.
 
@@ -71,7 +71,7 @@ gate scripts under `eng/` and describe the results.
 
 Include:
 
-- the `tsc-cs --version` output and platform/runtime identifier;
+- the `tsc-cs --version` output (the v0.2.0 command name) and platform/runtime identifier;
 - a minimal TypeScript/`tsconfig.json` reproduction or the relevant project shape;
 - expected behavior (with the pinned oracle if applicable) and actual behavior;
 - whether the issue affects checking, emit, CLI behavior, packaging or performance.

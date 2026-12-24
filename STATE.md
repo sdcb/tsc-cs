@@ -4,9 +4,10 @@ Updated: 2026-12-24
 
 ## Phase
 
-Open-source preview (`v0.2.0`) of an independent C#/.NET implementation of the TypeScript
-compiler. The project compares behavior against one pinned Go oracle and explores the practical
-.NET Native AOT performance frontier. No numeric parity target and no upstream-tracking commitment.
+Open-source preview (`v0.2.0`) of tsc# (`tscs`), an independent C#/.NET implementation of the
+TypeScript compiler. The project compares behavior against one pinned Go oracle and explores the
+practical .NET Native AOT performance frontier. No numeric parity target and no upstream-tracking
+commitment.
 
 ## Frozen inputs
 
@@ -27,7 +28,8 @@ compiler. The project compares behavior against one pinned Go oracle and explore
 - structural, generic, class, module and control-flow checking with `tsgo 7.1` exit conventions
 - JavaScript (including downlevel transforms and CommonJS/ESM forms), declaration, declaration-map
   and V3 source-map emit
-- `tsc-cs` CLI, Native AOT publish, and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
+- `tsc-cs` CLI (the legacy v0.2.0 command name; planned to become `tscs`), Native AOT publish,
+  and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
   packages attached to tag-driven GitHub Releases
 - all 108 pinned standard-library declaration files embedded as resources (SHA-256 verified);
   generated catalog of all 2,130 pinned upstream diagnostic templates

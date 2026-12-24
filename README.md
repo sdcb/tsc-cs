@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="144" alt="TypeScriptCS icon">
-  <h1>TypeScriptCS <code>tsc-cs</code></h1>
+  <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="144" alt="tsc# icon">
+  <h1>tsc# <code>tscs</code></h1>
   <p>An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.</p>
   <p>
     <a href="https://github.com/sdcb/tscs/actions/workflows/ci.yml"><img src="https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -12,7 +12,7 @@
 
 ## Overview
 
-TypeScriptCS (`tsc-cs`) is a from-scratch C# implementation of the TypeScript compiler targeting
+tsc# (`tscs`) is a from-scratch C# implementation of the TypeScript compiler targeting
 .NET 11. It aims to behave like the pinned `microsoft/typescript-go` compiler while exploring how
 close a .NET Native AOT implementation can get to the practical compiler performance frontier.
 
@@ -36,9 +36,9 @@ differential verification workflow. It is not yet a drop-in replacement for `tsc
   files, declaration maps, and V3 source maps.
 - **Compiler inputs** — 108 embedded standard-library declaration files and a generated catalog
   of 2,130 diagnostic templates from the pinned upstream.
-- **Distribution** — one `tsc-cs` command-line compiler; Native AOT executables for Windows,
-  Linux and macOS; `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli` packages attached to
-  GitHub Releases.
+- **Distribution** — one command-line compiler (`tsc-cs` in v0.2.0; `tscs` planned for the next
+  release); Native AOT executables for Windows, Linux and macOS; `Sdcb.TypeScriptCS.Core` /
+  `Sdcb.TypeScriptCS.Cli` packages attached to GitHub Releases.
 
 ## Verification snapshot
 
@@ -72,7 +72,7 @@ Measured at compiler commit [`2829e0c`](https://github.com/sdcb/tscs/commit/2829
 (Ryzen 7 5800X), comparing the Native AOT `win-x64` build with the pinned Go `tsgo` executable.
 Seven warmups + nine samples; every sample is gated on byte-identical output.
 
-| Workload | Go `tsgo` | TypeScriptCS (Native AOT) | Ratio (C# / Go) |
+| Workload | Go `tsgo` | tsc# (Native AOT) | Ratio (C# / Go) |
 | --- | ---: | ---: | ---: |
 | `version` | 23.98 ms | 22.79 ms | 0.95× (faster) |
 | `medium` | 89.69 ms | 101.25 ms | 1.13× slower |
@@ -85,6 +85,13 @@ was lower than the Go oracle on all four workloads (for example `huge-file`: 92.
 172.4 MiB). These are synthetic, output-gated workloads — not a general claim about compiler
 performance. Narrowing the remaining gaps on `medium` and `declarations` is active work on
 `main`; numbers in this table are a dated snapshot, not a guarantee about later commits.
+
+## Branding and legacy names
+
+The project brand is **tsc#** (repository and technical slug: **tscs**). The `v0.2.0` release
+retains the historical `tsc-cs` asset filenames, executable names and `.NET tool` command for
+compatibility. Starting with the next release, binaries, archives and the CLI command are planned
+to move to `tscs`.
 
 ## Install and use
 
@@ -203,5 +210,5 @@ not open public issues containing security-sensitive details.
 
 Apache License 2.0 — see [LICENSE](LICENSE). Third-party notices, including the pinned standard
 library declarations and icon font attribution, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-TypeScriptCS is an independent project and is not affiliated with, sponsored by, or endorsed by
+tsc# (`tscs`) is an independent project and is not affiliated with, sponsored by, or endorsed by
 Microsoft. TypeScript and Microsoft are trademarks of Microsoft Corporation.

@@ -1,4 +1,4 @@
-# TypeScriptCS engineering rules
+# tsc# (tscs) engineering rules
 
 The project is an independent C# implementation of the TypeScript compiler. The pinned
 `microsoft/typescript-go` checkout in `.reference/typescript-go` is the behavioral oracle
