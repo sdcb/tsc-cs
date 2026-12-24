@@ -2246,6 +2246,7 @@ public sealed class TypeResolver
         new(SyntaxIdentityComparer<InferTypeSyntax>.Instance);
     private readonly HashSet<ConditionalTypeSyntax> _diagnosticallyCheckedConditionals =
         new(SyntaxIdentityComparer<ConditionalTypeSyntax>.Instance);
+    private readonly UnionOrIntersectionPropertyResolver _defaultUnionOrIntersectionPropertyResolver = new();
     private bool _reportedUnusedRenamedBindings;
     private TextSpan? _currentTypeReferenceSpan;
     private int _diagnosticSuppressionDepth;
@@ -2260,6 +2261,8 @@ public sealed class TypeResolver
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
+
+    internal UnionOrIntersectionPropertyResolver? UnionOrIntersectionPropertyResolver { get; set; }
 
     public TypeResolver(
         SourceText source,
@@ -10666,6 +10669,22 @@ public sealed class TypeResolver
                 if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValue)
                 {
                     currentType = indexValue;
+                    continue;
+                }
+            }
+
+            if (currentType is IntersectionType intersectionType)
+            {
+                var propertyResolver = UnionOrIntersectionPropertyResolver ?? _defaultUnionOrIntersectionPropertyResolver;
+                var resolvedProperty = propertyResolver.GetPropertyOfUnionOrIntersectionType(intersectionType, segment);
+                if (resolvedProperty is not null)
+                {
+                    currentType = resolvedProperty.ResolveType();
+                    if (resolvedProperty.Property.IsOptional)
+                    {
+                        currentType = new UnionType([currentType, PrimitiveType.Undefined]);
+                    }
+
                     continue;
                 }
             }

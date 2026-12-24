@@ -191,6 +191,7 @@ public sealed partial class Checker
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
+        _resolver.UnionOrIntersectionPropertyResolver = _unionOrIntersectionPropertyResolver;
     }
 
     internal Checker(SourceModule module, ModuleLinkContext linkContext, BundledLibraryLoader? libraries)
@@ -215,6 +216,7 @@ public sealed partial class Checker
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
+        _resolver.UnionOrIntersectionPropertyResolver = _unionOrIntersectionPropertyResolver;
         _ = GetProgramDiagnosticState(linkContext);
     }
 
@@ -11253,6 +11255,7 @@ public sealed partial class Checker
             resolver.LocalValueLookup = LookupLocalValue;
             resolver.LocalTypeLookup = LookupLocalType;
             resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
+            resolver.UnionOrIntersectionPropertyResolver = _unionOrIntersectionPropertyResolver;
             _silentDefaultTypeResolver = resolver;
         }
 
