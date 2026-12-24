@@ -6905,7 +6905,8 @@ public static class TypeRelations
             }
         }
 
-        if (!IsAssignableTo(sourceInstanceType, target.InstanceType, active, out var instanceFailure))
+        if (target.InstanceType is not PrimitiveType { DisplayName: "void" } &&
+            !IsAssignableTo(sourceInstanceType, target.InstanceType, active, out var instanceFailure))
         {
             failure = (instanceFailure ?? Mismatch(sourceInstanceType, target.InstanceType))
                 .Nest($"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.");
