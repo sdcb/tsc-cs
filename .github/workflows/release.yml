@@ -157,7 +157,7 @@ jobs:
           Copy-Item THIRD_PARTY_NOTICES.md "$dir/THIRD_PARTY_NOTICES.md"
           @"
           TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
-          Upstream: https://github.com/sdcb/tsc-cs
+          Upstream: https://github.com/sdcb/tscs
           Usage: tsc-cs.exe --version
           See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
           "@ | Set-Content -Encoding UTF8 "$dir/README.txt"
@@ -178,7 +178,7 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
           cat > "$dir/README.txt" <<EOF
           TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
-          Upstream: https://github.com/sdcb/tsc-cs
+          Upstream: https://github.com/sdcb/tscs
           Usage: ./tsc-cs --version
           See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
           EOF

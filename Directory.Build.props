@@ -12,8 +12,8 @@
     <Company>sdcb</Company>
     <Copyright>Copyright (c) 2026 sdcb and contributors</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <PackageProjectUrl>https://github.com/sdcb/tsc-cs</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/sdcb/tsc-cs.git</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/sdcb/tscs</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/sdcb/tscs.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <PackageTags>typescript;compiler;parser;ast;dotnet;nativeaot</PackageTags>

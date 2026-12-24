@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/sdcb/tsc-cs/main/assets/icon-512.png" width="144" alt="TypeScriptCS icon">
+  <img src="https://raw.githubusercontent.com/sdcb/tscs/main/assets/icon-512.png" width="144" alt="TypeScriptCS icon">
   <h1>TypeScriptCS <code>tsc-cs</code></h1>
   <p>An independent TypeScript compiler written in C# on .NET, published as Native AOT executables.</p>
   <p>
-    <a href="https://github.com/sdcb/tsc-cs/actions/workflows/ci.yml"><img src="https://github.com/sdcb/tsc-cs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/sdcb/tscs/actions/workflows/ci.yml"><img src="https://github.com/sdcb/tscs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
     <a href="global.json"><img src="https://img.shields.io/badge/.NET-11-512BD4.svg" alt=".NET 11"></a>
     <img src="https://img.shields.io/badge/status-v0.1.0%20preview-orange.svg" alt="Status: v0.1.0 preview">
@@ -48,7 +48,7 @@ Correctness is measured against a **pinned oracle**, not against evolving upstre
 - TypeScript submodule commit `5848bc5157b22ff7f4e3369f4645a514a433b15f`
 - Frozen manifests, baselines and expected outputs are never relaxed to make a change pass.
 
-Snapshot from the clean acceptance run at commit [`9caa13a`](https://github.com/sdcb/tsc-cs/commit/9caa13a)
+Snapshot from the clean acceptance run at commit [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a)
 (2026-12-24), with the unit-test count refreshed for the `v0.1.0` release prep. The test suite and
 coverage have continued to grow since the frozen acceptance snapshot; run the commands below for
 the current state.
@@ -69,7 +69,7 @@ silenced.
 
 ## Performance snapshot
 
-Measured at commit [`9caa13a`](https://github.com/sdcb/tsc-cs/commit/9caa13a) on Windows x64
+Measured at commit [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a) on Windows x64
 (Ryzen 7 5800X), comparing the Native AOT `win-x64` build with the pinned Go `tsgo` executable.
 Two independent runs, 3 warmups + 5 samples each; every sample is gated on byte-identical output.
 
@@ -90,7 +90,7 @@ guarantee about later commits.
 
 ### Standalone Native AOT executables
 
-Download the archive for your platform from [Releases](https://github.com/sdcb/tsc-cs/releases):
+Download the archive for your platform from [Releases](https://github.com/sdcb/tscs/releases):
 
 | Platform | Asset |
 | --- | --- |
