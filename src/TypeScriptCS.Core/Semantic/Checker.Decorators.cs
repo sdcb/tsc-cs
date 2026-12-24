@@ -547,6 +547,39 @@ public sealed partial class Checker
         }
     }
 
+    private void CheckStandardClassMemberDecorators(IReadOnlyList<ClassElementSyntax> members)
+    {
+        // Provenance: pinned typescript-go internal/checker/grammarchecks.go
+        // checkGrammarModifiers and internal/ast/utilities.go NodeCanBeDecorated.
+        foreach (var member in members)
+        {
+            if (!member.HasDecorators)
+            {
+                continue;
+            }
+
+            if (member is MethodDeclarationSyntax { Body: null } method)
+            {
+                Report(method.Decorators[0].Span, 1249, DiagnosticMessages.Format(1249));
+                continue;
+            }
+
+            var valid = member switch
+            {
+                PropertyDeclarationSyntax property =>
+                    (property.Modifiers & (SyntaxModifiers.Abstract | SyntaxModifiers.Declare)) == 0,
+                MethodDeclarationSyntax => true,
+                GetAccessorDeclarationSyntax { Body: not null } or
+                    SetAccessorDeclarationSyntax { Body: not null } => true,
+                _ => false,
+            };
+            if (!valid)
+            {
+                Report(member.Decorators[0].Span, 1206, DiagnosticMessages.Format(1206));
+            }
+        }
+    }
+
     private void CheckLegacyAccessorDecoratorConflicts(ClassDeclarationSyntax declaration)
     {
         if (Options?.EffectiveExperimentalDecorators != true)

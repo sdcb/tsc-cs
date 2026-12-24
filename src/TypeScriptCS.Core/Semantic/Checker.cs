@@ -16967,6 +16967,7 @@ public sealed partial class Checker
     {
         if (Options?.EffectiveExperimentalDecorators != true)
         {
+            CheckStandardClassMemberDecorators(members);
             CheckStandardParameterDecorators(members);
             return;
         }
