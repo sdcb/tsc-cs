@@ -7,6 +7,40 @@ public sealed partial class JavaScriptEmitter
 {
     private readonly record struct SourceComment(int Start, int End, bool IsLine);
 
+    private SourceText? _allCommentsSource;
+    private Dictionary<int, int>? _blockCommentStartByEnd;
+
+    private void EnsureSourceCommentIndex(SourceText source)
+    {
+        if (ReferenceEquals(_allCommentsSource, source))
+        {
+            return;
+        }
+
+        _allCommentsSource = source;
+        _blockCommentStartByEnd = new Dictionary<int, int>();
+        foreach (var comment in ScanCommentsInRange(source, 0, source.Bytes.Length))
+        {
+            if (!comment.IsLine)
+            {
+                _blockCommentStartByEnd[comment.End] = comment.Start;
+            }
+        }
+    }
+
+    private bool TryFindBlockCommentStart(SourceText source, int commentEnd, out int commentStart)
+    {
+        EnsureSourceCommentIndex(source);
+        if (_blockCommentStartByEnd is not null &&
+            _blockCommentStartByEnd.TryGetValue(commentEnd, out commentStart))
+        {
+            return true;
+        }
+
+        commentStart = -1;
+        return false;
+    }
+
     // Scan comments in a range bounded by adjacent AST nodes or container tokens.
     // Strings are skipped so parameter/type-argument ranges cannot be mistaken for comments.
     private static List<SourceComment> ScanCommentsInRange(SourceText source, int start, int end)
@@ -176,7 +210,12 @@ public sealed partial class JavaScriptEmitter
 
     // Emit comments from a bounded trivia gap. Same-line comments stay attached to
     // the preceding token; comments on later lines begin at the current output indent.
-    private bool EmitCommentsInRange(SourceText source, int start, int end, bool pendingBlockSpace = true)
+    private bool EmitCommentsInRange(
+        SourceText source,
+        int start,
+        int end,
+        bool pendingBlockSpace = true,
+        bool spaceBeforeInlineComment = true)
     {
         var comments = ScanCommentsInRange(source, start, end);
         if (comments.Count == 0)
@@ -206,7 +245,7 @@ public sealed partial class JavaScriptEmitter
 
                 pendingSpace = false;
             }
-            else if (pendingSpace || !_writer.IsAtStartOfLine)
+            else if (pendingSpace || (!_writer.IsAtStartOfLine && spaceBeforeInlineComment))
             {
                 _writer.Write(' ');
                 pendingSpace = false;

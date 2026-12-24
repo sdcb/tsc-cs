@@ -164,29 +164,32 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
-            var namedValues = import.NamedImports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
+            var syntacticNamedValues = import.NamedImports.Where(static specifier => !specifier.IsTypeOnly).ToArray();
             var hasDefault = import.DefaultImport is not null;
             var hasNamespace = import.NamespaceImport is not null;
-            if (!hasDefault && !hasNamespace && namedValues.Length == 0)
+            if (!hasDefault && !hasNamespace && syntacticNamedValues.Length == 0)
             {
                 plan.Imports[import] = new CjsImportInfo { Import = import, IsSideEffect = true };
                 continue;
             }
 
-            var localNames = new List<string>(1 + namedValues.Length);
-            if (import.DefaultImport is not null) localNames.Add(import.DefaultImport.Value);
-            if (import.NamespaceImport is not null) localNames.Add(import.NamespaceImport.Value);
-            localNames.AddRange(namedValues.Select(static specifier => specifier.LocalName.Value));
-            if (allowUnusedImportElision && !localNames.Any(usedImportNames.Contains))
+            var keepDefault = hasDefault &&
+                (!allowUnusedImportElision || usedImportNames.Contains(import.DefaultImport!.Value));
+            var keepNamespace = hasNamespace &&
+                (!allowUnusedImportElision || usedImportNames.Contains(import.NamespaceImport!.Value));
+            var namedValues = allowUnusedImportElision
+                ? syntacticNamedValues.Where(specifier => usedImportNames.Contains(specifier.LocalName.Value)).ToArray()
+                : syntacticNamedValues;
+            if (!keepDefault && !keepNamespace && namedValues.Length == 0)
             {
                 continue;
             }
 
             var info = new CjsImportInfo { Import = import };
             var defaultReferenceCount = namedValues.Count(static specifier => IsDefaultModuleExportName(specifier.ImportedName));
-            var needsStar = hasNamespace || (hasDefault && namedValues.Length > 0) ||
+            var needsStar = keepNamespace || (keepDefault && namedValues.Length > 0) ||
                 (defaultReferenceCount > 0 && defaultReferenceCount != namedValues.Length);
-            var needsDefault = !needsStar && (hasDefault || defaultReferenceCount > 0);
+            var needsDefault = !needsStar && (keepDefault || defaultReferenceCount > 0);
             if (needsStar)
             {
                 RequestImportStarHelpers();
@@ -198,7 +201,7 @@ public sealed partial class JavaScriptEmitter
                 info.HelperKind = EmitHelperKind.ImportDefault;
             }
 
-            if (hasNamespace && !hasDefault && namedValues.Length == 0)
+            if (keepNamespace && !keepDefault && namedValues.Length == 0)
             {
                 info.NamespaceLocal = import.NamespaceImport!.Value;
                 info.NamespaceIsDirectConst = true;
@@ -207,7 +210,7 @@ public sealed partial class JavaScriptEmitter
             else
             {
                 info.ModuleTempName = AllocateModuleTempName(import.ModuleSpecifier);
-                if (hasNamespace)
+                if (keepNamespace)
                 {
                     info.NamespaceLocal = import.NamespaceImport!.Value;
                     importBindingToInfo[import.NamespaceImport.Value] = (import, "<namespace>");
@@ -215,7 +218,7 @@ public sealed partial class JavaScriptEmitter
             }
 
             var tempName = info.ModuleTempName ?? info.NamespaceLocal!;
-            if (hasDefault)
+            if (keepDefault)
             {
                 info.DefaultLocal = import.DefaultImport!.Value;
                 plan.IdentifierReplacements[import.DefaultImport.Value] = tempName + ".default";

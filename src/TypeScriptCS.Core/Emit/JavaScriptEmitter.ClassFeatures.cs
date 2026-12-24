@@ -2044,6 +2044,7 @@ public sealed partial class JavaScriptEmitter
                     continue;
                 }
 
+                WriteLeadingLineComments(property);
                 _writer.Write(privateInfo.VariableName);
                 _writer.Write(" = { value: ");
                 if (property.Initializer is not null) WriteExpression(property.Initializer);
@@ -2054,6 +2055,7 @@ public sealed partial class JavaScriptEmitter
             {
                 if (!plan.TransformPublicStaticFields) continue;
                 if (property.Initializer is null && !plan.UseDefine) continue;
+                WriteLeadingLineComments(property);
                 if (plan.UseDefine)
                 {
                     EmitDefineProperty(receiver, property.Name, property.Initializer, isStatic: true);

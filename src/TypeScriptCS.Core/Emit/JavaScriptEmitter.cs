@@ -397,13 +397,7 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine();
                 break;
             case DoStatementSyntax doStatement:
-                _writer.Write("do");
-                EmitEmbeddedStatement(doStatement.Statement);
-                _writer.Write("while (");
-                WriteExpression(doStatement.Condition);
-                _writer.Write(");");
-                ExitNode(doStatement);
-                _writer.WriteLine();
+                EmitDoStatement(doStatement);
                 break;
             case ThrowStatementSyntax throwStatement:
                 _writer.Write("throw ");
@@ -703,6 +697,7 @@ public sealed partial class JavaScriptEmitter
         var hasPrevious = plan?.HasPreviousDeclaration ?? false;
         foreach (var member in declaration.Members)
         {
+            WriteLeadingLineComments(member);
             var memberName = GetEnumMemberName(member.Name);
             var displayName = QuoteJavaScriptString(memberName);
             EnumConstantValue value;
@@ -1137,7 +1132,7 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void EmitBlock(BlockSyntax block)
+    private void EmitBlock(BlockSyntax block, bool writeTrailingNewline = true)
     {
         EnterNode(block);
         MapSourcePosition(block.Span.Start);
@@ -1149,7 +1144,10 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("{ ");
             WriteCloseBraceToken(block);
             ExitNode(block);
-            _writer.WriteLine();
+            if (writeTrailingNewline)
+            {
+                _writer.WriteLine();
+            }
             return;
         }
 
@@ -1182,7 +1180,10 @@ public sealed partial class JavaScriptEmitter
         _writer.Unindent();
         WriteCloseBraceToken(block);
         ExitNode(block);
-        _writer.WriteLine();
+        if (writeTrailingNewline)
+        {
+            _writer.WriteLine();
+        }
     }
 
     private void EmitFunctionBody(BlockSyntax block, bool allowCompact = false)
@@ -1424,6 +1425,9 @@ public sealed partial class JavaScriptEmitter
         for (var clauseIndex = 0; clauseIndex < statement.Clauses.Count; clauseIndex++)
         {
             var clause = statement.Clauses[clauseIndex];
+            var clauseCommentsEnd = clauseIndex + 1 < statement.Clauses.Count
+                ? statement.Clauses[clauseIndex + 1].Span.Start
+                : Math.Max(clause.Span.End, switchCloseBracePosition);
             if (clauseIndex == 0)
             {
                 EmitCommentsInRange(statement.Source, statement.CaseBlock.Span.Start + 1, clause.Span.Start);
@@ -1438,6 +1442,24 @@ public sealed partial class JavaScriptEmitter
                 colonPosition >= 0 &&
                 clause.Source.GetLinePosition(colonPosition).Line ==
                 clause.Source.GetLinePosition(clause.Statements[0].Span.Start).Line;
+            var inlineClauseHeaderComment = false;
+            var headerCommentsStart = colonPosition >= 0 ? colonPosition + 1 : clause.Span.Start;
+            var headerCommentsEnd = clause.Statements.Count > 0
+                ? clause.Statements[0].Span.Start
+                : clauseCommentsEnd;
+            if (colonPosition >= 0 && headerCommentsStart < headerCommentsEnd)
+            {
+                var colonLine = clause.Source.GetLinePosition(colonPosition).Line;
+                foreach (var comment in ScanCommentsInRange(clause.Source, headerCommentsStart, headerCommentsEnd))
+                {
+                    if (clause.Source.GetLinePosition(comment.Start).Line == colonLine)
+                    {
+                        inlineClauseHeaderComment = true;
+                        break;
+                    }
+                }
+            }
+
             if (clause is CaseClauseSyntax caseClause)
             {
                 _writer.Write("case ");
@@ -1445,6 +1467,10 @@ public sealed partial class JavaScriptEmitter
                 if (inlineSingleStatement)
                 {
                     _writer.Write(": ");
+                }
+                else if (inlineClauseHeaderComment)
+                {
+                    _writer.Write(':');
                 }
                 else
                 {
@@ -1456,6 +1482,10 @@ public sealed partial class JavaScriptEmitter
                 if (inlineSingleStatement)
                 {
                     _writer.Write("default: ");
+                }
+                else if (inlineClauseHeaderComment)
+                {
+                    _writer.Write("default:");
                 }
                 else
                 {
@@ -1470,6 +1500,11 @@ public sealed partial class JavaScriptEmitter
             }
             else
             {
+                if (inlineClauseHeaderComment)
+                {
+                    EmitCommentsInRange(statement.Source, headerCommentsStart, headerCommentsEnd);
+                }
+
                 _writer.Indent();
                 foreach (var child in clause.Statements)
                 {
@@ -1481,9 +1516,6 @@ public sealed partial class JavaScriptEmitter
                 _writer.Unindent();
             }
 
-            var clauseCommentsEnd = clauseIndex + 1 < statement.Clauses.Count
-                ? statement.Clauses[clauseIndex + 1].Span.Start
-                : Math.Max(clause.Span.End, switchCloseBracePosition);
             var clauseLastEnd = clause.Statements.Count > 0 ? clause.Statements[^1].Span.End : clause.Span.End;
             EmitCommentsInRange(statement.Source, clauseLastEnd, clauseCommentsEnd);
         }
@@ -1688,20 +1720,43 @@ public sealed partial class JavaScriptEmitter
             WriteExpression(statement.InitializerExpression);
         }
 
-        _writer.Write("; ");
+        _writer.Write(';');
         if (statement.Condition is not null)
         {
+            _writer.Write(' ');
             WriteExpression(statement.Condition);
         }
 
-        _writer.Write("; ");
+        _writer.Write(';');
         if (statement.Incrementor is not null)
         {
+            _writer.Write(' ');
             WriteExpression(statement.Incrementor);
         }
 
         _writer.Write(')');
         EmitEmbeddedStatement(statement.Statement);
+    }
+
+    private void EmitDoStatement(DoStatementSyntax statement)
+    {
+        _writer.Write("do");
+        if (statement.Statement is BlockSyntax doBlock)
+        {
+            _writer.Write(' ');
+            EmitBlock(doBlock, writeTrailingNewline: false);
+            _writer.Write(" while (");
+        }
+        else
+        {
+            EmitEmbeddedStatement(statement.Statement);
+            _writer.Write("while (");
+        }
+
+        WriteExpression(statement.Condition);
+        _writer.Write(");");
+        ExitNode(statement);
+        _writer.WriteLine();
     }
 
     private void EmitForInOrOfStatement(
@@ -2961,7 +3016,11 @@ public sealed partial class JavaScriptEmitter
         var openParen = FindLastByteOutsideComments(source, calleeEnd, firstArgumentStart, (byte)'(');
         if (openParen >= 0)
         {
-            EmitCommentsInRange(source, openParen + 1, firstArgumentStart);
+            EmitCommentsInRange(
+                source,
+                openParen + 1,
+                firstArgumentStart,
+                spaceBeforeInlineComment: false);
         }
 
         for (var i = 0; i < expressions.Count; i++)
@@ -3464,19 +3523,22 @@ public sealed partial class JavaScriptEmitter
                     break;
                 }
 
-                var search = probe - 2;
-                while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
+                var blockStart = -1;
+                if (!TryFindBlockCommentStart(node.Source, probe, out blockStart))
                 {
-                    search--;
+                    var search = probe - 2;
+                    while (search >= 2 && !(bytes[search - 2] == (byte)'/' && bytes[search - 1] == (byte)'*'))
+                    {
+                        search--;
+                    }
+
+                    if (search >= 2)
+                    {
+                        blockStart = search - 2;
+                    }
                 }
 
-                if (search < 2)
-                {
-                    break;
-                }
-
-                var blockStart = search - 2;
-                if (IsBlockCommentStartOutsideLineComment(bytes, blockStart))
+                if (blockStart >= 0 && IsBlockCommentStartOutsideLineComment(bytes, blockStart))
                 {
                     if (!_emittedLeadingComments.Add(blockStart))
                     {

@@ -1,5 +1,7 @@
+using TypeScriptCS.Compilation;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Emit;
+using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -167,12 +169,88 @@ public sealed class EnumEmitterWaveTests
             EmitJavaScript(source));
     }
 
-    private static string EmitJavaScript(string source)
+    [Fact]
+    public void PreservesConstEnumAtRuntimeWhenIsolatedModulesIsEnabled()
+    {
+        const string source = "const enum E { A, B = 2 }\nconsole.log(E.A, E.B);\n";
+        var directory = Path.Combine(
+            Path.GetTempPath(),
+            "typescriptcs-const-enum-isolated",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(directory, "tsconfig.json"),
+                "{\"compilerOptions\":{\"target\":\"es2018\",\"module\":\"commonjs\",\"isolatedModules\":true},\"files\":[\"index.ts\"]}");
+            File.WriteAllText(Path.Combine(directory, "index.ts"), source);
+            var result = Compiler.CompileProject(ProjectLoader.Load(directory));
+            Assert.Empty(result.Diagnostics);
+            var outputPath = Assert.Single(result.EmittedFiles);
+            var output = File.ReadAllText(outputPath);
+            Assert.Contains("var E;", output);
+            Assert.Contains("E[E[\"A\"] = 0] = \"A\";", output);
+            Assert.Contains("console.log(E.A, E.B);", output);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void KeepsLeadingDocCommentsOnEnumMembers()
+    {
+        const string source = """
+            enum E {
+                /** first member */
+                A,
+                /** second member */
+                B
+            }
+            """ + "\n";
+
+        Assert.Equal(
+            """
+            "use strict";
+            var E;
+            (function (E) {
+                /** first member */
+                E[E["A"] = 0] = "A";
+                /** second member */
+                E[E["B"] = 1] = "B";
+            })(E || (E = {}));
+            """ + "\n",
+            EmitJavaScript(source));
+    }
+
+    [Fact]
+    public void KeepsLeadingDocCommentsOnTransformedStaticFields()
+    {
+        const string source = """
+            class C {
+                /** retained field */
+                static value = 1;
+            }
+            """ + "\n";
+
+        Assert.Equal(
+            """
+            "use strict";
+            class C {
+            }
+            /** retained field */
+            C.value = 1;
+            """ + "\n",
+            EmitJavaScript(source, target: "es2018"));
+    }
+
+    private static string EmitJavaScript(string source, string target = "es2022")
     {
         var diagnostics = new DiagnosticBag();
         var file = Parser.ParseSourceFile(SourceText.FromString(source, "index.ts"), diagnostics);
         Assert.Empty(diagnostics.Diagnostics);
-        return new JavaScriptEmitter().Emit(file);
+        return new JavaScriptEmitter(new JavaScriptEmitOptions("esnext", target)).Emit(file);
     }
 
     private static string EmitDeclaration(string source)

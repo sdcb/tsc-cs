@@ -584,7 +584,9 @@ public sealed class Compiler
         {
             UseDefineForClassFields = options.UseDefineForClassFields,
             ExperimentalDecorators = options.EffectiveExperimentalDecorators,
-            PreserveConstEnums = options.PreserveConstEnums == true,
+            // Provenance: core.CompilerOptions.ShouldPreserveConstEnums treats isolatedModules
+            // (including verbatimModuleSyntax) as an implicit request to retain const enums.
+            PreserveConstEnums = options.PreserveConstEnums == true || options.EffectiveIsolatedModules,
             NoEmitHelpers = options.NoEmitHelpers,
             ImportHelpers = options.ImportHelpers,
             EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
