@@ -4496,35 +4496,38 @@ public sealed partial class Checker
                             : null;
                         var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
                         var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
-                        var methodParameters = runtimeMethodParameters.Select((parameter, index) =>
+                        var methodValueBindings = TypeResolver.CreateTypeQueryBindings();
+                        var methodParameters = new ParameterType[runtimeMethodParameters.Count];
+                        for (var i = 0; i < runtimeMethodParameters.Count; i++)
                         {
-                            var parameterType = parameter.Type is not null
-                                ? _resolver.ResolveType(parameter.Type, methodEnvironment)
-                                : contextualMethodType is not null && index < contextualMethodType.Parameters.Count
-                                    ? contextualMethodType.Parameters[index].Type
-                                    : PrimitiveType.Any;
-                            return new ParameterType(
-                                parameter.Name.Value,
-                                parameterType,
-                                parameter.IsOptional || parameter.Initializer is not null ||
-                                    contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
-                                    contextualMethodType.Parameters[index].IsOptional,
-                                parameter.IsRest ||
-                                    contextualMethodType is not null && index < contextualMethodType.Parameters.Count &&
-                                    contextualMethodType.Parameters[index].IsRest);
-                        }).ToArray();
+                            var contextualParameter = contextualMethodType is not null && i < contextualMethodType.Parameters.Count
+                                ? contextualMethodType.Parameters[i]
+                                : null;
+                            methodParameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
+                                runtimeMethodParameters[i],
+                                methodEnvironment,
+                                methodValueBindings,
+                                reportUnusedRenames: method.Body is null,
+                                contextualParameter,
+                                inheritContextualModifiersWhenAnnotated: true);
+                        }
                         TypePredicateInfo? methodTypePredicate = null;
                         TsType? explicitReturnType = null;
                         if (method.ReturnType is TypePredicateSyntax typePredicate)
                         {
                             methodTypePredicate = TypePredicateInfo.FromSyntax(
                                 typePredicate,
-                                typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                                typePredicate.Type is null
+                                    ? null
+                                    : _resolver.ResolveTypeWithTypeQueryBindings(typePredicate.Type, methodEnvironment, methodValueBindings));
                             explicitReturnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                         }
                         else if (method.ReturnType is not null)
                         {
-                            explicitReturnType = _resolver.ResolveType(method.ReturnType, methodEnvironment);
+                            explicitReturnType = _resolver.ResolveTypeWithTypeQueryBindings(
+                                method.ReturnType,
+                                methodEnvironment,
+                                methodValueBindings);
                         }
 
                         var methodReturnType = CheckObjectLiteralMethodBody(
@@ -7454,25 +7457,33 @@ public sealed partial class Checker
                     }
 
                     var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, environment);
-                    var parameters = TypeResolver.GetRuntimeParameters(method.Parameters)
-                        .Select(parameter => new ParameterType(
-                            parameter.Name.Value,
-                            parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, methodEnvironment),
-                            parameter.IsOptional || parameter.Initializer is not null,
-                            parameter.IsRest))
-                        .ToArray();
+                    var methodValueBindings = TypeResolver.CreateTypeQueryBindings();
+                    var runtimeParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
+                    var parameters = new ParameterType[runtimeParameters.Count];
+                    for (var i = 0; i < runtimeParameters.Count; i++)
+                    {
+                        parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
+                            runtimeParameters[i],
+                            methodEnvironment,
+                            methodValueBindings,
+                            reportUnusedRenames: method.Body is null);
+                    }
                     TypePredicateInfo? methodPredicate = null;
                     TsType returnType;
                     if (method.ReturnType is TypePredicateSyntax typePredicate)
                     {
                         methodPredicate = TypePredicateInfo.FromSyntax(
                             typePredicate,
-                            typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, methodEnvironment));
+                            typePredicate.Type is null
+                                ? null
+                                : _resolver.ResolveTypeWithTypeQueryBindings(typePredicate.Type, methodEnvironment, methodValueBindings));
                         returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {
-                        returnType = method.ReturnType is null ? PrimitiveType.Any : _resolver.ResolveType(method.ReturnType, methodEnvironment);
+                        returnType = method.ReturnType is null
+                            ? PrimitiveType.Any
+                            : _resolver.ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                     }
 
                     AddOrMergeStaticProperty(properties, new TsProperty(
@@ -7517,9 +7528,16 @@ public sealed partial class Checker
                         break;
                     }
 
-                    var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } setterParameterType
-                        ? _resolver.ResolveType(setterParameterType, environment)
-                        : PrimitiveType.Any;
+                    TsType setterType = PrimitiveType.Any;
+                    if (setter.Parameters.Count > 0)
+                    {
+                        var setterBindings = TypeResolver.CreateTypeQueryBindings();
+                        setterType = _resolver.ResolveParameterWithTypeQueryBindings(
+                            setter.Parameters[0],
+                            environment,
+                            setterBindings,
+                            reportUnusedRenames: setter.Body is null).Type;
+                    }
                     AddOrMergeStaticProperty(properties, new TsProperty(
                         setterName,
                         setterType,
@@ -7572,26 +7590,31 @@ public sealed partial class Checker
         if (unwrapped is ArrowFunctionSyntax arrow)
         {
             var arrowEnvironment = _resolver.CreateTypeArgumentMap(arrow.TypeParameters, environment);
-            var parameters = arrow.Parameters
-                .Select(parameter => new ParameterType(
-                    parameter.Name.Value,
-                    parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, arrowEnvironment),
-                    parameter.IsOptional || parameter.Initializer is not null,
-                    parameter.IsRest))
-                .ToArray();
+            var arrowValueBindings = TypeResolver.CreateTypeQueryBindings();
+            var parameters = new ParameterType[arrow.Parameters.Count];
+            for (var i = 0; i < arrow.Parameters.Count; i++)
+            {
+                parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
+                    arrow.Parameters[i],
+                    arrowEnvironment,
+                    arrowValueBindings,
+                    reportUnusedRenames: false);
+            }
             TypePredicateInfo? predicate = null;
             TsType returnType;
             if (arrow.ReturnType is TypePredicateSyntax typePredicate)
             {
                 predicate = TypePredicateInfo.FromSyntax(
                     typePredicate,
-                    typePredicate.Type is null ? null : _resolver.ResolveType(typePredicate.Type, arrowEnvironment));
+                    typePredicate.Type is null
+                        ? null
+                        : _resolver.ResolveTypeWithTypeQueryBindings(typePredicate.Type, arrowEnvironment, arrowValueBindings));
                 returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
             }
             else
             {
                 returnType = arrow.ReturnType is not null
-                    ? _resolver.ResolveType(arrow.ReturnType, arrowEnvironment)
+                    ? _resolver.ResolveTypeWithTypeQueryBindings(arrow.ReturnType, arrowEnvironment, arrowValueBindings)
                     : arrow.Body is ExpressionSyntax bodyExpression
                         ? _resolver.InferSimpleExpressionReturnType(bodyExpression, arrowEnvironment)
                         : PrimitiveType.Any;
@@ -7608,15 +7631,19 @@ public sealed partial class Checker
         {
             var declaration = functionExpression.Declaration;
             var functionEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, environment);
-            var parameters = TypeResolver.GetRuntimeParameters(declaration.Parameters)
-                .Select(parameter => new ParameterType(
-                    parameter.Name.Value,
-                    parameter.Type is null ? PrimitiveType.Any : _resolver.ResolveType(parameter.Type, functionEnvironment),
-                    parameter.IsOptional || parameter.Initializer is not null,
-                    parameter.IsRest))
-                .ToArray();
+            var functionValueBindings = TypeResolver.CreateTypeQueryBindings();
+            var runtimeParameters = TypeResolver.GetRuntimeParameters(declaration.Parameters);
+            var parameters = new ParameterType[runtimeParameters.Count];
+            for (var i = 0; i < runtimeParameters.Count; i++)
+            {
+                parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
+                    runtimeParameters[i],
+                    functionEnvironment,
+                    functionValueBindings,
+                    reportUnusedRenames: declaration.Body is null);
+            }
             var returnType = declaration.ReturnType is not null
-                ? _resolver.ResolveType(declaration.ReturnType, functionEnvironment)
+                ? _resolver.ResolveTypeWithTypeQueryBindings(declaration.ReturnType, functionEnvironment, functionValueBindings)
                 : PrimitiveType.Any;
             return new FunctionType(
                 parameters,

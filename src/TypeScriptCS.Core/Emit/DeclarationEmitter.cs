@@ -1437,7 +1437,7 @@ public sealed partial class DeclarationEmitter
         }
 
         var functionContext = PrintTypeParameters(declaration.TypeParameters, parentContext);
-        var functionScope = CreateFunctionScope(declaration, parent: null);
+        var functionScope = CreateBindingAwareFunctionScope(declaration, parent: null);
         _writer.Write('(');
         for (var i = 0; i < declaration.Parameters.Count; i++)
         {
@@ -1458,7 +1458,7 @@ public sealed partial class DeclarationEmitter
         _writer.Write(')');
         var returnType = declaration.ReturnType is not null
             ? new SyntaxDeclaredType(declaration.ReturnType)
-            : InferFunctionReturnType(declaration);
+            : InferFunctionReturnTypeWithBindingPatterns(declaration);
         var returnContext = ContextForScope(functionScope, functionContext);
         _writer.Write(": ");
         _declaredTypePrinter.Print(returnType, returnContext);
@@ -1984,15 +1984,7 @@ public sealed partial class DeclarationEmitter
             ClassDeclaration = classScope.ClassDeclaration,
             SourceFile = classScope.SourceFile ?? _sourceFile,
         };
-        foreach (var parameter in method.Parameters)
-        {
-            if (parameter.Name is IdentifierNameSyntax identifier)
-            {
-                scope.Locals[identifier.Value] = parameter.Type is not null
-                    ? new SyntaxDeclaredType(parameter.Type)
-                    : new KeywordDeclaredType("any");
-            }
-        }
+        BindParameterLocals(method.Parameters, scope);
 
         var returns = new List<DeclaredType>();
         CollectReturnTypes(method.Body.Statements, scope, returns);

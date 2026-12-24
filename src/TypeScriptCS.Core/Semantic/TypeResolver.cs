@@ -1824,7 +1824,11 @@ public sealed class TypeResolver
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
     private readonly HashSet<(int NameStart, int TypeStart)> _reportedCircularPropertyAnnotations = new();
     private readonly HashSet<TypeSyntax> _reportedRequiredAfterOptionalTupleElements = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
-    private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeQueryValueBindings = new();
+    private readonly Stack<IReadOnlyDictionary<string, TypeQueryBinding>> _typeQueryValueBindings = new();
+    private readonly Dictionary<BindingElementSyntax, TypeQueryBinding> _typeQueryBindingsByElement =
+        new(SyntaxIdentityComparer<BindingElementSyntax>.Instance);
+    private readonly List<TypeQueryBinding> _unusedRenamedBindingCandidates = [];
+    private bool _reportedUnusedRenamedBindings;
     private TextSpan? _currentTypeReferenceSpan;
 
     internal bool PreferLibraryTypes =>
@@ -1908,7 +1912,7 @@ public sealed class TypeResolver
     internal TsType ResolveTypeWithTypeQueryBindings(
         TypeSyntax type,
         IReadOnlyDictionary<string, TsType>? environment,
-        IReadOnlyDictionary<string, TsType>? valueBindings)
+        IReadOnlyDictionary<string, TypeQueryBinding>? valueBindings)
     {
         if (valueBindings is null || valueBindings.Count == 0)
         {
@@ -1924,6 +1928,541 @@ public sealed class TypeResolver
         {
             _typeQueryValueBindings.Pop();
         }
+    }
+
+    internal sealed class TypeQueryBinding
+    {
+        internal TypeQueryBinding(BindingElementSyntax? renamedBindingElement)
+        {
+            RenamedBindingElement = renamedBindingElement;
+        }
+
+        public TsType Type { get; set; } = PrimitiveType.Any;
+
+        public BindingElementSyntax? RenamedBindingElement { get; }
+
+        public bool ShouldReportUnused { get; set; }
+
+        public bool IsReferenced { get; private set; }
+
+        internal void MarkReferenced() => IsReferenced = true;
+    }
+
+    internal sealed class TypeQueryBindingUpdate
+    {
+        internal static readonly TypeQueryBindingUpdate None = new(complete: null);
+
+        private readonly Action<TsType>? _complete;
+
+        internal TypeQueryBindingUpdate(Action<TsType>? complete)
+        {
+            _complete = complete;
+        }
+
+        internal void Complete(TsType parameterType) => _complete?.Invoke(parameterType);
+    }
+
+    private sealed class BindingTypeHolder
+    {
+        public TsType? Type { get; set; }
+    }
+
+    private sealed class BoundBindingType(
+        BindingTypeHolder holder,
+        Func<TsType, TsType> projection) : DeferredType
+    {
+        private bool _formattingDisplayName;
+        private bool _substituting;
+
+        public override string DisplayName
+        {
+            get
+            {
+                if (_formattingDisplayName || holder.Type is null)
+                {
+                    return PrimitiveType.Any.DisplayName;
+                }
+
+                _formattingDisplayName = true;
+                try
+                {
+                    return projection(holder.Type).DisplayName;
+                }
+                finally
+                {
+                    _formattingDisplayName = false;
+                }
+            }
+        }
+
+        internal override TsType Materialize() => holder.Type is { } parameterType
+            ? projection(parameterType)
+            : PrimitiveType.Any;
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
+        {
+            if (_substituting)
+            {
+                return this;
+            }
+
+            var materialized = Materialize();
+            if (ReferenceEquals(materialized, this))
+            {
+                return this;
+            }
+
+            _substituting = true;
+            try
+            {
+                return substituter.Apply(materialized);
+            }
+            finally
+            {
+                _substituting = false;
+            }
+        }
+    }
+
+    private sealed record BindingProjection(
+        BindingElementSyntax? Element,
+        string Name,
+        Func<TsType, TsType> Project);
+
+    internal static Dictionary<string, TypeQueryBinding> CreateTypeQueryBindings() =>
+        new(StringComparer.Ordinal);
+
+    internal TypeQueryBindingUpdate PrepareParameterTypeQueryBindings(
+        NameSyntax parameterName,
+        Dictionary<string, TypeQueryBinding> valueBindings,
+        bool reportUnusedRenames)
+    {
+        var projections = new List<BindingProjection>();
+        CollectParameterBindingProjections(parameterName, bindingElement: null, projection: null, projections);
+        if (projections.Count == 0)
+        {
+            return TypeQueryBindingUpdate.None;
+        }
+
+        var holder = new BindingTypeHolder();
+        var entries = new List<(TypeQueryBinding Binding, Func<TsType, TsType> Project)>(projections.Count);
+        foreach (var projection in projections)
+        {
+            var binding = GetOrCreateTypeQueryBinding(projection.Element, reportUnusedRenames);
+            binding.Type = new BoundBindingType(holder, projection.Project);
+            valueBindings[projection.Name] = binding;
+            entries.Add((binding, projection.Project));
+        }
+
+        return new TypeQueryBindingUpdate(parameterType =>
+        {
+            holder.Type = parameterType;
+            foreach (var (binding, project) in entries)
+            {
+                binding.Type = project(parameterType);
+            }
+        });
+    }
+
+    internal ParameterType ResolveParameterWithTypeQueryBindings(
+        ParameterSyntax parameter,
+        IReadOnlyDictionary<string, TsType> environment,
+        Dictionary<string, TypeQueryBinding> valueBindings,
+        bool reportUnusedRenames,
+        ParameterType? contextualParameter = null,
+        bool inheritContextualModifiersWhenAnnotated = false)
+    {
+        var update = PrepareParameterTypeQueryBindings(parameter.Name, valueBindings, reportUnusedRenames);
+        var hasExplicitType = parameter.Type is not null;
+        var parameterType = hasExplicitType
+            ? ResolveTypeWithTypeQueryBindings(parameter.Type!, environment, valueBindings)
+            : contextualParameter?.Type ?? PrimitiveType.Any;
+        update.Complete(parameterType);
+
+        var inheritContextualModifiers = contextualParameter is not null &&
+            (hasExplicitType is false || inheritContextualModifiersWhenAnnotated);
+        return new ParameterType(
+            parameter.Name.Value,
+            parameterType,
+            parameter.IsOptional || parameter.Initializer is not null ||
+                (inheritContextualModifiers && contextualParameter!.IsOptional),
+            parameter.IsRest || (inheritContextualModifiers && contextualParameter!.IsRest));
+    }
+
+    internal void ReportUnusedRenamedBindingElements()
+    {
+        if (_reportedUnusedRenamedBindings)
+        {
+            return;
+        }
+
+        _reportedUnusedRenamedBindings = true;
+        foreach (var candidate in _unusedRenamedBindingCandidates)
+        {
+            if (candidate.IsReferenced ||
+                candidate.RenamedBindingElement is not { PropertyName: { } propertyName, Name: IdentifierNameSyntax bindingName })
+            {
+                continue;
+            }
+
+            var propertyText = UnquotePropertyName(propertyName.Value);
+            _diagnostics.ReportError(
+                _source,
+                bindingName.Span,
+                2842,
+                DiagnosticMessages.Format(2842, bindingName.Value, propertyText));
+        }
+    }
+
+    private void CollectParameterBindingProjections(
+        NameSyntax name,
+        BindingElementSyntax? bindingElement,
+        Func<TsType, TsType>? projection,
+        List<BindingProjection> output)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                if (identifier.Value.Length == 0 || IsOmittedArrayBindingElement(bindingElement))
+                {
+                    return;
+                }
+
+                output.Add(new BindingProjection(
+                    bindingElement,
+                    identifier.Value,
+                    projection ?? (static type => type)));
+                return;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    var propertyName = UnquotePropertyName(element.PropertyName?.Value ?? element.Name.Value);
+                    var hasDefault = element.Initializer is not null;
+                    Func<TsType, TsType> step = type =>
+                    {
+                        var elementType = ResolveBindingPatternObjectElementType(type, propertyName);
+                        return hasDefault ? RemoveUndefinedBindingType(elementType) : elementType;
+                    };
+                    CollectParameterBindingProjections(
+                        element.Name,
+                        element,
+                        projection is null ? step : type => step(projection(type)),
+                        output);
+                }
+
+                return;
+            case ArrayBindingPatternSyntax arrayPattern:
+                for (var index = 0; index < arrayPattern.Elements.Count; index++)
+                {
+                    var element = arrayPattern.Elements[index];
+                    if (IsOmittedArrayBindingElement(element))
+                    {
+                        continue;
+                    }
+
+                    var elementIndex = index;
+                    var hasDefault = element.Initializer is not null;
+                    Func<TsType, TsType> step = type =>
+                    {
+                        var elementType = ResolveBindingPatternArrayElementType(type, elementIndex);
+                        return hasDefault ? RemoveUndefinedBindingType(elementType) : elementType;
+                    };
+                    CollectParameterBindingProjections(
+                        element.Name,
+                        element,
+                        projection is null ? step : type => step(projection(type)),
+                        output);
+                }
+
+                return;
+        }
+    }
+
+    private TypeQueryBinding GetOrCreateTypeQueryBinding(
+        BindingElementSyntax? element,
+        bool reportUnusedRenames)
+    {
+        if (element is null)
+        {
+            return new TypeQueryBinding(renamedBindingElement: null);
+        }
+
+        if (!_typeQueryBindingsByElement.TryGetValue(element, out var binding))
+        {
+            binding = new TypeQueryBinding(element);
+            _typeQueryBindingsByElement.Add(element, binding);
+        }
+
+        if (reportUnusedRenames &&
+            element.PropertyName is not null &&
+            element.Name is IdentifierNameSyntax &&
+            !binding.ShouldReportUnused)
+        {
+            binding.ShouldReportUnused = true;
+            _unusedRenamedBindingCandidates.Add(binding);
+        }
+
+        return binding;
+    }
+
+    private static bool IsOmittedArrayBindingElement(BindingElementSyntax? element)
+    {
+        if (element is null || element.PropertyName is not null || element.Initializer is not null || element.IsRest)
+        {
+            return false;
+        }
+
+        if (element.Name.Span.Length == 0)
+        {
+            return true;
+        }
+
+        return element.Name is IdentifierNameSyntax &&
+               element.Name.Span.Length == 1 &&
+               element.Name.Source.Bytes[element.Name.Span.Start] == (byte)',';
+    }
+
+    private bool TryGetTypeQueryBinding(string name, out TypeQueryBinding binding)
+    {
+        if (TryLookupTypeQueryBinding(name, out binding))
+        {
+            binding.MarkReferenced();
+            return true;
+        }
+
+        binding = null!;
+        return false;
+    }
+
+    private bool TryLookupTypeQueryBinding(string name, out TypeQueryBinding binding)
+    {
+        foreach (var scope in _typeQueryValueBindings)
+        {
+            if (scope.TryGetValue(name, out binding!))
+            {
+                return true;
+            }
+        }
+
+        binding = null!;
+        return false;
+    }
+
+    private static TsType ResolveBindingPatternObjectElementType(TsType rawType, string propertyName) =>
+        ResolveBindingPatternObjectElementTypeCore(TypeRelations.Materialize(rawType), propertyName, missingAsUndefined: false);
+
+    private static TsType ResolveBindingPatternObjectElementTypeCore(
+        TsType type,
+        string propertyName,
+        bool missingAsUndefined)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is UnionType union)
+        {
+            var parts = union.Types
+                .Select(member => ResolveBindingPatternObjectElementTypeCore(
+                    TypeRelations.Materialize(member),
+                    propertyName,
+                    missingAsUndefined: true))
+                .Where(static part => part is not PrimitiveType { IsNever: true })
+                .ToArray();
+            return parts.Length == 0
+                ? PrimitiveType.Never
+                : parts.Length == 1 ? parts[0] : new UnionType(parts);
+        }
+
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            return ResolveBindingPatternObjectElementTypeCore(parameter.Constraint, propertyName, missingAsUndefined);
+        }
+
+        if (type is MappedType mappedType &&
+            TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty))
+        {
+            return mappedProperty.IsOptional && TypeRelations.StrictNullChecks
+                ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
+                : mappedProperty.Type;
+        }
+
+        if (type is IntersectionType intersection)
+        {
+            var explicitParts = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (TryGetExplicitBindingPatternProperty(member, propertyName, out var part))
+                {
+                    explicitParts.Add(part);
+                }
+            }
+
+            if (explicitParts.Count > 0)
+            {
+                return explicitParts.Count == 1 ? explicitParts[0] : new IntersectionType(explicitParts);
+            }
+
+            var indexParts = new List<TsType>();
+            foreach (var member in intersection.Types)
+            {
+                if (TypeRelations.Materialize(member) is ObjectType memberObject &&
+                    memberObject.GetIndexValueType(PrimitiveType.String) is { } memberIndex)
+                {
+                    indexParts.Add(memberIndex);
+                }
+            }
+
+            if (indexParts.Count > 0)
+            {
+                return indexParts.Count == 1 ? indexParts[0] : new IntersectionType(indexParts);
+            }
+        }
+
+        if (type is ObjectType objectType)
+        {
+            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+            if (property is not null)
+            {
+                return property.IsOptional && TypeRelations.StrictNullChecks
+                    ? new UnionType([property.Type, PrimitiveType.Undefined])
+                    : property.Type;
+            }
+
+            if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
+            {
+                return indexValueType;
+            }
+        }
+
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            return PrimitiveType.Undefined;
+        }
+
+        return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
+    }
+
+    private static bool TryGetExplicitBindingPatternProperty(TsType rawType, string propertyName, out TsType propertyType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ObjectType objectType:
+                var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
+                if (property is not null)
+                {
+                    propertyType = property.IsOptional && TypeRelations.StrictNullChecks
+                        ? new UnionType([property.Type, PrimitiveType.Undefined])
+                        : property.Type;
+                    return true;
+                }
+
+                break;
+            case MappedType mappedType when TypeOperations.TryResolveMappedProperty(
+                mappedType,
+                propertyName,
+                out var mappedProperty):
+                propertyType = mappedProperty.IsOptional && TypeRelations.StrictNullChecks
+                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
+                    : mappedProperty.Type;
+                return true;
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryGetExplicitBindingPatternProperty(parameter.Constraint, propertyName, out propertyType);
+            case IntersectionType intersection:
+                var parts = new List<TsType>();
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetExplicitBindingPatternProperty(member, propertyName, out var part))
+                    {
+                        parts.Add(part);
+                    }
+                }
+
+                if (parts.Count > 0)
+                {
+                    propertyType = parts.Count == 1 ? parts[0] : new IntersectionType(parts);
+                    return true;
+                }
+
+                break;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static TsType ResolveBindingPatternArrayElementType(TsType rawType, int index) =>
+        ResolveBindingPatternArrayElementTypeCore(TypeRelations.Materialize(rawType), index, missingAsUndefined: false);
+
+    private static TsType ResolveBindingPatternArrayElementTypeCore(
+        TsType type,
+        int index,
+        bool missingAsUndefined)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is UnionType union)
+        {
+            var parts = union.Types
+                .Select(member => ResolveBindingPatternArrayElementTypeCore(
+                    TypeRelations.Materialize(member),
+                    index,
+                    missingAsUndefined: true))
+                .Where(static part => part is not PrimitiveType { IsNever: true })
+                .ToArray();
+            return parts.Length == 0
+                ? PrimitiveType.Never
+                : parts.Length == 1 ? parts[0] : new UnionType(parts);
+        }
+
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            return ResolveBindingPatternArrayElementTypeCore(parameter.Constraint, index, missingAsUndefined);
+        }
+
+        if (type is ArrayType array)
+        {
+            return array.ElementType;
+        }
+
+        if (type is TupleType tuple && tuple.ElementTypes.Count > 0)
+        {
+            if (index < tuple.ElementTypes.Count)
+            {
+                return tuple.ElementTypes[index];
+            }
+
+            var last = tuple.ElementTypes[^1];
+            return last is ArrayType rest ? rest.ElementType : last;
+        }
+
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            return PrimitiveType.Undefined;
+        }
+
+        return missingAsUndefined ? PrimitiveType.Undefined : PrimitiveType.Any;
+    }
+
+    private static TsType RemoveUndefinedBindingType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is not UnionType union)
+        {
+            return type;
+        }
+
+        var remaining = union.Types
+            .Where(static member => TypeRelations.Materialize(member) is not PrimitiveType { DisplayName: "undefined" })
+            .ToArray();
+        return remaining.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => remaining[0],
+            _ => new UnionType(remaining),
+        };
     }
 
     // Grammar checks (for example TS2370) need the declared parameter type, but they
@@ -2739,19 +3278,25 @@ public sealed class TypeResolver
     private FunctionType ResolveNamespaceFunctionSignature(FunctionDeclarationSyntax declaration)
     {
         var environment = CreateTypeArgumentMap(declaration.TypeParameters);
-        var parameters = ResolveRuntimeParameters(declaration.Parameters, environment);
+        var parameters = ResolveRuntimeParameters(
+            declaration.Parameters,
+            environment,
+            reportUnusedRenames: declaration.Body is null,
+            out var valueBindings);
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
         if (declaration.ReturnType is TypePredicateSyntax predicate)
         {
             typePredicate = TypePredicateInfo.FromSyntax(
                 predicate,
-                predicate.Type is null ? null : ResolveType(predicate.Type, environment));
+                predicate.Type is null
+                    ? null
+                    : ResolveTypeWithTypeQueryBindings(predicate.Type, environment, valueBindings));
             returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else if (declaration.ReturnType is not null)
         {
-            returnType = ResolveType(declaration.ReturnType, environment);
+            returnType = ResolveTypeWithTypeQueryBindings(declaration.ReturnType, environment, valueBindings);
         }
         else
         {
@@ -3376,7 +3921,11 @@ public sealed class TypeResolver
                         break;
                     case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
                         var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
-                        var parameters = ResolveRuntimeParameters(method.Parameters, methodEnvironment);
+                        var parameters = ResolveRuntimeParameters(
+                            method.Parameters,
+                            methodEnvironment,
+                            reportUnusedRenames: method.Body is null,
+                            out var methodValueBindings);
                         TypePredicateInfo? methodPredicate = null;
                         TsType returnType;
                         if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
@@ -3385,14 +3934,14 @@ public sealed class TypeResolver
                                 methodTypePredicate,
                                 methodTypePredicate.Type is null
                                     ? null
-                                    : ResolveType(methodTypePredicate.Type, methodEnvironment));
+                                    : ResolveTypeWithTypeQueryBindings(methodTypePredicate.Type, methodEnvironment, methodValueBindings));
                             returnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                         }
                         else
                         {
                             returnType = method.ReturnType is null
                                 ? InferSimpleMethodReturnType(method, parameters, methodEnvironment)
-                                : ResolveType(method.ReturnType, methodEnvironment);
+                                : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                         }
 
                         properties ??= new List<TsProperty>(declaration.Members.Count);
@@ -3429,9 +3978,16 @@ public sealed class TypeResolver
                             declaration: getter);
                         break;
                     case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
-                        var setterType = setter.Parameters.Count > 0 && setter.Parameters[0].Type is { } setterParameterType
-                            ? ResolveType(setterParameterType, environment)
-                            : PrimitiveType.Any;
+                        TsType setterType = PrimitiveType.Any;
+                        if (setter.Parameters.Count > 0)
+                        {
+                            var setterBindings = CreateTypeQueryBindings();
+                            setterType = ResolveParameterWithTypeQueryBindings(
+                                setter.Parameters[0],
+                                environment,
+                                setterBindings,
+                                reportUnusedRenames: setter.Body is null).Type;
+                        }
                         var setterName = ResolvePropertyName(setter.Name);
                         var hasExistingProperty = false;
                         if (properties is not null)
@@ -3619,7 +4175,11 @@ public sealed class TypeResolver
             expression.Members.OfType<ConstructorDeclarationSyntax>().FirstOrDefault();
         var parameters = constructor is null
             ? Array.Empty<ParameterType>()
-            : constructor.Parameters.Select(parameter => ResolveParameter(parameter, environment, allowImplicitAny: true)).ToArray();
+            : ResolveRuntimeParameters(
+                constructor.Parameters,
+                environment,
+                reportUnusedRenames: constructor.Body is null,
+                out _);
         return new ConstructorType(
             parameters,
             instanceType,
@@ -3628,6 +4188,26 @@ public sealed class TypeResolver
     }
 
     internal TsType InferFunctionReturnType(FunctionDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)
+    {
+        // This is a provisional inference pass used while constructing the signature.
+        // The function body is checked afterwards with local type scopes populated, so
+        // diagnostics from unresolved local type names here would be spurious (for example
+        // `type Local = ...; return null! as Local`).
+        var previousDiagnostics = _diagnostics;
+        _diagnostics = new DiagnosticBag();
+        try
+        {
+            return InferFunctionReturnTypeCore(declaration, environment);
+        }
+        finally
+        {
+            _diagnostics = previousDiagnostics;
+        }
+    }
+
+    private TsType InferFunctionReturnTypeCore(
+        FunctionDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment)
     {
         if (declaration.Body is null)
         {
@@ -3664,23 +4244,20 @@ public sealed class TypeResolver
                         ? PrimitiveType.Any
                         : ResolveType(parameter.Type, environment);
                 }
-                else if (parameter.Name is ObjectBindingPatternSyntax objectPattern)
+                else if (parameter.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     var parameterType = parameter.Type is null ? PrimitiveType.Any : ResolveType(parameter.Type, environment);
-                    if (TypeRelations.Materialize(parameterType) is ObjectType objectType)
+                    var projections = new List<BindingProjection>();
+                    CollectParameterBindingProjections(
+                        parameter.Name,
+                        bindingElement: null,
+                        projection: null,
+                        projections);
+                    foreach (var projection in projections)
                     {
-                        foreach (var element in objectPattern.Elements)
+                        if (!builder.ContainsKey(projection.Name))
                         {
-                            if (element.Name is not IdentifierNameSyntax elementName || builder.ContainsKey(elementName.Value))
-                            {
-                                continue;
-                            }
-
-                            var propertyName = UnquotePropertyName(element.PropertyName?.Value ?? element.Name.Value);
-                            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == propertyName);
-                            builder[elementName.Value] = property is not null
-                                ? (property.IsOptional ? new UnionType([property.Type, PrimitiveType.Undefined]) : property.Type)
-                                : objectType.GetIndexValueType(PrimitiveType.String) ?? PrimitiveType.Any;
+                            builder[projection.Name] = projection.Project(parameterType);
                         }
                     }
                 }
@@ -5235,19 +5812,27 @@ public sealed class TypeResolver
     {
         environment ??= EmptyEnvironment;
         var functionEnvironment = CreateMethodEnvironment(environment, function.TypeParameters);
-        var parameters = ResolveRuntimeParameters(function.Parameters, functionEnvironment);
+        var parameters = ResolveRuntimeParameters(
+            function.Parameters,
+            functionEnvironment,
+            reportUnusedRenames: true,
+            out var valueBindings);
         TypePredicateInfo? typePredicate = null;
         TsType returnType;
         if (function.ReturnType is TypePredicateSyntax predicate)
         {
             typePredicate = TypePredicateInfo.FromSyntax(
                 predicate,
-                predicate.Type is null ? null : ResolveType(predicate.Type, functionEnvironment));
+                predicate.Type is null
+                    ? null
+                    : ResolveTypeWithTypeQueryBindings(predicate.Type, functionEnvironment, valueBindings));
             returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
         }
         else
         {
-            returnType = function.ReturnType is null ? PrimitiveType.Any : ResolveType(function.ReturnType, functionEnvironment);
+            returnType = function.ReturnType is null
+                ? PrimitiveType.Any
+                : ResolveTypeWithTypeQueryBindings(function.ReturnType, functionEnvironment, valueBindings);
         }
 
         var typeParameters = GetTypeParameters(functionEnvironment, function.TypeParameters);
@@ -5400,7 +5985,15 @@ public sealed class TypeResolver
         }
         else if (!(_libraries is not null && _libraries.TryGetType(name, out symbol)))
         {
-            _diagnostics.ReportError(_source, reference.Span, 2304, DiagnosticMessages.Format(2304, name));
+            if (TryLookupTypeQueryBinding(name, out _))
+            {
+                _diagnostics.ReportError(_source, reference.Span, 2749, DiagnosticMessages.Format(2749, name));
+            }
+            else
+            {
+                _diagnostics.ReportError(_source, reference.Span, 2304, DiagnosticMessages.Format(2304, name));
+            }
+
             return ErrorType.Instance;
         }
 
@@ -6866,9 +7459,16 @@ public sealed class TypeResolver
 
                     if (method.AccessorKind == AccessorKind.Set)
                     {
-                        var setterType = method.Parameters.Count > 0 && method.Parameters[0].Type is { } setterTypeSyntax
-                            ? ResolveType(setterTypeSyntax, environment)
-                            : PrimitiveType.Any;
+                        TsType setterType = PrimitiveType.Any;
+                        if (method.Parameters.Count > 0)
+                        {
+                            var setterBindings = CreateTypeQueryBindings();
+                            setterType = ResolveParameterWithTypeQueryBindings(
+                                method.Parameters[0],
+                                environment,
+                                setterBindings,
+                                reportUnusedRenames: true).Type;
+                        }
                         var setterName = ResolvePropertyName(method.Name);
                         var hasSetter = false;
                         if (properties is not null)
@@ -6898,19 +7498,27 @@ public sealed class TypeResolver
                     }
 
                     var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
-                    var parameters = ResolveRuntimeParameters(method.Parameters, methodEnvironment);
+                    var parameters = ResolveRuntimeParameters(
+                        method.Parameters,
+                        methodEnvironment,
+                        reportUnusedRenames: true,
+                        out var methodValueBindings);
                     TypePredicateInfo? methodPredicate = null;
                     TsType methodReturnType;
                     if (method.ReturnType is TypePredicateSyntax methodTypePredicate)
                     {
                         methodPredicate = TypePredicateInfo.FromSyntax(
                             methodTypePredicate,
-                            methodTypePredicate.Type is null ? null : ResolveType(methodTypePredicate.Type, methodEnvironment));
+                            methodTypePredicate.Type is null
+                                ? null
+                                : ResolveTypeWithTypeQueryBindings(methodTypePredicate.Type, methodEnvironment, methodValueBindings));
                         methodReturnType = methodTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {
-                        methodReturnType = method.ReturnType is null ? PrimitiveType.Any : ResolveType(method.ReturnType, methodEnvironment);
+                        methodReturnType = method.ReturnType is null
+                            ? PrimitiveType.Any
+                            : ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                     }
 
                     properties ??= new List<TsProperty>(members.Count);
@@ -6935,19 +7543,27 @@ public sealed class TypeResolver
                     break;
                 case CallSignatureSyntax callSignature:
                     var callEnvironment = CreateMethodEnvironment(environment, callSignature.TypeParameters);
-                    var callParameters = ResolveRuntimeParameters(callSignature.Parameters, callEnvironment);
+                    var callParameters = ResolveRuntimeParameters(
+                        callSignature.Parameters,
+                        callEnvironment,
+                        reportUnusedRenames: true,
+                        out var callValueBindings);
                     TypePredicateInfo? callPredicate = null;
                     TsType callReturnType;
                     if (callSignature.ReturnType is TypePredicateSyntax callTypePredicate)
                     {
                         callPredicate = TypePredicateInfo.FromSyntax(
                             callTypePredicate,
-                            callTypePredicate.Type is null ? null : ResolveType(callTypePredicate.Type, callEnvironment));
+                            callTypePredicate.Type is null
+                                ? null
+                                : ResolveTypeWithTypeQueryBindings(callTypePredicate.Type, callEnvironment, callValueBindings));
                         callReturnType = callTypePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
                     }
                     else
                     {
-                        callReturnType = callSignature.ReturnType is null ? PrimitiveType.Any : ResolveType(callSignature.ReturnType, callEnvironment);
+                        callReturnType = callSignature.ReturnType is null
+                            ? PrimitiveType.Any
+                            : ResolveTypeWithTypeQueryBindings(callSignature.ReturnType, callEnvironment, callValueBindings);
                     }
 
                     (callSignatures ??= new List<FunctionType>()).Add(new FunctionType(
@@ -6958,8 +7574,14 @@ public sealed class TypeResolver
                     break;
                 case ConstructSignatureSyntax constructSignature:
                     var constructEnvironment = CreateMethodEnvironment(environment, constructSignature.TypeParameters);
-                    var constructParameters = ResolveRuntimeParameters(constructSignature.Parameters, constructEnvironment);
-                    var constructReturnType = constructSignature.ReturnType is null ? PrimitiveType.Any : ResolveType(constructSignature.ReturnType, constructEnvironment);
+                    var constructParameters = ResolveRuntimeParameters(
+                        constructSignature.Parameters,
+                        constructEnvironment,
+                        reportUnusedRenames: true,
+                        out var constructValueBindings);
+                    var constructReturnType = constructSignature.ReturnType is null
+                        ? PrimitiveType.Any
+                        : ResolveTypeWithTypeQueryBindings(constructSignature.ReturnType, constructEnvironment, constructValueBindings);
                     (constructSignatures ??= new List<ConstructorType>()).Add(new ConstructorType(
                         constructParameters,
                         constructReturnType,
@@ -7097,21 +7719,16 @@ public sealed class TypeResolver
     private IReadOnlyList<TsProperty> ResolveProperties(IReadOnlyList<TypeElementSyntax> members, IReadOnlyDictionary<string, TsType> environment) =>
         ResolveMembers(members, environment).Properties;
 
-    private ParameterType ResolveParameter(ParameterSyntax parameter, IReadOnlyDictionary<string, TsType> environment, bool allowImplicitAny)
-    {
-        var type = parameter.Type is null
-            ? (allowImplicitAny ? PrimitiveType.Any : ErrorType.Instance)
-            : ResolveType(parameter.Type, environment);
-        return new ParameterType(parameter.Name.Value, type, parameter.IsOptional || parameter.Initializer is not null, parameter.IsRest);
-    }
-
     private ParameterType[] ResolveRuntimeParameters(
         IReadOnlyList<ParameterSyntax> parameters,
-        IReadOnlyDictionary<string, TsType> environment)
+        IReadOnlyDictionary<string, TsType> environment,
+        bool reportUnusedRenames,
+        out Dictionary<string, TypeQueryBinding> valueBindings)
     {
         // A TypeScript `this` parameter only types the receiver and is erased from the
         // runtime argument list. Keeping it in FunctionType.Parameters shifts every
         // subsequent argument (for example Function.apply(thisArg, argArray)).
+        valueBindings = CreateTypeQueryBindings();
         var runtimeParameters = GetRuntimeParameters(parameters);
         if (runtimeParameters.Count == 0)
         {
@@ -7121,7 +7738,11 @@ public sealed class TypeResolver
         var resolved = new ParameterType[runtimeParameters.Count];
         for (var i = 0; i < runtimeParameters.Count; i++)
         {
-            resolved[i] = ResolveParameter(runtimeParameters[i], environment, allowImplicitAny: true);
+            resolved[i] = ResolveParameterWithTypeQueryBindings(
+                runtimeParameters[i],
+                environment,
+                valueBindings,
+                reportUnusedRenames);
         }
 
         return resolved;
@@ -7155,15 +7776,19 @@ public sealed class TypeResolver
             return PrimitiveType.Any;
         }
 
+        if (TryGetTypeQueryBinding(name, out var typeQueryBinding))
+        {
+            return typeQueryBinding.Type;
+        }
+
+        if (name == "this" && environment.TryGetValue("this", out var thisType))
+        {
+            return thisType;
+        }
+
         if (LookupLocalValue(name) is { } localValue)
         {
             return ResolveValueTypeForInference(localValue);
-        }
-
-        if (_typeQueryValueBindings.Count > 0 &&
-            _typeQueryValueBindings.Peek().TryGetValue(name, out var typeQueryBinding))
-        {
-            return typeQueryBinding;
         }
 
         ValueSymbol? value = null;
@@ -7187,12 +7812,20 @@ public sealed class TypeResolver
             return type;
         }
 
-        if (environment.TryGetValue(name, out var environmentType))
+        var isTypeOnly =
+            environment.ContainsKey(name) ||
+            LocalTypeLookup?.Invoke(name) is not null ||
+            _types.ContainsKey(name) ||
+            (_libraries is not null && _libraries.TryGetType(name, out _));
+        if (isTypeOnly)
         {
-            return environmentType;
+            _diagnostics.ReportError(_source, query.ExpressionName.Span, 2693, DiagnosticMessages.Format(2693, name));
+        }
+        else
+        {
+            _diagnostics.ReportError(_source, query.ExpressionName.Span, 2304, DiagnosticMessages.Format(2304, name));
         }
 
-        _diagnostics.ReportError(_source, query.ExpressionName.Span, 2304, DiagnosticMessages.Format(2304, name));
         return ErrorType.Instance;
     }
 
@@ -7200,47 +7833,55 @@ public sealed class TypeResolver
     {
         var segments = GetQualifiedNameSegments(qualifiedName);
         var root = segments[0];
-        if (TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
+        TsType currentType;
+        if (TryGetTypeQueryBinding(root, out var typeQueryBinding))
         {
-            for (var i = 1; i < segments.Count; i++)
+            currentType = typeQueryBinding.Type;
+        }
+        else
+        {
+            if (TryGetNamespaceType(root, out var namespaceType, out var alreadyReported))
             {
-                var segment = segments[i];
-                var lookup = namespaceType.Target.Context.LookupExport(namespaceType.Target, segment);
-                if (lookup.Status != ExportLookupStatus.Found ||
-                    lookup.Binding is not { IsTypeOnly: false, ValueSymbol: { } valueSymbol, Owner: { } owner })
+                for (var i = 1; i < segments.Count; i++)
                 {
-                    _diagnostics.ReportError(_source, qualifiedName.Right.Span, 2339, DiagnosticMessages.Format(2339, segment, namespaceType.DisplayName));
-                    return ErrorType.Instance;
-                }
-
-                var valueType = ResolveLinkedValueType(owner, valueSymbol);
-                if (i < segments.Count - 1)
-                {
-                    if (valueType is not ModuleNamespaceType nestedNamespace)
+                    var segment = segments[i];
+                    var lookup = namespaceType.Target.Context.LookupExport(namespaceType.Target, segment);
+                    if (lookup.Status != ExportLookupStatus.Found ||
+                        lookup.Binding is not { IsTypeOnly: false, ValueSymbol: { } valueSymbol, Owner: { } owner })
                     {
                         _diagnostics.ReportError(_source, qualifiedName.Right.Span, 2339, DiagnosticMessages.Format(2339, segment, namespaceType.DisplayName));
                         return ErrorType.Instance;
                     }
 
-                    namespaceType = nestedNamespace;
+                    var valueType = ResolveLinkedValueType(owner, valueSymbol);
+                    if (i < segments.Count - 1)
+                    {
+                        if (valueType is not ModuleNamespaceType nestedNamespace)
+                        {
+                            _diagnostics.ReportError(_source, qualifiedName.Right.Span, 2339, DiagnosticMessages.Format(2339, segment, namespaceType.DisplayName));
+                            return ErrorType.Instance;
+                        }
+
+                        namespaceType = nestedNamespace;
+                    }
+                    else
+                    {
+                        return valueType;
+                    }
                 }
-                else
-                {
-                    return valueType;
-                }
+
+                return ErrorType.Instance;
             }
 
-            return ErrorType.Instance;
-        }
-
-        if (!TryResolveTypeQueryValue(root, out var currentType))
-        {
-            if (!alreadyReported)
+            if (!TryResolveTypeQueryValue(root, out currentType))
             {
-                _diagnostics.ReportError(_source, query.ExpressionName.Span, 2304, DiagnosticMessages.Format(2304, root));
-            }
+                if (!alreadyReported)
+                {
+                    _diagnostics.ReportError(_source, query.ExpressionName.Span, 2304, DiagnosticMessages.Format(2304, root));
+                }
 
-            return ErrorType.Instance;
+                return ErrorType.Instance;
+            }
         }
 
         for (var i = 1; i < segments.Count; i++)
@@ -7320,6 +7961,12 @@ public sealed class TypeResolver
 
     private bool TryResolveTypeQueryValue(string name, out TsType type)
     {
+        if (TryGetTypeQueryBinding(name, out var binding))
+        {
+            type = binding.Type;
+            return true;
+        }
+
         if (LookupLocalValue(name) is { } localValue)
         {
             type = ResolveValueTypeForInference(localValue);
