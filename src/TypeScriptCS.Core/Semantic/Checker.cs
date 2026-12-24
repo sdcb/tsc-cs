@@ -227,6 +227,8 @@ public sealed partial class Checker
 
     private bool StrictNullChecks => Options?.EffectiveStrictNullChecks ?? false;
 
+    private bool NoImplicitReturns => Options?.NoImplicitReturns ?? false;
+
     private bool ExactOptionalPropertyTypes =>
         StrictNullChecks && (Options?.EffectiveExactOptionalPropertyTypes ?? false);
 
@@ -3816,6 +3818,7 @@ public sealed partial class Checker
                     _returnTypeCollectors.Peek().Add(PrimitiveType.Undefined);
                 }
 
+                ReportNoImplicitReturnForBareReturn(statement);
                 return;
             }
 
@@ -3824,8 +3827,10 @@ public sealed partial class Checker
                 _currentReturnType != PrimitiveType.Void)
             {
                 Report(statement.Span, 2322, DiagnosticMessages.Format(2322, "undefined", _currentReturnType.DisplayName));
+                return;
             }
 
+            ReportNoImplicitReturnForBareReturn(statement);
             return;
         }
 
@@ -3876,6 +3881,59 @@ public sealed partial class Checker
                 : expressionType;
             ReportRelationFailure(WidenType(failureType), _currentReturnType, statement.Span, 2322);
         }
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkReturnStatement: when strictNullChecks is disabled and
+    // noImplicitReturns is enabled, a return statement without an expression is reported at
+    // the return statement itself unless the containing function's unwrapped return type is
+    // `void`, `any`, or (exactly) `undefined`.
+    private void ReportNoImplicitReturnForBareReturn(ReturnStatementSyntax statement)
+    {
+        if (!NoImplicitReturns || StrictNullChecks)
+        {
+            return;
+        }
+
+        var returnType = TypeRelations.Materialize(_currentReturnType);
+        if (returnType.IsNever || IsUnwrappedReturnTypeUndefinedVoidOrAny(returnType))
+        {
+            return;
+        }
+
+        Report(statement.Span, 7030, DiagnosticMessages.Format(7030));
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go isUnwrappedReturnTypeUndefinedVoidOrAny and maybeTypeOfKind.
+    // The void check recursively searches union/intersection constituents, whereas the
+    // `any`/`undefined` check only inspects the top-level type flags (so `number | undefined`
+    // is intentionally not treated as undefined here, matching the pinned oracle).
+    private static bool IsUnwrappedReturnTypeUndefinedVoidOrAny(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny || type is PrimitiveType { DisplayName: "undefined" })
+        {
+            return true;
+        }
+
+        return MaybeTypeOfKindVoid(type);
+    }
+
+    private static bool MaybeTypeOfKindVoid(TsType type)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is PrimitiveType { DisplayName: "void" })
+        {
+            return true;
+        }
+
+        return type switch
+        {
+            UnionType union => union.Types.Any(MaybeTypeOfKindVoid),
+            IntersectionType intersection => intersection.Types.Any(MaybeTypeOfKindVoid),
+            _ => false,
+        };
     }
 
     private TsType CheckExpression(ExpressionSyntax expression) => CheckExpression(expression, contextualType: null);
@@ -16058,6 +16116,11 @@ public sealed partial class Checker
     {
         CheckClassDecorators(expression.Decorators, isClassExpression: true);
         CheckLegacyClassMemberDecorators(expression.Members);
+        if (_checkedClassExpressionSuperCalls.Add(expression))
+        {
+            CheckDerivedClassConstructorSuperCalls(expression.HeritageClauses, expression.Members);
+        }
+
         var constructor = _resolver.ResolveClassExpressionConstructor(expression, CurrentTypeEnvironment);
         if ((expression.Modifiers & SyntaxModifiers.Abstract) != 0)
         {

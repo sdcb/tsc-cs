@@ -113,6 +113,8 @@ public sealed class CompilerOptions
 
     public bool NoEmitHelpers { get; set; }
 
+    public bool NoImplicitReturns { get; set; }
+
     public bool ImportHelpers { get; set; }
 
     public bool AllowImportingTsExtensions { get; set; }

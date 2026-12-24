@@ -343,6 +343,7 @@ public static partial class ProjectLoader
         ApplyBoolean(compilerOptions, "noEmit", value => options.NoEmit = value);
         ApplyBoolean(compilerOptions, "noEmitOnError", value => options.NoEmitOnError = value);
         ApplyBoolean(compilerOptions, "noEmitHelpers", value => options.NoEmitHelpers = value);
+        ApplyBoolean(compilerOptions, "noImplicitReturns", value => options.NoImplicitReturns = value);
         ApplyBoolean(compilerOptions, "importHelpers", value => options.ImportHelpers = value);
         ApplyBoolean(compilerOptions, "allowImportingTsExtensions", value => options.AllowImportingTsExtensions = value);
         ApplyBoolean(compilerOptions, "rewriteRelativeImportExtensions", value => options.RewriteRelativeImportExtensions = value);

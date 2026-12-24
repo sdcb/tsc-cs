@@ -12,6 +12,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceFieldInitializerDiagnostics =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassExpressionSyntax> _checkedClassExpressionSuperCalls =
+        new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private int _activeClassBodyDepth;
 
     private void CheckClassDeclarations()
@@ -1772,6 +1774,7 @@ public sealed partial class Checker
         CheckLegacyConstructorParameterDecorators(declaration);
         CheckClassMemberDuplicates(declaration);
         CheckClassMemberImplementations(declaration, inAmbientContext);
+        CheckDerivedClassConstructorSuperCalls(declaration.HeritageClauses, declaration.Members);
         if (declaration.HeritageClauses.Any(static clause => clause.Token == SyntaxKind.ImplementsKeyword))
         {
             var implementingInstanceType = classSymbol?.Type ??
@@ -1907,6 +1910,264 @@ public sealed partial class Checker
     private static bool ContainsUndefinedType(TsType type) =>
         type is PrimitiveType { DisplayName: "undefined" } ||
         type is UnionType union && union.Types.Any(ContainsUndefinedType);
+
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go checkConstructorDeclaration / findFirstSuperCall.
+    // Every derived class constructor with a body must contain a `super()` call somewhere
+    // in its own constructor body. A class that extends `null` is exempt. The search uses the
+    // same traversal boundary as upstream: it descends through statements, expressions, and
+    // nested class members, but stops at function-like nodes, so a `super()` inside a nested
+    // function or nested class-expression constructor does not satisfy the outer constructor.
+    private void CheckDerivedClassConstructorSuperCalls(
+        IReadOnlyList<HeritageClauseSyntax> heritageClauses,
+        IReadOnlyList<ClassElementSyntax> members)
+    {
+        var extendsHeritage = heritageClauses
+            .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+            .SelectMany(static clause => clause.Types)
+            .FirstOrDefault();
+        if (extendsHeritage is null || IsNullHeritageExpression(extendsHeritage.Expression))
+        {
+            return;
+        }
+
+        foreach (var constructor in members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (constructor.Body is null)
+            {
+                continue;
+            }
+
+            if (!ContainsSuperCall(constructor.Body))
+            {
+                Report(constructor.Span, 2377, DiagnosticMessages.Format(2377));
+            }
+        }
+    }
+
+    private static bool IsNullHeritageExpression(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is LiteralExpressionSyntax { Kind: SyntaxKind.NullLiteralExpression };
+    }
+
+    private static bool ContainsSuperCall(SyntaxNode? node)
+    {
+        if (node is null)
+        {
+            return false;
+        }
+
+        if (node is CallExpressionSyntax { Expression: SuperExpressionSyntax })
+        {
+            return true;
+        }
+
+        // Upstream ast.IsFunctionLike boundary: nested functions, arrows, methods,
+        // constructors, and accessors are skipped entirely.
+        if (IsFunctionLikeSyntax(node))
+        {
+            return false;
+        }
+
+        switch (node)
+        {
+            case BlockSyntax block:
+                return ContainsSuperCall(block.Statements);
+            case VariableStatementSyntax variableStatement:
+                return ContainsSuperCall(variableStatement.DeclarationList);
+            case VariableDeclarationListSyntax declarationList:
+                return ContainsSuperCall(declarationList.Declarations);
+            case VariableDeclarationSyntax declaration:
+                return ContainsSuperCall(declaration.Name) || ContainsSuperCall(declaration.Initializer);
+            case ExpressionStatementSyntax expressionStatement:
+                return ContainsSuperCall(expressionStatement.Expression);
+            case ReturnStatementSyntax returnStatement:
+                return ContainsSuperCall(returnStatement.Expression);
+            case IfStatementSyntax ifStatement:
+                return ContainsSuperCall(ifStatement.Condition) ||
+                    ContainsSuperCall(ifStatement.ThenStatement) ||
+                    ContainsSuperCall(ifStatement.ElseStatement);
+            case WhileStatementSyntax whileStatement:
+                return ContainsSuperCall(whileStatement.Condition) || ContainsSuperCall(whileStatement.Statement);
+            case ForStatementSyntax forStatement:
+                return ContainsSuperCall(forStatement.InitializerDeclaration) ||
+                    ContainsSuperCall(forStatement.InitializerExpression) ||
+                    ContainsSuperCall(forStatement.Condition) ||
+                    ContainsSuperCall(forStatement.Incrementor) ||
+                    ContainsSuperCall(forStatement.Statement);
+            case ForInStatementSyntax forInStatement:
+                return ContainsSuperCall(forInStatement.InitializerDeclaration) ||
+                    ContainsSuperCall(forInStatement.InitializerExpression) ||
+                    ContainsSuperCall(forInStatement.Expression) ||
+                    ContainsSuperCall(forInStatement.Statement);
+            case ForOfStatementSyntax forOfStatement:
+                return ContainsSuperCall(forOfStatement.InitializerDeclaration) ||
+                    ContainsSuperCall(forOfStatement.InitializerExpression) ||
+                    ContainsSuperCall(forOfStatement.Expression) ||
+                    ContainsSuperCall(forOfStatement.Statement);
+            case DoStatementSyntax doStatement:
+                return ContainsSuperCall(doStatement.Statement) || ContainsSuperCall(doStatement.Condition);
+            case ThrowStatementSyntax throwStatement:
+                return ContainsSuperCall(throwStatement.Expression);
+            case LabeledStatementSyntax labeledStatement:
+                return ContainsSuperCall(labeledStatement.Statement);
+            case WithStatementSyntax withStatement:
+                return ContainsSuperCall(withStatement.Expression) || ContainsSuperCall(withStatement.Statement);
+            case SwitchStatementSyntax switchStatement:
+                return ContainsSuperCall(switchStatement.Expression) || ContainsSuperCall(switchStatement.CaseBlock);
+            case CaseBlockSyntax caseBlock:
+                return ContainsSuperCall(caseBlock.Clauses);
+            case CaseClauseSyntax caseClause:
+                return ContainsSuperCall(caseClause.Expression) || ContainsSuperCall(caseClause.Statements);
+            case DefaultClauseSyntax defaultClause:
+                return ContainsSuperCall(defaultClause.Statements);
+            case TryStatementSyntax tryStatement:
+                return ContainsSuperCall(tryStatement.TryBlock) ||
+                    ContainsSuperCall(tryStatement.CatchClause) ||
+                    ContainsSuperCall(tryStatement.FinallyBlock);
+            case CatchClauseSyntax catchClause:
+                return ContainsSuperCall(catchClause.VariableDeclaration) || ContainsSuperCall(catchClause.Block);
+            case ClassDeclarationSyntax classDeclaration:
+                return ContainsSuperCall(classDeclaration.HeritageClauses) || ContainsSuperCall(classDeclaration.Members);
+            case ClassExpressionSyntax classExpression:
+                return ContainsSuperCall(classExpression.HeritageClauses) || ContainsSuperCall(classExpression.Members);
+            case HeritageClauseSyntax heritageClause:
+                return ContainsSuperCall(heritageClause.Types);
+            case ExpressionWithTypeArgumentsSyntax expressionWithTypeArguments:
+                return ContainsSuperCall(expressionWithTypeArguments.Expression);
+            case PropertyDeclarationSyntax propertyDeclaration:
+                return ContainsSuperCall(propertyDeclaration.Name) || ContainsSuperCall(propertyDeclaration.Initializer);
+            case ClassStaticBlockDeclarationSyntax staticBlock:
+                return ContainsSuperCall(staticBlock.Body);
+            case EnumDeclarationSyntax enumDeclaration:
+                return ContainsSuperCall(enumDeclaration.Members);
+            case EnumMemberSyntax enumMember:
+                return ContainsSuperCall(enumMember.Initializer);
+            case ModuleDeclarationSyntax moduleDeclaration:
+                return ContainsSuperCall(moduleDeclaration.Body);
+            case ModuleBlockSyntax moduleBlock:
+                return ContainsSuperCall(moduleBlock.Statements);
+            case BindingElementSyntax bindingElement:
+                return ContainsSuperCall(bindingElement.PropertyName) ||
+                    ContainsSuperCall(bindingElement.Name) ||
+                    ContainsSuperCall(bindingElement.Initializer);
+            case ObjectBindingPatternSyntax objectBindingPattern:
+                return ContainsSuperCall(objectBindingPattern.Elements);
+            case ArrayBindingPatternSyntax arrayBindingPattern:
+                return ContainsSuperCall(arrayBindingPattern.Elements);
+            case ComputedPropertyNameSyntax computedPropertyName:
+                return ContainsSuperCall(computedPropertyName.Expression);
+            case CallExpressionSyntax callExpression:
+                return ContainsSuperCall(callExpression.Expression) || ContainsSuperCall(callExpression.Arguments);
+            case NewExpressionSyntax newExpression:
+                return ContainsSuperCall(newExpression.Expression) || ContainsSuperCall(newExpression.Arguments);
+            case PropertyAccessExpressionSyntax propertyAccess:
+                return ContainsSuperCall(propertyAccess.Expression);
+            case ElementAccessExpressionSyntax elementAccess:
+                return ContainsSuperCall(elementAccess.Expression) || ContainsSuperCall(elementAccess.ArgumentExpression);
+            case BinaryExpressionSyntax binaryExpression:
+                return ContainsSuperCall(binaryExpression.Left) || ContainsSuperCall(binaryExpression.Right);
+            case AssignmentExpressionSyntax assignmentExpression:
+                return ContainsSuperCall(assignmentExpression.Left) || ContainsSuperCall(assignmentExpression.Right);
+            case ConditionalExpressionSyntax conditionalExpression:
+                return ContainsSuperCall(conditionalExpression.Condition) ||
+                    ContainsSuperCall(conditionalExpression.WhenTrue) ||
+                    ContainsSuperCall(conditionalExpression.WhenFalse);
+            case ParenthesizedExpressionSyntax parenthesizedExpression:
+                return ContainsSuperCall(parenthesizedExpression.Expression);
+            case PrefixUnaryExpressionSyntax prefixUnary:
+                return ContainsSuperCall(prefixUnary.Operand);
+            case PostfixUnaryExpressionSyntax postfixUnary:
+                return ContainsSuperCall(postfixUnary.Operand);
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                return ContainsSuperCall(arrayLiteral.Elements);
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                return ContainsSuperCall(objectLiteral.Properties);
+            case PropertyAssignmentSyntax propertyAssignment:
+                return ContainsSuperCall(propertyAssignment.Name) || ContainsSuperCall(propertyAssignment.Initializer);
+            case ShorthandPropertyAssignmentSyntax shorthandProperty:
+                return ContainsSuperCall(shorthandProperty.Initializer);
+            case SpreadAssignmentSyntax spreadAssignment:
+                return ContainsSuperCall(spreadAssignment.Expression);
+            case SpreadElementSyntax spreadElement:
+                return ContainsSuperCall(spreadElement.Expression);
+            case AsExpressionSyntax asExpression:
+                return ContainsSuperCall(asExpression.Expression);
+            case TypeAssertionExpressionSyntax typeAssertion:
+                return ContainsSuperCall(typeAssertion.Expression);
+            case NonNullExpressionSyntax nonNullExpression:
+                return ContainsSuperCall(nonNullExpression.Expression);
+            case InstantiationExpressionSyntax instantiationExpression:
+                return ContainsSuperCall(instantiationExpression.Expression);
+            case TemplateExpressionSyntax templateExpression:
+                return ContainsSuperCall(templateExpression.Spans);
+            case TemplateSpanSyntax templateSpan:
+                return ContainsSuperCall(templateSpan.Expression);
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                return ContainsSuperCall(taggedTemplate.Tag) || ContainsSuperCall(taggedTemplate.Template);
+            case YieldExpressionSyntax yieldExpression:
+                return ContainsSuperCall(yieldExpression.Expression);
+            case JsxElementSyntax jsxElement:
+                return ContainsSuperCall(jsxElement.OpeningElement) ||
+                    ContainsSuperCall(jsxElement.Children) ||
+                    ContainsSuperCall(jsxElement.ClosingElement);
+            case JsxFragmentSyntax jsxFragment:
+                return ContainsSuperCall(jsxFragment.Children);
+            case JsxOpeningElementSyntax jsxOpeningElement:
+                return ContainsSuperCall(jsxOpeningElement.TagName) || ContainsSuperCall(jsxOpeningElement.Attributes);
+            case JsxSelfClosingElementSyntax jsxSelfClosingElement:
+                return ContainsSuperCall(jsxSelfClosingElement.TagName) || ContainsSuperCall(jsxSelfClosingElement.Attributes);
+            case JsxClosingElementSyntax jsxClosingElement:
+                return ContainsSuperCall(jsxClosingElement.TagName);
+            case JsxAttributesSyntax jsxAttributes:
+                return ContainsSuperCall(jsxAttributes.Properties);
+            case JsxAttributeSyntax jsxAttribute:
+                return ContainsSuperCall(jsxAttribute.Initializer);
+            case JsxSpreadAttributeSyntax jsxSpreadAttribute:
+                return ContainsSuperCall(jsxSpreadAttribute.Expression);
+            case JsxExpressionSyntax jsxExpression:
+                return ContainsSuperCall(jsxExpression.Expression);
+            default:
+                return false;
+        }
+    }
+
+    private static bool ContainsSuperCall(IEnumerable<SyntaxNode>? nodes)
+    {
+        if (nodes is null)
+        {
+            return false;
+        }
+
+        foreach (var child in nodes)
+        {
+            if (ContainsSuperCall(child))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsFunctionLikeSyntax(SyntaxNode node) =>
+        node is FunctionDeclarationSyntax or
+            FunctionExpressionSyntax or
+            ArrowFunctionSyntax or
+            MethodDeclarationSyntax or
+            ConstructorDeclarationSyntax or
+            GetAccessorDeclarationSyntax or
+            SetAccessorDeclarationSyntax or
+            MethodSignatureSyntax or
+            CallSignatureSyntax or
+            ConstructSignatureSyntax or
+            IndexSignatureSyntax or
+            FunctionTypeSyntax;
 
     private bool EmitStandardClassFields =>
         (_libraries?.Options.EffectiveUseDefineForClassFields ?? false) &&
