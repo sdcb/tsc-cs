@@ -10872,7 +10872,9 @@ public sealed partial class Checker
 
         var restElement = TypeRelations.Materialize(
             tuple.DeclaredElementTypes?[tupleIndex] ?? tuple.ElementTypes[tupleIndex]);
-        return restElement is ArrayType array ? array.ElementType : restElement;
+        return TryGetIterableElementType(restElement, out var projectedRestElement)
+            ? projectedRestElement
+            : restElement;
     }
 
     private static bool ContainsUnresolvedInferenceTypeParameter(
@@ -15125,6 +15127,11 @@ public sealed partial class Checker
             return true;
         }
 
+        if (type is TypeParameterType { Constraint: not null } parameter)
+        {
+            return TryGetIterableElementTypeCore(parameter.Constraint, out elementType, depth + 1);
+        }
+
         switch (type)
         {
             case ArrayType array:
@@ -16884,9 +16891,22 @@ public sealed partial class Checker
             case ArrayType arrayType when IsNumericLiteralPropertyName(propertyName):
                 return new IndexSignatureType(PrimitiveType.Number, arrayType.ElementType, arrayType.IsReadonly);
             case TupleType tupleType when IsNumericLiteralPropertyName(propertyName):
-                var restElementType = tupleType.ElementTypes.Count > 0 && tupleType.ElementTypes[^1] is ArrayType rest
-                    ? rest.ElementType
-                    : PrimitiveType.Undefined;
+                TsType restElementType = PrimitiveType.Undefined;
+                if (tupleType.ElementTypes.Count > 0)
+                {
+                    var lastIndex = tupleType.ElementTypes.Count - 1;
+                    var lastElement = tupleType.ElementTypes[lastIndex];
+                    if (tupleType.IsRestElement(lastIndex) &&
+                        TryGetIterableElementType(lastElement, out var projectedRestElement))
+                    {
+                        restElementType = projectedRestElement;
+                    }
+                    else if (lastElement is ArrayType rest)
+                    {
+                        restElementType = rest.ElementType;
+                    }
+                }
+
                 return new IndexSignatureType(PrimitiveType.Number, restElementType, tupleType.IsReadonly);
             default:
                 return null;
@@ -17014,9 +17034,19 @@ public sealed partial class Checker
                 for (var i = 0; i < tupleType.ElementTypes.Count; i++)
                 {
                     var tupleElement = tupleType.ElementTypes[i];
-                    tupleElements.Add(i == tupleType.ElementTypes.Count - 1 && tupleElement is ArrayType restTupleElement
-                        ? restTupleElement.ElementType
-                        : tupleElement);
+                    if (tupleType.IsRestElement(i) &&
+                        TryGetIterableElementType(tupleElement, out var projectedRestElement))
+                    {
+                        tupleElements.Add(projectedRestElement);
+                    }
+                    else if (i == tupleType.ElementTypes.Count - 1 && tupleElement is ArrayType restTupleElement)
+                    {
+                        tupleElements.Add(restTupleElement.ElementType);
+                    }
+                    else
+                    {
+                        tupleElements.Add(tupleElement);
+                    }
                 }
 
                 var tupleElementType = tupleElements.Count == 0
@@ -18624,6 +18654,12 @@ public sealed partial class Checker
             if (int.TryParse(keyName, out var position) && position >= 0 && position < tuple.ElementTypes.Count)
             {
                 var elementType = tuple.ElementTypes[position];
+                if (tuple.IsRestElement(position) &&
+                    TryGetIterableElementType(elementType, out var projectedRestElement))
+                {
+                    return projectedRestElement;
+                }
+
                 return position == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray
                     ? restArray.ElementType
                     : elementType;
@@ -18634,7 +18670,12 @@ public sealed partial class Checker
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
             var elementType = tuple.ElementTypes[i];
-            if (i == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray)
+            if (tuple.IsRestElement(i) &&
+                TryGetIterableElementType(elementType, out var projectedRestElement))
+            {
+                elementType = projectedRestElement;
+            }
+            else if (i == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray)
             {
                 elementType = restArray.ElementType;
             }
@@ -20255,10 +20296,21 @@ public sealed partial class Checker
         {
             if (index < tuple.ElementTypes.Count)
             {
-                return tuple.ElementTypes[index];
+                var element = tuple.ElementTypes[index];
+                return tuple.IsRestElement(index) &&
+                    TryGetIterableElementType(element, out var projectedRestElement)
+                    ? projectedRestElement
+                    : element;
             }
 
+            var lastIndex = tuple.ElementTypes.Count - 1;
             var last = tuple.ElementTypes[^1];
+            if (tuple.IsRestElement(lastIndex) &&
+                TryGetIterableElementType(last, out var projectedTrailingRestElement))
+            {
+                return projectedTrailingRestElement;
+            }
+
             return last is ArrayType rest ? rest.ElementType : last;
         }
 
@@ -21884,7 +21936,8 @@ public sealed partial class Checker
             switch (statement)
             {
                 case ClassDeclarationSyntax classDeclaration
-                    when !inAmbientContext && (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
+                    when !inAmbientContext &&
+                         (classDeclaration.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0:
                     var privateProperties = new List<PropertyDeclarationSyntax>();
                     foreach (var member in classDeclaration.Members)
                     {

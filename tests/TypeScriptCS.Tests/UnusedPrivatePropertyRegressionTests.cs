@@ -133,6 +133,21 @@ public sealed class UnusedPrivatePropertyRegressionTests
         Assert.Empty(diagnostics);
     }
 
+    [Fact]
+    public void DoesNotFalsePositiveOnPrivateFieldsUsedInsideAbstractClassMethods()
+    {
+        var diagnostics = CompileCheck(
+            """
+            abstract class Base {
+                private value = 1;
+                read() { return this.value; }
+            }
+            """,
+            noUnusedLocals: true);
+
+        Assert.Empty(diagnostics);
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         bool noUnusedLocals)
