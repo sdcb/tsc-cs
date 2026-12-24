@@ -4779,6 +4779,30 @@ public sealed class TypeResolver
                 return new ArrayType(arguments[0], isReadonly: identifier.Value == "ReadonlyArray");
             }
 
+            foreach (var namespaceScope in _namespaceScopes)
+            {
+                if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
+                {
+                    return ResolveTypeSymbol(scopedType, arguments, heritage.Span);
+                }
+
+                if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
+                {
+                    var scopedValueType = _resolveValueType is not null ? _resolveValueType(scopedValue) : scopedValue.Type;
+                    if (TryExtractHeritageInstanceType(scopedValueType, arguments, out var scopedInstance))
+                    {
+                        return scopedInstance;
+                    }
+
+                    if (scopedValueType.IsAny || scopedValueType is ErrorType)
+                    {
+                        return scopedValueType;
+                    }
+
+                    return PrimitiveType.Any;
+                }
+            }
+
             if (_types.TryGetValue(identifier.Value, out var symbol) || (_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
             {
                 return ResolveTypeSymbol(symbol!, arguments, heritage.Span);

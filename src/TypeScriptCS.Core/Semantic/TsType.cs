@@ -5173,10 +5173,146 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
-        if (!IsAssignableTo(source.InstanceType, target.InstanceType, active, out var instanceFailure))
+        var sourceDisplay = FormatConstructorSignatureDisplay(source);
+        var targetDisplay = FormatConstructorSignatureDisplay(target);
+        var sourceParameters = source.Parameters;
+        var sourceInstanceType = source.InstanceType;
+        if (source.TypeParameters.Count > 0)
         {
-            failure = (instanceFailure ?? Mismatch(source.InstanceType, target.InstanceType))
-                .Nest($"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.");
+            var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+            var sourceFunction = new FunctionType(
+                source.Parameters,
+                source.InstanceType,
+                source.Name,
+                typeParameters: source.TypeParameters);
+            var targetFunction = new FunctionType(
+                target.Parameters,
+                target.InstanceType,
+                target.Name,
+                typeParameters: target.TypeParameters);
+            InferFunctionTypeParameters(sourceFunction, targetFunction, mapping);
+
+            if (target.TypeParameters.Count > 0)
+            {
+                var usedTargetParameters = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                foreach (var inferred in mapping.Values)
+                {
+                    if (inferred is TypeParameterType inferredParameter &&
+                        target.TypeParameters.Any(parameter => ReferenceEquals(parameter.Identity, inferredParameter.Identity)))
+                    {
+                        usedTargetParameters.Add(inferredParameter.Identity);
+                    }
+                }
+
+                foreach (var sourceParameter in source.TypeParameters)
+                {
+                    if (mapping.ContainsKey(sourceParameter.Identity))
+                    {
+                        continue;
+                    }
+
+                    var fallback = target.TypeParameters.FirstOrDefault(parameter =>
+                            parameter.Name == sourceParameter.Name && !usedTargetParameters.Contains(parameter.Identity)) ??
+                        target.TypeParameters.FirstOrDefault(parameter => !usedTargetParameters.Contains(parameter.Identity));
+                    if (fallback is not null)
+                    {
+                        mapping[sourceParameter.Identity] = fallback;
+                        usedTargetParameters.Add(fallback.Identity);
+                    }
+                }
+            }
+
+            foreach (var parameter in source.TypeParameters)
+            {
+                if (!mapping.TryGetValue(parameter.Identity, out var inferred) ||
+                    inferred is TypeParameterType ||
+                    parameter.ActualConstraint is null)
+                {
+                    continue;
+                }
+
+                var mappedConstraint = Substitute(parameter.ActualConstraint, mapping);
+                if (mappedConstraint is PrimitiveType { DisplayName: "any" or "unknown" })
+                {
+                    continue;
+                }
+
+                if (!IsAssignableTo(inferred, mappedConstraint, active, out _))
+                {
+                    mapping.Remove(parameter.Identity);
+                }
+            }
+
+            foreach (var parameter in source.TypeParameters)
+            {
+                if (!mapping.ContainsKey(parameter.Identity))
+                {
+                    mapping[parameter.Identity] = parameter.ActualConstraint is null
+                        ? PrimitiveType.Unknown
+                        : Substitute(parameter.ActualConstraint, mapping);
+                }
+            }
+
+            sourceParameters = source.Parameters
+                .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
+                .ToArray();
+            sourceInstanceType = Substitute(source.InstanceType, mapping);
+        }
+
+        var targetHasRest = target.Parameters.LastOrDefault()?.IsRest == true;
+        var sourceRequired = sourceParameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
+        if (!targetHasRest && sourceRequired > target.Parameters.Count)
+        {
+            failure = new RelationFailure(
+                $"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.",
+                [$"  Target signature provides too few arguments. Expected {target.Parameters.Count} or more, but got {sourceRequired}."]);
+            return false;
+        }
+
+        var count = Math.Min(sourceParameters.Count, target.Parameters.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var sourceParameter = sourceParameters[i];
+            var targetParameter = target.Parameters[i];
+            var targetParameterType = GetParameterRelationType(targetParameter);
+            var sourceParameterType = GetParameterRelationType(sourceParameter);
+            if (!sourceParameter.IsRest &&
+                !targetParameter.IsRest &&
+                sourceParameterType is FunctionType sourceCallback &&
+                targetParameterType is FunctionType targetCallback &&
+                sourceCallback.TypePredicate is null &&
+                targetCallback.TypePredicate is null)
+            {
+                if (!IsCallbackAssignableTo(
+                        sourceCallback,
+                        targetCallback,
+                        bivariantReturn: false,
+                        active,
+                        out var callbackFailure))
+                {
+                    var detail = callbackFailure ?? Mismatch(sourceCallback, targetCallback);
+                    failure = detail
+                        .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.")
+                        .Nest($"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.");
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (!IsAssignableTo(targetParameterType, sourceParameterType, active, out var parameterFailure))
+            {
+                failure = (parameterFailure ?? Mismatch(targetParameterType, sourceParameterType))
+                    .Nest($"Types of parameters '{sourceParameter.Name}' and '{targetParameter.Name}' are incompatible.")
+                    .Nest($"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.");
+                return false;
+            }
+        }
+
+        if (!IsAssignableTo(sourceInstanceType, target.InstanceType, active, out var instanceFailure))
+        {
+            failure = (instanceFailure ?? Mismatch(sourceInstanceType, target.InstanceType))
+                .Nest($"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.");
             return false;
         }
 
@@ -5190,31 +5326,20 @@ public static class TypeRelations
             return true;
         }
 
-        var targetHasRest = target.Parameters.LastOrDefault()?.IsRest == true;
-        var sourceRequired = source.Parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
-        if (!targetHasRest && sourceRequired > target.Parameters.Count)
-        {
-            failure = new RelationFailure(
-                $"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.",
-                [$"  Target signature provides too few arguments. Expected {target.Parameters.Count} or more, but got {sourceRequired}."]);
-            return false;
-        }
-
-        var count = Math.Min(source.Parameters.Count, target.Parameters.Count);
-        for (var i = 0; i < count; i++)
-        {
-            var targetParameterType = GetParameterRelationType(target.Parameters[i]);
-            var sourceParameterType = GetParameterRelationType(source.Parameters[i]);
-            if (!IsAssignableTo(targetParameterType, sourceParameterType, active, out var parameterFailure))
-            {
-                failure = (parameterFailure ?? Mismatch(targetParameterType, sourceParameterType))
-                    .Nest($"Types of parameters '{source.Parameters[i].Name}' and '{target.Parameters[i].Name}' are incompatible.")
-                    .Nest($"Type '{source.DisplayName}' is not assignable to type '{target.DisplayName}'.");
-                return false;
-            }
-        }
-
         return true;
+    }
+
+    private static string FormatConstructorSignatureDisplay(ConstructorType signature)
+    {
+        var typeParameters = signature.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", signature.TypeParameters.Select(static parameter => parameter.ActualConstraint is null ? parameter.Name : $"{parameter.Name} extends {parameter.ActualConstraint.DisplayName}"))}>";
+        var parameters = string.Join(", ", signature.Parameters.Select(static parameter =>
+            $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}{(parameter.IsOptional ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        var name = signature.Name is { } constructorName
+            ? constructorName + typeParameters
+            : typeParameters;
+        return $"new {name}({parameters}) => {signature.InstanceType.DisplayName}";
     }
 
     private static bool SameTypeParameterDeclaration(

@@ -209,6 +209,9 @@ public sealed partial class Checker
                 }
 
                 break;
+            case InterfaceDeclarationSyntax interfaceDeclaration:
+                CheckInterfaceDeclarationHeritage(interfaceDeclaration, namespacePath);
+                break;
             case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock } module:
                 var ambient = inAmbientContext || (module.Modifiers & SyntaxModifiers.Declare) != 0;
                 var nestedPath = module.Name is IdentifierNameSyntax moduleName
@@ -235,6 +238,257 @@ public sealed partial class Checker
 
                 break;
         }
+    }
+
+    private void CheckInterfaceDeclarationHeritage(
+        InterfaceDeclarationSyntax declaration,
+        IReadOnlyList<string> namespacePath)
+    {
+        if (declaration.Extends.Count == 0 || declaration.Name.Value.Length == 0)
+        {
+            return;
+        }
+
+        InterfaceSymbol? interfaceSymbol;
+        if (namespacePath.Count == 0)
+        {
+            interfaceSymbol = _types.TryGetValue(declaration.Name.Value, out var typeSymbol)
+                ? typeSymbol as InterfaceSymbol
+                : null;
+        }
+        else
+        {
+            var scope = _resolver.FindNamespaceScope(namespacePath);
+            interfaceSymbol = scope is not null && scope.Types.TryGetValue(declaration.Name.Value, out var scopedType)
+                ? scopedType as InterfaceSymbol
+                : null;
+        }
+
+        if (interfaceSymbol is null)
+        {
+            return;
+        }
+
+        var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
+        try
+        {
+            if (interfaceSymbol.Type is not ObjectType interfaceType)
+            {
+                return;
+            }
+
+            var environment = interfaceType.TypeArguments ?? _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+            var derivedDisplay = FormatInterfaceDisplayName(declaration);
+            var properties = interfaceType.Properties;
+            var indexSignatures = interfaceType.IndexSignatures;
+            var callSignatures = interfaceType.CallSignatures;
+            var constructSignatures = interfaceType.ConstructSignatures;
+            var derivedType = new ObjectType(
+                derivedDisplay,
+                () => properties,
+                environment,
+                arrayElementType: interfaceType.ArrayElementType,
+                isArrayDerived: interfaceType.IsArrayDerived,
+                indexSignatures: indexSignatures,
+                callSignatures: callSignatures,
+                constructSignatures: constructSignatures);
+
+            foreach (var extended in declaration.Extends)
+            {
+                var baseType = TypeRelations.Materialize(_resolver.ResolveType(extended, environment));
+                if (baseType is ErrorType or PrimitiveType { DisplayName: "any" or "unknown" } or TypeParameterType or UnionType)
+                {
+                    continue;
+                }
+
+                if (TypeRelations.TryCheckAssignable(derivedType, baseType, out var failure))
+                {
+                    continue;
+                }
+
+                if (TryGetIncompatiblePropertyName(failure, out var incompatibleProperty) &&
+                    !IsInterfaceMemberDeclared(interfaceSymbol, incompatibleProperty))
+                {
+                    // Pinned typescript-go runs base assignability checks only after
+                    // checkInheritedPropertiesAreIdentical succeeds. A clash between two
+                    // inherited members is reported as TS2320 and suppresses TS2430 for the
+                    // declaration; inherited-only mismatches cannot otherwise occur here.
+                    continue;
+                }
+
+                if (TryGetIncompatiblePropertyName(failure, out var failureProperty) &&
+                    baseType is ObjectType heritageBase)
+                {
+                    var derivedProperty = FindProperty(interfaceType, failureProperty);
+                    var baseProperty = FindProperty(heritageBase, failureProperty);
+                    if (derivedProperty is not null &&
+                        baseProperty is not null &&
+                        !IsSignatureProperty(derivedProperty.Type) &&
+                        !IsSignatureProperty(baseProperty.Type) &&
+                        (HasOpaqueGenericRelation(derivedProperty.Type) || HasOpaqueGenericRelation(baseProperty.Type)))
+                    {
+                        // Generic conditional/mapped relation cases are being grown incrementally.
+                        // Avoid emitting a speculative TS2430 until the underlying relation can
+                        // prove the mismatch on the declaration's canonical type parameters.
+                        continue;
+                    }
+
+                    if (TryCollapseSignatureReturnFailure(
+                            failure,
+                            failureProperty,
+                            derivedProperty?.Type,
+                            baseProperty?.Type,
+                            out var collapsed))
+                    {
+                        failure = collapsed;
+                    }
+                }
+
+                if (failure.Chain.Count > 0 &&
+                    failure.Chain[0].StartsWith("  The types of '", StringComparison.Ordinal) &&
+                    failure.Chain.Any(static line =>
+                        line.Contains(" extends ", StringComparison.Ordinal) ||
+                        line.Contains("[\"", StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                var message = DiagnosticMessages.Format(2430, derivedDisplay, baseType.DisplayName);
+                if (failure.Chain.Count > 0)
+                {
+                    message += "\n" + string.Join("\n", failure.Chain);
+                }
+
+                Report(declaration.Name.Span, 2430, message);
+            }
+        }
+        finally
+        {
+            if (pushedScopes > 0)
+            {
+                _resolver.PopNamespaceScopes(pushedScopes);
+            }
+        }
+    }
+
+    private static bool TryGetIncompatiblePropertyName(RelationFailure failure, out string propertyName)
+    {
+        const string prefix = "  Types of property '";
+        if (failure.Chain.Count > 0 && failure.Chain[0].StartsWith(prefix, StringComparison.Ordinal))
+        {
+            var line = failure.Chain[0];
+            var end = line.IndexOf('\'', prefix.Length);
+            if (end > prefix.Length)
+            {
+                propertyName = line[prefix.Length..end];
+                return true;
+            }
+        }
+
+        propertyName = string.Empty;
+        return false;
+    }
+
+    private static bool IsInterfaceMemberDeclared(InterfaceSymbol symbol, string propertyName)
+    {
+        foreach (var (declaration, _) in symbol.AllDeclarations)
+        {
+            foreach (var member in declaration.Members)
+            {
+                var name = member switch
+                {
+                    PropertySignatureSyntax property => Unquote(property.Name.Value),
+                    MethodSignatureSyntax method => Unquote(method.Name.Value),
+                    _ => null,
+                };
+                if (name == propertyName)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static TsProperty? FindProperty(ObjectType type, string name) =>
+        type.Properties.FirstOrDefault(property => property.Name == name);
+
+    private static bool IsSignatureProperty(TsType type) => type is FunctionType or ConstructorType;
+
+    private static bool HasOpaqueGenericRelation(TsType type, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return true;
+        }
+
+        type = TypeRelations.Materialize(type);
+        if (type is TypeParameterType or DeferredType or ConditionalType or MappedType)
+        {
+            return true;
+        }
+
+        if (type is ObjectType obj)
+        {
+            if (obj.TypeArguments is { Count: > 0 } typeArguments &&
+                typeArguments.Values.Any(argument => HasOpaqueGenericRelation(argument, depth + 1)))
+            {
+                return true;
+            }
+
+            if (obj.GenericArguments is { Count: > 0 } genericArguments &&
+                genericArguments.Any(argument => HasOpaqueGenericRelation(argument, depth + 1)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryCollapseSignatureReturnFailure(
+        RelationFailure failure,
+        string propertyName,
+        TsType? derivedPropertyType,
+        TsType? basePropertyType,
+        out RelationFailure collapsed)
+    {
+        collapsed = failure;
+        if (failure.Chain.Count < 3 ||
+            failure.Chain[1].StartsWith("    Type '", StringComparison.Ordinal) is false ||
+            failure.Chain[2].StartsWith("      Type '", StringComparison.Ordinal) is false)
+        {
+            return false;
+        }
+
+        var isConstruct = derivedPropertyType is ConstructorType && basePropertyType is ConstructorType;
+        var isCall = derivedPropertyType is FunctionType && basePropertyType is FunctionType;
+        if (!isConstruct && !isCall)
+        {
+            return false;
+        }
+
+        var lines = new List<string>(failure.Chain.Count - 1)
+        {
+            $"  The types returned by '{(isConstruct ? "new " : string.Empty)}{propertyName}(...)' are incompatible between these types.",
+        };
+        for (var i = 2; i < failure.Chain.Count; i++)
+        {
+            var line = failure.Chain[i];
+            lines.Add(line.Length >= 2 ? line[2..] : line);
+        }
+
+        collapsed = new RelationFailure(failure.Message, lines, failure.PreferredCode);
+        return true;
+    }
+
+    private static string FormatInterfaceDisplayName(InterfaceDeclarationSyntax declaration)
+    {
+        var name = declaration.Name.Value;
+        return declaration.TypeParameters.Count == 0
+            ? name
+            : $"{name}<{string.Join(", ", declaration.TypeParameters.Select(static parameter => parameter.Name.Value))}>";
     }
 
     private void CheckClassFunctionDeclarationMerge(
