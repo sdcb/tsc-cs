@@ -1673,7 +1673,7 @@ public sealed partial class Checker
     // specific directly related union constituent in the true branch, and exclude constituents
     // derived from the instance type in the false branch. Class identity comes first so a base
     // class or an equally shaped class is not structurally misclassified as a subclass.
-    private static TsType NarrowTypeForInstanceof(TsType rawType, TsType rawInstanceType, bool whenTrue)
+    private TsType NarrowTypeForInstanceof(TsType rawType, TsType rawInstanceType, bool whenTrue)
     {
         var type = TypeRelations.Materialize(rawType);
         var instanceType = TypeRelations.Materialize(rawInstanceType);
@@ -1804,7 +1804,7 @@ public sealed partial class Checker
         Equivalent,
     }
 
-    private static InstanceofRelation GetInstanceofRelation(TsType rawMember, TsType rawTarget)
+    private InstanceofRelation GetInstanceofRelation(TsType rawMember, TsType rawTarget)
     {
         var member = TypeRelations.Materialize(rawMember);
         var target = TypeRelations.Materialize(rawTarget);
@@ -1815,6 +1815,13 @@ public sealed partial class Checker
         {
             // Generic instantiations of the same class are all instances of that constructor.
             return InstanceofRelation.MemberDerivedFromTarget;
+        }
+
+        if (member is ObjectType { InstantiationIdentity.Symbol: ClassSymbol memberClass } &&
+            targetBaseName is not null &&
+            !IsClassKnownDerivedFrom(memberClass, targetBaseName, new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance)))
+        {
+            return InstanceofRelation.Unrelated;
         }
 
         var memberToTarget = TypeRelations.IsAssignableTo(member, target);
@@ -1830,6 +1837,73 @@ public sealed partial class Checker
         }
 
         return memberToTarget ? InstanceofRelation.Equivalent : InstanceofRelation.Unrelated;
+    }
+
+    private bool IsClassKnownDerivedFrom(
+        ClassSymbol classSymbol,
+        string targetBaseName,
+        HashSet<ClassSymbol> active)
+    {
+        if (string.Equals(classSymbol.Name, targetBaseName, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!active.Add(classSymbol))
+        {
+            return true;
+        }
+
+        foreach (var clause in classSymbol.Declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                if (heritage.Expression is not IdentifierExpressionSyntax identifier)
+                {
+                    return true;
+                }
+
+                if (string.Equals(identifier.Value, targetBaseName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                TypeSymbol? baseSymbol = null;
+                if (!_types.TryGetValue(identifier.Value, out baseSymbol) &&
+                    (_libraries is null || !_libraries.TryGetType(identifier.Value, out baseSymbol)))
+                {
+                    return true;
+                }
+
+                while (baseSymbol is ImportedTypeSymbol imported)
+                {
+                    var result = imported.LookupTarget();
+                    if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } resolvedTarget)
+                    {
+                        return true;
+                    }
+
+                    baseSymbol = resolvedTarget;
+                }
+
+                if (baseSymbol is not ClassSymbol baseClass)
+                {
+                    return true;
+                }
+
+                if (IsClassKnownDerivedFrom(baseClass, targetBaseName, active))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static string? GetInstanceofBaseName(TsType type) =>
