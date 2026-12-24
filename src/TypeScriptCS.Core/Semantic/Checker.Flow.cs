@@ -3115,7 +3115,7 @@ public sealed partial class Checker
     private static bool CanBeTruthy(TsType type) => TypeRelations.Materialize(type) switch
     {
         PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } => true,
-        PrimitiveType { DisplayName: "null" or "undefined" } => false,
+        PrimitiveType { DisplayName: "null" or "undefined" or "void" } => false,
         PrimitiveType { DisplayName: "boolean" or "string" or "number" or "bigint" or "symbol" } => true,
         LiteralType literal => literal.BaseType.DisplayName switch
         {
@@ -3133,7 +3133,7 @@ public sealed partial class Checker
     private static bool CanBeFalsy(TsType type) => TypeRelations.Materialize(type) switch
     {
         PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" } => true,
-        PrimitiveType { DisplayName: "null" or "undefined" } => true,
+        PrimitiveType { DisplayName: "null" or "undefined" or "void" } => true,
         PrimitiveType { DisplayName: "boolean" or "string" or "number" or "bigint" or "symbol" } => true,
         LiteralType literal => literal.BaseType.DisplayName switch
         {
