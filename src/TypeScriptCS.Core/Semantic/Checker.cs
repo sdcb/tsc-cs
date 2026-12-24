@@ -4342,7 +4342,7 @@ public sealed partial class Checker
             ArrowFunctionSyntax arrow => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } contextualFunction
                 ? CheckArrow(arrow, contextualFunction)
-                : CheckArrow(arrow),
+                : CheckArrow(arrow, allowUncontextualizedBlockReturnInference: contextualType is null),
             AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
             NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
@@ -7893,8 +7893,7 @@ public sealed partial class Checker
                     arrayParameterType = TypeRelations.Materialize(arrayRest.ElementType);
                 }
 
-                if (TryGetContextualArrayType(arrayParameterType, out _) ||
-                    arrayParameterType is TupleType)
+                if (IsArrayLiteralContextualParameter(arrayParameterType))
                 {
                     score += 2;
                 }
@@ -7934,6 +7933,43 @@ public sealed partial class Checker
         }
 
         return score;
+    }
+
+    private static bool IsArrayLiteralContextualParameter(TsType rawType)
+    {
+        var active = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        return Check(rawType, active, 0);
+
+        static bool Check(TsType rawType, HashSet<TsType> active, int depth)
+        {
+            if (depth > 16)
+            {
+                return false;
+            }
+
+            var type = TypeRelations.Materialize(rawType);
+            if (!active.Add(type))
+            {
+                return false;
+            }
+
+            try
+            {
+                return type switch
+                {
+                    ArrayType or TupleType => true,
+                    ObjectType { IsArrayDerived: true, ArrayElementType: not null } => true,
+                    TypeParameterType { Constraint: { } constraint } => Check(constraint, active, depth + 1),
+                    UnionType union => union.Types.Any(member => Check(member, active, depth + 1)),
+                    IntersectionType intersection => intersection.Types.Any(member => Check(member, active, depth + 1)),
+                    _ => false,
+                };
+            }
+            finally
+            {
+                active.Remove(type);
+            }
+        }
     }
 
     private static int ScoreObjectLiteralCompatibility(
@@ -17559,7 +17595,8 @@ public sealed partial class Checker
     private FunctionType CheckArrow(
         ArrowFunctionSyntax arrow,
         FunctionType? contextualType = null,
-        bool checkBody = true)
+        bool checkBody = true,
+        bool allowUncontextualizedBlockReturnInference = true)
     {
         var isAsync = (arrow.Modifiers & SyntaxModifiers.Async) != 0;
         // Arrow type parameters are lexically nested inside any enclosing generic function,
@@ -17727,6 +17764,7 @@ public sealed partial class Checker
         _currentReturnTypeIsContextual = explicitReturnType is null && contextualType?.ReturnType is not null;
         var collectInferredReturns = explicitReturnType is null &&
             arrow.Body is BlockSyntax &&
+            (allowUncontextualizedBlockReturnInference || contextualType?.ReturnType is not null) &&
             (!isAsync || contextualType?.ReturnType is not { IsAny: true });
         _currentReturnTypeWasInferred = collectInferredReturns;
         List<TsType>? collectedReturnTypes = null;

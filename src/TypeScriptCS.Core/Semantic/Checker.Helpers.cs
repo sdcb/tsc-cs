@@ -965,7 +965,7 @@ public sealed partial class Checker
             }
         }
 
-        return new ContextCheckResult(CheckExpression(expression), false);
+        return new ContextCheckResult(CheckExpression(expression, context), false);
     }
 
     private sealed class ContextualTupleDraft
