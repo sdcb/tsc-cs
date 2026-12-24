@@ -316,10 +316,10 @@ public sealed class UnionType : TsType
         {
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
             // internal/checker/checker.go checkConditionalExpression uses
-            // getUnionTypeEx(..., UnionReductionSubtype), and removeSubtypes drops a mutable
-            // array/tuple constituent when the readonly form already subsumes it. This
-            // IEnumerable construction path is used by expression-level collapsed unions;
-            // explicit type-level unions use CreateFromResolvedTypes and keep both forms.
+            // getUnionTypeEx(..., UnionReductionSubtype), and removeSubtypes drops a subtype
+            // when another constituent subsumes it. Expression-level collapsed unions use
+            // this IEnumerable construction path; explicit type-level unions use
+            // CreateFromResolvedTypes and keep both forms.
             flattened = ReduceStructuralSubtypes(flattened);
         }
 
@@ -384,7 +384,7 @@ public sealed class UnionType : TsType
         for (var i = types.Length - 1; i >= 0; i--)
         {
             var source = types[i];
-            if (source is not (ArrayType { IsReadonly: false } or TupleType { IsReadonly: false }))
+            if (!IsSubtypeReductionCandidate(source))
             {
                 continue;
             }
@@ -392,7 +392,7 @@ public sealed class UnionType : TsType
             for (var j = 0; j < types.Length; j++)
             {
                 if (i == j || remove[j] ||
-                    !IsMutableCollectionSubtypeOf(source, types[j]))
+                    !IsReducedSubtypeOf(source, types[j]))
                 {
                     continue;
                 }
@@ -419,6 +419,24 @@ public sealed class UnionType : TsType
         }
 
         return reduced;
+    }
+
+    private static bool IsSubtypeReductionCandidate(TsType type) => type switch
+    {
+        ArrayType { IsReadonly: false } or TupleType { IsReadonly: false } => true,
+        FunctionType => true,
+        ObjectType callable => callable.CallSignatures.Count > 0,
+        _ => false,
+    };
+
+    private static bool IsReducedSubtypeOf(TsType source, TsType target)
+    {
+        if (source is ArrayType { IsReadonly: false } or TupleType { IsReadonly: false })
+        {
+            return IsMutableCollectionSubtypeOf(source, target);
+        }
+
+        return TypeRelations.IsCallableStrictSubtypeOf(source, target);
     }
 
     private static bool IsMutableCollectionSubtypeOf(TsType source, TsType target)
@@ -2228,6 +2246,194 @@ public static class TypeRelations
 
     public static bool TryCheckAssignable(TsType source, TsType target, out RelationFailure failure) =>
         CheckAssignable(source, target, out failure!);
+
+    /// <summary>
+    /// Conservative callable subset check for union subtype reduction. The pinned checker uses
+    /// its strict subtype relation here; that relation differs from ordinary assignability for
+    /// <c>any</c>, strict arity, and inferred index signatures. This helper covers the concrete
+    /// callable signatures needed for reduction and returns false for unresolved or structurally
+    /// complex cases so genuine function unions are not erased.
+    /// </summary>
+    internal static bool IsCallableStrictSubtypeOf(TsType rawSource, TsType rawTarget) =>
+        TryGetStrictCallableSignature(rawSource, out var source) &&
+        TryGetStrictCallableSignature(rawTarget, out var target) &&
+        IsFunctionStrictSubtypeOf(source, target, 0);
+
+    private static bool TryGetStrictCallableSignature(TsType rawType, out FunctionType signature)
+    {
+        var type = Materialize(rawType);
+        switch (type)
+        {
+            case FunctionType { TypeParameters.Count: 0, TypePredicate: null } function:
+                signature = function;
+                return true;
+            case ObjectType
+                {
+                    Properties.Count: 0,
+                    IndexSignatures.Count: 0,
+                    CallSignatures.Count: 1,
+                    ConstructSignatures.Count: 0,
+                } callable when callable.CallSignatures[0] is
+                { TypeParameters.Count: 0, TypePredicate: null } callSignature:
+                signature = callSignature;
+                return true;
+            default:
+                signature = null!;
+                return false;
+        }
+    }
+
+    private static bool IsFunctionStrictSubtypeOf(FunctionType source, FunctionType target, int depth)
+    {
+        if (ReferenceEquals(source, target))
+        {
+            return true;
+        }
+
+        if (source.TypeParameters.Count != 0 || target.TypeParameters.Count != 0 ||
+            source.TypePredicate is not null || target.TypePredicate is not null ||
+            HasSignatureRestParameter(source) || HasSignatureRestParameter(target))
+        {
+            return false;
+        }
+
+        var sourceCount = source.Parameters.Count;
+        var targetCount = target.Parameters.Count;
+        if (sourceCount > targetCount)
+        {
+            return false;
+        }
+
+        var sourceMinimum = GetSignatureMinArgumentCount(source);
+        var targetMinimum = GetSignatureMinArgumentCount(target);
+        for (var i = 0; i < sourceCount; i++)
+        {
+            var sourceParameter = source.Parameters[i].Type;
+            var targetParameter = target.Parameters[i].Type;
+            if (!IsStrictSubtypeCore(targetParameter, sourceParameter, depth + 1))
+            {
+                return false;
+            }
+
+            // Provenance: pinned typescript-go internal/checker/relater.go
+            // compareSignaturesRelated strict-arity rule for optional/required positions.
+            if (i >= sourceMinimum && i < targetMinimum &&
+                IsStrictSubtypeCore(sourceParameter, targetParameter, depth + 1))
+            {
+                return false;
+            }
+        }
+
+        if (IsVoidReturnType(target.ReturnType) || target.ReturnType.IsAny)
+        {
+            return true;
+        }
+
+        return !source.ReturnType.IsAny &&
+            IsStrictSubtypeCore(source.ReturnType, target.ReturnType, depth + 1);
+    }
+
+    private static bool IsStrictSubtypeCore(TsType rawSource, TsType rawTarget, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var source = Materialize(rawSource);
+        var target = Materialize(rawTarget);
+        if (ReferenceEquals(source, target))
+        {
+            return true;
+        }
+
+        if (source is ErrorType || target is ErrorType ||
+            source is DeferredType or InferTypePlaceholder or TypeParameterType ||
+            target is DeferredType or InferTypePlaceholder or TypeParameterType)
+        {
+            return false;
+        }
+
+        if (source.IsAny)
+        {
+            return target.IsAny;
+        }
+
+        if (target.IsAny || target is PrimitiveType { DisplayName: "unknown" })
+        {
+            return true;
+        }
+
+        if (source is PrimitiveType { IsNever: true })
+        {
+            return true;
+        }
+
+        if (target is PrimitiveType { IsNever: true })
+        {
+            return false;
+        }
+
+        if (source is UnionType sourceUnion)
+        {
+            return sourceUnion.Types.All(member => IsStrictSubtypeCore(member, target, depth + 1));
+        }
+
+        if (target is UnionType targetUnion)
+        {
+            return targetUnion.Types.Any(member => IsStrictSubtypeCore(source, member, depth + 1));
+        }
+
+        if (source is IntersectionType)
+        {
+            return false;
+        }
+
+        if (target is IntersectionType targetIntersection)
+        {
+            return targetIntersection.Types.All(member =>
+                IsStrictSubtypeCore(source, member, depth + 1));
+        }
+
+        if (source is PrimitiveType sourcePrimitive && target is PrimitiveType targetPrimitive)
+        {
+            return sourcePrimitive.DisplayName == targetPrimitive.DisplayName ||
+                sourcePrimitive.DisplayName == "undefined" && targetPrimitive.DisplayName == "void";
+        }
+
+        if (source is LiteralType sourceLiteral)
+        {
+            return target switch
+            {
+                LiteralType targetLiteral => sourceLiteral.Value == targetLiteral.Value &&
+                    ReferenceEquals(sourceLiteral.BaseType, targetLiteral.BaseType),
+                PrimitiveType targetLiteralBase =>
+                    ReferenceEquals(sourceLiteral.BaseType, targetLiteralBase),
+                _ => false,
+            };
+        }
+
+        if (target is PrimitiveType { DisplayName: "object" })
+        {
+            return source.IsObjectLike || source is PrimitiveType { DisplayName: "object" };
+        }
+
+        if (source is FunctionType or ObjectType { CallSignatures.Count: > 0 } ||
+            target is FunctionType or ObjectType { CallSignatures.Count: > 0 })
+        {
+            return TryGetStrictCallableSignature(source, out var sourceSignature) &&
+                TryGetStrictCallableSignature(target, out var targetSignature) &&
+                IsFunctionStrictSubtypeOf(sourceSignature, targetSignature, depth + 1);
+        }
+
+        if (TypeOperations.ContainsUnresolved(source) ||
+            TypeOperations.ContainsUnresolved(target))
+        {
+            return false;
+        }
+
+        return AreIdentical(source, target);
+    }
 
     private static TsType MaterializeIfDeferred(TsType type) =>
         type is DeferredType or NoInferType ? Materialize(type) : type;
