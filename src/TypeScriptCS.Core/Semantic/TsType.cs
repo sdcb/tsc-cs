@@ -2504,9 +2504,14 @@ public static class TypeRelations
                 return true;
             }
 
+            var explanation = nakedTarget.ActualConstraint is { } targetConstraint &&
+                              !ReferenceEquals(targetConstraint, nakedTarget) &&
+                              IsAssignableTo(source, targetConstraint, active, out _)
+                ? $"  '{source.DisplayName}' is assignable to the constraint of type '{nakedTarget.DisplayName}', but '{nakedTarget.DisplayName}' could be instantiated with a different subtype of constraint '{targetConstraint.DisplayName}'."
+                : $"  '{nakedTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'.";
             failure = new RelationFailure(
                 $"Type '{source.DisplayName}' is not assignable to type '{nakedTarget.DisplayName}'.",
-                [$"  '{nakedTarget.DisplayName}' could be instantiated with an arbitrary type which could be unrelated to '{source.DisplayName}'."]);
+                [explanation]);
             return false;
         }
 
