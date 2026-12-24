@@ -4703,9 +4703,21 @@ public sealed partial class JavaScriptEmitter
         return true;
     }
 
-    private void EnterNode(SyntaxNode node) => MapSourcePosition(SourceMapRanges.GetStart(node));
+    private void EnterNode(SyntaxNode node)
+    {
+        if (_sourceMap is not null)
+        {
+            MapSourcePosition(SourceMapRanges.GetStart(node));
+        }
+    }
 
-    private void ExitNode(SyntaxNode node) => MapSourcePosition(SourceMapRanges.GetEnd(node));
+    private void ExitNode(SyntaxNode node)
+    {
+        if (_sourceMap is not null)
+        {
+            MapSourcePosition(SourceMapRanges.GetEnd(node));
+        }
+    }
 
     private void MapSourcePosition(int position)
     {

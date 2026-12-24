@@ -50,7 +50,7 @@ public sealed class ModuleResolver
         string fullContainingFile;
         try
         {
-            fullContainingFile = Path.GetFullPath(containingFile);
+            fullContainingFile = PathUtilities.GetFullPath(containingFile);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {

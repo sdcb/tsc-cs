@@ -61,7 +61,7 @@ internal sealed class PackageJsonLookup
 
     public PackageJsonInfo Get(string packageDirectory)
     {
-        var normalizedDirectory = Path.GetFullPath(packageDirectory);
+        var normalizedDirectory = PathUtilities.GetFullPath(packageDirectory);
         if (_cache.TryGetValue(normalizedDirectory, out var cached))
         {
             return cached;
@@ -116,7 +116,7 @@ internal sealed class PackageJsonLookup
 
     public PackageJsonInfo? GetScopeForDirectory(string directory)
     {
-        var current = Path.GetFullPath(directory);
+        var current = PathUtilities.GetFullPath(directory);
         while (!string.IsNullOrEmpty(current))
         {
             var info = Get(current);
@@ -139,7 +139,7 @@ internal sealed class PackageJsonLookup
 
     public string? GetPackageScopeType(string filePath)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+        var directory = Path.GetDirectoryName(PathUtilities.GetFullPath(filePath));
         return string.IsNullOrEmpty(directory) ? null : GetScopeForDirectory(directory)?.Type;
     }
 

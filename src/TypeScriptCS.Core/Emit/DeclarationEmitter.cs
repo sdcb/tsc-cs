@@ -2632,17 +2632,12 @@ public sealed partial class DeclarationEmitter
 
     private void EnterNode(SyntaxNode node)
     {
-        if (_sourceFile is null || !IsCurrentSource(node))
+        if (_sourceMap is null || _sourceFile is null || !IsCurrentSource(node))
         {
             return;
         }
 
         MapSourcePosition(SourceMapRanges.GetStart(node));
-        if (_sourceMap is null)
-        {
-            return;
-        }
-
         var frame = new MappingFrame(node, _writer.CurrentLine, _writer.NextWriteColumn, _writer.IndentLevel);
         if (_mappingFrames.Count > 0)
         {
@@ -2654,29 +2649,26 @@ public sealed partial class DeclarationEmitter
 
     private void ExitNode(SyntaxNode node)
     {
-        if (_sourceFile is null || !IsCurrentSource(node))
+        if (_sourceMap is null || _sourceFile is null || !IsCurrentSource(node))
         {
             return;
         }
 
-        if (_sourceMap is not null)
+        var frameIndex = FindMappingFrame(node);
+        if (frameIndex >= 0)
         {
-            var frameIndex = FindMappingFrame(node);
-            if (frameIndex >= 0)
+            var frame = _mappingFrames[frameIndex];
+            frame.EndLine = _writer.CurrentLine;
+            frame.EndColumn = _writer.NextWriteColumn;
+            if (frameIndex > 0 && frameIndex == _mappingFrames.Count - 1)
             {
-                var frame = _mappingFrames[frameIndex];
-                frame.EndLine = _writer.CurrentLine;
-                frame.EndColumn = _writer.NextWriteColumn;
-                if (frameIndex > 0 && frameIndex == _mappingFrames.Count - 1)
-                {
-                    InjectNameTokenMappings(frame, _mappingFrames[frameIndex - 1]);
-                }
-
-                InjectNodeMappings(frame);
-                MapSourcePosition(SourceMapRanges.GetEnd(node));
-                _mappingFrames.RemoveRange(frameIndex, _mappingFrames.Count - frameIndex);
-                return;
+                InjectNameTokenMappings(frame, _mappingFrames[frameIndex - 1]);
             }
+
+            InjectNodeMappings(frame);
+            MapSourcePosition(SourceMapRanges.GetEnd(node));
+            _mappingFrames.RemoveRange(frameIndex, _mappingFrames.Count - frameIndex);
+            return;
         }
 
         MapSourcePosition(SourceMapRanges.GetEnd(node));

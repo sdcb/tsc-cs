@@ -926,7 +926,7 @@ public sealed partial class DeclarationEmitter
     {
         try
         {
-            return Path.GetFullPath(path).Replace('\\', '/');
+            return PathUtilities.GetFullPath(path).Replace('\\', '/');
         }
         catch
         {
@@ -2789,17 +2789,12 @@ public sealed partial class DeclarationEmitter
 
     private bool UsesEsmJsonNamespace(SourceFileSyntax file)
     {
-        var impliedFormat = ModuleFormatHelpers.GetImpliedNodeFormatForFile(file.Source.FilePath);
-        if (_moduleKind is null)
-        {
-            return impliedFormat == ModuleFormat.EsModule;
-        }
-
-        if (_moduleKind is not ("node16" or "node18" or "node20" or "nodenext"))
+        if (_moduleKind is not null and not ("node16" or "node18" or "node20" or "nodenext"))
         {
             return false;
         }
 
+        var impliedFormat = ModuleFormatHelpers.GetImpliedNodeFormatForFile(file.Source.FilePath);
         return impliedFormat == ModuleFormat.EsModule;
     }
 

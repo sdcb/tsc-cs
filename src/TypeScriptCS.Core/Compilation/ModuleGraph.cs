@@ -45,7 +45,7 @@ internal sealed class ModuleGraph
         var initialPaths = new List<string>(project.SourceFiles.Count);
         foreach (var sourceFile in project.SourceFiles)
         {
-            var fullPath = Path.GetFullPath(sourceFile);
+            var fullPath = PathUtilities.GetFullPath(sourceFile);
             if (queued.Add(fullPath))
             {
                 initialPaths.Add(fullPath);

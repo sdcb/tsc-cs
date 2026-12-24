@@ -48,7 +48,7 @@ public static class ModuleFormatHelpers
 
     public static string? GetPackageScopeType(string filePath)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+        var directory = Path.GetDirectoryName(PathUtilities.GetFullPath(filePath));
         while (!string.IsNullOrEmpty(directory))
         {
             var packageJsonPath = Path.Combine(directory, "package.json");
