@@ -1846,6 +1846,7 @@ public sealed partial class Checker
         CheckClassHeritageDeclarationDiagnostics(declaration);
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassExtendsConstructorTypes(declaration);
+        CheckClassExtendsPrivateMemberCompatibility(declaration);
         CheckClassMemberComputedPropertyNames(declaration.Members);
         CheckClassMemberImplicitAny(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);

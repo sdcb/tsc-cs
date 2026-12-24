@@ -840,6 +840,147 @@ public sealed partial class Checker
         }
     }
 
+    private void CheckClassExtendsPrivateMemberCompatibility(ClassDeclarationSyntax declaration)
+    {
+        if (declaration.Name is not { } derivedName)
+        {
+            return;
+        }
+
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is null ||
+            !_classHeritageDeclarations.TryGetValue(declaration, out var info))
+        {
+            return;
+        }
+
+        foreach (var baseInfo in info.Bases)
+        {
+            if (baseInfo.TargetClass is not { Name: { } baseName } baseDeclaration)
+            {
+                continue;
+            }
+
+            if (FindConflictingPrivateMemberName(declaration, baseDeclaration, isStatic: false) is { } instanceMember)
+            {
+                Report(
+                    derivedName.Span,
+                    2415,
+                    DiagnosticMessages.Format(2415, derivedName.Value, baseName.Value) + "\n  " +
+                    DiagnosticMessages.Format(2442, instanceMember));
+            }
+
+            if (FindConflictingPrivateMemberName(declaration, baseDeclaration, isStatic: true) is { } staticMember)
+            {
+                Report(
+                    derivedName.Span,
+                    2417,
+                    DiagnosticMessages.Format(2417, $"typeof {derivedName.Value}", $"typeof {baseName.Value}") + "\n  " +
+                    DiagnosticMessages.Format(2442, staticMember));
+            }
+        }
+    }
+
+    private string? FindConflictingPrivateMemberName(
+        ClassDeclarationSyntax derivedDeclaration,
+        ClassDeclarationSyntax baseDeclaration,
+        bool isStatic)
+    {
+        var basePrivateNames = new HashSet<string>(StringComparer.Ordinal);
+        CollectPrivateMemberNames(
+            baseDeclaration,
+            isStatic,
+            basePrivateNames,
+            new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance));
+        if (basePrivateNames.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var member in derivedDeclaration.Members)
+        {
+            if (IsStaticClassElement(member) != isStatic ||
+                !IsPrivateModifierMember(member) ||
+                GetNamedClassMemberName(member) is not { } name ||
+                name.StartsWith('#'))
+            {
+                continue;
+            }
+
+            if (basePrivateNames.Contains(name))
+            {
+                return name;
+            }
+        }
+
+        return null;
+    }
+
+    private void CollectPrivateMemberNames(
+        ClassDeclarationSyntax declaration,
+        bool isStatic,
+        HashSet<string> names,
+        HashSet<ClassDeclarationSyntax> visited)
+    {
+        if (!visited.Add(declaration))
+        {
+            return;
+        }
+
+        if (_classHeritageDeclarations is not null &&
+            _classHeritageDeclarations.TryGetValue(declaration, out var info))
+        {
+            foreach (var baseInfo in info.Bases)
+            {
+                if (baseInfo.TargetClass is { } ancestor)
+                {
+                    CollectPrivateMemberNames(ancestor, isStatic, names, visited);
+                }
+            }
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            if (IsStaticClassElement(member) != isStatic ||
+                !IsPrivateModifierMember(member) ||
+                GetNamedClassMemberName(member) is not { } name ||
+                name.StartsWith('#'))
+            {
+                continue;
+            }
+
+            names.Add(name);
+        }
+    }
+
+    private static bool IsPrivateModifierMember(ClassElementSyntax member)
+    {
+        var modifiers = member switch
+        {
+            PropertyDeclarationSyntax property => property.Modifiers,
+            MethodDeclarationSyntax method => method.Modifiers,
+            GetAccessorDeclarationSyntax getter => getter.Modifiers,
+            SetAccessorDeclarationSyntax setter => setter.Modifiers,
+            _ => SyntaxModifiers.None,
+        };
+        return (modifiers & SyntaxModifiers.Private) != 0;
+    }
+
+    private static string? GetNamedClassMemberName(ClassElementSyntax member)
+    {
+        var name = member switch
+        {
+            PropertyDeclarationSyntax property => property.Name,
+            MethodDeclarationSyntax method => method.Name,
+            GetAccessorDeclarationSyntax getter => getter.Name,
+            SetAccessorDeclarationSyntax setter => setter.Name,
+            _ => null,
+        };
+        return name is not null && TryGetDuplicateMemberName(name, out var normalized)
+            ? normalized
+            : null;
+    }
+
     private void ReportMissingMethodImplementation(MethodDeclarationSyntax method)
     {
         var code = (method.Modifiers & SyntaxModifiers.Abstract) != 0 ? 2516 : 2391;
