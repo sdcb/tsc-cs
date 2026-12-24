@@ -77,12 +77,14 @@ public sealed partial class Checker
 {
     private static readonly IReadOnlyDictionary<string, TsType> EmptyTypeEnvironment = ImmutableDictionary<string, TsType>.Empty;
     private static readonly ConditionalWeakTable<ModuleLinkContext, ProgramGlobalScope> ProgramGlobalScopes = new();
+    private static readonly ConditionalWeakTable<ModuleLinkContext, ProgramDiagnosticState> ProgramDiagnosticStates = new();
     private static readonly InferTypePlaceholder InferenceContextPlaceholder = new("unknown");
     [ThreadStatic]
     private static int t_inferenceContextPlaceholderDepth;
 
     private readonly SourceFileSyntax _sourceFile;
     private readonly DiagnosticBag _diagnostics;
+    private readonly int _preBindDiagnosticCount;
     private readonly Dictionary<string, TypeSymbol> _types;
     private readonly Dictionary<string, ValueSymbol> _values;
     private readonly Stack<Dictionary<string, ValueSymbol>> _localScopes = new();
@@ -161,6 +163,7 @@ public sealed partial class Checker
     {
         _sourceFile = sourceFile;
         _diagnostics = diagnostics;
+        _preBindDiagnosticCount = diagnostics.Count;
         _libraries = libraries;
         _types = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
         _values = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
@@ -175,6 +178,7 @@ public sealed partial class Checker
     {
         _sourceFile = module.Syntax;
         _diagnostics = module.Diagnostics;
+        _preBindDiagnosticCount = module.Diagnostics.Count;
         _module = module;
         _linkContext = linkContext;
         _libraries = libraries;
@@ -192,6 +196,7 @@ public sealed partial class Checker
         _resolver.LocalTypeLookup = LookupLocalType;
         _resolver.HeritageExpressionEvaluator = EvaluateHeritageExpression;
         _unionOrIntersectionPropertyResolver = CreateUnionOrIntersectionPropertyResolver();
+        _ = GetProgramDiagnosticState(linkContext);
     }
 
     internal TypeResolver Resolver => _resolver;
@@ -257,6 +262,28 @@ public sealed partial class Checker
     {
         if (_checkedSemanticModel is not null)
         {
+            return _checkedSemanticModel;
+        }
+
+        if (_linkContext is not null && GetProgramDiagnosticState(_linkContext).HasBlockingSyntaxErrors)
+        {
+            // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+            // internal/compiler/program.go GetDiagnosticsOfAnyProgram returns the program's
+            // syntactic diagnostics without running binding, global, or semantic checks when
+            // any file has a syntactic error. Compilation already skips erroneous modules;
+            // suppress the remaining modules' post-parse diagnostics and expose the binder's
+            // partial symbol model here as well.
+            if (_diagnostics.Count > _preBindDiagnosticCount)
+            {
+                _diagnostics.Truncate(_preBindDiagnosticCount);
+            }
+
+            _checkedSemanticModel = new SemanticModel(
+                _sourceFile,
+                _types,
+                _values,
+                _diagnostics,
+                _module?.Imports);
             return _checkedSemanticModel;
         }
 
@@ -18899,6 +18926,41 @@ public sealed partial class Checker
 
         public Dictionary<string, ValueSymbol> MergedValues { get; } = new(StringComparer.Ordinal);
     }
+
+    private sealed class ProgramDiagnosticState
+    {
+        public bool HasBlockingSyntaxErrors { get; init; }
+    }
+
+    private static ProgramDiagnosticState GetProgramDiagnosticState(ModuleLinkContext linkContext)
+    {
+        // Checker construction in ModuleLinkContext.BindModules happens after parsing every
+        // module and before binding adds any diagnostics. Capture the program-wide syntax
+        // state at that point so later binder, module-resolution, and declaration diagnostics
+        // cannot be mistaken for parser errors.
+        return ProgramDiagnosticStates.GetValue(linkContext, static context =>
+        {
+            var hasBlockingSyntaxErrors = false;
+            foreach (var module in context.Modules)
+            {
+                if (module.Diagnostics.Diagnostics.Any(IsBlockingSyntaxDiagnostic))
+                {
+                    hasBlockingSyntaxErrors = true;
+                    break;
+                }
+            }
+
+            return new ProgramDiagnosticState { HasBlockingSyntaxErrors = hasBlockingSyntaxErrors };
+        });
+    }
+
+    private static bool IsBlockingSyntaxDiagnostic(Diagnostic diagnostic) =>
+        diagnostic.Severity == DiagnosticSeverity.Error &&
+        // Matches Compilation's syntax-error module gate: these grammar diagnostics are
+        // emitted by the TypeScriptCS parser but reported by the pinned checker, which still
+        // runs semantic checks after them. Triple-slash reference diagnostics are program
+        // diagnostics that Compilation reports before binding and also leaves checkable.
+        diagnostic.Code is not (1071 or 1319 or 2404 or 2483 or 1453 or 2688 or 6053);
 
     private ProgramGlobalScope GetProgramGlobalScope()
     {
