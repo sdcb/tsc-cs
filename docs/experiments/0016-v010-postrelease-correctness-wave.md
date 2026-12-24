@@ -107,30 +107,36 @@ pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261224-r4 -ProjectRoot C:\Users\
 
 ## Native AOT paired benchmark
 
-Final `d4a2084` versus pinned Go oracle, 5 warmups + 7 samples, byte-identical
-output fingerprint gating. Paired noise control p95: version 9.1%, medium 6.6%.
+Final `2829e0c` versus pinned Go oracle, 7 warmups + 9 samples, byte-identical
+output fingerprint gating. This run was taken under unusually high host noise
+(paired p95: version 22.3%, medium 17.3%); its C# medians for medium (101.25 ms)
+and declarations (78.81 ms) agree within 0.7 ms / 0.1 ms with the immediately
+preceding clean `d4a2084` run (5 warmups + 7 samples, p95 medium 6.6%;
+101.90 ms / 78.70 ms), so the paired ratios are retained with that caveat.
 
 | Workload | Go median | C# AOT median | C# / Go | Go CPU | C# CPU | Peak RSS C# / Go |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `version` | 23.16 ms | 21.66 ms | **0.936x** | 15.6 ms | 0.0 ms* | **8.1 / 10.8 MiB** |
-| `medium` | 90.21 ms | 101.90 ms | **1.130x** | 234.4 ms | 125.0 ms | **34.5 / 56.5 MiB** |
-| `declarations` | 70.62 ms | 78.70 ms | **1.114x** | 312.5 ms | 78.1 ms | **33.6 / 50.9 MiB** |
-| `huge-file` | 484.38 ms | 316.51 ms | **0.653x** | 734.4 ms | 281.3 ms | **92.1 / 173.4 MiB** |
+| `version` | 23.98 ms | 22.79 ms | **0.951x** | 15.6 ms | 15.6 ms | **7.8 / 10.7 MiB** |
+| `medium` | 89.69 ms | 101.25 ms | **1.129x** | 312.5 ms | 109.4 ms | **34.5 / 56.6 MiB** |
+| `declarations` | 71.39 ms | 78.81 ms | **1.104x** | 234.4 ms | 93.8 ms | **33.4 / 51.2 MiB** |
+| `huge-file` | 462.51 ms | 297.81 ms | **0.644x** | 687.5 ms | 281.3 ms | **92.1 / 172.4 MiB** |
 
 *Windows CPU sampling is quantized in 15.625 ms ticks, so very short workloads
 can read zero. This run was recorded with a slower host baseline than the
-clean `d56c55c` snapshot (Go medium 83.38 -> 90.21 ms), so absolute times should
+clean `d56c55c` snapshot (Go medium 83.38 -> 89.69 ms), so absolute times should
 not be compared across runs; paired ratios are the performance signal.
 
 Direct paired baseline-to-final comparison (`9caa13a` as first process,
-`d4a2084` as second, 5 warmups + 7 samples, medium noise p95 6.3%):
+`2829e0c` as second, 5 warmups + 7 samples; this run also had high host
+noise (medium p95 19.1%), while the clean `d4a2084` pair (p95 6.3%) measured
+0.591x / 0.620x / 0.728x for medium / declarations / huge-file):
 
-| Workload | `9caa13a` median | `d4a2084` median | Final / baseline |
+| Workload | `9caa13a` median | `2829e0c` median | Final / baseline |
 | --- | ---: | ---: | ---: |
-| `version` | 24.21 ms | 24.11 ms | 0.996x |
-| `medium` | 173.13 ms | 102.24 ms | **0.591x (1.69x faster)** |
-| `declarations` | 127.96 ms | 79.39 ms | **0.620x (1.61x faster)** |
-| `huge-file` | 400.58 ms | 291.74 ms | **0.728x (1.37x faster)** |
+| `version` | 20.30 ms | 20.12 ms | 0.991x |
+| `medium` | 172.31 ms | 100.02 ms | **0.581x (1.72x faster)** |
+| `declarations` | 124.09 ms | 75.93 ms | **0.612x (1.63x faster)** |
+| `huge-file` | 447.96 ms | 334.81 ms | **0.747x (1.34x faster)** |
 
 - Binary size: final C# **13,849,088 bytes (13.21 MiB)**; baseline `9caa13a`
   12,263,424 bytes (11.70 MiB); Go oracle 29,468,672 bytes (28.10 MiB).
@@ -139,14 +145,14 @@ Direct paired baseline-to-final comparison (`9caa13a` as first process,
 ### CoreCLR comparison
 
 Framework-dependent `dotnet` launch of `tsc-cs.dll`, paired against Go
-(medium noise p95 6.7%; version noise p95 27.7%):
+(medium noise p95 5.2%; version noise p95 21.9%):
 
 | Workload | Go oracle | CoreCLR C# | C# / Go | Peak RSS C# / Go |
 | --- | ---: | ---: | ---: | ---: |
-| `version` | 25.26 ms | 57.54 ms | 2.278x | 22.7 / 10.8 MiB |
-| `medium` | 90.91 ms | 332.55 ms | 3.658x | 59.3 / 56.7 MiB |
-| `declarations` | 69.63 ms | 330.66 ms | 4.749x | 59.5 / 50.8 MiB |
-| `huge-file` | 481.71 ms | 973.51 ms | 2.021x | 119.9 / 176.5 MiB |
+| `version` | 23.36 ms | 58.16 ms | 2.490x | 22.5 / 10.8 MiB |
+| `medium` | 93.17 ms | 335.52 ms | 3.601x | 59.7 / 56.7 MiB |
+| `declarations` | 69.89 ms | 334.06 ms | 4.780x | 59.4 / 50.5 MiB |
+| `huge-file` | 462.39 ms | 945.93 ms | 2.046x | 119.8 / 177.3 MiB |
 
 Native AOT remains essential for competitive CLI throughput and startup.
 
@@ -181,6 +187,10 @@ evidence.
 - Floating-UI emits 97/97 byte-identical files but still produces 65 extra
   check diagnostics, mainly recursive `Prettify` contextual inference,
   unknown-array assignability, and narrowing/implicit-any edges.
+- Array.from union inference was diagnosed separately: a branch-candidate
+  experiment reduced floating-ui to 62 extras (fixing `getClientRects` and
+  three cascades) but introduced five React diagnostics, so it was fully
+  reverted pending a more faithful port of union-to-union candidate collection.
 - The full 12,444-case official corpus has not been exhaustively executed;
   held-out layers v1-v6 are bounded stratified samples with visible skips.
 - CoreCLR is materially slower than Native AOT; watch mode, incremental/build
