@@ -56,6 +56,13 @@ internal static class FunctionReturnMetadataStore
     internal static readonly ConditionalWeakTable<FunctionType, NonNullReturnFunctionMetadata> Table = new();
 }
 
+// Implementation signatures are checked for body diagnostics and inferred returns, but
+// overload call resolution must still use the public overload declarations.
+internal static class FunctionOverloadMetadataStore
+{
+    internal static readonly ConditionalWeakTable<FunctionType, ObjectType> Table = new();
+}
+
 // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
 // internal/checker/checker.go getDefaultConstructSignatures marks a class's construct
 // signature with SignatureFlagsAbstract when the class declaration is abstract.
@@ -2773,6 +2780,13 @@ public sealed partial class Checker
                     aliasDisplayName: parameters.AliasDisplayName);
                 if (inferredFunctionSymbol is not null)
                 {
+                    if (inferredFunctionSymbol.Type is ObjectType overloads &&
+                        inferredFunctionSymbol.FunctionDeclarations.Any(static candidate => candidate.Body is null))
+                    {
+                        FunctionOverloadMetadataStore.Table.Remove(checkedInferredFunctionType);
+                        FunctionOverloadMetadataStore.Table.Add(checkedInferredFunctionType, overloads);
+                    }
+
                     inferredFunctionSymbol.Type = checkedInferredFunctionType;
                     inferredFunctionSymbol.IsTypeResolved = true;
                 }
@@ -7361,6 +7375,15 @@ public sealed partial class Checker
         return new ArrayType(narrowedElement, resultArray.IsReadonly);
     }
 
+    private static TsType ResolveOverloadCallTarget(TsType rawCallee)
+    {
+        var callee = TypeRelations.Materialize(rawCallee);
+        return callee is FunctionType function &&
+            FunctionOverloadMetadataStore.Table.TryGetValue(function, out var overloads)
+                ? overloads
+                : callee;
+    }
+
     private bool CanInvokeWithoutReporting(
         TsType rawCallee,
         IReadOnlyList<TsType> argumentTypes,
@@ -7368,7 +7391,7 @@ public sealed partial class Checker
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
         bool isNew)
     {
-        var callee = TypeRelations.Materialize(rawCallee);
+        var callee = ResolveOverloadCallTarget(rawCallee);
         if (callee is ErrorType || callee.IsAny || callee is PrimitiveType { DisplayName: "unknown" })
         {
             return true;
@@ -7406,7 +7429,7 @@ public sealed partial class Checker
         TsType? contextualReturnType,
         bool isNew)
     {
-        var callee = TypeRelations.Materialize(rawCallee);
+        var callee = ResolveOverloadCallTarget(rawCallee);
         if (callee is UnionType calleeUnion)
         {
             var nonNullish = calleeUnion.Types
@@ -9761,7 +9784,7 @@ public sealed partial class Checker
         bool isNew,
         TsType? contextualReturnType = null)
     {
-        callee = TypeRelations.Materialize(callee);
+        callee = ResolveOverloadCallTarget(callee);
         var originalCallee = callee;
         var isTypeParameterCallee = callee is TypeParameterType;
         if (callee is TypeParameterType typeParameterCallee)
