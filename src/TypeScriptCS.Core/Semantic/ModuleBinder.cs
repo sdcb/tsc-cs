@@ -603,6 +603,7 @@ internal sealed class ModuleBinder
     private readonly Dictionary<SyntaxNode, TypeSymbol> _conflictingDeclarationTypes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, List<TextSpan>> _instantiatedNamespaceDeclarations = new(StringComparer.Ordinal);
     private readonly HashSet<int> _reportedNamespaceOrderingDiagnostics = [];
+    private readonly HashSet<int> _reportedTsExtensionImportSpans = [];
     private readonly HashSet<string> _namespaceValuesOverriddenByValue = new(StringComparer.Ordinal);
     private readonly HashSet<string> _exportedNamespacePaths = new(StringComparer.Ordinal);
     private static long s_augmentationScopeSequence;
@@ -1291,6 +1292,14 @@ internal sealed class ModuleBinder
                 continue;
             }
 
+            ValidateTypeScriptExtensionImport(
+                edge,
+                isTypeOnly: import.IsTypeOnly,
+                isEmittable: !import.IsTypeOnly &&
+                    (import.DefaultImport is not null ||
+                     import.NamespaceImport is not null ||
+                     import.NamedImports.Count > 0));
+
             var target = ResolveEdgeTarget(edge);
             var targetBinder = target?.Binder;
             var hasBinding = import.DefaultImport is not null || import.NamespaceImport is not null || import.NamedImports.Count > 0;
@@ -1476,6 +1485,8 @@ internal sealed class ModuleBinder
         {
             return;
         }
+
+        ValidateTypeScriptExtensionImport(edge, importEquals.IsTypeOnly, isEmittable: !importEquals.IsTypeOnly);
 
         var target = ResolveEdgeTarget(edge);
         _module.Imports.Add(new ModuleImport(edge.Specifier, target?.FilePath, importEquals.IsTypeOnly, edge.SpecifierSpan));
@@ -2092,6 +2103,8 @@ internal sealed class ModuleBinder
             {
                 continue;
             }
+
+            ValidateTypeScriptExtensionImport(edge, export.IsTypeOnly, isEmittable: !export.IsTypeOnly);
 
             var target = ResolveEdgeTarget(edge);
             if (target is null)
@@ -3702,6 +3715,37 @@ internal sealed class ModuleBinder
     private void Report(TextSpan span, int code, string message)
     {
         _module.Diagnostics.ReportError(_module.Source, span, code, message);
+    }
+
+    private void ValidateTypeScriptExtensionImport(ModuleEdge edge, bool isTypeOnly, bool isEmittable)
+    {
+        if (isTypeOnly ||
+            !isEmittable ||
+            _module.IsAmbientContext ||
+            Context.Options.AllowImportingTsExtensions ||
+            !_reportedTsExtensionImportSpans.Add(edge.SpecifierSpan.Start))
+        {
+            return;
+        }
+
+        var specifier = edge.Specifier;
+        string? extension = null;
+        foreach (var candidate in new[] { ".mts", ".cts", ".tsx", ".ts" })
+        {
+            if (!specifier.EndsWith(candidate, StringComparison.Ordinal) ||
+                candidate == ".ts" && specifier.EndsWith(".d.ts", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            extension = candidate;
+            break;
+        }
+
+        if (extension is not null)
+        {
+            Report(edge.SpecifierSpan, 5097, DiagnosticMessages.Format(5097, extension));
+        }
     }
 
     private static bool IsExported(SyntaxModifiers modifiers) => (modifiers & SyntaxModifiers.Export) != 0;

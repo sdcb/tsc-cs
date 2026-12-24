@@ -248,6 +248,9 @@ internal sealed class CommandLineOptions
                 case "--preserveConstEnums":
                     options.PreserveConstEnums = true;
                     break;
+                case "--allowImportingTsExtensions":
+                    options.AllowImportingTsExtensions = true;
+                    break;
                 case "--noLib":
                     options.NoLib = true;
                     break;

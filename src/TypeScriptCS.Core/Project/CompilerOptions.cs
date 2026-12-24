@@ -115,6 +115,8 @@ public sealed class CompilerOptions
 
     public bool ImportHelpers { get; set; }
 
+    public bool AllowImportingTsExtensions { get; set; }
+
     public string Jsx
     {
         get => _jsx;
