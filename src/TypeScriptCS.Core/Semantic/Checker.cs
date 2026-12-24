@@ -83,6 +83,7 @@ public sealed partial class Checker
     private readonly Stack<List<TsType>> _returnTypeCollectors = new();
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
+    private readonly Dictionary<VariableDeclarationSyntax, TsType> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -720,6 +721,11 @@ public sealed partial class Checker
                 }
             }
 
+            if (initializerType is not null && CanReusePrecheckedTopLevelInitializer(declaration.Initializer))
+            {
+                _precheckedTopLevelInitializerTypes[declaration] = initializerType;
+            }
+
             var nullishInitializedEvolvingAny = declaredType is null &&
                 !symbol.IsConst &&
                 declaration.Name is IdentifierNameSyntax &&
@@ -1108,9 +1114,12 @@ public sealed partial class Checker
                 TsType? initializerType = null;
                 if (declaration.Initializer is { } initializer)
                 {
-                    initializerType = declaredType is null
-                        ? CheckExpression(initializer)
-                        : CheckExpressionWithContextPropagated(initializer, declaredType).Type;
+                    if (!_precheckedTopLevelInitializerTypes.TryGetValue(declaration, out initializerType))
+                    {
+                        initializerType = declaredType is null
+                            ? CheckExpression(initializer)
+                            : CheckExpressionWithContextPropagated(initializer, declaredType).Type;
+                    }
                 }
 
                 if (symbol is not null)
@@ -1142,6 +1151,25 @@ public sealed partial class Checker
         {
             _topLevelInitializerFlowDepth--;
         }
+    }
+
+    private static bool CanReusePrecheckedTopLevelInitializer(ExpressionSyntax? expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression switch
+        {
+            LiteralExpressionSyntax => true,
+            ArrayLiteralExpressionSyntax array => array.Elements.All(
+                static element => element is not SpreadElementSyntax && CanReusePrecheckedTopLevelInitializer(element)),
+            ObjectLiteralExpressionSyntax obj => obj.Properties.Count > 0 && obj.Properties.All(
+                static property => property is PropertyAssignmentSyntax assignment &&
+                                   CanReusePrecheckedTopLevelInitializer(assignment.Initializer)),
+            _ => false,
+        };
     }
 
     private void CheckNamespaceBlock(ModuleBlockSyntax block, IReadOnlyList<string> namespacePath)
