@@ -79,6 +79,8 @@ public sealed partial class Checker
 
         public Dictionary<FlowPath, TsType> Paths { get; } = new();
 
+        public HashSet<FlowPath> UnionFilteredPaths { get; } = [];
+
         public List<ConditionOrigin> Conditions { get; } = [];
 
         public FlowJumpKind JumpKind { get; set; }
@@ -128,6 +130,14 @@ public sealed partial class Checker
                 }
 
                 clone.Paths[pair.Key] = pair.Value;
+            }
+
+            foreach (var path in UnionFilteredPaths)
+            {
+                if (path.Property != OptionalFlowPathProperty)
+                {
+                    clone.UnionFilteredPaths.Add(path);
+                }
             }
 
             clone.Conditions.AddRange(Conditions);
@@ -318,6 +328,14 @@ public sealed partial class Checker
                 target.Paths[pair.Key] = pair.Value;
             }
         }
+
+        foreach (var path in _flow.UnionFilteredPaths)
+        {
+            if (path.Root.IsConst && path.Property != OptionalFlowPathProperty)
+            {
+                target.UnionFilteredPaths.Add(path);
+            }
+        }
     }
 
     private static bool HasConditionOrigin(FlowState? state, ExpressionSyntax condition, bool whenTrue)
@@ -504,6 +522,7 @@ public sealed partial class Checker
     private void MergeFlowStateMaps(FlowState merged, FlowState other)
     {
         merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
+        merged.UnionFilteredPaths.RemoveWhere(path => !other.UnionFilteredPaths.Contains(path));
         MergeAssignedState(merged, other);
         MergeNarrowedState(merged, other);
         MergeNarrowedPaths(merged, other);
@@ -715,7 +734,9 @@ public sealed partial class Checker
         state.Owner ??= this;
         if (state.Narrowed.TryGetValue(symbol, out var narrowed))
         {
-            return narrowed;
+            return HasImpossibleRequiredPropertyPath(state, symbol, narrowed)
+                ? new UnionType([narrowed])
+                : narrowed;
         }
 
         if (symbol.IsEvolvingAny && (!state.Assigned.TryGetValue(symbol, out var assigned) || !assigned))
@@ -723,7 +744,49 @@ public sealed partial class Checker
             return StrictNullChecks ? PrimitiveType.Undefined : PrimitiveType.Any;
         }
 
-        return symbol.Type;
+        // Checker.CheckIdentifier turns a root object into `never` when any required property
+        // path on it narrowed to `never`. Keep the path narrow for reads, but present the root
+        // as a single-member union so identifiers remain usable for reads of sibling properties
+        // and for assignment targets, whose declared property type must not become `never`.
+        return HasImpossibleRequiredPropertyPath(state, symbol, symbol.Type)
+            ? new UnionType([symbol.Type])
+            : symbol.Type;
+    }
+
+    private static bool HasImpossibleRequiredPropertyPath(
+        FlowState state,
+        ValueSymbol symbol,
+        TsType rawType)
+    {
+        if (state.Paths.Count == 0)
+        {
+            return false;
+        }
+
+        if (TypeRelations.Materialize(rawType) is not ObjectType objectType)
+        {
+            return false;
+        }
+
+        foreach (var pair in state.Paths)
+        {
+            if (!ReferenceEquals(pair.Key.Root, symbol) ||
+                pair.Key.Property is not { Length: > 0 } propertyPath ||
+                TypeRelations.Materialize(pair.Value) is not PrimitiveType { IsNever: true })
+            {
+                continue;
+            }
+
+            var firstSeparator = propertyPath.IndexOf(FlowPathSeparator);
+            var firstProperty = firstSeparator < 0 ? propertyPath : propertyPath[..firstSeparator];
+            var property = objectType.Properties.FirstOrDefault(candidate => candidate.Name == firstProperty);
+            if (property is { IsOptional: false })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void SetFlowType(FlowState state, ValueSymbol symbol, TsType type)
@@ -731,6 +794,7 @@ public sealed partial class Checker
         ActivateFlowChecker();
         state.Owner ??= this;
         _flowMutationEpoch++;
+        state.UnionFilteredPaths.RemoveWhere(path => ReferenceEquals(path.Root, symbol));
         if (type is DeferredType)
         {
             type = TypeRelations.Materialize(type);
@@ -1158,6 +1222,8 @@ public sealed partial class Checker
 
         target.Conditions.Clear();
         target.Conditions.AddRange(first.Conditions);
+        target.UnionFilteredPaths.Clear();
+        target.UnionFilteredPaths.UnionWith(first.UnionFilteredPaths);
         MergeFlowStateMaps(target, second);
         ActivateFlowChecker();
         _flowMutationEpoch++;
@@ -1826,10 +1892,152 @@ public sealed partial class Checker
                 }
 
                 break;
+            case PropertyAccessExpressionSyntax access:
+                if (TryResolveEnumMemberComparisonValue(access, access.Name.Value, out value) ||
+                    (CanBeEnumContainer(access.Expression) &&
+                    TryCheckNominalEnumMemberValue(access, out value)))
+                {
+                    return true;
+                }
+
+                break;
+            case ElementAccessExpressionSyntax element when
+                TryEvalPropertyKey(element.ArgumentExpression, out var memberName):
+                if (TryResolveEnumMemberComparisonValue(element, memberName, out value) ||
+                    (CanBeEnumContainer(element.Expression) &&
+                    TryCheckNominalEnumMemberValue(element, out value)))
+                {
+                    return true;
+                }
+
+                break;
         }
 
         value = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryResolveEnumMemberComparisonValue(
+        ExpressionSyntax access,
+        string memberName,
+        out TsType value)
+    {
+        var receiver = access switch
+        {
+            PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Expression,
+            ElementAccessExpressionSyntax elementAccess => elementAccess.Expression,
+            _ => access,
+        };
+        receiver = UnwrapParentheses(receiver);
+        if (receiver is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+            TryResolveEnumComparisonMember(symbol, memberName, out value))
+        {
+            return true;
+        }
+
+        value = PrimitiveType.Any;
+        return false;
+    }
+
+    private bool TryResolveEnumComparisonMember(
+        ValueSymbol symbol,
+        string memberName,
+        out TsType value)
+    {
+        if (symbol.DeclarationTypeSymbol is EnumSymbol enumSymbol)
+        {
+            var memberType = _resolver.GetEnumValueMemberType(enumSymbol, memberName);
+            if (memberType is LiteralType literal && IsNominalEnumMemberLiteral(literal))
+            {
+                value = literal;
+                return true;
+            }
+        }
+
+        if (symbol is ImportedValueSymbol or NamespaceValueSymbol)
+        {
+            if (!symbol.IsTypeResolved)
+            {
+                ResolveValueSymbolType(symbol, topLevel: false);
+            }
+
+            if (TryGetPropertyType(symbol.Type, memberName, out var propertyType))
+            {
+                var memberType = TypeRelations.Materialize(propertyType);
+                if (memberType is LiteralType literal && IsNominalEnumMemberLiteral(literal))
+                {
+                    value = literal;
+                    return true;
+                }
+            }
+        }
+
+        value = PrimitiveType.Any;
+        return false;
+    }
+
+    private bool CanBeEnumContainer(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            return symbol.DeclarationTypeSymbol is EnumSymbol ||
+                symbol is ImportedValueSymbol or NamespaceValueSymbol;
+        }
+
+        return expression is (PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax) &&
+            CanBeEnumContainer(expression is PropertyAccessExpressionSyntax access
+                ? access.Expression
+                : ((ElementAccessExpressionSyntax)expression).Expression);
+    }
+
+    private bool TryCheckNominalEnumMemberValue(ExpressionSyntax expression, out TsType value)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        TsType checkedType;
+        try
+        {
+            checkedType = TypeRelations.Materialize(CheckExpression(expression));
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+
+        if (checkedType is LiteralType literal && IsNominalEnumMemberLiteral(literal))
+        {
+            value = literal;
+            return true;
+        }
+
+        value = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool IsNominalEnumMemberLiteral(LiteralType literal)
+    {
+        if (literal.Value.Length == 0 ||
+            literal.Value[0] is '\'' or '"' or '`' ||
+            !literal.Value.Contains('.', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return literal.BaseType.DisplayName switch
+        {
+            "string" => true,
+            "number" => !double.TryParse(
+                literal.Value,
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out _),
+            _ => false,
+        };
     }
 
     private static bool TryUnwrapTypeof(ExpressionSyntax expression, out ExpressionSyntax operand)
@@ -1960,6 +2168,7 @@ public sealed partial class Checker
                 state.Paths[path] = PrimitiveType.Never;
             }
 
+            state.UnionFilteredPaths.Add(path);
             return;
         }
 
@@ -1991,109 +2200,19 @@ public sealed partial class Checker
         }
 
         if (nextPathType is PrimitiveType { IsNever: true } &&
-            (path.Property.Contains(FlowPathSeparator) ||
-             TypeRelations.Materialize(path.Root.Type) is not (UnionType or TypeParameterType)))
+            state.Narrowed.ContainsKey(path.Root) &&
+            state.UnionFilteredPaths.Contains(path))
         {
-            // Identifier resolution turns a symbol into `never` when any required property
-            // path on it is `never`. For an ordinary object or an impossible nested leaf,
-            // project the narrowed path into a parent object instead so that the leaf stays
-            // `never` without poisoning every later access through the root symbol.
-            if (TryProjectImpossibleFlowPath(state, path, effectiveRootType, nextPathType))
-            {
-                return;
-            }
+            // Once a property-driven union refinement leaves only one constituent, an
+            // impossible exclusion of that same discriminant exhausts the root itself.
+            // Keep this provenance separate from ordinary property guards: those narrow
+            // reads of the property to `never` without poisoning sibling access or writes.
+            state.Paths[path] = nextPathType;
+            SetFlowType(state, path.Root, PrimitiveType.Never);
+            return;
         }
 
         state.Paths[path] = nextPathType;
-    }
-
-    private bool TryProjectImpossibleFlowPath(
-        FlowState state,
-        FlowPath path,
-        TsType rootType,
-        TsType leafType)
-    {
-        if (path.Property is not { Length: > 0 } propertyPath)
-        {
-            return false;
-        }
-
-        var projected = ProjectFlowPathType(rootType, propertyPath.Split(FlowPathSeparator), 0, leafType);
-        if (projected is null)
-        {
-            return false;
-        }
-
-        state.Paths.Remove(path);
-        ActivateFlowChecker();
-        state.Owner ??= this;
-        _flowMutationEpoch++;
-        state.Narrowed[path.Root] = projected;
-        return true;
-    }
-
-    private static TsType? ProjectFlowPathType(
-        TsType rawType,
-        string[] segments,
-        int index,
-        TsType leafType)
-    {
-        if (index == segments.Length)
-        {
-            return leafType;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        if (type is not ObjectType obj)
-        {
-            return null;
-        }
-
-        var properties = obj.Properties;
-        var propertyIndex = -1;
-        for (var i = 0; i < properties.Count; i++)
-        {
-            if (properties[i].Name == segments[index])
-            {
-                propertyIndex = i;
-                break;
-            }
-        }
-
-        if (propertyIndex < 0)
-        {
-            return null;
-        }
-
-        var property = properties[propertyIndex];
-        var projectedPropertyType = ProjectFlowPathType(property.Type, segments, index + 1, leafType);
-        if (projectedPropertyType is null)
-        {
-            return null;
-        }
-
-        var projectedProperties = properties.ToArray();
-        projectedProperties[propertyIndex] = property with
-        {
-            Type = projectedPropertyType,
-            IsOptional = index == segments.Length - 1 ? false : property.IsOptional,
-        };
-        var projected = new ObjectType(
-            obj.Name,
-            () => projectedProperties,
-            obj.TypeArguments,
-            obj.IndexValueType,
-            obj.ConstructSignatures,
-            obj.CallSignatures,
-            obj.ArrayElementType,
-            obj.IsArrayDerived,
-            obj.AliasDisplayName,
-            obj.IndexSignatures)
-        {
-            GenericSymbol = obj.GenericSymbol,
-            GenericArguments = obj.GenericArguments,
-        };
-        return projected;
     }
 
     private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
