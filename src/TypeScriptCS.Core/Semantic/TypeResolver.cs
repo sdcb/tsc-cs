@@ -1094,6 +1094,44 @@ internal sealed class IntersectionAwareIndexedAccess(
     {
         var obj = TypeRelations.Materialize(ObjectType);
         var index = TypeRelations.Materialize(IndexType);
+        if (obj is IntersectionType rawIntersection)
+        {
+            var materializedParts = new TsType[rawIntersection.Types.Count];
+            var changed = false;
+            for (var i = 0; i < materializedParts.Length; i++)
+            {
+                var rawPart = rawIntersection.Types[i];
+                var part = TypeRelations.Materialize(rawPart);
+                materializedParts[i] = part;
+                changed |= !ReferenceEquals(rawPart, part);
+            }
+
+            if (changed)
+            {
+                obj = new IntersectionType(materializedParts);
+            }
+        }
+
+        if (obj is UnionType indexedUnion)
+        {
+            var members = indexedUnion.Types
+                .Select(member => TypeRelations.Materialize(
+                    new IntersectionAwareIndexedAccess(member, index, UniqueSymbolPropertyName)))
+                .Where(static member => member is not PrimitiveType { IsNever: true })
+                .ToArray();
+            return members.Length switch
+            {
+                0 => PrimitiveType.Never,
+                1 => members[0],
+                _ => new UnionType(members),
+            };
+        }
+
+        if (obj is PrimitiveType { IsNever: true })
+        {
+            return PrimitiveType.Never;
+        }
+
         if (obj is IntersectionType intersection)
         {
             var resolved = ResolveIntersection(intersection, index);
