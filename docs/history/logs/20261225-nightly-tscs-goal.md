@@ -81,8 +81,9 @@ Useful merges included `4ea6720`, `8e7c6f0`, `6a5450c`, `eca1307`, `ad74a89`,
   tracking and added ordinal property indexing in `Checker.Helpers.cs` (2,096 tests
   and curated gate passed). Its two paired runs showed a repeatable 3.8-5.9%
   `huge-file` gain with output/work parity, so it was reviewed and merged as
-  `e19b8cf`. All five tasks were worthwhile: four produced concrete implementation
-  evidence and one delivered the wave's final retained optimization.
+  `e19b8cf`. All five tasks were worthwhile: Harvey and Hooke delivered merged
+  correctness fixes, Carson delivered the merged allocation optimization, and
+  Faraday/Jason converted profile hypotheses into measured rejections.
   After the final `huge-file` profile, Faraday also delivered a follow-up revision
   using separated reference/hash arrays; it passed 2,099 combined tests but showed
   only a noise-level ~1.6% `huge-file` trend in A/B and was rejected.
