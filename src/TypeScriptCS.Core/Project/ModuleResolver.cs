@@ -32,6 +32,8 @@ public sealed class ModuleResolver
 
     private readonly CompilerOptions _options;
     private readonly PackageJsonLookup _packages = new();
+    private static readonly string NodeModulesPathSegment =
+        $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}";
 
     public static ModuleResolver Default { get; } = new();
 
@@ -71,10 +73,13 @@ public sealed class ModuleResolver
     public ModuleFormat GetFileModuleFormat(string filePath)
     {
         var resolutionKind = _options.EffectiveModuleResolutionKind;
-        var needsPackageScope = resolutionKind is "node16" or "nodenext" ||
+        // Package scope only affects .ts/.tsx/.js/.jsx files (see
+        // GetImpliedNodeFormatForFile); avoid package.json lookups for .mts/.cts/.mjs/.cjs.
+        var needsPackageScope = ModuleFormatHelpers.RequiresPackageJsonTypeForFile(filePath) &&
+                                (resolutionKind is "node16" or "nodenext" ||
                                 filePath.Contains(
-                                    $"{Path.DirectorySeparatorChar}node_modules{Path.DirectorySeparatorChar}",
-                                    StringComparison.OrdinalIgnoreCase);
+                                    NodeModulesPathSegment,
+                                    StringComparison.OrdinalIgnoreCase));
         var packageType = needsPackageScope ? _packages.GetPackageScopeType(filePath) : null;
         return ModuleFormatHelpers.GetImpliedNodeFormatForFile(filePath, packageType);
     }
@@ -86,7 +91,9 @@ public sealed class ModuleResolver
         var esmMode = false;
         if (resolutionKind is "node16" or "nodenext")
         {
-            var packageType = _packages.GetPackageScopeType(containingFile);
+            var packageType = ModuleFormatHelpers.RequiresPackageJsonTypeForFile(containingFile)
+                ? _packages.GetPackageScopeType(containingFile)
+                : null;
             resolutionMode = ModuleFormatHelpers.GetImpliedNodeFormatForFile(containingFile, packageType);
             if (resolutionMode == ModuleFormat.None)
             {

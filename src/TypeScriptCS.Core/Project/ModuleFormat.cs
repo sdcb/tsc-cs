@@ -46,6 +46,12 @@ public static class ModuleFormatHelpers
         return ModuleFormat.None;
     }
 
+    internal static bool RequiresPackageJsonTypeForFile(string filePath) =>
+        EndsWithIgnoreCase(filePath, ".ts") ||
+        EndsWithIgnoreCase(filePath, ".tsx") ||
+        EndsWithIgnoreCase(filePath, ".js") ||
+        EndsWithIgnoreCase(filePath, ".jsx");
+
     public static ModuleFormat GetImpliedNodeFormatForFile(string filePath) =>
         GetImpliedNodeFormatForFile(filePath, GetPackageScopeType(filePath));
 

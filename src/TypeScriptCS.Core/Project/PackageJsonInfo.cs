@@ -58,10 +58,15 @@ internal sealed class PackageJsonLookup
     };
 
     private readonly ConcurrentDictionary<string, PackageJsonInfo> _cache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _scopeTypeCache = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     public PackageJsonInfo Get(string packageDirectory)
     {
-        var normalizedDirectory = PathUtilities.GetFullPath(packageDirectory);
+        return GetNormalized(PathUtilities.GetFullPath(packageDirectory));
+    }
+
+    private PackageJsonInfo GetNormalized(string normalizedDirectory)
+    {
         if (_cache.TryGetValue(normalizedDirectory, out var cached))
         {
             return cached;
@@ -119,7 +124,7 @@ internal sealed class PackageJsonLookup
         var current = PathUtilities.GetFullPath(directory);
         while (!string.IsNullOrEmpty(current))
         {
-            var info = Get(current);
+            var info = GetNormalized(current);
             if (info.Exists)
             {
                 return info;
@@ -140,7 +145,19 @@ internal sealed class PackageJsonLookup
     public string? GetPackageScopeType(string filePath)
     {
         var directory = Path.GetDirectoryName(PathUtilities.GetFullPath(filePath));
-        return string.IsNullOrEmpty(directory) ? null : GetScopeForDirectory(directory)?.Type;
+        if (string.IsNullOrEmpty(directory))
+        {
+            return null;
+        }
+
+        if (_scopeTypeCache.TryGetValue(directory, out var cached))
+        {
+            return cached.Length == 0 ? null : cached;
+        }
+
+        var packageType = GetScopeForDirectory(directory)?.Type ?? string.Empty;
+        packageType = _scopeTypeCache.GetOrAdd(directory, packageType);
+        return packageType.Length == 0 ? null : packageType;
     }
 
     private static string? ReadString(JsonElement root, string property) =>
