@@ -6,10 +6,9 @@ namespace TypeScriptCS.Tests;
 
 public sealed class GenericInferenceWave11Tests
 {
-    [Fact]
-    public void PromiseThenInfersCallbackResultAndAppliesDeclaredDefaults()
+    private static readonly IReadOnlyDictionary<string, string> PositiveCases = new Dictionary<string, string>
     {
-        const string source = """
+        ["PromiseThenInfersCallbackResultAndAppliesDeclaredDefaults"] = """
             type Task<A> = () => Promise<A>;
             function bind<A>(ma: Task<A>): Task<A> {
               return () => new Promise((resolve) => {
@@ -23,33 +22,8 @@ public sealed class GenericInferenceWave11Tests
             const ok1: Promise<number> = r1;
             const ok2: Promise<string> = r2;
             const ok3: Promise<number | string> = r3;
-            """;
-
-        Assert.Empty(CompileCheck(source));
-    }
-
-    [Fact]
-    public void PromiseThenInfersGenericCallbackReturnWithDeclaredDefaults()
-    {
-        const string source = """
-            interface Left<E> { readonly _tag: "Left"; readonly left: E }
-            interface Right<A> { readonly _tag: "Right"; readonly right: A }
-            type Either<E, A> = Left<E> | Right<A>;
-            declare function right<E = never, A = never>(a: A): Either<E, A>;
-            declare function get(): Promise<number>;
-            const r = get().then(right);
-            const ok: Promise<Either<never, number>> = r;
-            const bad: string = r;
-            """;
-
-        var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal(2322, diagnostic.Code);
-    }
-
-    [Fact]
-    public void ContextualReturnTypesNestedGenericCalls()
-    {
-        const string source = """
+            """,
+        ["ContextualReturnTypesNestedGenericCalls"] = """
             type Mapper<T, U> = (x: T) => U;
             declare function wrap<T, U>(cb: Mapper<T, U>): Mapper<T, U>;
             declare function arrayize<T, U>(cb: Mapper<T, U>): Mapper<T, U[]>;
@@ -59,15 +33,8 @@ public sealed class GenericInferenceWave11Tests
             const f4: Mapper<string, boolean> = combine(wrap(s => s.length), wrap(n => n >= 10));
             const a2 = ["a", "b"].map(wrap(s => s.length));
             const ok: number[] = a2;
-            """;
-
-        Assert.Empty(CompileCheck(source));
-    }
-
-    [Fact]
-    public void ContextualReturnFlowsIntoFunctionExpressionBodies()
-    {
-        const string source = """
+            """,
+        ["ContextualReturnFlowsIntoFunctionExpressionBodies"] = """
             interface Left<E> { readonly _tag: "Left"; readonly left: E }
             interface Right<A> { readonly _tag: "Right"; readonly right: A }
             type Either<E, A> = Left<E> | Right<A>;
@@ -82,15 +49,8 @@ public sealed class GenericInferenceWave11Tests
                 });
               };
             }
-            """;
-
-        Assert.Empty(CompileCheck(source));
-    }
-
-    [Fact]
-    public void ContextualReturnReachesRecursiveGenericClassMethodCallbacks()
-    {
-        const string source = """
+            """,
+        ["ContextualReturnReachesRecursiveGenericClassMethodCallbacks"] = """
             class SetOf<A> {
               _store: A[] = [];
               add(a: A) { this._store.push(a); }
@@ -114,15 +74,8 @@ public sealed class GenericInferenceWave11Tests
               )
             );
             const ok: SetOf<string> = result;
-            """;
-
-        Assert.Empty(CompileCheck(source));
-    }
-
-    [Fact]
-    public void NestedPromiseThenUnionContextDoesNotBindInnerMethodParameters()
-    {
-        const string source = """
+            """,
+        ["NestedPromiseThenUnionContextDoesNotBindInnerMethodParameters"] = """
             function collect(as: number[], f: (i: number) => Promise<number>): Promise<number[]> {
               return as.reduce<Promise<number[]>>(
                 (acc, a, i) =>
@@ -137,9 +90,62 @@ public sealed class GenericInferenceWave11Tests
                 Promise.resolve([])
               );
             }
+            """,
+        ["ContextualReturnRefinesFunctionTypedProvisionalMapping"] = """
+            interface Ord<A> { compare(x: A, y: A): number }
+            interface Monoid<A> { readonly empty: A; concat(x: A, y: A): A }
+            declare const S: { readonly Ord: Ord<string> };
+            declare function foldMapWithIndex(O: Ord<string>): <M>(M: Monoid<M>) => <K extends string, A>(f: (k: K, a: A) => M) => (fa: { [P in K]: A }) => M;
+            declare function foldMapWithIndex<M>(M: Monoid<M>): <K extends string, A>(f: (k: K, a: A) => M) => (fa: { [P in K]: A }) => M;
+            function impl<M>(O: Ord<string> | Monoid<M>):
+              | ((M: Monoid<M>) => <A>(f: (k: string, a: A) => M) => (fa: { [P: string]: A }) => M)
+              | (<A>(f: (k: string, a: A) => M) => (fa: { [P: string]: A }) => M) {
+              if ("compare" in O) {
+                return (M: Monoid<M>) => (f: (k: string, a: any) => M) => (fa: { [P: string]: any }) => M.empty;
+              }
+              return foldMapWithIndex(S.Ord)(O);
+            }
+            """,
+        ["ContextualReturnInfersAcrossIntersectionOfOpenTypeParameters"] = """
+            type IOEither<E, A> = () => E | A;
+            type Either<E, A> = { readonly e: E } | { readonly a: A };
+            declare function dual<DataLast extends (...args: any[]) => any, DataFirst extends (...args: any[]) => any>(
+              arity: Parameters<DataFirst>["length"],
+              body: DataFirst
+            ): DataLast & DataFirst;
+            declare const body: <A, E, B>(self: IOEither<E, A>, f: (a: A) => Either<E, B>) => IOEither<E, A>;
+            const as: {
+              <A, E2, _>(f: (a: A) => Either<E2, _>): <E1>(self: IOEither<E1, A>) => IOEither<E2 | E1, A>;
+              <E1, A, E2, _>(self: IOEither<E1, A>, f: (a: A) => Either<E2, _>): IOEither<E1 | E2, A>;
+            } = dual(2, body);
+            """,
+    };
+
+    public static TheoryData<string> PositiveCaseNames => new(PositiveCases.Keys);
+
+    [Theory]
+    [MemberData(nameof(PositiveCaseNames))]
+    public void CompilesWithoutDiagnostics(string caseName)
+    {
+        Assert.Empty(CompileCheck(PositiveCases[caseName]));
+    }
+
+    [Fact]
+    public void PromiseThenInfersGenericCallbackReturnWithDeclaredDefaults()
+    {
+        const string source = """
+            interface Left<E> { readonly _tag: "Left"; readonly left: E }
+            interface Right<A> { readonly _tag: "Right"; readonly right: A }
+            type Either<E, A> = Left<E> | Right<A>;
+            declare function right<E = never, A = never>(a: A): Either<E, A>;
+            declare function get(): Promise<number>;
+            const r = get().then(right);
+            const ok: Promise<Either<never, number>> = r;
+            const bad: string = r;
             """;
 
-        Assert.Empty(CompileCheck(source));
+        var diagnostic = Assert.Single(CompileCheck(source));
+        Assert.Equal(2322, diagnostic.Code);
     }
 
     [Fact]
@@ -165,48 +171,6 @@ public sealed class GenericInferenceWave11Tests
 
         var diagnostic = Assert.Single(CompileCheck(source));
         Assert.Equal(2345, diagnostic.Code);
-    }
-
-    [Fact]
-    public void ContextualReturnRefinesFunctionTypedProvisionalMapping()
-    {
-        const string source = """
-            interface Ord<A> { compare(x: A, y: A): number }
-            interface Monoid<A> { readonly empty: A; concat(x: A, y: A): A }
-            declare const S: { readonly Ord: Ord<string> };
-            declare function foldMapWithIndex(O: Ord<string>): <M>(M: Monoid<M>) => <K extends string, A>(f: (k: K, a: A) => M) => (fa: { [P in K]: A }) => M;
-            declare function foldMapWithIndex<M>(M: Monoid<M>): <K extends string, A>(f: (k: K, a: A) => M) => (fa: { [P in K]: A }) => M;
-            function impl<M>(O: Ord<string> | Monoid<M>):
-              | ((M: Monoid<M>) => <A>(f: (k: string, a: A) => M) => (fa: { [P: string]: A }) => M)
-              | (<A>(f: (k: string, a: A) => M) => (fa: { [P: string]: A }) => M) {
-              if ("compare" in O) {
-                return (M: Monoid<M>) => (f: (k: string, a: any) => M) => (fa: { [P: string]: any }) => M.empty;
-              }
-              return foldMapWithIndex(S.Ord)(O);
-            }
-            """;
-
-        Assert.Empty(CompileCheck(source));
-    }
-
-    [Fact]
-    public void ContextualReturnInfersAcrossIntersectionOfOpenTypeParameters()
-    {
-        const string source = """
-            type IOEither<E, A> = () => E | A;
-            type Either<E, A> = { readonly e: E } | { readonly a: A };
-            declare function dual<DataLast extends (...args: any[]) => any, DataFirst extends (...args: any[]) => any>(
-              arity: Parameters<DataFirst>["length"],
-              body: DataFirst
-            ): DataLast & DataFirst;
-            declare const body: <A, E, B>(self: IOEither<E, A>, f: (a: A) => Either<E, B>) => IOEither<E, A>;
-            const as: {
-              <A, E2, _>(f: (a: A) => Either<E2, _>): <E1>(self: IOEither<E1, A>) => IOEither<E2 | E1, A>;
-              <E1, A, E2, _>(self: IOEither<E1, A>, f: (a: A) => Either<E2, _>): IOEither<E1 | E2, A>;
-            } = dual(2, body);
-            """;
-
-        Assert.Empty(CompileCheck(source));
     }
 
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
