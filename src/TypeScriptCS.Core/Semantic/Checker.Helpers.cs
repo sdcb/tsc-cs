@@ -746,7 +746,11 @@ public sealed partial class Checker
                         constructSignatures: obj.ConstructSignatures,
                         callSignatures: obj.CallSignatures,
                         indexSignatures: obj.IndexSignatures.Select(signature =>
-                            new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray());
+                            new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray())
+                    {
+                        IsFreshLiteral = obj.IsFreshLiteral,
+                        IsMaterializedMappedType = obj.IsMaterializedMappedType,
+                    };
                 default:
                     return type;
             }
@@ -5705,8 +5709,7 @@ public sealed partial class Checker
                         spreadUnionMembers.AddRange(spreadUnion.Types);
                     }
                     else if (!hasSpreadAny &&
-                             (context is null && spreadType is TypeParameterType ||
-                              IsGenericObjectSpreadSource(spreadType)))
+                             IsGenericObjectSpreadSource(spreadType))
                     {
                         // Provenance: pinned internal/checker/checker.go getSpreadType keeps
                         // generic object operands in an intersection instead of flattening them
@@ -5914,16 +5917,35 @@ public sealed partial class Checker
         }
     }
 
-    private static bool IsGenericObjectSpreadSource(TsType rawType)
+    private static bool IsGenericObjectSpreadSource(TsType rawType, int depth = 0)
     {
+        if (depth > 16)
+        {
+            return false;
+        }
+
         return TypeRelations.Materialize(rawType) switch
         {
+            TypeParameterType => true,
             MappedType => true,
             ObjectType { MappedIntersectionSource: not null } => true,
             ObjectType { SourceMappedType: not null } => true,
-            IntersectionType intersection => intersection.Types.Any(IsGenericObjectSpreadSource),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                IsGenericObjectSpreadSource(member, depth + 1)),
+            UnionType union => union.Types.Count > 0 &&
+                union.Types.All(member => IsSpreadableObjectOrGenericSource(member, depth + 1)) &&
+                union.Types.Any(member => IsGenericObjectSpreadSource(member, depth + 1)),
             _ => false,
         };
+
+        static bool IsSpreadableObjectOrGenericSource(TsType member, int depth) =>
+            TypeRelations.Materialize(member) switch
+            {
+                TypeParameterType or MappedType or ObjectType or IntersectionType => true,
+                UnionType nested when depth <= 16 => nested.Types.Count > 0 &&
+                    nested.Types.All(nestedMember => IsSpreadableObjectOrGenericSource(nestedMember, depth + 1)),
+                _ => false,
+            };
     }
 
     // Provenance: ported from pinned typescript-go 89d5d5b internal/checker/checker.go

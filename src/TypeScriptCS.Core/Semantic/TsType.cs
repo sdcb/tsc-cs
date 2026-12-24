@@ -381,8 +381,44 @@ public sealed class UnionType : TsType
 
         var remove = new bool[types.Length];
         var removedCount = 0;
+        var emptyObjectIndex = -1;
+        for (var i = 0; i < types.Length; i++)
+        {
+            if (IsResolvedEmptyObjectType(types[i]))
+            {
+                emptyObjectIndex = i;
+                break;
+            }
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // removeSubtypes hasEmptyObject path. An empty object type is a subtype of every
+        // definitely non-nullish type, so `x || {}` and `condition ? x : {}` keep only `{}`
+        // (plus any nullish constituents, which remain outside `{}` under strict null checks).
+        if (emptyObjectIndex >= 0)
+        {
+            var preserveFreshObjectUnion = types[emptyObjectIndex] is ObjectType { IsFreshLiteral: true };
+            for (var i = types.Length - 1; i >= 0; i--)
+            {
+                if (i == emptyObjectIndex ||
+                    preserveFreshObjectUnion && types[i] is ObjectType { IsFreshLiteral: true } ||
+                    !IsDefinitelyNonNullishForEmptyObject(types[i]))
+                {
+                    continue;
+                }
+
+                remove[i] = true;
+                removedCount++;
+            }
+        }
+
         for (var i = types.Length - 1; i >= 0; i--)
         {
+            if (remove[i])
+            {
+                continue;
+            }
+
             var source = types[i];
             if (!IsSubtypeReductionCandidate(source))
             {
@@ -426,17 +462,123 @@ public sealed class UnionType : TsType
         ArrayType { IsReadonly: false } or TupleType { IsReadonly: false } => true,
         FunctionType => true,
         ObjectType callable => callable.CallSignatures.Count > 0,
+        TypeParameterType => true,
         _ => false,
     };
 
     private static bool IsReducedSubtypeOf(TsType source, TsType target)
     {
+        if (source is TypeParameterType sourceParameter &&
+            target is TypeParameterType targetParameter &&
+            ReferenceEquals(sourceParameter.Identity, targetParameter.Identity))
+        {
+            // Prefer the original parameter representation over a cloned truthiness-narrowed
+            // representative. Otherwise the same generic T can appear twice with different
+            // display names (for example `T | Record<string, any>`).
+            return sourceParameter.DisplayConstraint == targetParameter.DisplayConstraint ||
+                sourceParameter.DisplayConstraint;
+        }
+
+        if (target is TypeParameterType)
+        {
+            return false;
+        }
+
         if (source is ArrayType { IsReadonly: false } or TupleType { IsReadonly: false })
         {
             return IsMutableCollectionSubtypeOf(source, target);
         }
 
-        return TypeRelations.IsCallableStrictSubtypeOf(source, target);
+        if (source is FunctionType or ObjectType { CallSignatures.Count: > 0 })
+        {
+            return TypeRelations.IsCallableStrictSubtypeOf(source, target);
+        }
+
+        if (source is DeferredType)
+        {
+            return false;
+        }
+
+        return source is TypeParameterType parameter &&
+            parameter.Constraint is not null &&
+            TypeRelations.IsAssignableTo(source, target);
+    }
+
+    private static bool IsResolvedEmptyObjectType(TsType type, int depth = 0)
+    {
+        if (depth < 16 && type is TypeAliasReference aliasReference)
+        {
+            var resolved = aliasReference.Materialize();
+            if (!ReferenceEquals(resolved, type))
+            {
+                return IsResolvedEmptyObjectType(resolved, depth + 1);
+            }
+        }
+
+        return type is ObjectType
+        {
+            Name: null,
+            IndexValueType: null,
+            ArrayElementType: null,
+            IsArrayDerived: false,
+            IsMaterializedMappedType: false,
+            SourceMappedType: null,
+            MappedIntersectionSource: null,
+        } obj &&
+            obj.Properties.Count == 0 &&
+            obj.IndexSignatures.Count == 0 &&
+            obj.CallSignatures.Count == 0 &&
+            obj.ConstructSignatures.Count == 0;
+    }
+
+    private static bool IsDefinitelyNonNullishForEmptyObject(TsType rawType) =>
+        IsDefinitelyNonNullishForEmptyObject(
+            rawType,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+
+    private static bool IsDefinitelyNonNullishForEmptyObject(
+        TsType rawType,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16 || !active.Add(rawType))
+        {
+            return false;
+        }
+
+        try
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (!ReferenceEquals(type, rawType))
+            {
+                return IsDefinitelyNonNullishForEmptyObject(type, active, depth + 1);
+            }
+
+            return type switch
+            {
+                PrimitiveType { DisplayName: "string" or "number" or "bigint" or "boolean" or "symbol" or "object" } => true,
+                LiteralType or EnumType or TemplateLiteralType => true,
+                ArrayType or TupleType or ObjectType or FunctionType or ConstructorType or
+                    ModuleNamespaceType or NamedObjectReference or MappedType => true,
+                TypeParameterType parameter => parameter.Constraint is not null &&
+                    IsDefinitelyNonNullishForEmptyObject(parameter.Constraint, active, depth + 1),
+                UnionType union => union.Types.Count > 0 &&
+                    union.Types.All(member => IsDefinitelyNonNullishForEmptyObject(member, active, depth + 1)),
+                IntersectionType intersection => intersection.Types.Count > 0 &&
+                    intersection.Types.All(member => IsDefinitelyNonNullishForEmptyObject(member, active, depth + 1)),
+                ConditionalType conditional =>
+                    IsDefinitelyNonNullishForEmptyObject(conditional.TrueType, active, depth + 1) &&
+                    IsDefinitelyNonNullishForEmptyObject(conditional.FalseType, active, depth + 1),
+                DistributedConditionalType distributed => distributed.Branches.Count > 0 &&
+                    distributed.Branches.All(branch => IsDefinitelyNonNullishForEmptyObject(branch, active, depth + 1)),
+                _ => false,
+            };
+        }
+        finally
+        {
+            active.Remove(rawType);
+        }
     }
 
     private static bool IsMutableCollectionSubtypeOf(TsType source, TsType target)
@@ -1800,7 +1942,9 @@ public sealed class TypeParameterType(
             DisplayConstraint ? DeclaredConstraint : constraint);
 
     public TypeParameterType Narrow(TsType constraint) =>
-        new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint);
+        ReferenceEquals(Constraint, constraint)
+            ? this
+            : new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint);
 }
 
 /// <summary>

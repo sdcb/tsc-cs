@@ -6519,8 +6519,9 @@ public sealed partial class Checker
     {
         ReportVoidTruthiness(left, expression.Left);
         var afterLeft = _flow.Clone();
-        var truthyLeft = NarrowTypeForTruthy(left, true);
-        var falsyLeft = NarrowTypeForTruthy(left, false);
+        var definitelyTruthy = IsDefinitelyTruthyLogicalOperand(left);
+        var truthyLeft = definitelyTruthy ? left : NarrowTypeForTruthy(left, true);
+        var falsyLeft = definitelyTruthy ? PrimitiveType.Never : NarrowTypeForTruthy(left, false);
         var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
         var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = truthyState;
@@ -6576,8 +6577,9 @@ public sealed partial class Checker
     {
         ReportVoidTruthiness(left, expression.Left);
         var afterLeft = _flow.Clone();
-        var truthyLeft = NarrowTypeForTruthy(left, true);
-        var falsyLeft = NarrowTypeForTruthy(left, false);
+        var definitelyTruthy = IsDefinitelyTruthyLogicalOperand(left);
+        var truthyLeft = definitelyTruthy ? left : NarrowTypeForTruthy(left, true);
+        var falsyLeft = definitelyTruthy ? PrimitiveType.Never : NarrowTypeForTruthy(left, false);
         var truthyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, true);
         var falsyState = NarrowCheckerStateForCondition(afterLeft, expression.Left, false);
         _flow = falsyState;
@@ -6598,7 +6600,7 @@ public sealed partial class Checker
         if (falsyLeft is PrimitiveType { IsNever: true })
         {
             _flow = truthyState;
-            return truthyLeft;
+            return left;
         }
 
         if (truthyLeft is PrimitiveType { IsNever: true })
@@ -6676,6 +6678,11 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        if (IsDefinitelyTruthyLogicalOperand(left))
+        {
+            return right;
+        }
+
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
         if (truthyLeft is PrimitiveType { IsNever: true })
@@ -6698,11 +6705,16 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
+        if (IsDefinitelyTruthyLogicalOperand(left))
+        {
+            return left;
+        }
+
         var truthyLeft = NarrowTypeForTruthy(left, true);
         var falsyLeft = NarrowTypeForTruthy(left, false);
         if (falsyLeft is PrimitiveType { IsNever: true })
         {
-            return truthyLeft;
+            return left;
         }
 
         if (truthyLeft is PrimitiveType { IsNever: true })
@@ -6712,6 +6724,12 @@ public sealed partial class Checker
 
         return new UnionType([truthyLeft, right]);
     }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getTypeFacts treats
+    // object and mapped types as definitely truthy. Their C# mapped-type wrapper is deferred,
+    // so NarrowTypeForTruthy alone cannot distinguish it from a conditional that may be nullish.
+    private static bool IsDefinitelyTruthyLogicalOperand(TsType rawType) =>
+        (TypeFlagsClassifier.GetFlags(rawType) & TypeFlags.Object) != 0;
 
     private static List<BinaryExpressionSyntax> CollectLeftAssociativeBinaryChain(
         BinaryExpressionSyntax expression,
