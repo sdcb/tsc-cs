@@ -23,7 +23,14 @@ public sealed class TypeRelationsWaveTests
             """;
 
         var diagnostics = CompileCheck(source, strict: true);
-        Assert.Equal([2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Empty(diagnostics);
+
+        var unsuppressed = source
+            .Replace("// @ts-expect-error a widened array may be empty\n", string.Empty)
+            .Replace("// @ts-expect-error a readonly plain array may be empty\n", string.Empty);
+        Assert.Equal(
+            [2322, 2322],
+            CompileCheck(unsuppressed, strict: true).Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
     [Fact]
@@ -44,7 +51,14 @@ public sealed class TypeRelationsWaveTests
             """;
 
         var diagnostics = CompileCheck(source, strict: true);
-        Assert.Equal([2322, 2322], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Empty(diagnostics);
+
+        var unsuppressed = source
+            .Replace("// @ts-expect-error plain arrays may be empty\n", string.Empty)
+            .Replace("// @ts-expect-error empty tuples do not have element 0\n", string.Empty);
+        Assert.Equal(
+            [2322, 2322],
+            CompileCheck(unsuppressed, strict: true).Select(static diagnostic => diagnostic.Code).ToArray());
     }
 
     [Fact]
@@ -66,7 +80,11 @@ public sealed class TypeRelationsWaveTests
             """;
 
         var diagnostics = CompileCheck(source, strict: true);
-        var diagnostic = Assert.Single(diagnostics);
+        Assert.Empty(diagnostics);
+
+        var diagnostic = Assert.Single(CompileCheck(
+            source.Replace("// @ts-expect-error the merged object still requires both members\n", string.Empty),
+            strict: true));
         Assert.Equal(2741, diagnostic.Code);
     }
 
