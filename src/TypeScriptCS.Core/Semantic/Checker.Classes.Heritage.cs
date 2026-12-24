@@ -11,21 +11,27 @@ public sealed partial class Checker
     private HashSet<ClassDeclarationSyntax>? _cyclicClassHeritageDeclarations;
     private readonly HashSet<ClassDeclarationSyntax> _reportedClassHeritageDeclarations =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _reportedClassHeritageTypeArgumentDiagnostics =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
 
     private sealed class ClassHeritageDeclarationInfo(
         ClassDeclarationSyntax declaration,
         IReadOnlyList<string> namespacePath,
+        bool inAmbientContext,
         bool isAmbient)
     {
         public ClassDeclarationSyntax Declaration { get; } = declaration;
         public IReadOnlyList<string> NamespacePath { get; } = namespacePath;
+        public bool IsInAmbientContext { get; } = inAmbientContext;
         public bool IsAmbient { get; } = isAmbient;
         public List<ClassHeritageBaseInfo> Bases { get; } = [];
     }
 
-    private sealed class ClassHeritageBaseInfo
+    private sealed class ClassHeritageBaseInfo(ExpressionWithTypeArgumentsSyntax heritage)
     {
+        public ExpressionWithTypeArgumentsSyntax Heritage { get; } = heritage;
         public ClassDeclarationSyntax? TargetClass { get; set; }
+        public ClassSymbol? TargetClassSymbol { get; set; }
         public List<ClassHeritageClassReference> ClassReferences { get; } = [];
     }
 
@@ -38,7 +44,8 @@ public sealed partial class Checker
         ClassDeclarationSyntax? ClassDeclaration,
         NamespaceScope? NamespaceScope,
         ModuleBinder? NamespaceBinder,
-        bool IsAlias);
+        bool IsAlias,
+        ClassSymbol? TargetClassSymbol = null);
 
     private readonly record struct HeritageMemberResolution(
         bool Found,
@@ -46,7 +53,8 @@ public sealed partial class Checker
         NamespaceScope? NamespaceScope,
         ModuleBinder? NamespaceBinder,
         bool HasNamespace,
-        bool IsAlias);
+        bool IsAlias,
+        ClassSymbol? TargetClassSymbol = null);
 
     private void PrepareClassHeritageDeclarations()
     {
@@ -67,7 +75,7 @@ public sealed partial class Checker
                 .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
                 .SelectMany(static clause => clause.Types))
             {
-                var baseInfo = new ClassHeritageBaseInfo();
+                var baseInfo = new ClassHeritageBaseInfo(heritage);
                 ResolveClassHeritageBase(heritage, info.NamespacePath, baseInfo);
                 info.Bases.Add(baseInfo);
             }
@@ -92,6 +100,7 @@ public sealed partial class Checker
                     collected.Add(new ClassHeritageDeclarationInfo(
                         classDeclaration,
                         namespacePath,
+                        inAmbientContext,
                         inAmbientContext || (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0));
                     break;
                 case ModuleDeclarationSyntax moduleDeclaration:
@@ -150,6 +159,7 @@ public sealed partial class Checker
 
         if (segments.Count == 0)
         {
+            baseInfo.TargetClassSymbol = rootResolution.TargetClassSymbol;
             if (rootResolution.ClassDeclaration is { } directClass)
             {
                 if (!rootResolution.IsAlias)
@@ -200,6 +210,7 @@ public sealed partial class Checker
             if (i == segments.Count - 1)
             {
                 baseInfo.TargetClass = member.ClassDeclaration;
+                baseInfo.TargetClassSymbol = member.TargetClassSymbol;
                 return;
             }
 
@@ -270,20 +281,34 @@ public sealed partial class Checker
         if (_values.TryGetValue(name, out var value))
         {
             var classDeclaration = GetClassDeclaration(value);
+            var classSymbol = GetClassSymbol(value);
             var namespaceBinder = GetNamespaceBinder(value);
+            if (classSymbol is null &&
+                value is ImportedValueSymbol imported &&
+                TryResolveImportedHeritageValue(imported, out var importedClassSymbol, out var importedNamespaceBinder))
+            {
+                classSymbol = importedClassSymbol;
+                namespaceBinder ??= importedNamespaceBinder;
+            }
+
             var namespaceScope = classDeclaration is not null ||
                                  namespaceBinder is not null ||
-                                 ValueSymbol.IsNamespaceValueSymbol(value)
+                                 ValueSymbol.IsNamespaceValueSymbol(value) ||
+                                 classSymbol is not null
                 ? _resolver.FindNamespaceScope([name])
                 : null;
-            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            if (classDeclaration is not null ||
+                namespaceScope is not null ||
+                namespaceBinder is not null ||
+                classSymbol is not null)
             {
                 return new HeritageRootResolution(
                     true,
                     classDeclaration,
                     namespaceScope,
                     namespaceBinder,
-                    IsAlias: false);
+                    IsAlias: false,
+                    classSymbol);
             }
 
             return new HeritageRootResolution(true, null, null, null, IsAlias: false);
@@ -294,9 +319,18 @@ public sealed partial class Checker
             return new HeritageRootResolution(true, null, topLevelScope, null, IsAlias: false);
         }
 
-        if (_types.TryGetValue(name, out var type) && type is ClassSymbol classSymbol)
+        if (_types.TryGetValue(name, out var type))
         {
-            return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false);
+            if (type is ClassSymbol classSymbol)
+            {
+                return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false, classSymbol);
+            }
+
+            if (type is ImportedTypeSymbol importedType &&
+                TryResolveImportedHeritageType(importedType, out var importedClassSymbol))
+            {
+                return new HeritageRootResolution(true, null, null, null, IsAlias: false, importedClassSymbol);
+            }
         }
 
         if (_resolver.FindGlobalNamespaceScope([name]) is { } globalScope)
@@ -319,8 +353,18 @@ public sealed partial class Checker
         if (hasValue)
         {
             var classDeclaration = GetClassDeclaration(value!);
+            var classSymbol = GetClassSymbol(value!);
             var namespaceBinder = GetNamespaceBinder(value!);
+            if (classSymbol is null &&
+                value is ImportedValueSymbol imported &&
+                TryResolveImportedHeritageValue(imported, out var importedClassSymbol, out var importedNamespaceBinder))
+            {
+                classSymbol = importedClassSymbol;
+                namespaceBinder ??= importedNamespaceBinder;
+            }
+
             var namespaceCapable = classDeclaration is not null ||
+                                   classSymbol is not null ||
                                    namespaceBinder is not null ||
                                    ValueSymbol.IsNamespaceValueSymbol(value!);
             NamespaceScope? namespaceScope = null;
@@ -333,20 +377,25 @@ public sealed partial class Checker
                     if (aliasResolution.Found)
                     {
                         classDeclaration ??= aliasResolution.ClassDeclaration;
+                        classSymbol ??= aliasResolution.TargetClassSymbol;
                         namespaceScope = aliasResolution.NamespaceScope ?? namespaceScope;
                         namespaceBinder ??= aliasResolution.NamespaceBinder;
                     }
                 }
             }
 
-            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            if (classDeclaration is not null ||
+                namespaceScope is not null ||
+                namespaceBinder is not null ||
+                classSymbol is not null)
             {
                 return new HeritageRootResolution(
                     true,
                     classDeclaration,
                     namespaceScope,
                     namespaceBinder,
-                    IsAlias: false);
+                    IsAlias: false,
+                    classSymbol);
             }
 
             return new HeritageRootResolution(true, null, null, null, IsAlias: false);
@@ -369,9 +418,18 @@ public sealed partial class Checker
             return new HeritageRootResolution(true, null, null, null, IsAlias: true);
         }
 
-        if (scope.Types.TryGetValue(name, out var type) && type is ClassSymbol classSymbol)
+        if (scope.Types.TryGetValue(name, out var type))
         {
-            return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false);
+            if (type is ClassSymbol classSymbol)
+            {
+                return new HeritageRootResolution(true, classSymbol.Declaration, null, null, IsAlias: false, classSymbol);
+            }
+
+            if (type is ImportedTypeSymbol importedType &&
+                TryResolveImportedHeritageType(importedType, out var importedClassSymbol))
+            {
+                return new HeritageRootResolution(true, null, null, null, IsAlias: false, importedClassSymbol);
+            }
         }
 
         return default;
@@ -386,9 +444,29 @@ public sealed partial class Checker
         var hasType = scope.ExportedTypes.TryGetValue(name, out var type);
         var classDeclaration = hasValue ? GetClassDeclaration(value!) : null;
         classDeclaration ??= type is ClassSymbol classSymbol ? classSymbol.Declaration : null;
+        var targetClassSymbol = hasValue ? GetClassSymbol(value!) : null;
+        targetClassSymbol ??= type as ClassSymbol;
         var namespaceBinder = hasValue ? GetNamespaceBinder(value!) : null;
+        if (hasValue &&
+            targetClassSymbol is null &&
+            value is ImportedValueSymbol imported &&
+            TryResolveImportedHeritageValue(imported, out var importedClassSymbol, out var importedNamespaceBinder))
+        {
+            targetClassSymbol = importedClassSymbol;
+            namespaceBinder ??= importedNamespaceBinder;
+        }
+
+        if (hasType &&
+            targetClassSymbol is null &&
+            type is ImportedTypeSymbol importedType &&
+            TryResolveImportedHeritageType(importedType, out var importedTypeClassSymbol))
+        {
+            targetClassSymbol = importedTypeClassSymbol;
+        }
+
         var namespaceCapable = !hasValue ||
                                classDeclaration is not null ||
+                               targetClassSymbol is not null ||
                                namespaceBinder is not null ||
                                ValueSymbol.IsNamespaceValueSymbol(value!);
 
@@ -412,6 +490,7 @@ public sealed partial class Checker
                     if (aliasResolution.Found)
                     {
                         classDeclaration ??= aliasResolution.ClassDeclaration;
+                        targetClassSymbol ??= aliasResolution.TargetClassSymbol;
                         namespaceScope = aliasResolution.NamespaceScope;
                         namespaceBinder ??= aliasResolution.NamespaceBinder;
                         hasNamespace = namespaceScope is not null || namespaceBinder is not null;
@@ -432,7 +511,8 @@ public sealed partial class Checker
             namespaceScope,
             namespaceBinder,
             hasNamespace || namespaceBinder is not null,
-            isAlias);
+            isAlias,
+            targetClassSymbol);
     }
 
     private HeritageMemberResolution ResolveExportedBinderMember(ModuleBinder binder, string name)
@@ -445,14 +525,32 @@ public sealed partial class Checker
 
         var classDeclaration = GetClassDeclaration(binding.ValueSymbol) ??
             (binding.TypeSymbol as ClassSymbol)?.Declaration;
+        var classSymbol = binding.TypeSymbol as ClassSymbol ??
+            GetClassSymbol(binding.ValueSymbol);
         var namespaceBinder = GetNamespaceBinder(binding.ValueSymbol);
+        if (classSymbol is null &&
+            binding.ValueSymbol is ImportedValueSymbol imported &&
+            TryResolveImportedHeritageValue(imported, out var importedClassSymbol, out var importedNamespaceBinder))
+        {
+            classSymbol = importedClassSymbol;
+            namespaceBinder ??= importedNamespaceBinder;
+        }
+
+        if (classSymbol is null &&
+            binding.TypeSymbol is ImportedTypeSymbol importedType &&
+            TryResolveImportedHeritageType(importedType, out var importedTypeClassSymbol))
+        {
+            classSymbol = importedTypeClassSymbol;
+        }
+
         return new HeritageMemberResolution(
             true,
             classDeclaration,
             null,
             namespaceBinder,
             namespaceBinder is not null,
-            IsAlias: false);
+            IsAlias: false,
+            classSymbol);
     }
 
     private NamespaceScope ResolveNamespaceAlias(NamespaceScope scope)
@@ -496,7 +594,8 @@ public sealed partial class Checker
                         member.ClassDeclaration,
                         member.NamespaceScope,
                         member.NamespaceBinder,
-                        IsAlias: true);
+                        IsAlias: true,
+                        member.TargetClassSymbol);
                 }
             }
         }
@@ -506,14 +605,27 @@ public sealed partial class Checker
             var classDeclaration = GetClassDeclaration(value);
             var namespaceScope = _resolver.FindNamespaceScope([targetPath[0]]);
             var namespaceBinder = GetNamespaceBinder(value);
-            if (classDeclaration is not null || namespaceScope is not null || namespaceBinder is not null)
+            var classSymbol = GetClassSymbol(value);
+            if (classSymbol is null &&
+                value is ImportedValueSymbol imported &&
+                TryResolveImportedHeritageValue(imported, out var importedClassSymbol, out var importedNamespaceBinder))
+            {
+                classSymbol = importedClassSymbol;
+                namespaceBinder ??= importedNamespaceBinder;
+            }
+
+            if (classDeclaration is not null ||
+                namespaceScope is not null ||
+                namespaceBinder is not null ||
+                classSymbol is not null)
             {
                 return new HeritageRootResolution(
                     true,
                     classDeclaration,
                     namespaceScope,
                     namespaceBinder,
-                    IsAlias: true);
+                    IsAlias: true,
+                    classSymbol);
             }
         }
 
@@ -522,6 +634,71 @@ public sealed partial class Checker
 
     private static ClassDeclarationSyntax? GetClassDeclaration(ValueSymbol? value) =>
         value?.ClassDeclaration ?? (value?.DeclarationTypeSymbol as ClassSymbol)?.Declaration;
+
+    private static ClassSymbol? GetClassSymbol(ValueSymbol? value) =>
+        value?.DeclarationTypeSymbol as ClassSymbol;
+
+    private bool TryResolveImportedHeritageValue(
+        ImportedValueSymbol imported,
+        out ClassSymbol? classSymbol,
+        out ModuleBinder? namespaceBinder)
+    {
+        classSymbol = null;
+        namespaceBinder = null;
+        if (_linkContext is null)
+        {
+            return false;
+        }
+
+        var resolution = _linkContext.ResolveImportedValue(imported);
+        if (resolution.Symbol is not { } resolved)
+        {
+            return false;
+        }
+
+        classSymbol = GetClassSymbol(resolved);
+        namespaceBinder = GetNamespaceBinder(resolved);
+        return classSymbol is not null || namespaceBinder is not null;
+    }
+
+    private bool TryResolveImportedHeritageType(
+        ImportedTypeSymbol imported,
+        out ClassSymbol? classSymbol)
+    {
+        var visited = new HashSet<ImportedTypeSymbol>(ReferenceEqualityComparer.Instance);
+        TypeSymbol current = imported;
+        while (current is ImportedTypeSymbol importedType && visited.Add(importedType))
+        {
+            var lookup = importedType.LookupTarget();
+            if (lookup.Status != ExportLookupStatus.Found || lookup.Binding is not { } binding)
+            {
+                break;
+            }
+
+            classSymbol = binding.TypeSymbol as ClassSymbol ?? GetClassSymbol(binding.ValueSymbol);
+            if (classSymbol is not null)
+            {
+                return true;
+            }
+
+            if (binding.ValueSymbol is ImportedValueSymbol importedValue &&
+                TryResolveImportedHeritageValue(importedValue, out classSymbol, out _) &&
+                classSymbol is not null)
+            {
+                return true;
+            }
+
+            if (binding.TypeSymbol is not ImportedTypeSymbol nested)
+            {
+                break;
+            }
+
+            current = nested;
+        }
+
+        classSymbol = null;
+        return false;
+    }
 
     private static ModuleBinder? GetNamespaceBinder(ValueSymbol? value)
     {
@@ -611,40 +788,131 @@ public sealed partial class Checker
     // internal/checker/checker.go getBaseConstructorTypeOfClass reports TS2506 when base
     // constructor resolution re-enters a class declaration. checkPropertyNotUsedBeforeDeclaration
     // and checkResolvedBlockScopedVariable report TS2449 for a non-ambient class referenced in
-    // a heritage expression before its declaration in the same source file.
+    // a heritage expression before its declaration in the same source file. The follow-up
+    // pass after class checking also validates heritage type argument counts once any resolver
+    // paths that materialize the base type have run.
     private void CheckClassHeritageDeclarationDiagnostics(ClassDeclarationSyntax declaration)
     {
         PrepareClassHeritageDeclarations();
         if (_classHeritageDeclarations is null ||
             _cyclicClassHeritageDeclarations is null ||
-            !_classHeritageDeclarations.TryGetValue(declaration, out var info) ||
-            !_reportedClassHeritageDeclarations.Add(declaration) ||
-            declaration.Name is not { } className)
+            !_classHeritageDeclarations.TryGetValue(declaration, out var info))
         {
             return;
         }
 
-        if (_cyclicClassHeritageDeclarations.Contains(declaration))
+        var firstPass = _reportedClassHeritageDeclarations.Add(declaration);
+        if (firstPass && declaration.Name is { } className)
         {
-            Report(className.Span, 2506, DiagnosticMessages.Format(2506, className.Value));
+            if (_cyclicClassHeritageDeclarations.Contains(declaration))
+            {
+                Report(className.Span, 2506, DiagnosticMessages.Format(2506, className.Value));
+            }
+
+            foreach (var baseInfo in info.Bases)
+            {
+                foreach (var reference in baseInfo.ClassReferences)
+                {
+                    if (!_classHeritageDeclarations.TryGetValue(reference.Declaration, out var targetInfo) ||
+                        targetInfo.IsAmbient ||
+                        !ReferenceEquals(reference.Declaration.Source, declaration.Source) ||
+                        reference.Declaration.Span.Start <= reference.ReferenceSpan.Start ||
+                        reference.Declaration.Name is not { } targetName)
+                    {
+                        continue;
+                    }
+
+                    Report(reference.ReferenceSpan, 2449, DiagnosticMessages.Format(2449, targetName.Value));
+                }
+            }
+        }
+
+        // Classes in an inherited ambient context are skipped during the first class pass and
+        // first reach this method from the final declaration-order pass. Other declarations are
+        // checked for heritage arity on their second invocation, after their class body has run.
+        if ((firstPass && !info.IsInAmbientContext) ||
+            _cyclicClassHeritageDeclarations.Contains(declaration) ||
+            !_reportedClassHeritageTypeArgumentDiagnostics.Add(declaration))
+        {
+            return;
         }
 
         foreach (var baseInfo in info.Bases)
         {
-            foreach (var reference in baseInfo.ClassReferences)
-            {
-                if (!_classHeritageDeclarations.TryGetValue(reference.Declaration, out var targetInfo) ||
-                    targetInfo.IsAmbient ||
-                    !ReferenceEquals(reference.Declaration.Source, declaration.Source) ||
-                    reference.Declaration.Span.Start <= reference.ReferenceSpan.Start ||
-                    reference.Declaration.Name is not { } targetName)
-                {
-                    continue;
-                }
+            CheckClassHeritageTypeArgumentDiagnostics(baseInfo);
+        }
+    }
 
-                Report(reference.ReferenceSpan, 2449, DiagnosticMessages.Format(2449, targetName.Value));
+    // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    // internal/checker/checker.go getTypeFromClassOrInterfaceReference reports TS2314 when the
+    // supplied arguments are outside the base class's required/total parameter range, switching
+    // to TS2707 when defaults make the minimum smaller than the total.
+    private void CheckClassHeritageTypeArgumentDiagnostics(ClassHeritageBaseInfo baseInfo)
+    {
+        if (baseInfo.TargetClassSymbol is not { } classSymbol)
+        {
+            return;
+        }
+
+        var typeParameters = classSymbol.Declaration.TypeParameters;
+        if (typeParameters.Count == 0)
+        {
+            return;
+        }
+
+        var suppliedCount = baseInfo.Heritage.TypeArguments.Count;
+        var requiredCount = GetRequiredClassHeritageTypeArgumentCount(classSymbol);
+        if (suppliedCount >= requiredCount && suppliedCount <= typeParameters.Count)
+        {
+            return;
+        }
+
+        // Materializing a base in another checker path can already report TS2314 at this span.
+        // Avoid adding a second diagnostic for the same heritage reference.
+        if (_diagnostics.Diagnostics.Any(diagnostic =>
+                diagnostic.Span == baseInfo.Heritage.Span &&
+                diagnostic.Code is 2314 or 2707))
+        {
+            return;
+        }
+
+        var displayName = $"{classSymbol.Name}<{string.Join(", ", typeParameters.Select(static parameter => parameter.Name.Value))}>";
+        if (requiredCount == typeParameters.Count)
+        {
+            Report(
+                baseInfo.Heritage.Span,
+                2314,
+                DiagnosticMessages.Format(2314, displayName, typeParameters.Count));
+            return;
+        }
+
+        Report(
+            baseInfo.Heritage.Span,
+            2707,
+            DiagnosticMessages.Format(2707, displayName, requiredCount, typeParameters.Count));
+    }
+
+    private static int GetRequiredClassHeritageTypeArgumentCount(ClassSymbol classSymbol)
+    {
+        var typeParameters = classSymbol.Declaration.TypeParameters;
+        var requiredCount = 0;
+        for (var index = 0; index < typeParameters.Count; index++)
+        {
+            if (typeParameters[index].Default is not null)
+            {
+                continue;
+            }
+
+            var hasMergedDefault = classSymbol.MergedInterfaceDeclarations.Any(merged =>
+                index < merged.TypeParameters.Count &&
+                merged.TypeParameters[index].Default is not null);
+            if (!hasMergedDefault)
+            {
+                requiredCount = index + 1;
             }
         }
+
+        return requiredCount;
     }
 }
 
