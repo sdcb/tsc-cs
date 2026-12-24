@@ -2731,7 +2731,9 @@ public sealed partial class Checker
             case PropertyAccessExpressionSyntax access:
                 if (TryResolveEnumMemberComparisonValue(access, access.Name.Value, out value) ||
                     (CanBeEnumContainer(access.Expression) &&
-                    TryCheckNominalEnumMemberValue(access, out value)))
+                    TryCheckNominalEnumMemberValue(access, out value)) ||
+                    (IsConstObjectReceiver(access.Expression) &&
+                    TryCheckConstantLiteralValue(access, out value)))
                 {
                     return true;
                 }
@@ -2741,7 +2743,9 @@ public sealed partial class Checker
                 TryEvalPropertyKey(element.ArgumentExpression, out var memberName):
                 if (TryResolveEnumMemberComparisonValue(element, memberName, out value) ||
                     (CanBeEnumContainer(element.Expression) &&
-                    TryCheckNominalEnumMemberValue(element, out value)))
+                    TryCheckNominalEnumMemberValue(element, out value)) ||
+                    (IsConstObjectReceiver(element.Expression) &&
+                    TryCheckConstantLiteralValue(element, out value)))
                 {
                     return true;
                 }
@@ -2853,6 +2857,53 @@ public sealed partial class Checker
 
         value = PrimitiveType.Any;
         return false;
+    }
+
+    private bool TryCheckConstantLiteralValue(ExpressionSyntax expression, out TsType value)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        _diagnosticSuppressionDepth++;
+        TsType checkedType;
+        try
+        {
+            checkedType = TypeRelations.Materialize(CheckExpression(expression));
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
+        }
+
+        if (checkedType is LiteralType literal &&
+            literal.BaseType.DisplayName is "string" or "number" or "boolean" or "symbol")
+        {
+            value = literal;
+            return true;
+        }
+
+        value = PrimitiveType.Any;
+        return false;
+    }
+
+    private bool IsConstObjectReceiver(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is not IdentifierExpressionSyntax identifier ||
+            !TryLookupValueIncludingGlobals(identifier.Value, out var symbol) ||
+            !symbol.IsConst ||
+            symbol.VariableDeclaration?.Initializer is not { } initializer)
+        {
+            return false;
+        }
+
+        initializer = UnwrapParentheses(initializer);
+        while (initializer is AsExpressionSyntax assertion)
+        {
+            initializer = UnwrapParentheses(assertion.Expression);
+        }
+
+        return initializer is ObjectLiteralExpressionSyntax;
     }
 
     private static bool IsNominalEnumMemberLiteral(LiteralType literal)

@@ -93,6 +93,25 @@ public sealed class FlowNarrowingWave7Tests
         Assert.Equal(2339, diagnostic.Code);
     }
 
+    [Fact]
+    public void NarrowsUnionByConstObjectPropertyComparison()
+    {
+        const string source = """
+            const PartType = { ATTRIBUTE: 1, CHILD: 2 } as const;
+            interface ChildPartInfo { readonly type: typeof PartType.CHILD; }
+            interface AttributePartInfo { readonly type: typeof PartType.ATTRIBUTE; readonly name: string; }
+            type PartInfo = ChildPartInfo | AttributePartInfo;
+            function read(partInfo: PartInfo) {
+              if (partInfo.type !== PartType.ATTRIBUTE || partInfo.name !== 'class') {
+                throw new Error();
+              }
+              return partInfo.name;
+            }
+            """;
+
+        Assert.Empty(CompileCheck(source));
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source) =>
         TestCompiler.CompileDiagnostics(source, target: "es2020");
 }
