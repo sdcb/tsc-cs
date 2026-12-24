@@ -1903,34 +1903,225 @@ internal sealed class InferenceConditionalType(
         var check = TypeRelations.Materialize(rawCheck);
         IReadOnlyList<TsType> checkMembers = check is UnionType checkUnion ? checkUnion.Types : [check];
         var remainingCheck = checkMembers.ToList();
-        foreach (var patternMember in patternUnion.Types)
+        var nakedPlaceholders = new List<InferTypePlaceholder>();
+        var nestedPatterns = new List<TsType>();
+        var fixedPatterns = new List<TsType>();
+        foreach (var rawPatternMember in patternUnion.Types)
         {
-            if (requiredIdentities.All(bindings.ContainsKey))
+            var patternMember = TypeRelations.Materialize(rawPatternMember);
+            if (TryGetNakedInferPlaceholder(patternMember, out var nakedPlaceholder))
             {
-                return;
+                nakedPlaceholders.Add(nakedPlaceholder);
             }
-
-            if (!ContainsInferPlaceholder(patternMember, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
+            else if (ContainsInferPlaceholder(patternMember, new HashSet<TsType>(ReferenceEqualityComparer.Instance), 0))
             {
-                continue;
+                nestedPatterns.Add(patternMember);
             }
-
-            var key = TypeRelations.InferenceTypeKey(patternMember);
-            var matchIndex = remainingCheck.FindIndex(member => TypeRelations.InferenceTypeKey(member) == key);
-            if (matchIndex < 0 && remainingCheck.Count > 0)
+            else
             {
-                matchIndex = 0;
+                fixedPatterns.Add(patternMember);
             }
-
-            if (matchIndex < 0)
-            {
-                continue;
-            }
-
-            var match = remainingCheck[matchIndex];
-            remainingCheck.RemoveAt(matchIndex);
-            BindInferTypes(match, patternMember, bindings, visited, requiredIdentities, depth + 1);
         }
+
+        // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes /
+        // inferToMultipleTypes. Exact source/target constituents are matched and removed first
+        // (including string and number literal-to-primitive base matches).
+        foreach (var fixedPattern in fixedPatterns)
+        {
+            for (var i = remainingCheck.Count - 1; i >= 0; i--)
+            {
+                if (IsExactUnionInferenceMatch(remainingCheck[i], fixedPattern))
+                {
+                    remainingCheck.RemoveAt(i);
+                }
+            }
+        }
+
+        var sourcesBeforeNestedMatching = remainingCheck.ToList();
+        var matchedByNestedPattern = new bool[remainingCheck.Count];
+        foreach (var nestedPattern in nestedPatterns)
+        {
+            for (var i = 0; i < remainingCheck.Count; i++)
+            {
+                if (TryInferNestedUnionPattern(
+                        remainingCheck[i],
+                        nestedPattern,
+                        bindings,
+                        visited,
+                        requiredIdentities,
+                        depth,
+                        out var madeInference) && madeInference)
+                {
+                    matchedByNestedPattern[i] = true;
+                }
+            }
+        }
+
+        var unmatchedSources = new List<TsType>();
+        for (var i = 0; i < remainingCheck.Count; i++)
+        {
+            if (!matchedByNestedPattern[i])
+            {
+                unmatchedSources.Add(remainingCheck[i]);
+            }
+        }
+
+        if (nakedPlaceholders.Count == 0)
+        {
+            return;
+        }
+
+        TsType candidate;
+        if (nakedPlaceholders.Count == 1 && unmatchedSources.Count > 0)
+        {
+            candidate = CreateInferenceUnion(unmatchedSources);
+        }
+        else if (sourcesBeforeNestedMatching.Count > 0)
+        {
+            candidate = CreateInferenceUnion(sourcesBeforeNestedMatching);
+        }
+        else
+        {
+            candidate = check;
+        }
+
+        foreach (var placeholder in nakedPlaceholders)
+        {
+            TryBindInferencePlaceholder(placeholder, candidate, bindings);
+        }
+    }
+
+    private static bool TryGetNakedInferPlaceholder(TsType rawType, out InferTypePlaceholder placeholder)
+    {
+        var type = rawType;
+        while (type is NamedObjectReference named)
+        {
+            type = named.Target;
+        }
+        while (type is DeferredTypeReference reference)
+        {
+            type = reference.Target;
+        }
+
+        if (type is InferTypePlaceholder infer)
+        {
+            placeholder = infer;
+            return true;
+        }
+
+        placeholder = null!;
+        return false;
+    }
+
+    private static bool IsExactUnionInferenceMatch(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        var target = TypeRelations.Materialize(rawTarget);
+        if (TypeRelations.AreIdentical(source, target))
+        {
+            return true;
+        }
+
+        return target is PrimitiveType { DisplayName: "string" } &&
+               source is LiteralType { BaseType.DisplayName: "string" } ||
+               target is PrimitiveType { DisplayName: "number" } &&
+               source is LiteralType { BaseType.DisplayName: "number" };
+    }
+
+    private static bool TryInferNestedUnionPattern(
+        TsType source,
+        TsType pattern,
+        Dictionary<object, TsType> bindings,
+        HashSet<(object, object)> visited,
+        IReadOnlyCollection<object> requiredIdentities,
+        int depth,
+        out bool madeInference)
+    {
+        madeInference = false;
+        var localBindings = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        var trialVisited = new HashSet<(object, object)>(visited);
+        BindInferTypes(source, pattern, localBindings, trialVisited, requiredIdentities, depth + 1);
+        if (localBindings.Count == 0)
+        {
+            return false;
+        }
+
+        var substitutedPattern = TypeRelations.MaterializeFresh(
+            TypeRelations.Substitute(pattern, localBindings));
+        if (!TypeRelations.IsAssignableTo(source, substitutedPattern))
+        {
+            return false;
+        }
+
+        MergeInferenceBindings(bindings, localBindings);
+        madeInference = true;
+        return true;
+    }
+
+    private static TsType CreateInferenceUnion(IReadOnlyList<TsType> members)
+    {
+        if (members.Count == 1)
+        {
+            return members[0];
+        }
+
+        var flattened = new List<TsType>(members.Count);
+        foreach (var member in members)
+        {
+            if (member is UnionType union)
+            {
+                flattened.AddRange(union.Types);
+            }
+            else
+            {
+                flattened.Add(member);
+            }
+        }
+
+        return new UnionType(flattened);
+    }
+
+    private static void MergeInferenceBindings(
+        Dictionary<object, TsType> destination,
+        Dictionary<object, TsType> source)
+    {
+        foreach (var (identity, candidate) in source)
+        {
+            MergeInferenceBinding(destination, identity, candidate);
+        }
+    }
+
+    private static void MergeInferenceBinding(
+        Dictionary<object, TsType> bindings,
+        object identity,
+        TsType candidate)
+    {
+        if (!bindings.TryGetValue(identity, out var existing))
+        {
+            bindings[identity] = candidate;
+            return;
+        }
+
+        if (ReferenceEquals(existing, candidate) || TypeRelations.AreIdentical(existing, candidate))
+        {
+            return;
+        }
+
+        bindings[identity] = CreateInferenceUnion([existing, candidate]);
+    }
+
+    private static bool TryBindInferencePlaceholder(
+        InferTypePlaceholder placeholder,
+        TsType candidate,
+        Dictionary<object, TsType> bindings)
+    {
+        if (placeholder.Constraint is not null && !TypeRelations.IsAssignableTo(candidate, placeholder.Constraint))
+        {
+            return false;
+        }
+
+        MergeInferenceBinding(bindings, placeholder.Identity, candidate);
+        return true;
     }
 
     private static bool ContainsInferPlaceholder(TsType rawType, HashSet<TsType> active, int depth)
