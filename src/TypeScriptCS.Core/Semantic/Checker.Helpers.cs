@@ -5502,6 +5502,14 @@ public sealed partial class Checker
             return source;
         }
 
+        if (source is IntersectionType { AliasDisplayName: not null })
+        {
+            // Named intersection aliases can contain deferred constituents whose resolution
+            // normalizes to unknown locally. Keep the any fallback rather than omitting those
+            // members from a partial rest object.
+            return PrimitiveType.Any;
+        }
+
         if (source is UnionType union)
         {
             var restMembers = new List<TsType>(union.Types.Count);
@@ -5544,7 +5552,14 @@ public sealed partial class Checker
         }
 
         var sourceProperties = new List<TsProperty>();
-        CollectRestSourceProperties(source, sourceProperties);
+        if (!TryCollectRestSourceProperties(source, sourceProperties))
+        {
+            // An intersection containing an unresolved/deferred constituent cannot be
+            // flattened losslessly here. Preserve the previous any fallback instead of
+            // reporting properties missing from a partial rest type.
+            return PrimitiveType.Any;
+        }
+
         var retainedProperties = new List<TsProperty>();
         foreach (var property in sourceProperties)
         {
@@ -5576,20 +5591,25 @@ public sealed partial class Checker
         return new ObjectType(null, () => retainedProperties, indexSignatures: indexSignatures);
     }
 
-    private static void CollectRestSourceProperties(TsType source, List<TsProperty> properties)
+    private static bool TryCollectRestSourceProperties(TsType source, List<TsProperty> properties)
     {
         switch (TypeRelations.Materialize(source))
         {
             case ObjectType objectType:
                 properties.AddRange(objectType.Properties);
-                break;
+                return true;
             case IntersectionType intersection:
                 foreach (var member in intersection.Types)
                 {
-                    CollectRestSourceProperties(member, properties);
+                    if (!TryCollectRestSourceProperties(member, properties))
+                    {
+                        return false;
+                    }
                 }
 
-                break;
+                return true;
+            default:
+                return false;
         }
     }
 

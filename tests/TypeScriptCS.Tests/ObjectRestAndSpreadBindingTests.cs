@@ -108,6 +108,22 @@ public sealed class ObjectRestAndSpreadBindingTests
         Assert.Equal("Property 'a' does not exist on type '{ b: string; }'.", diagnostic.Message);
     }
 
+    [Fact]
+    public void NamedIntersectionAliasRestKeepsFallbackForDeferredMembers()
+    {
+        const string source = """
+            type Base = { onKeyDown?: (event: unknown) => void };
+            type Props = { children?: string } & Base & { defaultValue?: string };
+            declare const props: Props;
+            const { children, defaultValue, ...etc } = props;
+            etc.onKeyDown;
+            void children;
+            void defaultValue;
+            """;
+
+        Assert.Empty(CompileCheck(source, target: "es2022", strict: true));
+    }
+
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(
         string source,
         string target,
