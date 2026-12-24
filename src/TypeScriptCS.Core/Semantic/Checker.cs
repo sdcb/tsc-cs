@@ -163,6 +163,8 @@ public sealed partial class Checker
         new(SyntaxIdentityComparer<ExpressionSyntax>.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<PropertyDeclarationSyntax> _usedPrivateProperties =
+        new(SyntaxIdentityComparer<PropertyDeclarationSyntax>.Instance);
     private readonly UnionOrIntersectionPropertyResolver _unionOrIntersectionPropertyResolver;
     private TypeResolver? _silentDefaultTypeResolver;
     private SemanticModel? _checkedSemanticModel;
@@ -267,6 +269,8 @@ public sealed partial class Checker
 
     private bool NoImplicitReturns => Options?.NoImplicitReturns ?? false;
 
+    private bool NoUnusedLocals => Options?.NoUnusedLocals ?? false;
+
     private bool ExactOptionalPropertyTypes =>
         StrictNullChecks && (Options?.EffectiveExactOptionalPropertyTypes ?? false);
 
@@ -347,6 +351,7 @@ public sealed partial class Checker
                 CheckClassDeclarations();
                 InitializeTopLevelFlow();
                 CheckTopLevelStatements();
+                ReportUnusedPrivateProperties();
                 if (_module?.IsDeclarationFile != true &&
                     !_sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
                 {
@@ -5894,6 +5899,8 @@ public sealed partial class Checker
             {
                 baseType = RemoveNullish(baseType);
             }
+
+            RecordPrivatePropertyRead(baseType, access.Name.Value);
 
             if (baseType is ObjectType obj)
             {
@@ -16519,6 +16526,7 @@ public sealed partial class Checker
     {
         CheckStaticBlockPropertyAccess(access);
         CheckPrivateIdentifierAccess(access, expressionType);
+        RecordPrivatePropertyRead(expressionType, access.Name.Value);
         if (!TryLookupValue("globalThis", out _) &&
             UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax { Value: "globalThis" } &&
             TryLookupValueIncludingGlobals(access.Name.Value, out var globalMember))
@@ -18105,6 +18113,7 @@ public sealed partial class Checker
     {
         var expressionType = CheckExpression(access.Expression);
         var indexType = CheckExpression(access.ArgumentExpression);
+        RecordPrivateElementAccessReads(expressionType, indexType);
         ReportTupleIndexOutOfRange(expressionType, indexType, access.ArgumentExpression.Span);
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null;
         if (hasFlowPath &&
@@ -18992,7 +19001,7 @@ public sealed partial class Checker
                 SyntaxKind.AmpersandAmpersandEqualsToken or
                 SyntaxKind.QuestionQuestionEqualsToken)
             {
-                var logicalTarget = ResolveAssignmentTarget(assignment.Left);
+                var logicalTarget = ResolveAssignmentTarget(assignment.Left, recordRead: true);
                 var rightContext = logicalTarget.Type ?? contextualType;
                 var logicalRightType = rightContext is null
                     ? CheckExpression(assignment.Right)
@@ -19019,7 +19028,7 @@ public sealed partial class Checker
 
             if (UnwrapParentheses(assignment.Left) is PropertyAccessExpressionSyntax compoundAccess)
             {
-                var compoundTarget = ResolveAssignmentTarget(compoundAccess);
+                var compoundTarget = ResolveAssignmentTarget(compoundAccess, recordRead: true);
                 var compoundLeftType = compoundTarget.Type;
                 if (compoundTarget.IsReadonlyProperty)
                 {
@@ -19191,7 +19200,9 @@ public sealed partial class Checker
         return rightType;
     }
 
-    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName) ResolveAssignmentTarget(ExpressionSyntax expression)
+    private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName) ResolveAssignmentTarget(
+        ExpressionSyntax expression,
+        bool recordRead = false)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -19246,6 +19257,11 @@ public sealed partial class Checker
                     GetExpressionDisplayName(access.Expression));
             }
 
+            if (recordRead)
+            {
+                RecordPrivatePropertyRead(baseType, access.Name.Value);
+            }
+
             var isReadonlyProperty = hasExplicitProperty && IsReadonlyPropertyWriteTarget(access, baseType, access.Name.Value);
             if (!hasExplicitProperty &&
                 TryGetReadonlyIndexSignatureForPropertyWrite(baseType, access.Name.Value, out var readonlyIndexOwner))
@@ -19266,6 +19282,10 @@ public sealed partial class Checker
                 : CheckExpression(element.Expression);
             var indexType = CheckExpression(element.ArgumentExpression);
             var targetType = CheckElementAccessType(baseType, indexType, element.Span, isAssignmentTarget: true);
+            if (recordRead)
+            {
+                RecordPrivateElementAccessReads(baseType, indexType);
+            }
             if (TryGetReadonlyIndexSignatureForElementAccess(baseType, indexType, out var readonlyIndexOwner))
             {
                 Report(element.Span, 2542, DiagnosticMessages.Format(2542, readonlyIndexOwner));
@@ -20061,7 +20081,7 @@ public sealed partial class Checker
     }
 
     private TsType ResolveObjectBindingElementType(TsType rawType, string propertyName) =>
-        ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(rawType), propertyName, missingAsUndefined: false);
+        RecordAndResolveObjectBindingElementType(rawType, propertyName);
 
     private TsType ResolveObjectBindingElementTypeCore(
         TsType type,
@@ -21712,6 +21732,238 @@ public sealed partial class Checker
 
         return type;
     }
+
+    private TsType RecordAndResolveObjectBindingElementType(TsType rawType, string propertyName)
+    {
+        RecordPrivatePropertyRead(rawType, propertyName);
+        return ResolveObjectBindingElementTypeCore(TypeRelations.Materialize(rawType), propertyName, missingAsUndefined: false);
+    }
+
+    private void RecordPrivatePropertyRead(TsType rawType, string propertyName)
+    {
+        if (!NoUnusedLocals)
+        {
+            return;
+        }
+
+        var visited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TsType>();
+        pending.Push(rawType);
+        while (pending.Count > 0 && visited.Count < 256)
+        {
+            var type = TypeRelations.Materialize(pending.Pop());
+            if (!visited.Add(type))
+            {
+                continue;
+            }
+
+            switch (type)
+            {
+                case ObjectType objectType:
+                    var property = objectType.Properties.FirstOrDefault(candidate =>
+                        string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
+                    if (property?.Declaration is PropertyDeclarationSyntax declaration &&
+                        IsPrivateUnusedPropertyDeclaration(declaration))
+                    {
+                        _usedPrivateProperties.Add(declaration);
+                    }
+
+                    break;
+                case UnionType union:
+                    for (var i = 0; i < union.Types.Count; i++)
+                    {
+                        pending.Push(union.Types[i]);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    for (var i = 0; i < intersection.Types.Count; i++)
+                    {
+                        pending.Push(intersection.Types[i]);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: not null } parameter:
+                    pending.Push(parameter.Constraint);
+                    break;
+            }
+        }
+    }
+
+    private void RecordPrivateElementAccessReads(TsType rawReceiverType, TsType rawIndexType)
+    {
+        if (!NoUnusedLocals)
+        {
+            return;
+        }
+
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        CollectPrivatePropertyLiteralKeys(
+            rawIndexType,
+            keys,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        foreach (var key in keys)
+        {
+            RecordPrivatePropertyRead(rawReceiverType, key);
+        }
+    }
+
+    private static void CollectPrivatePropertyLiteralKeys(
+        TsType rawType,
+        HashSet<string> keys,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case LiteralType literal when literal.BaseType.DisplayName is "string" or "number":
+                    keys.Add(TypeOperations.Unquote(literal.Value));
+                    break;
+                case UnionType union:
+                    for (var i = 0; i < union.Types.Count; i++)
+                    {
+                        CollectPrivatePropertyLiteralKeys(union.Types[i], keys, active, depth + 1);
+                    }
+
+                    break;
+                case TypeParameterType { Constraint: not null } parameter:
+                    CollectPrivatePropertyLiteralKeys(parameter.Constraint, keys, active, depth + 1);
+                    break;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private void ReportUnusedPrivateProperties()
+    {
+        if (!NoUnusedLocals ||
+            _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var candidates = new List<PropertyDeclarationSyntax>();
+        CollectUnusedPrivatePropertyCandidates(_sourceFile.Statements, inAmbientContext: false, candidates);
+        foreach (var property in candidates)
+        {
+            if (_usedPrivateProperties.Contains(property) ||
+                !TryGetDuplicateMemberName(property.Name, out var propertyName))
+            {
+                continue;
+            }
+
+            Report(property.Name.Span, 6133, DiagnosticMessages.Format(6133, propertyName));
+        }
+    }
+
+    private void CollectUnusedPrivatePropertyCandidates(
+        IReadOnlyList<StatementSyntax> statements,
+        bool inAmbientContext,
+        List<PropertyDeclarationSyntax> candidates)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case ClassDeclarationSyntax classDeclaration
+                    when !inAmbientContext && (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
+                    var privateProperties = new List<PropertyDeclarationSyntax>();
+                    foreach (var member in classDeclaration.Members)
+                    {
+                        if (member is PropertyDeclarationSyntax property && IsPrivateUnusedPropertyDeclaration(property))
+                        {
+                            candidates.Add(property);
+                            privateProperties.Add(property);
+                        }
+                    }
+
+                    if (privateProperties.Count > 0)
+                    {
+                        RecordPrivatePropertyReadsInInitializers(classDeclaration, privateProperties);
+                    }
+
+                    break;
+                case ModuleDeclarationSyntax module
+                    when NamespaceDeclarationSyntaxHelpers.GetModuleBlock(module) is { } moduleBlock:
+                    var ambient = inAmbientContext || (module.Modifiers & SyntaxModifiers.Declare) != 0;
+                    if (!ambient)
+                    {
+                        CollectUnusedPrivatePropertyCandidates(moduleBlock.Statements, inAmbientContext: false, candidates);
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private void RecordPrivatePropertyReadsInInitializers(
+        ClassDeclarationSyntax classDeclaration,
+        IReadOnlyList<PropertyDeclarationSyntax> privateProperties)
+    {
+        var className = classDeclaration.Name?.Value;
+        foreach (var owner in classDeclaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if (owner.Initializer is not { } initializer)
+            {
+                continue;
+            }
+
+            var ownerIsStatic = (owner.Modifiers & SyntaxModifiers.Static) != 0;
+            var expression = UnwrapParentheses(initializer);
+            while (expression is ArrowFunctionSyntax { Body: ExpressionSyntax arrowBody })
+            {
+                expression = UnwrapParentheses(arrowBody);
+            }
+
+            foreach (var access in EnumerateImmediatePropertyAccesses(expression))
+            {
+                var receiver = UnwrapParentheses(access.Expression);
+                var targetsThis = receiver is ThisExpressionSyntax;
+                var targetsClass = className is not null &&
+                    receiver is IdentifierExpressionSyntax identifier &&
+                    string.Equals(identifier.Value, className, StringComparison.Ordinal);
+                if (!targetsThis && !targetsClass)
+                {
+                    continue;
+                }
+
+                var propertyName = Unquote(access.Name.Value);
+                var property = privateProperties.FirstOrDefault(candidate =>
+                    string.Equals(GetPropertyName(candidate.Name), propertyName, StringComparison.Ordinal) &&
+                    (targetsThis
+                        ? ((candidate.Modifiers & SyntaxModifiers.Static) != 0) == ownerIsStatic
+                        : (candidate.Modifiers & SyntaxModifiers.Static) != 0));
+                if (property is not null)
+                {
+                    _usedPrivateProperties.Add(property);
+                }
+            }
+        }
+    }
+
+    private static bool IsPrivateUnusedPropertyDeclaration(PropertyDeclarationSyntax property) =>
+        (property.Modifiers & SyntaxModifiers.Private) != 0 &&
+        (property.Modifiers & (SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+        property.Name is not LiteralNameSyntax { Kind: SyntaxKind.PrivateIdentifier } &&
+        TryGetDuplicateMemberName(property.Name, out _);
 
     private static string Unquote(string value) => value.Length >= 2 && (value[0] == '\'' || value[0] == '"') ? value[1..^1] : value;
 }

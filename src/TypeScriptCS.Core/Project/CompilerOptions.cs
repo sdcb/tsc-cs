@@ -115,6 +115,8 @@ public sealed class CompilerOptions
 
     public bool NoImplicitReturns { get; set; }
 
+    public bool NoUnusedLocals { get; set; }
+
     public bool ImportHelpers { get; set; }
 
     public bool AllowImportingTsExtensions { get; set; }
