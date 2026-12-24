@@ -5837,14 +5837,50 @@ public sealed partial class Checker
                 ContainsAnyTypeParameterIdentity(parameterType, typeParameters))
             {
                 var usesInferenceContextPlaceholder = false;
-                if (parameterType is TypeParameterType { Constraint: TupleType } &&
+                if (parameterType is TypeParameterType { Constraint: TupleType constraintTuple } &&
                     UnwrapParentheses(arguments[i]) is ArrayLiteralExpressionSyntax tupleLiteral &&
                     tupleLiteral.Elements.All(static element => element is not SpreadElementSyntax))
                 {
                     // Tuple-constrained inference (for example U extends [T, ...T[]]
                     // used by array-to-enum helpers) must preserve argument literal
-                    // count and element literal types instead of widening to T[].
-                    argumentTypes[i] = new TupleType(tupleLiteral.Elements.Select(CheckExpression).ToArray());
+                    // count and element literal types instead of widening to T[]. The
+                    // constraint also supplies contextual types to elements whose
+                    // callback parameters would otherwise be implicitly 'any'.
+                    var constraintMapping = default(Dictionary<object, TsType>);
+                    var tupleElements = new List<TsType>(tupleLiteral.Elements.Count);
+                    for (var elementIndex = 0; elementIndex < tupleLiteral.Elements.Count; elementIndex++)
+                    {
+                        var element = tupleLiteral.Elements[elementIndex];
+                        var elementContext = GetTupleConstraintElementContext(constraintTuple, elementIndex);
+                        if (elementContext is not null &&
+                            typeParameters.Count > 0 &&
+                            ContainsAnyTypeParameterIdentity(elementContext, typeParameters))
+                        {
+                            constraintMapping ??= CreateContextualFallbackMapping(mapping, typeParameters);
+                            elementContext = TypeRelations.Materialize(
+                                TypeRelations.Substitute(elementContext, constraintMapping));
+                        }
+
+                        if (elementContext is not null &&
+                            (typeParameters.Count == 0 ||
+                             !ContainsAnyTypeParameterIdentity(elementContext, typeParameters)))
+                        {
+                            var elementResult = CheckExpressionWithContextPropagated(element, elementContext);
+                            if (!elementResult.HadError &&
+                                !TypeRelations.IsAssignableTo(elementResult.Type, elementContext))
+                            {
+                                ReportRelationFailure(elementResult.Type, elementContext, element.Span, 2322);
+                            }
+
+                            tupleElements.Add(elementResult.Type);
+                        }
+                        else
+                        {
+                            tupleElements.Add(CheckExpression(element));
+                        }
+                    }
+
+                    argumentTypes[i] = new TupleType(tupleElements);
                     if (parameter is not null && typeParameters.Count > 0)
                     {
                         InferArgumentTypeArguments(parameter.Type, argumentTypes[i], mapping, contextualReturnMapping, typeParameters);
@@ -5925,6 +5961,20 @@ public sealed partial class Checker
 
                             aggregateContext = TypeRelations.Materialize(
                                 TypeRelations.Substitute(parameterType, contextualMapping));
+                        }
+
+                        if (aggregateContext is ObjectType or ArrayType &&
+                            ContainsAnyTypeParameterIdentity(aggregateContext, typeParameters))
+                        {
+                            // Upstream getInferredType substitutes unresolved inference
+                            // variables with their default/constraint (or unknown) before
+                            // computing an argument's contextual type. Keeping an open
+                            // variable in the nested literal context makes ordinary
+                            // literal values look unassignable during the first check.
+                            aggregateContext = TypeRelations.Materialize(
+                                TypeRelations.Substitute(
+                                    aggregateContext,
+                                    CreateContextualFallbackMapping(mapping, typeParameters)));
                         }
                     }
 
@@ -8242,6 +8292,57 @@ public sealed partial class Checker
         return fallback is null
             ? PrimitiveType.Unknown
             : TypeRelations.Materialize(TypeRelations.Substitute(fallback, mapping));
+    }
+
+    private static Dictionary<object, TsType> CreateContextualFallbackMapping(
+        IReadOnlyDictionary<object, TsType> mapping,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        var result = new Dictionary<object, TsType>(mapping, ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in typeParameters)
+        {
+            if (result.ContainsKey(typeParameter.Identity))
+            {
+                continue;
+            }
+
+            var fallback = GetMissingTypeArgument(typeParameter, result);
+            if (ContainsAnyTypeParameterIdentity(fallback, typeParameters))
+            {
+                fallback = PrimitiveType.Unknown;
+            }
+
+            result[typeParameter.Identity] = fallback;
+        }
+
+        return result;
+    }
+
+    private TsType? GetTupleConstraintElementContext(TupleType tuple, int elementIndex)
+    {
+        if (elementIndex < 0)
+        {
+            return null;
+        }
+
+        var tupleIndex = elementIndex < tuple.ElementTypes.Count
+            ? elementIndex
+            : tuple.ElementTypes.Count > 0 && tuple.IsRestElement(tuple.ElementTypes.Count - 1)
+                ? tuple.ElementTypes.Count - 1
+                : -1;
+        if (tupleIndex < 0)
+        {
+            return null;
+        }
+
+        if (!tuple.IsRestElement(tupleIndex))
+        {
+            return GetContextualTupleElementType(tuple, tupleIndex);
+        }
+
+        var restElement = TypeRelations.Materialize(
+            tuple.DeclaredElementTypes?[tupleIndex] ?? tuple.ElementTypes[tupleIndex]);
+        return restElement is ArrayType array ? array.ElementType : restElement;
     }
 
     private static bool ContainsUnresolvedInferenceTypeParameter(
