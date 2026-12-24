@@ -703,7 +703,7 @@ public sealed partial class JavaScriptEmitter
                 EmitCommonJsReexport(exportDeclaration, plan);
                 break;
             case ExportAssignmentSyntax assignment:
-                if (!assignment.IsExportEquals)
+                if (!assignment.IsExportEquals && !IsTypeOnlyDefaultExport(assignment, _sourceFile))
                 {
                     _writer.Write("exports.default = ");
                     WriteExpression(assignment.Expression);
@@ -1194,6 +1194,46 @@ public sealed partial class JavaScriptEmitter
 
         AddQualifiedImportEqualsValueDependencies(sourceFile, names);
         return names;
+    }
+
+    private static bool IsTypeOnlyDefaultExport(ExportAssignmentSyntax assignment, SourceFileSyntax? sourceFile)
+    {
+        if (assignment.IsExportEquals ||
+            sourceFile is null ||
+            assignment.Expression is not IdentifierExpressionSyntax identifier)
+        {
+            return false;
+        }
+
+        var hasType = false;
+        var hasValue = false;
+        foreach (var statement in sourceFile.Statements)
+        {
+            switch (statement)
+            {
+                case TypeAliasDeclarationSyntax alias when alias.Name.Value == identifier.Value:
+                case InterfaceDeclarationSyntax @interface when @interface.Name.Value == identifier.Value:
+                    hasType = true;
+                    break;
+                case ClassDeclarationSyntax @class when @class.Name?.Value == identifier.Value:
+                case EnumDeclarationSyntax @enum when @enum.Name.Value == identifier.Value:
+                    hasType = true;
+                    hasValue = true;
+                    break;
+                case FunctionDeclarationSyntax function when function.Name.Value == identifier.Value:
+                    hasValue = true;
+                    break;
+                case VariableStatementSyntax variable when variable.DeclarationList.Declarations.Any(
+                    declaration => declaration.Name is IdentifierNameSyntax name && name.Value == identifier.Value):
+                case ModuleDeclarationSyntax module when module.Name is IdentifierNameSyntax name &&
+                                                           name.Value == identifier.Value &&
+                                                           module.Keyword != SyntaxKind.GlobalKeyword:
+                    hasValue = true;
+                    break;
+            }
+        }
+
+        return hasType && !hasValue;
     }
 
     private static void AddDecoratorMetadataImportReferences(SourceFileSyntax sourceFile, HashSet<string> names)

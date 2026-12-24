@@ -68,6 +68,43 @@ public sealed class DefaultTypeExportWaveTests
         Assert.True(result.HasErrors);
     }
 
+    [Fact]
+    public void CommonJsDoesNotEmitTypeOnlyDefaultExportAssignment()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2018",
+                "module": "commonjs",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "rootDir": "src",
+                "outDir": "out",
+                "skipLibCheck": true,
+                "types": []
+              },
+              "include": ["src/**/*.ts"]
+            }
+            """,
+            ("src/type-only.ts",
+                "type Token = string | number;\n" +
+                "export default Token;\n"),
+            ("src/value.ts",
+                "function answer(): number { return 42; }\n" +
+                "export default answer;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors);
+        Assert.DoesNotContain(
+            "exports.default",
+            File.ReadAllText(Path.Combine(project.Directory, "out", "type-only.js")));
+        Assert.Contains(
+            "exports.default = answer",
+            File.ReadAllText(Path.Combine(project.Directory, "out", "value.js")));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;
