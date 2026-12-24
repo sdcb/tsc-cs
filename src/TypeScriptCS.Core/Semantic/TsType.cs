@@ -1368,13 +1368,13 @@ public sealed class ObjectType : TsType
             {
                 if (IndexValueType is not null)
                 {
-                    return $"{{ [key: string]: {IndexValueType.DisplayName} }}";
+                    return $"{{ [x: string]: {IndexValueType.DisplayName}; }}";
                 }
 
                 var signatures = IndexSignatures;
                 if (signatures.Count > 0)
                 {
-                    return $"{{ {string.Join("; ", signatures.Select(static signature => $"[key: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
+                    return $"{{ {string.Join("; ", signatures.Select(static signature => $"{(signature.IsReadonly ? "readonly " : string.Empty)}[x: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
                 }
 
                 if (CallSignatures.Count == 1 && ConstructSignatures.Count == 0)
@@ -2444,7 +2444,26 @@ public static class TypeRelations
                     return true;
                 }
 
-                failure = constraintFailure ?? Mismatch(source, target);
+                var mismatch = Mismatch(source, target);
+                if (constraintFailure is null)
+                {
+                    failure = mismatch;
+                }
+                else if (constraintFailure.Message == mismatch.Message)
+                {
+                    failure = constraintFailure.Chain.Count == 0
+                        ? mismatch
+                        : new RelationFailure(mismatch.Message, constraintFailure.Chain, constraintFailure.PreferredCode);
+                }
+                else
+                {
+                    failure = new RelationFailure(
+                        mismatch.Message,
+                        new[] { "  " + constraintFailure.Message }
+                            .Concat(constraintFailure.Chain.Select(static line => "  " + line))
+                            .ToArray(),
+                        constraintFailure.PreferredCode);
+                }
                 return false;
             }
 
@@ -2822,13 +2841,20 @@ public static class TypeRelations
                                 active,
                                 out var indexFailure))
                         {
-                            failure = indexFailure is null
-                                ? Mismatch(source, target)
-                                : new RelationFailure(
-                                    Mismatch(source, target).Message,
-                                    new[] { "  Index signature for type '" + targetSignature.KeyType.DisplayName + "' is missing in type '" + source.DisplayName + "'." }
-                                        .Concat(indexFailure.Chain.Select(static line => "  " + line)).ToArray(),
-                                    2322);
+                            var lines = new List<string>
+                            {
+                                $"  '{targetSignature.KeyType.DisplayName}' index signatures are incompatible.",
+                            };
+                            if (indexFailure is not null)
+                            {
+                                lines.Add("    " + indexFailure.Message);
+                                lines.AddRange(indexFailure.Chain.Select(static line => "    " + line));
+                            }
+
+                            failure = new RelationFailure(
+                                Mismatch(source, target).Message,
+                                lines,
+                                2322);
                             return false;
                         }
                     }
