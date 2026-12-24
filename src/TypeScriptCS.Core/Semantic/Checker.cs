@@ -2704,12 +2704,13 @@ public sealed partial class Checker
         }
 
         var runtimeParameterOffset = 0;
+        TsType? explicitThisType = null;
         if (declaration.Parameters.Count > 0 &&
             declaration.Parameters[0].Name is IdentifierNameSyntax { Value: "this" })
         {
             var thisParameter = declaration.Parameters[0];
             runtimeParameterOffset = 1;
-            var explicitThisType = thisParameter.Type is not null
+            explicitThisType = thisParameter.Type is not null
                 ? _resolver.ResolveType(thisParameter.Type, environment)
                 : PrimitiveType.Any;
             BindParameterPattern(thisParameter.Name, explicitThisType, functionScope, functionFlow);
@@ -2777,7 +2778,7 @@ public sealed partial class Checker
         }
         _inGeneratorFunction = declaration.IsGenerator;
         _currentGeneratorHasReturnType = declaration.IsGenerator && declaration.ReturnType is not null;
-        _currentThisType = thisType ?? previousThis;
+        _currentThisType = explicitThisType ?? thisType ?? previousThis;
         _constructorWritablePropertyNames = isConstructor
             ? CollectConstructorWritablePropertyNames(thisType)
             : null;
@@ -4967,7 +4968,7 @@ public sealed partial class Checker
                 ? CheckArrow(arrow, contextualFunction)
                 : CheckArrow(arrow, allowUncontextualizedBlockReturnInference: contextualType is null),
             AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
-            NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull),
+            NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull, contextualType),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } functionContext
                 ? CheckFunctionExpression(functionExpression, functionContext)
@@ -5000,7 +5001,8 @@ public sealed partial class Checker
             FunctionExpressionSyntax or
             YieldExpressionSyntax or
             SpreadElementSyntax or
-            TemplateExpressionSyntax;
+            TemplateExpressionSyntax or
+            NonNullExpressionSyntax;
 
     private ContextCheckResult CheckExpressionWithContextPropagated(
         ExpressionSyntax expression,
@@ -5039,7 +5041,8 @@ public sealed partial class Checker
                 YieldExpressionSyntax or
                 SpreadElementSyntax or
                 ArrayLiteralExpressionSyntax or
-                TemplateExpressionSyntax))
+                TemplateExpressionSyntax or
+                NonNullExpressionSyntax))
         {
             return;
         }
@@ -5078,6 +5081,9 @@ public sealed partial class Checker
                 return;
             case SpreadElementSyntax spreadElement:
                 RegisterContextualExpressionTypes(spreadElement.Expression, context);
+                return;
+            case NonNullExpressionSyntax nonNull:
+                RegisterContextualExpressionTypes(nonNull.Expression, context);
                 return;
             case ObjectLiteralExpressionSyntax literal when contextualObject is not null:
                 foreach (var property in literal.Properties)
@@ -5310,17 +5316,17 @@ public sealed partial class Checker
         return null;
     }
 
-    private TsType CheckNonNullAssertion(NonNullExpressionSyntax nonNull)
+    private TsType CheckNonNullAssertion(NonNullExpressionSyntax nonNull, TsType? contextualType = null)
     {
         if (nonNull.Expression is not IdentifierExpressionSyntax)
         {
-            return CheckExpression(nonNull.Expression);
+            return CheckExpression(nonNull.Expression, contextualType);
         }
 
         _nonNullOperandDepth++;
         try
         {
-            return CheckExpression(nonNull.Expression);
+            return CheckExpression(nonNull.Expression, contextualType);
         }
         finally
         {
@@ -5328,11 +5334,11 @@ public sealed partial class Checker
         }
     }
 
-    private TsType CheckNonNullExpressionType(NonNullExpressionSyntax nonNull)
+    private TsType CheckNonNullExpressionType(NonNullExpressionSyntax nonNull, TsType? contextualType = null)
     {
         // Provenance: pinned typescript-go checkNonNullType returns errorType when removing
         // nullish constituents leaves nullish/never, preventing property-access cascades.
-        var nonNullType = RemoveNullish(CheckNonNullAssertion(nonNull));
+        var nonNullType = RemoveNullish(CheckNonNullAssertion(nonNull, contextualType));
         return nonNullType is PrimitiveType { IsNever: true }
             ? ErrorType.Instance
             : nonNullType;
@@ -7562,6 +7568,10 @@ public sealed partial class Checker
                         typeParameters,
                         preserveGenericFunctionParameters: true,
                         priority: InferencePriority.ReturnType);
+                    DiscardInvalidContextualReturnTypeArguments(
+                        provisionalMapping,
+                        mapping,
+                        typeParameters);
                     foreach (var pair in provisionalMapping)
                     {
                         if (mapping.ContainsKey(pair.Key))
@@ -8951,6 +8961,11 @@ public sealed partial class Checker
             for (var i = 0; i < candidate.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
             {
                 mapping[candidate.TypeParameters[i].Identity] = explicitTypeArguments[i];
+            }
+
+            if (ExplicitTypeArgumentsViolateConstraints(candidate.TypeParameters, explicitTypeArguments, mapping))
+            {
+                return false;
             }
 
             if (candidate.TypeParameters.Count > 0)
@@ -10470,10 +10485,20 @@ public sealed partial class Checker
                 boundMapping[pair.Key] = pair.Value;
             }
 
+            if (ExplicitTypeArgumentsViolateConstraints(typeParameters, explicitTypeArguments, boundMapping))
+            {
+                mapping = null;
+                substitutedParameters = parameters;
+                return false;
+            }
+
             if (resultType is not null && contextualType is not null)
             {
                 // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
                 // infers contextual result types with InferencePriorityReturnType.
+                var preContextualMapping = new Dictionary<object, TsType>(
+                    boundMapping,
+                    ReferenceEqualityComparer.Instance);
                 InferTypeArguments(
                     resultType,
                     contextualType,
@@ -10481,6 +10506,10 @@ public sealed partial class Checker
                     typeParameters,
                     preserveGenericFunctionParameters: true,
                     priority: InferencePriority.ReturnType);
+                DiscardInvalidContextualReturnTypeArguments(
+                    boundMapping,
+                    preContextualMapping,
+                    typeParameters);
             }
 
             EnforceInferredTypeParameterConstraints(boundMapping, typeParameters);
@@ -10507,6 +10536,111 @@ public sealed partial class Checker
     // contextual typing; normalize those candidates with the same constraint fallback so
     // overload applicability checks the instantiated signature instead of accepting a
     // constrained type parameter bound to an incompatible type variable.
+    private bool ExplicitTypeArgumentsViolateConstraints(
+        IReadOnlyList<TypeParameterType> typeParameters,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType> mapping)
+    {
+        var count = Math.Min(typeParameters.Count, explicitTypeArguments.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var typeParameter = typeParameters[i];
+            if (typeParameter.ActualConstraint is not { } declaredConstraint ||
+                !TypeArgumentViolatesConstraint(
+                    explicitTypeArguments[i],
+                    declaredConstraint,
+                    mapping,
+                    requireSimpleContextualConstraint: false))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private void DiscardInvalidContextualReturnTypeArguments(
+        Dictionary<object, TsType> provisionalMapping,
+        IReadOnlyDictionary<object, TsType> fixedMapping,
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        List<object>? invalid = null;
+        foreach (var typeParameter in typeParameters)
+        {
+            if (fixedMapping.ContainsKey(typeParameter.Identity) ||
+                !provisionalMapping.TryGetValue(typeParameter.Identity, out var inferred) ||
+                typeParameter.ActualConstraint is not { } declaredConstraint ||
+                !TypeArgumentViolatesConstraint(
+                    inferred,
+                    declaredConstraint,
+                    provisionalMapping,
+                    requireSimpleContextualConstraint: true))
+            {
+                continue;
+            }
+
+            (invalid ??= []).Add(typeParameter.Identity);
+        }
+
+        if (invalid is not null)
+        {
+            foreach (var identity in invalid)
+            {
+                provisionalMapping.Remove(identity);
+            }
+        }
+    }
+
+    private bool TypeArgumentViolatesConstraint(
+        TsType argument,
+        TsType declaredConstraint,
+        IReadOnlyDictionary<object, TsType> mapping,
+        bool requireSimpleContextualConstraint)
+    {
+        if (argument is ErrorType)
+        {
+            return false;
+        }
+
+        var constraint = TypeRelations.Materialize(
+            TypeRelations.Substitute(declaredConstraint, mapping));
+        if (constraint is ErrorType or DeferredType ||
+            requireSimpleContextualConstraint && !IsSimpleContextualConstraint(constraint) ||
+            ContainsAnyTypeParameterIdentityCore(
+                constraint,
+                static _ => true,
+                new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                0))
+        {
+            return false;
+        }
+
+        return !IsAssignableToConsideringUnconstrainedTypeParameter(argument, constraint) &&
+            !AreKnownIdentical(argument, constraint);
+    }
+
+    private static bool IsSimpleContextualConstraint(TsType type, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        type = TypeRelations.Materialize(type);
+        return type switch
+        {
+            PrimitiveType or LiteralType or EnumType => true,
+            ObjectType obj when
+                (obj.TypeArguments is null or { Count: 0 }) &&
+                (obj.GenericArguments is null or { Count: 0 }) => true,
+            UnionType union => union.Types.All(member => IsSimpleContextualConstraint(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.All(member => IsSimpleContextualConstraint(member, depth + 1)),
+            _ => false,
+        };
+    }
+
     private void EnforceInferredTypeParameterConstraints(
         Dictionary<object, TsType> mapping,
         IReadOnlyList<TypeParameterType> typeParameters,

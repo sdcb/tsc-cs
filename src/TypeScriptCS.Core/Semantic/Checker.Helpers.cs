@@ -5989,12 +5989,23 @@ public sealed partial class Checker
         var collectInferredReturns = explicitReturnType is null &&
             (contextualReturnType is null || !isAsync || contextualReturnType is not { IsAny: true });
 
+        var explicitThisParameter = method.Parameters.Count > runtimeMethodParameters.Count &&
+            method.Parameters[0].Name is IdentifierNameSyntax { Value: "this" }
+            ? method.Parameters[0]
+            : null;
+        var explicitThisType = explicitThisParameter is not null
+            ? explicitThisParameter.Type is not null
+                ? _resolver.ResolveType(explicitThisParameter.Type, methodEnvironment)
+                : PrimitiveType.Any
+            : null;
+
         var previousFlow = _flow;
         var previousReturn = _currentReturnType;
         var previousAsyncReturn = _currentAsyncReturnType;
         var previousContextualReturn = _currentReturnTypeIsContextual;
         var previousInferredReturn = _currentReturnTypeWasInferred;
         var previousHasReturn = _hasReturnValue;
+        var previousThis = _currentThisType;
         var previousConstructorWritablePropertyNames = _constructorWritablePropertyNames;
         var previousStaticBlockClass = _currentStaticBlockClass;
         var previousStaticBlockControlContext = _inStaticBlockControlContext;
@@ -6006,6 +6017,15 @@ public sealed partial class Checker
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         var methodScope = _localScopes.Peek();
         var methodFlow = new FlowState();
+        if (explicitThisType is not null)
+        {
+            BindObjectLiteralMethodParameterPattern(
+                method.Parameters[0].Name,
+                explicitThisType,
+                methodScope,
+                methodFlow);
+        }
+
         for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
         {
             BindObjectLiteralMethodParameterPattern(
@@ -6053,6 +6073,7 @@ public sealed partial class Checker
         {
             _flow = methodFlow;
             SeedCapturedParameterNarrowings(previousFlow, methodFlow, methodScope, hoisted.Values);
+            _currentThisType = explicitThisType ?? previousThis;
             _currentReturnType = bodyReturnType;
             _currentAsyncReturnType = asyncReturnType;
             _currentReturnTypeIsContextual = explicitReturnType is null && contextualReturnType is not null;
@@ -6114,6 +6135,7 @@ public sealed partial class Checker
         finally
         {
             _flow = previousFlow;
+            _currentThisType = previousThis;
             _currentReturnType = previousReturn;
             _currentAsyncReturnType = previousAsyncReturn;
             _currentReturnTypeIsContextual = previousContextualReturn;
