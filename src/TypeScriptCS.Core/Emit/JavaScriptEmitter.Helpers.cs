@@ -328,8 +328,8 @@ public sealed partial class JavaScriptEmitter
         _esmHelperReferences = null;
         _valueImportUsageNames = null;
         _reservedLiteralValues = null;
-        _emittedLeadingComments.Clear();
-        _emittedNamespaceDeclarations.Clear();
+        _emittedLeadingCommentsStorage?.Clear();
+        _emittedNamespaceDeclarationsStorage?.Clear();
         _sourceFile = sourceFile;
 
         var features = ScanPreAnalyzeFeatures(sourceFile);

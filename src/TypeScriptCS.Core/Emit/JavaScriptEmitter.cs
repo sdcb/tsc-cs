@@ -12,11 +12,15 @@ public sealed partial class JavaScriptEmitter
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
     private int _sourceIndex;
-    private readonly HashSet<int> _emittedLeadingComments = [];
-    private readonly HashSet<string> _emittedNamespaceDeclarations = new(StringComparer.Ordinal);
-    private readonly Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan> _enumDeclarationPlans =
-        new(ReferenceEqualityComparer.Instance);
-    private readonly List<CommonJsTopLevelSpan> _commonJsTopLevelSpans = [];
+    private HashSet<int>? _emittedLeadingCommentsStorage;
+    private HashSet<string>? _emittedNamespaceDeclarationsStorage;
+    private Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan>? _enumDeclarationPlansStorage;
+    private List<CommonJsTopLevelSpan>? _commonJsTopLevelSpansStorage;
+    private HashSet<int> _emittedLeadingComments => _emittedLeadingCommentsStorage ??= [];
+    private HashSet<string> _emittedNamespaceDeclarations => _emittedNamespaceDeclarationsStorage ??= new(StringComparer.Ordinal);
+    private Dictionary<EnumDeclarationSyntax, EnumDeclarationPlan> _enumDeclarationPlans =>
+        _enumDeclarationPlansStorage ??= new(ReferenceEqualityComparer.Instance);
+    private List<CommonJsTopLevelSpan> _commonJsTopLevelSpans => _commonJsTopLevelSpansStorage ??= [];
     private int _blockScopedStatementDepth;
 
     private readonly record struct CommonJsTopLevelSpan(StatementSyntax Statement, int StartLine, int EndLine);
@@ -271,7 +275,7 @@ public sealed partial class JavaScriptEmitter
     {
         _sourceMap = new SourceMapBuilder();
         _sourceFile = sourceFile;
-        _commonJsTopLevelSpans.Clear();
+        _commonJsTopLevelSpansStorage?.Clear();
         var adjustedSourcePath = AdjustSourcePathForMapRoot(sourceFileNameInMap, _options);
         _sourceIndex = _sourceMap.AddSource(adjustedSourcePath, includeSourcesContent ? sourceContent : null);
         var javaScript = Emit(sourceFile);

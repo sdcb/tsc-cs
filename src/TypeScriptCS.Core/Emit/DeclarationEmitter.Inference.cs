@@ -2250,7 +2250,7 @@ public sealed partial class DeclarationEmitter
     {
         if (!map.TryGetValue(name, out var entries))
         {
-            entries = [];
+            entries = new List<IndexedDeclaration>(1);
             map[name] = entries;
         }
 

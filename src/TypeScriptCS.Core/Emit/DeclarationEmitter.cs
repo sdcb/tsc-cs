@@ -51,7 +51,7 @@ public sealed partial class DeclarationEmitter
     private bool _hasExternalModuleIndicator;
     private bool _hasScopeMarker;
 
-    private sealed record IndexedDeclaration(string Name, StatementSyntax Statement, VariableDeclarationSyntax? VariableDeclaration = null);
+    private readonly record struct IndexedDeclaration(string Name, StatementSyntax Statement, VariableDeclarationSyntax? VariableDeclaration = null);
 
     private sealed record ImportBinding(ImportDeclarationSyntax Import, string LocalName);
 
@@ -399,8 +399,14 @@ public sealed partial class DeclarationEmitter
 
     private void BuildDeclarationIndex(SourceFileSyntax sourceFile)
     {
-        foreach (var statement in sourceFile.Statements)
+        var statementCount = sourceFile.Statements.Count;
+        _declarationsByName.EnsureCapacity(statementCount);
+        _exportedNames.EnsureCapacity(statementCount);
+        _importBindingsByName.EnsureCapacity(Math.Max(4, statementCount / 4));
+        _localExportNames.EnsureCapacity(Math.Max(4, statementCount / 4));
+        for (var statementIndex = 0; statementIndex < statementCount; statementIndex++)
         {
+            var statement = sourceFile.Statements[statementIndex];
             switch (statement)
             {
                 case InterfaceDeclarationSyntax interfaceDeclaration:
@@ -427,8 +433,10 @@ public sealed partial class DeclarationEmitter
 
                     break;
                 case VariableStatementSyntax variableStatement:
-                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    var variableDeclarations = variableStatement.DeclarationList.Declarations;
+                    for (var declarationIndex = 0; declarationIndex < variableDeclarations.Count; declarationIndex++)
                     {
+                        var declaration = variableDeclarations[declarationIndex];
                         if (declaration.Name is IdentifierNameSyntax identifier)
                         {
                             AddDeclaration(identifier.Value, statement, declaration);
@@ -453,15 +461,17 @@ public sealed partial class DeclarationEmitter
                         _importBindingsByName[import.NamespaceImport.Value] = new ImportBinding(import, import.NamespaceImport.Value);
                     }
 
-                    foreach (var specifier in import.NamedImports)
+                    for (var specifierIndex = 0; specifierIndex < import.NamedImports.Count; specifierIndex++)
                     {
+                        var specifier = import.NamedImports[specifierIndex];
                         _importBindingsByName[specifier.LocalName.Value] = new ImportBinding(import, specifier.LocalName.Value);
                     }
 
                     break;
                 case ExportDeclarationSyntax exportDeclaration when exportDeclaration.ModuleSpecifier is null:
-                    foreach (var specifier in exportDeclaration.NamedExports)
+                    for (var specifierIndex = 0; specifierIndex < exportDeclaration.NamedExports.Count; specifierIndex++)
                     {
+                        var specifier = exportDeclaration.NamedExports[specifierIndex];
                         var localName = specifier.LocalName.Value;
                         _localExportNames.Add(localName);
                         _exportedNames.Add(localName);
@@ -491,8 +501,10 @@ public sealed partial class DeclarationEmitter
                     _exportedNames.Add(identifier.Value);
                     break;
                 case VariableStatementSyntax variableStatement when (variableStatement.Modifiers & SyntaxModifiers.Export) != 0:
-                    foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                    var exportedDeclarations = variableStatement.DeclarationList.Declarations;
+                    for (var declarationIndex = 0; declarationIndex < exportedDeclarations.Count; declarationIndex++)
                     {
+                        var declaration = exportedDeclarations[declarationIndex];
                         if (declaration.Name is IdentifierNameSyntax identifier)
                         {
                             _exportedNames.Add(identifier.Value);
@@ -511,7 +523,7 @@ public sealed partial class DeclarationEmitter
     {
         if (!_declarationsByName.TryGetValue(name, out var entries))
         {
-            entries = [];
+            entries = new List<IndexedDeclaration>(1);
             _declarationsByName[name] = entries;
         }
 

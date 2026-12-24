@@ -2744,11 +2744,11 @@ public sealed class TypeResolver
             var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
             var properties = new List<TsProperty>(declaration.Members.Count);
             var indexSignatures = new List<IndexSignatureType>();
-            var inheritedIndexSignatures = new List<IndexSignatureType>();
+            List<IndexSignatureType>? inheritedIndexSignatures = null;
             var callSignatures = new List<FunctionType>();
             var constructSignatures = new List<ConstructorType>();
-            var inheritedOrigins = new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
-            var inheritedPairs = new List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>();
+            Dictionary<string, (ObjectType Owner, TsProperty Property)>? inheritedOrigins = null;
+            List<(ObjectType FirstOwner, TsProperty FirstProperty, ObjectType SecondOwner, TsProperty SecondProperty)>? inheritedPairs = null;
             for (var extendIndex = 0; extendIndex < declaration.Extends.Count; extendIndex++)
             {
                 var extended = declaration.Extends[extendIndex];
@@ -2759,9 +2759,10 @@ public sealed class TypeResolver
                     for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
                     {
                         var baseProperty = baseProperties[propertyIndex];
+                        inheritedOrigins ??= new Dictionary<string, (ObjectType Owner, TsProperty Property)>(StringComparer.Ordinal);
                         if (inheritedOrigins.TryGetValue(baseProperty.Name, out var previous))
                         {
-                            inheritedPairs.Add((previous.Owner, previous.Property, baseType, baseProperty));
+                            (inheritedPairs ??= []).Add((previous.Owner, previous.Property, baseType, baseProperty));
                         }
                         else
                         {
@@ -2781,9 +2782,20 @@ public sealed class TypeResolver
                             declaration: baseProperty.Declaration);
                     }
 
-                    inheritedIndexSignatures.AddRange(baseType.IndexSignatures);
-                    callSignatures.AddRange(baseType.CallSignatures);
-                    constructSignatures.AddRange(baseType.ConstructSignatures);
+                    if (baseType.IndexSignatures.Count > 0)
+                    {
+                        (inheritedIndexSignatures ??= []).AddRange(baseType.IndexSignatures);
+                    }
+
+                    if (baseType.CallSignatures.Count > 0)
+                    {
+                        callSignatures.AddRange(baseType.CallSignatures);
+                    }
+
+                    if (baseType.ConstructSignatures.Count > 0)
+                    {
+                        constructSignatures.AddRange(baseType.ConstructSignatures);
+                    }
                 }
                 else if (resolvedBase is ArrayType arrayBase)
                 {
@@ -2796,7 +2808,7 @@ public sealed class TypeResolver
             }
 
             var own = ResolveMembers(declaration.Members, environment);
-            if (inheritedPairs.Count > 0)
+            if (inheritedPairs is { Count: > 0 })
             {
                 var declaredNames = new HashSet<string>(own.Properties.Count, StringComparer.Ordinal);
                 for (var i = 0; i < own.Properties.Count; i++)
@@ -2892,12 +2904,15 @@ public sealed class TypeResolver
             // already exists. Preserve that precedence so for example NodeListOf<TNode>'s own
             // numeric index signature overrides NodeList's Node-valued signature.
             indexSignatures.AddRange(own.IndexSignatures);
-            for (var inheritedIndex = 0; inheritedIndex < inheritedIndexSignatures.Count; inheritedIndex++)
+            if (inheritedIndexSignatures is not null)
             {
-                var inherited = inheritedIndexSignatures[inheritedIndex];
-                if (!indexSignatures.Any(existing => TypeRelations.AreIdentical(existing.KeyType, inherited.KeyType)))
+                for (var inheritedIndex = 0; inheritedIndex < inheritedIndexSignatures.Count; inheritedIndex++)
                 {
-                    indexSignatures.Add(inherited);
+                    var inherited = inheritedIndexSignatures[inheritedIndex];
+                    if (!indexSignatures.Any(existing => TypeRelations.AreIdentical(existing.KeyType, inherited.KeyType)))
+                    {
+                        indexSignatures.Add(inherited);
+                    }
                 }
             }
 
