@@ -94,6 +94,7 @@ public sealed partial class JavaScriptEmitter
 
     private CjsModulePlan? _cjsPlan;
     private readonly IReadOnlySet<ExportSpecifierSyntax>? _runtimeExportSpecifiers;
+    private HashSet<string>? _valueImportUsageNames;
     private readonly Stack<HashSet<string>> _cjsShadowScopes = new();
     private readonly Dictionary<string, CjsBindingRecord> _cjsBindings = new(StringComparer.Ordinal);
 
@@ -170,7 +171,7 @@ public sealed partial class JavaScriptEmitter
         {
             AddDecoratorMetadataImportReferences(sourceFile, usedImportNames);
         }
-        var allowUnusedImportElision = !_jsxTransformEnabled && !HasConfiguredJsxValueReferences();
+        var allowUnusedImportElision = !_jsxAutomaticMode && !HasConfiguredJsxValueReferences();
         PrepareCommonJsExternalHelpersModuleName(sourceFile, usedImportNames, allowUnusedImportElision);
         foreach (var statement in sourceFile.Statements)
         {
@@ -1302,7 +1303,44 @@ public sealed partial class JavaScriptEmitter
         }
 
         AddQualifiedImportEqualsValueDependencies(sourceFile, names);
+        if (_jsxTransformEnabled && !_jsxAutomaticMode)
+        {
+            if (_jsxUsesCreateElement || _jsxUsesJsx || _jsxUsesJsxs || _jsxUsesJsxDev)
+            {
+                AddEntityRootName(_jsxFactoryEntity, names);
+            }
+
+            if (_jsxUsesFragment)
+            {
+                AddEntityRootName(_jsxFragmentFactoryEntity, names);
+            }
+        }
+
         return names;
+    }
+
+    private HashSet<string> GetValueImportUsageNames()
+    {
+        _valueImportUsageNames ??= _sourceFile is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : GetValueIdentifierNamesOutsideImports(_sourceFile);
+        return _valueImportUsageNames;
+    }
+
+    private static void AddEntityRootName(string entity, HashSet<string> names)
+    {
+        var span = entity.AsSpan().TrimStart();
+        var length = 0;
+        while (length < span.Length &&
+               (char.IsLetterOrDigit(span[length]) || span[length] is '_' or '$'))
+        {
+            length++;
+        }
+
+        if (length > 0 && (char.IsLetter(span[0]) || span[0] is '_' or '$'))
+        {
+            names.Add(span[..length].ToString());
+        }
     }
 
     private static bool IsTypeOnlyDefaultExport(ExportAssignmentSyntax assignment, SourceFileSyntax? sourceFile)

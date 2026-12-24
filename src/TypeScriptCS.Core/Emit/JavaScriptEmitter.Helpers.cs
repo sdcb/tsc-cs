@@ -326,6 +326,7 @@ public sealed partial class JavaScriptEmitter
         _usesExternalHelpers = false;
         _externalHelpersModuleName = null;
         _esmHelperReferences = null;
+        _valueImportUsageNames = null;
         _reservedLiteralValues = null;
         _emittedLeadingComments.Clear();
         _emittedNamespaceDeclarations.Clear();
@@ -594,6 +595,7 @@ public sealed partial class JavaScriptEmitter
         _jsxImportGroupOrder.Clear();
 
         var mode = (_options.Jsx ?? "preserve").Trim().ToLowerInvariant();
+        _jsxAutomaticMode = mode is "react-jsx" or "react-jsxdev";
         _jsxTransformEnabled = mode is "react" or "react-jsx" or "react-jsxdev";
     }
 

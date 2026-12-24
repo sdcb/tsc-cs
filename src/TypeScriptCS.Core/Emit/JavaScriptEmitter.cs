@@ -251,7 +251,9 @@ public sealed partial class JavaScriptEmitter
         SourceFileSyntax sourceFile,
         ref HashSet<string>? unusedImportIdentifiers)
     {
-        if (_jsxTransformEnabled || HasConfiguredJsxValueReferences() || (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata))
+        if (_jsxAutomaticMode ||
+            HasConfiguredJsxValueReferences() ||
+            (_options.ExperimentalDecorators && _options.EmitDecoratorMetadata))
         {
             return false;
         }
@@ -2307,15 +2309,38 @@ public sealed partial class JavaScriptEmitter
             {
                 EnterNode(statement.CatchClause);
                 _writer.Write("catch");
+                string? generatedCatchName = null;
                 if (statement.CatchClause.VariableDeclaration is not null)
                 {
                     _writer.Write(" (");
                     EmitBindingName(statement.CatchClause.VariableDeclaration.Name);
                     _writer.Write(')');
                 }
+                else if (!_options.IsTargetAtLeast(2019))
+                {
+                    generatedCatchName = AllocateOptionalCatchName(statement.CatchClause);
+                    _writer.Write(" (");
+                    _writer.Write(generatedCatchName);
+                    _writer.Write(')');
+                }
 
                 _writer.Write(' ');
-                EmitBlock(statement.CatchClause.Block);
+                if (generatedCatchName is not null)
+                {
+                    _syntheticCatchScopes.Push(new HashSet<string>(StringComparer.Ordinal) { generatedCatchName });
+                }
+
+                try
+                {
+                    EmitBlock(statement.CatchClause.Block);
+                }
+                finally
+                {
+                    if (generatedCatchName is not null)
+                    {
+                        _syntheticCatchScopes.Pop();
+                    }
+                }
             }
         }
 
@@ -2365,6 +2390,12 @@ public sealed partial class JavaScriptEmitter
                         _writer.Write(" = ");
                         WriteExpression(element.Initializer);
                     }
+                }
+
+                if (objectPattern.Elements.Count > 0 &&
+                    HasTrailingCommaAfterItem(objectPattern, objectPattern.Elements[^1]))
+                {
+                    _writer.Write(',');
                 }
 
                 _writer.Write(" }");
@@ -2419,6 +2450,7 @@ public sealed partial class JavaScriptEmitter
         {
             _writer.WriteLine();
             _writer.Indent();
+            WriteLeadingLineComments(statement);
             EmitStatement(statement);
             _writer.Unindent();
         }
@@ -2428,6 +2460,20 @@ public sealed partial class JavaScriptEmitter
     {
         _writer.Write("if (");
         WriteExpression(ifStatement.Condition);
+        var closeParen = FindLastByteOutsideComments(
+            ifStatement.Source,
+            ifStatement.Condition.Span.End,
+            ifStatement.ThenStatement.Span.Start,
+            (byte)')');
+        if (closeParen >= 0)
+        {
+            EmitCommentsInRange(
+                ifStatement.Source,
+                ifStatement.Condition.Span.End,
+                closeParen,
+                pendingBlockSpace: false);
+        }
+
         _writer.Write(')');
         EmitEmbeddedStatement(ifStatement.ThenStatement);
         if (ifStatement.ElseStatement is { } elseStatement)
@@ -2845,6 +2891,20 @@ public sealed partial class JavaScriptEmitter
                     _writer.Write(binary.OperatorToken.GetText());
                     _writer.WriteLine();
                     _writer.Indent();
+                    var operatorText = binary.OperatorToken.GetText();
+                    var operatorPosition = SourceMapRanges.FindToken(
+                        binary.Source,
+                        binary.Left.Span.End,
+                        binary.Right.Span.Start,
+                        operatorText);
+                    if (operatorPosition >= 0)
+                    {
+                        EmitCommentsInRange(
+                            binary.Source,
+                            operatorPosition + operatorText.Length,
+                            binary.Right.Span.Start);
+                    }
+
                     WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
                     _writer.Unindent();
                     break;
@@ -2962,6 +3022,7 @@ public sealed partial class JavaScriptEmitter
                     {
                         _writer.WriteLine();
                         _writer.Indent();
+                        EmitCommentsInRange(access.Source, access.Expression.Span.End, selectorStart);
                     }
 
                     _writer.Write(access.IsOptional ? "?." : ".");
@@ -2969,6 +3030,7 @@ public sealed partial class JavaScriptEmitter
                     {
                         _writer.WriteLine();
                         _writer.Indent();
+                        EmitCommentsInRange(access.Source, dotPosition + 1, access.Name.Span.Start);
                     }
 
                     WriteIdentifier(access.Name);
@@ -3921,15 +3983,32 @@ public sealed partial class JavaScriptEmitter
             return;
         }
 
+        var allowElision = !_jsxAutomaticMode &&
+            !HasConfiguredJsxValueReferences() &&
+            !(_options.ExperimentalDecorators && _options.EmitDecoratorMetadata);
+        var usedNames = allowElision ? GetValueImportUsageNames() : null;
+        var emitDefault = import.DefaultImport is not null &&
+            (usedNames is null || usedNames.Contains(import.DefaultImport.Value));
+        var emitNamespace = import.NamespaceImport is not null &&
+            (usedNames is null || usedNames.Contains(import.NamespaceImport.Value));
+        var valueImports = import.NamedImports
+            .Where(specifier => !specifier.IsTypeOnly &&
+                (usedNames is null || usedNames.Contains(specifier.LocalName.Value)))
+            .ToArray();
+        if (!emitDefault && !emitNamespace && valueImports.Length == 0)
+        {
+            return;
+        }
+
         _writer.Write("import ");
         var hasClause = false;
-        if (import.DefaultImport is not null)
+        if (emitDefault)
         {
-            WriteIdentifier(import.DefaultImport);
+            WriteIdentifier(import.DefaultImport!);
             hasClause = true;
         }
 
-        if (import.NamespaceImport is not null)
+        if (emitNamespace)
         {
             if (hasClause)
             {
@@ -3937,11 +4016,10 @@ public sealed partial class JavaScriptEmitter
             }
 
             _writer.Write("* as ");
-            WriteIdentifier(import.NamespaceImport);
+            WriteIdentifier(import.NamespaceImport!);
             hasClause = true;
         }
 
-        var valueImports = import.NamedImports.Where(static item => !item.IsTypeOnly).ToArray();
         if (valueImports.Length > 0)
         {
             if (hasClause)
@@ -3965,8 +4043,8 @@ public sealed partial class JavaScriptEmitter
                 }
             }
 
-            if (ReferenceEquals(import.NamedImports[^1], valueImports[^1]) &&
-                HasTrailingCommaAfterItem(import, valueImports[^1]))
+            if (import.NamedImports.Count > 0 &&
+                HasTrailingCommaAfterItem(import, import.NamedImports[^1]))
             {
                 _writer.Write(',');
             }

@@ -9,6 +9,57 @@ public sealed partial class JavaScriptEmitter
 
     private SourceText? _allCommentsSource;
     private Dictionary<int, int>? _blockCommentStartByEnd;
+    private readonly Stack<HashSet<string>> _syntheticCatchScopes = new();
+
+    private string AllocateOptionalCatchName(CatchClauseSyntax catchClause)
+    {
+        var active = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var scope in _syntheticCatchScopes)
+        {
+            active.UnionWith(scope);
+        }
+
+        for (var index = 0; ; index++)
+        {
+            if (IsReservedTempSlot(index))
+            {
+                continue;
+            }
+
+            var candidate = FormatTempVariableName(index);
+            if (!active.Contains(candidate) &&
+                !BlockContainsIdentifier(catchClause.Block, candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
+    private static bool BlockContainsIdentifier(BlockSyntax block, string name)
+    {
+        var bytes = block.Source.Bytes;
+        var nameBytes = System.Text.Encoding.UTF8.GetBytes(name);
+        var start = Math.Clamp(block.Span.Start, 0, bytes.Length);
+        var end = Math.Clamp(block.Span.End, start, bytes.Length);
+        for (var position = start; position + nameBytes.Length <= end; position++)
+        {
+            if (!bytes.Slice(position, nameBytes.Length).SequenceEqual(nameBytes))
+            {
+                continue;
+            }
+
+            var before = position > start ? bytes[position - 1] : (byte)' ';
+            var after = position + nameBytes.Length < end ? bytes[position + nameBytes.Length] : (byte)' ';
+            var leftBoundary = !(char.IsLetterOrDigit((char)before) || before is (byte)'_' or (byte)'$');
+            var rightBoundary = !(char.IsLetterOrDigit((char)after) || after is (byte)'_' or (byte)'$');
+            if (leftBoundary && rightBoundary)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private void EnsureSourceCommentIndex(SourceText source)
     {

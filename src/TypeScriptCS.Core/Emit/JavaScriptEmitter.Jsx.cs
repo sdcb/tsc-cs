@@ -145,12 +145,12 @@ public sealed partial class JavaScriptEmitter
                 : defaultReactNamespace + ".Fragment";
         }
 
+        ScanJsxNode(sourceFile);
         if (!automatic)
         {
             return;
         }
 
-        ScanJsxNode(sourceFile);
         _jsxAutoImport = _jsxUsesJsx || _jsxUsesJsxs || _jsxUsesJsxDev || _jsxUsesFragment || _jsxUsesCreateElement;
         _jsxUsesFileName = _jsxUsesJsxDev;
         if (_jsxAutoImport && _options.IsCommonJs && sourceFile.IsExternalModule)
