@@ -3886,6 +3886,7 @@ internal sealed class ModuleBinder
             !isEmittable ||
             _module.IsAmbientContext ||
             Context.Options.AllowImportingTsExtensions ||
+            Context.Options.RewriteRelativeImportExtensions ||
             !_reportedTsExtensionImportSpans.Add(edge.SpecifierSpan.Start))
         {
             return;

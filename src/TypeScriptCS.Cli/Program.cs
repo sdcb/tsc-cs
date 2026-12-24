@@ -119,6 +119,7 @@ static void PrintHelp()
     Console.WriteLine("  --noEmitHelpers       Do not emit runtime helper functions.");
     Console.WriteLine("  --moduleResolution <kind> Module resolution strategy (node16, nodenext, bundler).");
     Console.WriteLine("  --resolveJsonModule   Allow importing JSON modules.");
+    Console.WriteLine("  --rewriteRelativeImportExtensions Rewrite relative .ts imports in emitted JS.");
     Console.WriteLine("  --skipLibCheck        Skip type checking of declaration files.");
     Console.WriteLine("  --experimentalDecorators Emit legacy decorators.");
     Console.WriteLine("  --useDefineForClassFields Use define semantics for class fields.");
@@ -141,6 +142,7 @@ internal sealed class CommandLineOptions
 
     public bool? NoEmitHelpers { get; private set; }
     public bool? AllowImportingTsExtensions { get; private set; }
+    public bool? RewriteRelativeImportExtensions { get; private set; }
     public bool? Strict { get; private set; }
     public string? ModuleResolution { get; private set; }
     public bool? Composite { get; private set; }
@@ -251,6 +253,9 @@ internal sealed class CommandLineOptions
                     break;
                 case "--allowImportingTsExtensions":
                     options.AllowImportingTsExtensions = true;
+                    break;
+                case "--rewriteRelativeImportExtensions":
+                    options.RewriteRelativeImportExtensions = true;
                     break;
                 case "--noLib":
                     options.NoLib = true;
@@ -417,6 +422,11 @@ internal sealed class CommandLineOptions
         if (AllowImportingTsExtensions is not null)
         {
             compilerOptions.AllowImportingTsExtensions = AllowImportingTsExtensions.Value;
+        }
+
+        if (RewriteRelativeImportExtensions is not null)
+        {
+            compilerOptions.RewriteRelativeImportExtensions = RewriteRelativeImportExtensions.Value;
         }
 
         if (Strict is not null)

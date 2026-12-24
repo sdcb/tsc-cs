@@ -117,6 +117,10 @@ public sealed class CompilerOptions
 
     public bool AllowImportingTsExtensions { get; set; }
 
+    // Upstream core.CompilerOptions.RewriteRelativeImportExtensions: emits relative
+    // TypeScript import specifiers with their JavaScript output extensions.
+    public bool RewriteRelativeImportExtensions { get; set; }
+
     public string Jsx
     {
         get => _jsx;

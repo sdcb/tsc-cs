@@ -147,6 +147,14 @@ public static class CompilerOptionValidator
             ReportOption(5069, "emitDeclarationOnly", "emitDeclarationOnly", "declaration", "composite");
         }
 
+        if (options.AllowImportingTsExtensions &&
+            !options.NoEmit &&
+            !options.EmitDeclarationOnly &&
+            !options.RewriteRelativeImportExtensions)
+        {
+            ReportOption(5096, "allowImportingTsExtensions");
+        }
+
         var effectiveResolution = options.EffectiveModuleResolutionKind;
         if (effectiveResolution == "bundler" &&
             !(moduleKind is "preserve" or "commonjs" or "es2015" or "es2016" or "es2017" or "es2018" or "es2019" or "es2020" or "es2021" or "es2022" or "es2023" or "es2024" or "es2025" or "esnext" or "es6"))

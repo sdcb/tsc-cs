@@ -3003,7 +3003,7 @@ public sealed partial class JavaScriptEmitter
                 }
 
                 _writer.Write(call.IsOptional ? "?.(" : "(");
-                WriteExpressionList(call.Arguments, call);
+                WriteExpressionList(call.Arguments, call, rewriteDynamicImportLiteral: IsDynamicImportCall(call));
                 _writer.Write(')');
                 break;
             case PropertyAccessExpressionSyntax access:
@@ -3855,7 +3855,10 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
-    private void WriteExpressionList(IReadOnlyList<ExpressionSyntax> expressions, SyntaxNode container)
+    private void WriteExpressionList(
+        IReadOnlyList<ExpressionSyntax> expressions,
+        SyntaxNode container,
+        bool rewriteDynamicImportLiteral = false)
     {
         if (expressions.Count == 0)
         {
@@ -3882,7 +3885,15 @@ public sealed partial class JavaScriptEmitter
 
         for (var i = 0; i < expressions.Count; i++)
         {
-            WriteExpression(expressions[i]);
+            if (i == 0 && rewriteDynamicImportLiteral)
+            {
+                WriteDynamicImportArgument(expressions[i], rewriteRelativeImportLiteral: true);
+            }
+            else
+            {
+                WriteExpression(expressions[i]);
+            }
+
             if (i + 1 < expressions.Count)
             {
                 _writer.Write(',');
@@ -3980,7 +3991,7 @@ public sealed partial class JavaScriptEmitter
         if (import.DefaultImport is null && import.NamespaceImport is null && import.NamedImports.Count == 0)
         {
             _writer.Write("import ");
-            _writer.Write(import.ModuleSpecifier);
+            WriteEsmModuleSpecifier(import.ModuleSpecifier);
             EmitImportAttributesSyntax(import.ImportAttributes);
             _writer.WriteLine(";");
             return;
@@ -4056,7 +4067,7 @@ public sealed partial class JavaScriptEmitter
         }
 
         _writer.Write(" from ");
-        _writer.Write(import.ModuleSpecifier);
+        WriteEsmModuleSpecifier(import.ModuleSpecifier);
         EmitImportAttributesSyntax(import.ImportAttributes);
         _writer.WriteLine(";");
     }
@@ -4075,7 +4086,7 @@ public sealed partial class JavaScriptEmitter
             if (export.ModuleSpecifier is not null)
             {
                 _writer.Write(" from ");
-                _writer.Write(export.ModuleSpecifier);
+                WriteEsmModuleSpecifier(export.ModuleSpecifier);
             }
 
             EmitImportAttributesSyntax(export.ImportAttributes);
@@ -4088,7 +4099,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write(export.ModuleSpecifier is null ? "export {}" : "export * from ");
             if (export.ModuleSpecifier is not null)
             {
-                _writer.Write(export.ModuleSpecifier);
+                WriteEsmModuleSpecifier(export.ModuleSpecifier);
             }
 
             EmitImportAttributesSyntax(export.ImportAttributes);
@@ -4162,7 +4173,7 @@ public sealed partial class JavaScriptEmitter
         if (export.ModuleSpecifier is not null)
         {
             _writer.Write(" from ");
-            _writer.Write(export.ModuleSpecifier);
+            WriteEsmModuleSpecifier(export.ModuleSpecifier);
         }
 
         EmitImportAttributesSyntax(export.ImportAttributes);

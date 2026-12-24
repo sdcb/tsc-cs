@@ -58,7 +58,7 @@ public sealed partial class JavaScriptEmitter
             _writer.Write("Promise.resolve().then(() => ");
             WriteHelperReference(EmitHelperKind.ImportStar);
             _writer.Write("(require(");
-            WriteExpression(argument);
+            WriteDynamicImportArgument(argument, rewriteRelativeImportLiteral: true);
             _writer.Write(")))");
             return true;
         }

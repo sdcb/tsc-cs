@@ -589,6 +589,7 @@ public sealed class Compiler
             PreserveConstEnums = options.PreserveConstEnums == true || options.EffectiveIsolatedModules,
             NoEmitHelpers = options.NoEmitHelpers,
             ImportHelpers = options.ImportHelpers,
+            RewriteRelativeImportExtensions = options.RewriteRelativeImportExtensions,
             EmitDecoratorMetadata = options.EffectiveEmitDecoratorMetadata,
             SourceRoot = options.SourceRoot ?? string.Empty,
             MapRoot = options.MapRoot ?? string.Empty,

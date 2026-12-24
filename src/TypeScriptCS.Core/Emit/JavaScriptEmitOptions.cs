@@ -22,6 +22,8 @@ public sealed record JavaScriptEmitOptions(string ModuleKind = "esnext", string 
 
     public bool ImportHelpers { get; init; }
 
+    public bool RewriteRelativeImportExtensions { get; init; }
+
     public bool EmitDecoratorMetadata { get; init; }
 
     public string SourceRoot { get; init; } = "";

@@ -345,6 +345,7 @@ public static partial class ProjectLoader
         ApplyBoolean(compilerOptions, "noEmitHelpers", value => options.NoEmitHelpers = value);
         ApplyBoolean(compilerOptions, "importHelpers", value => options.ImportHelpers = value);
         ApplyBoolean(compilerOptions, "allowImportingTsExtensions", value => options.AllowImportingTsExtensions = value);
+        ApplyBoolean(compilerOptions, "rewriteRelativeImportExtensions", value => options.RewriteRelativeImportExtensions = value);
         ApplyString(compilerOptions, "jsxFactory", value => options.JsxFactory = value);
         ApplyString(compilerOptions, "jsxFragmentFactory", value => options.JsxFragmentFactory = value);
         ApplyString(compilerOptions, "jsxImportSource", value => options.JsxImportSource = value);

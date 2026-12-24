@@ -583,10 +583,103 @@ public sealed partial class JavaScriptEmitter
 
     private static string UnquoteString(string value) => value.Length >= 2 && (value[0] == '\'' || value[0] == '"') ? value[1..^1] : value;
 
-    private static string NormalizeModuleSpecifier(string specifier)
+    private string NormalizeModuleSpecifier(string specifier)
     {
         var decoded = JsStringLiteralDecoder.DecodeQuoted(Encoding.UTF8.GetBytes(specifier));
-        return QuoteJavaScriptStringStatic(decoded.IsValid ? decoded.Value : UnquoteString(specifier));
+        var value = RewriteModuleSpecifierValue(decoded.IsValid ? decoded.Value : UnquoteString(specifier));
+        return QuoteJavaScriptStringStatic(value);
+    }
+
+    private void WriteEsmModuleSpecifier(string specifier) =>
+        _writer.Write(RewriteModuleSpecifierLiteral(specifier));
+
+    private void WriteDynamicImportArgument(ExpressionSyntax argument, bool rewriteRelativeImportLiteral)
+    {
+        if (rewriteRelativeImportLiteral &&
+            _options.RewriteRelativeImportExtensions &&
+            argument is LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression } literal)
+        {
+            TryWritePureAnnotationBefore(argument);
+            EnterNode(argument);
+            _writer.Write(RewriteModuleSpecifierLiteral(literal.Text));
+            ExitNode(argument);
+            return;
+        }
+
+        WriteExpression(argument);
+    }
+
+    private string RewriteModuleSpecifierLiteral(string specifier)
+    {
+        if (!_options.RewriteRelativeImportExtensions)
+        {
+            return specifier;
+        }
+
+        var decoded = JsStringLiteralDecoder.DecodeQuoted(Encoding.UTF8.GetBytes(specifier));
+        var value = decoded.IsValid ? decoded.Value : UnquoteString(specifier);
+        var rewritten = RewriteModuleSpecifierValue(value);
+        if (rewritten == value)
+        {
+            return specifier;
+        }
+
+        var quote = specifier.Length > 0 && specifier[0] is '\'' or '"' ? specifier[0] : '"';
+        return JsxEmitHelpers.QuoteStringLiteral(rewritten, quote);
+    }
+
+    private string RewriteModuleSpecifierValue(string specifier)
+    {
+        if (!_options.RewriteRelativeImportExtensions || !ShouldRewriteRelativeImportSpecifier(specifier))
+        {
+            return specifier;
+        }
+
+        if (specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase))
+        {
+            var extension = string.Equals(_options.Jsx, "preserve", StringComparison.OrdinalIgnoreCase)
+                ? ".jsx"
+                : ".js";
+            return specifier[..^4] + extension;
+        }
+
+        if (specifier.EndsWith(".mts", StringComparison.OrdinalIgnoreCase))
+        {
+            return specifier[..^4] + ".mjs";
+        }
+
+        if (specifier.EndsWith(".cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return specifier[..^4] + ".cjs";
+        }
+
+        return specifier.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+            ? specifier[..^3] + ".js"
+            : specifier;
+    }
+
+    private static bool ShouldRewriteRelativeImportSpecifier(string specifier)
+    {
+        if (specifier is not ("." or "..") &&
+            !specifier.StartsWith("./", StringComparison.Ordinal) &&
+            !specifier.StartsWith("../", StringComparison.Ordinal) &&
+            !specifier.StartsWith(".\\", StringComparison.Ordinal) &&
+            !specifier.StartsWith("..\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (specifier.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) ||
+            specifier.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+            specifier.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return specifier.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+            specifier.EndsWith(".tsx", StringComparison.OrdinalIgnoreCase) ||
+            specifier.EndsWith(".mts", StringComparison.OrdinalIgnoreCase) ||
+            specifier.EndsWith(".cts", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string CreateModulePropertyAccess(string target, string propertyName, NameSyntax originalName)
