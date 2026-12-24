@@ -3113,7 +3113,8 @@ public sealed partial class Checker
             {
                 bodyResult = CheckBlockContents(body);
                 _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
-                if (explicitReturnType is not null &&
+                if (!isGenerator &&
+                    explicitReturnType is not null &&
                     !ReturnTypeAllowsMissingValue(method.ReturnType, bodyReturnType) &&
                     bodyResult.Normals.Count > 0)
                 {

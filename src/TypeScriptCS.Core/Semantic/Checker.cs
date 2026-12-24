@@ -1638,6 +1638,7 @@ public sealed partial class Checker
             }
 
             if (!isConstructor &&
+                !declaration.IsGenerator &&
                 declaration.ReturnType is not null &&
                 !ReturnTypeAllowsMissingValue(declaration.ReturnType, bodyReturnType) &&
                 bodyResult.Normals.Count > 0)
@@ -6779,6 +6780,13 @@ public sealed partial class Checker
         TsType? resultType = null,
         TsType? contextualType = null)
     {
+        if (explicitTypeArguments.Count > typeParameters.Count)
+        {
+            mapping = null;
+            substitutedParameters = parameters;
+            return false;
+        }
+
         var required = parameters.Count(static parameter => !parameter.IsOptional && !parameter.IsRest);
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
         if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
