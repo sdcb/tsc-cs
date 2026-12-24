@@ -24,6 +24,18 @@ internal enum EmitHelperKind
 
 public sealed partial class JavaScriptEmitter
 {
+    private readonly record struct PreAnalyzeFeatures(
+        bool HasClassSyntax,
+        bool HasDecoratorSyntax,
+        bool HasJsxSyntax,
+        bool HasUsingSyntax,
+        bool HasAsyncSyntax,
+        bool HasImportSyntax,
+        bool HasOptionalChainSyntax,
+        bool HasLogicalAssignmentSyntax,
+        bool HasNamespaceDeclaration,
+        bool NeedsReservedIdentifiers);
+
     private readonly List<EmitHelperKind> _requestedHelpers = [];
     private readonly HashSet<EmitHelperKind> _requestedHelperSet = [];
 
@@ -42,14 +54,274 @@ public sealed partial class JavaScriptEmitter
         _emittedLeadingComments.Clear();
         _emittedNamespaceDeclarations.Clear();
         _sourceFile = sourceFile;
-        PrepareNamespaceFeatures(sourceFile);
-        PrepareClassFeatures(sourceFile);
-        PrepareDecoratorFeatures(sourceFile);
-        PrepareJsxFeatures(sourceFile);
-        PrepareUsingFeatures(sourceFile);
+
+        var features = ScanPreAnalyzeFeatures(sourceFile);
+        if (features.HasNamespaceDeclaration)
+        {
+            PrepareNamespaceFeatures(sourceFile);
+        }
+        else
+        {
+            ResetNamespaceFeatures();
+        }
+
+        PrepareClassFeatures(sourceFile, features);
+        if (features.HasDecoratorSyntax)
+        {
+            PrepareDecoratorFeatures(sourceFile);
+        }
+        else
+        {
+            ResetDecoratorFeatures();
+        }
+
+        if (features.HasJsxSyntax)
+        {
+            PrepareJsxFeatures(sourceFile);
+        }
+        else
+        {
+            ResetJsxFeaturesWithoutJsx();
+        }
+
+        if (features.HasUsingSyntax)
+        {
+            PrepareUsingFeatures(sourceFile);
+        }
+        else
+        {
+            ResetUsingFeatures();
+        }
+
         PrepareCommonJsModule(sourceFile);
-        PrepareLegacyTransforms(sourceFile);
-        PrepareLogicalAssignments(sourceFile);
+        if ((features.HasAsyncSyntax && ShouldDownlevelAsyncFunctions) ||
+            (features.HasImportSyntax && _options.IsCommonJs))
+        {
+            PrepareLegacyTransforms(sourceFile);
+        }
+        else
+        {
+            _legacyFunctionBodyDepth = 0;
+        }
+
+        if (features.HasLogicalAssignmentSyntax && !_options.IsTargetAtLeast(2021))
+        {
+            PrepareLogicalAssignments(sourceFile);
+        }
+        else
+        {
+            ResetLogicalAssignmentFeatures();
+        }
+    }
+
+    private PreAnalyzeFeatures ScanPreAnalyzeFeatures(SourceFileSyntax sourceFile)
+    {
+        // This is deliberately a byte-level prefilter. False positives merely run the
+        // existing feature analysis; every relevant token requires one of these literal
+        // markers, so a skipped analysis cannot miss valid ES syntax.
+        var bytes = sourceFile.Source.Bytes;
+        var hasClass = false;
+        var hasDecorator = false;
+        var hasJsx = false;
+        var hasUsing = false;
+        var hasAsync = false;
+        var hasImport = false;
+        var hasOptionalChain = false;
+        var hasLogicalAssignment = false;
+        var mayHaveNamespace = false;
+
+        for (var index = 0; index < bytes.Length; index++)
+        {
+            switch (bytes[index])
+            {
+                case (byte)'@':
+                    hasDecorator = true;
+                    break;
+                case (byte)'<':
+                    hasJsx = true;
+                    break;
+                case (byte)'?':
+                    if (index + 1 < bytes.Length && bytes[index + 1] == (byte)'.')
+                    {
+                        hasOptionalChain = true;
+                    }
+                    else if (index + 2 < bytes.Length &&
+                             bytes[index + 1] == (byte)'?' &&
+                             bytes[index + 2] == (byte)'=')
+                    {
+                        hasLogicalAssignment = true;
+                    }
+
+                    break;
+                case (byte)'&':
+                    if (index + 2 < bytes.Length &&
+                        bytes[index + 1] == (byte)'&' &&
+                        bytes[index + 2] == (byte)'=')
+                    {
+                        hasLogicalAssignment = true;
+                    }
+
+                    break;
+                case (byte)'|':
+                    if (index + 2 < bytes.Length &&
+                        bytes[index + 1] == (byte)'|' &&
+                        bytes[index + 2] == (byte)'=')
+                    {
+                        hasLogicalAssignment = true;
+                    }
+
+                    break;
+                case (byte)'c':
+                    if (StartsWithAscii(bytes, index, "class"u8))
+                    {
+                        hasClass = true;
+                    }
+
+                    break;
+                case (byte)'u':
+                    if (StartsWithAscii(bytes, index, "using"u8))
+                    {
+                        hasUsing = true;
+                    }
+
+                    break;
+                case (byte)'a':
+                    if (StartsWithAscii(bytes, index, "async"u8))
+                    {
+                        hasAsync = true;
+                    }
+
+                    break;
+                case (byte)'i':
+                    if (StartsWithAscii(bytes, index, "import"u8))
+                    {
+                        hasImport = true;
+                    }
+
+                    break;
+                case (byte)'n':
+                    if (StartsWithAscii(bytes, index, "namespace"u8))
+                    {
+                        mayHaveNamespace = true;
+                    }
+
+                    break;
+                case (byte)'m':
+                    if (StartsWithAscii(bytes, index, "module"u8))
+                    {
+                        mayHaveNamespace = true;
+                    }
+
+                    break;
+            }
+        }
+
+        var hasNamespace = mayHaveNamespace && HasTopLevelModuleDeclaration(sourceFile);
+        var needsReservedIdentifiers =
+            hasClass ||
+            hasDecorator ||
+            hasUsing && !_options.IsTargetEsNext ||
+            _options.IsCommonJs && sourceFile.IsExternalModule ||
+            hasOptionalChain && !_options.IsTargetAtLeast(2020) ||
+            hasLogicalAssignment && !_options.IsTargetAtLeast(2021) ||
+            hasAsync && ShouldDownlevelAsyncFunctions;
+        return new PreAnalyzeFeatures(
+            hasClass,
+            hasDecorator,
+            hasJsx,
+            hasUsing,
+            hasAsync,
+            hasImport,
+            hasOptionalChain,
+            hasLogicalAssignment,
+            hasNamespace,
+            needsReservedIdentifiers);
+    }
+
+    private static bool StartsWithAscii(ReadOnlySpan<byte> bytes, int start, ReadOnlySpan<byte> text) =>
+        bytes.Length - start >= text.Length &&
+        bytes.Slice(start, text.Length).SequenceEqual(text);
+
+    private static bool HasTopLevelModuleDeclaration(SourceFileSyntax sourceFile)
+    {
+        foreach (var statement in sourceFile.Statements)
+        {
+            if (statement is ModuleDeclarationSyntax)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ResetNamespaceFeatures()
+    {
+        _namespaceBlocks.Clear();
+        _namespaceSymbols.Clear();
+        _namespaceScopes.Clear();
+        _namespaceShadowScopes.Clear();
+        _reservedGeneratedNamespaceNames.Clear();
+        _topLevelValueNames.Clear();
+        _namespaceFunctionBodyDepth = 0;
+    }
+
+    private void ResetDecoratorFeatures()
+    {
+        _legacyDecorators = _options.ExperimentalDecorators;
+        _standardDecoratorsTransform = !_legacyDecorators &&
+            !(_options.IsTargetEsNext && _options.EffectiveUseDefineForClassFields);
+        _preserveDecorators = !_legacyDecorators && !_standardDecoratorsTransform;
+        _legacyDefaultCounter = 0;
+        _standardOuterThisIndex = 0;
+    }
+
+    private void ResetJsxFeaturesWithoutJsx()
+    {
+        _jsxTransformEnabled = false;
+        _jsxAutomaticMode = false;
+        _jsxDevMode = false;
+        _jsxAutoImport = false;
+        _jsxUsesJsx = false;
+        _jsxUsesJsxs = false;
+        _jsxUsesJsxDev = false;
+        _jsxUsesFragment = false;
+        _jsxUsesCreateElement = false;
+        _jsxUsesFileName = false;
+        _jsxCjsModuleAutomatic = false;
+        _jsxCjsBaseTempName = null;
+        _jsxCjsRuntimeTempName = null;
+        _jsxFactoryEntity = "React.createElement";
+        _jsxFragmentFactoryEntity = "React.Fragment";
+        _jsxImportBase = "react";
+        _jsxRuntimePath = "react/jsx-runtime";
+        _jsxImportGroupOrder.Clear();
+
+        var mode = (_options.Jsx ?? "preserve").Trim().ToLowerInvariant();
+        _jsxTransformEnabled = mode is "react" or "react-jsx" or "react-jsxdev";
+    }
+
+    private void ResetUsingFeatures()
+    {
+        _hasUsingTransform = false;
+        _hasUsingInSource = false;
+    }
+
+    private void ResetLogicalAssignmentFeatures()
+    {
+        _logicalCaptureTemps.Clear();
+        _logicalResultTemps.Clear();
+        _logicalAssignmentTempDeclarations.Clear();
+        _nullishTempDeclarations.Clear();
+        _pendingNullishAssignments.Clear();
+        _pendingLogicalCaptures.Clear();
+        _pendingLogicalCaptureSet.Clear();
+        _logicalPendingScopes.Clear();
+        _scopedNullishTempDeclarations.Clear();
+        _scopedLogicalTempDeclarations.Clear();
+        _scopedLogicalTempSequences.Clear();
+        _topLevelLogicalTempSequence = null;
+        _logicalFunctionScope = null;
     }
 
     private void EmitRequestedHelpers()

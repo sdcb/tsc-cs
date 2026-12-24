@@ -81,7 +81,7 @@ public sealed partial class JavaScriptEmitter
     private int _nextTempIndex;
     private (IReadOnlyList<ClassElementSyntax> Members, ClassFieldPlan Plan, IdentifierNameSyntax? Name)? _deferredClassPostStatements;
 
-    private void PrepareClassFeatures(SourceFileSyntax sourceFile)
+    private void PrepareClassFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
         _classPlans.Clear();
         _hoistedTempDeclarations.Clear();
@@ -94,11 +94,23 @@ public sealed partial class JavaScriptEmitter
         _asyncAwaitDownlevelDepth = 0;
         _classStaticBlockAwaitDepth = 0;
         _deferClassScopeTemps = 0;
-        CollectReservedIdentifiers(sourceFile);
-        ScanForAwaiterHelper(sourceFile);
-        foreach (var statement in sourceFile.Statements)
+
+        if (features.NeedsReservedIdentifiers)
         {
-            ScanStatementForClasses(statement);
+            CollectReservedIdentifiers(sourceFile);
+        }
+
+        if (features.HasAsyncSyntax && ShouldDownlevelAsyncFunctions)
+        {
+            ScanForAwaiterHelper(sourceFile);
+        }
+
+        if (features.HasClassSyntax)
+        {
+            foreach (var statement in sourceFile.Statements)
+            {
+                ScanStatementForClasses(statement);
+            }
         }
     }
 
