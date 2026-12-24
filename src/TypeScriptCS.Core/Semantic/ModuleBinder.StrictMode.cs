@@ -319,6 +319,7 @@ internal sealed partial class ModuleBinder
         switch (name)
         {
             case IdentifierNameSyntax identifier:
+                CheckStrictModeReservedIdentifier(identifier, context);
                 CheckStrictModeEvalOrArguments(identifier, context);
                 return;
             case ObjectBindingPatternSyntax objectPattern:
@@ -340,6 +341,25 @@ internal sealed partial class ModuleBinder
 
     private void CheckStrictModeEvalOrArguments(IdentifierNameSyntax identifier, StrictModeBindingContext context) =>
         CheckStrictModeEvalOrArgumentsCore(identifier.Source, identifier.Span, context);
+
+    private void CheckStrictModeReservedIdentifier(IdentifierNameSyntax identifier, StrictModeBindingContext context)
+    {
+        if (context.Ambient || !IsFutureReservedStrictIdentifier(identifier.Value))
+        {
+            return;
+        }
+
+        // Provenance: pinned typescript-go internal/binder/binder.go
+        // checkContextualIdentifier / getStrictModeIdentifierMessage.
+        var code = context.InClass
+            ? 1213
+            : _module.Syntax.IsExternalModule ? 1214 : 1212;
+        Report(identifier.Span, code, DiagnosticMessages.Format(code, identifier.Value));
+    }
+
+    private static bool IsFutureReservedStrictIdentifier(string value) => value is
+        "implements" or "interface" or "let" or "package" or "private" or
+        "protected" or "public" or "static" or "yield";
 
     private void CheckStrictModeEvalOrArguments(IdentifierExpressionSyntax identifier, StrictModeBindingContext context) =>
         CheckStrictModeEvalOrArgumentsCore(identifier.Source, identifier.Span, context);
@@ -642,6 +662,11 @@ internal sealed partial class ModuleBinder
                     Strict: true,
                     Ambient: context.Ambient || (classDeclaration.Modifiers & SyntaxModifiers.Declare) != 0,
                     InClass: true);
+                if (classDeclaration.Name is { } className)
+                {
+                    CheckStrictModeReservedIdentifier(className, classContext);
+                }
+
                 PushDecorators(stack, classDeclaration, classContext);
                 PushClassLike(
                     stack,
@@ -771,6 +796,7 @@ internal sealed partial class ModuleBinder
         var functionContext = CreateFunctionContext(declaration.Modifiers, declaration.Body, context);
         if (!functionContext.Ambient)
         {
+            CheckStrictModeReservedIdentifier(declaration.Name, functionContext);
             CheckStrictModeEvalOrArguments(declaration.Name, functionContext);
         }
 
@@ -804,6 +830,7 @@ internal sealed partial class ModuleBinder
         {
             if (!parameterContext.Ambient)
             {
+                CheckStrictModeReservedIdentifier(identifier, parameterContext);
                 CheckStrictModeEvalOrArguments(identifier, parameterContext);
             }
         }
