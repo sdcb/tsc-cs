@@ -245,8 +245,8 @@ internal sealed partial class ModuleBinder
     // bindEachStatementFunctionsFirst. Default exports share the export-table name "default";
     // functions bind before the other statements in each list, and incompatible declarations
     // report TS2528 on the declarations already attached to the export symbol and on the
-    // incoming declaration. Overload-compatible functions are handled by the duplicate
-    // implementation check below.
+    // incoming declaration. Overload signatures merge with a single implementation; only
+    // multiple implementations report TS2393 on every declaration and TS2323 on the bodies.
     private void ReportMultipleDefaultExports(ref HashSet<int>? reportedDuplicateFunctionStarts)
     {
         var statements = _module.Syntax.Statements;
@@ -262,16 +262,32 @@ internal sealed partial class ModuleBinder
 
         if (defaultFunctions is { Count: > 1 })
         {
-            reportedDuplicateFunctionStarts ??= [];
+            var implementationCount = 0;
             for (var i = 0; i < defaultFunctions.Count; i++)
             {
-                var declaration = defaultFunctions[i];
-                var span = declaration.Name.Span.Length == 0
-                    ? declaration.Span
-                    : declaration.Name.Span;
-                reportedDuplicateFunctionStarts.Add(declaration.Name.Span.Start);
-                Report(span, 2323, DiagnosticMessages.Format(2323, "default"));
-                Report(span, 2393, DiagnosticMessages.Format(2393));
+                if (defaultFunctions[i].Body is not null)
+                {
+                    implementationCount++;
+                }
+            }
+
+            if (implementationCount > 1)
+            {
+                reportedDuplicateFunctionStarts ??= [];
+                for (var i = 0; i < defaultFunctions.Count; i++)
+                {
+                    var declaration = defaultFunctions[i];
+                    var span = declaration.Name.Span.Length == 0
+                        ? declaration.Span
+                        : declaration.Name.Span;
+                    reportedDuplicateFunctionStarts.Add(declaration.Name.Span.Start);
+                    if (declaration.Body is not null)
+                    {
+                        Report(span, 2323, DiagnosticMessages.Format(2323, "default"));
+                    }
+
+                    Report(span, 2393, DiagnosticMessages.Format(2393));
+                }
             }
         }
 
