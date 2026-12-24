@@ -3439,6 +3439,16 @@ public static class TypeRelations
             return true;
         }
 
+        // Every structured value is assignable to the global Object interface. The comparable
+        // relation builds on assignability, so this also keeps object values comparable with
+        // `Object.prototype` instead of reporting TS2367 or TS2740 for ordinary interfaces/classes.
+        if (target is ObjectType globalObjectTarget &&
+            IsGlobalObjectType(globalObjectTarget) &&
+            source.IsObjectLike)
+        {
+            return true;
+        }
+
         if (target is PrimitiveType { DisplayName: "object" })
         {
             if (source.IsObjectLike)
@@ -3887,7 +3897,7 @@ public static class TypeRelations
                     return true;
                 }
 
-                if (targetObj.Name == "Object" &&
+                if (IsGlobalObjectType(targetObj) &&
                     (sourceObj.CallSignatures.Count > 0 || sourceObj.ConstructSignatures.Count > 0))
                 {
                     return true;
@@ -4035,7 +4045,8 @@ public static class TypeRelations
 
             if (source is FunctionType or ConstructorType &&
                 (target is PrimitiveType { DisplayName: "object" } ||
-                 target is ObjectType { Name: "Function" or "Object" }))
+                 target is ObjectType { Name: "Function" } ||
+                 target is ObjectType functionObjectTarget && IsGlobalObjectType(functionObjectTarget)))
             {
                 return true;
             }
@@ -5197,6 +5208,11 @@ public static class TypeRelations
             CallSignatures.Count: 0,
             ConstructSignatures.Count: 0,
         };
+
+    private static bool IsGlobalObjectType(ObjectType type) =>
+        type.Name == "Object" &&
+        (type.GenericSymbol is null ||
+         type.GenericSymbol is InterfaceSymbol { Resolver.PreferLibraryTypes: true });
 
     private static bool TryGetHomomorphicMappedBase(MappedType mapped, out TsType baseTarget)
     {

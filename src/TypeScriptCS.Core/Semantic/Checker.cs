@@ -18846,7 +18846,7 @@ public sealed partial class Checker
             return PrimitiveType.Any;
         }
 
-        if (callee is UnionType && TryCollectConstructSignatures(callee, out var unionConstructors))
+        if (callee is UnionType or IntersectionType && TryCollectConstructSignatures(callee, out var unionConstructors))
         {
             if (ContainsAbstractConstructSignature(unionConstructors))
             {
@@ -19021,6 +19021,13 @@ public sealed partial class Checker
                 case ObjectType { ConstructSignatures.Count: > 0 } objectType:
                     collected.AddRange(objectType.ConstructSignatures);
                     return true;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectConstructableMembers(member, collected);
+                    }
+
+                    return collected.Count > 0;
                 case UnionType union:
                     foreach (var member in union.Types)
                     {
@@ -19033,6 +19040,27 @@ public sealed partial class Checker
                     return union.Types.Count > 0;
                 default:
                     return false;
+            }
+        }
+
+        static void CollectConstructableMembers(TsType raw, List<ConstructorType> collected)
+        {
+            var type = TypeRelations.Materialize(raw);
+            switch (type)
+            {
+                case ConstructorType constructor:
+                    collected.Add(constructor);
+                    break;
+                case ObjectType { ConstructSignatures.Count: > 0 } objectType:
+                    collected.AddRange(objectType.ConstructSignatures);
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectConstructableMembers(member, collected);
+                    }
+
+                    break;
             }
         }
     }

@@ -4845,6 +4845,70 @@ public sealed class TypeResolver
             List<IndexSignatureType>? indexSignatures = null;
             List<FunctionType>? callSignatures = null;
             List<ConstructorType>? constructSignatures = null;
+            void AddObjectHeritage(ObjectType baseType, bool combineDuplicateProperties)
+            {
+                var baseProperties = baseType.Properties;
+                if (baseProperties.Count > 0 && properties is null)
+                {
+                    properties = new List<TsProperty>(baseProperties.Count + declaration.Members.Count);
+                }
+
+                for (var propertyIndex = 0; propertyIndex < baseProperties.Count; propertyIndex++)
+                {
+                    var baseProperty = baseProperties[propertyIndex];
+                    if (combineDuplicateProperties && properties is not null)
+                    {
+                        var existingIndex = FindPropertyIndex(properties, baseProperty.Name);
+                        if (existingIndex >= 0)
+                        {
+                            var existing = properties[existingIndex];
+                            var combinedType = ReferenceEquals(existing.Type, baseProperty.Type)
+                                ? existing.Type
+                                : IntersectionType.CreateNormalized([existing.Type, baseProperty.Type]);
+                            AddOrReplaceProperty(
+                                properties,
+                                baseProperty.Name,
+                                combinedType,
+                                existing.IsOptional && baseProperty.IsOptional,
+                                existing.IsReadonly && baseProperty.IsReadonly,
+                                existing.CheckFlags,
+                                existing.DeclarationName,
+                                existing.NameSpan,
+                                existing.TypeSpan,
+                                declaration: existing.Declaration);
+                            continue;
+                        }
+                    }
+
+                    AddOrReplaceProperty(
+                        properties!,
+                        baseProperty.Name,
+                        baseProperty.Type,
+                        baseProperty.IsOptional,
+                        baseProperty.IsReadonly,
+                        baseProperty.CheckFlags,
+                        baseProperty.DeclarationName,
+                        baseProperty.NameSpan,
+                        baseProperty.TypeSpan,
+                        declaration: baseProperty.Declaration);
+                }
+
+                if (baseType.IndexSignatures.Count > 0)
+                {
+                    (indexSignatures ??= new List<IndexSignatureType>(baseType.IndexSignatures.Count)).AddRange(baseType.IndexSignatures);
+                }
+
+                if (baseType.CallSignatures.Count > 0)
+                {
+                    (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
+                }
+
+                if (baseType.ConstructSignatures.Count > 0)
+                {
+                    (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
+                }
+            }
+
             for (var clauseIndex = 0; clauseIndex < declaration.HeritageClauses.Count; clauseIndex++)
             {
                 var clause = declaration.HeritageClauses[clauseIndex];
@@ -4859,40 +4923,22 @@ public sealed class TypeResolver
                     var resolvedBase = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
                     if (resolvedBase is ObjectType baseType)
                     {
-                        if (baseType.Properties.Count > 0 && properties is null)
+                        AddObjectHeritage(baseType, combineDuplicateProperties: false);
+                    }
+                    else if (resolvedBase is IntersectionType baseIntersection)
+                    {
+                        foreach (var rawBasePart in baseIntersection.Types)
                         {
-                            properties = new List<TsProperty>(baseType.Properties.Count + declaration.Members.Count);
-                        }
-
-                        for (var propertyIndex = 0; propertyIndex < baseType.Properties.Count; propertyIndex++)
-                        {
-                            var baseProperty = baseType.Properties[propertyIndex];
-                            AddOrReplaceProperty(
-                                properties!,
-                                baseProperty.Name,
-                                baseProperty.Type,
-                                baseProperty.IsOptional,
-                                baseProperty.IsReadonly,
-                                baseProperty.CheckFlags,
-                                baseProperty.DeclarationName,
-                                baseProperty.NameSpan,
-                                baseProperty.TypeSpan,
-                                declaration: baseProperty.Declaration);
-                        }
-
-                        if (baseType.IndexSignatures.Count > 0)
-                        {
-                            (indexSignatures ??= new List<IndexSignatureType>(baseType.IndexSignatures.Count)).AddRange(baseType.IndexSignatures);
-                        }
-
-                        if (baseType.CallSignatures.Count > 0)
-                        {
-                            (callSignatures ??= new List<FunctionType>(baseType.CallSignatures.Count)).AddRange(baseType.CallSignatures);
-                        }
-
-                        if (baseType.ConstructSignatures.Count > 0)
-                        {
-                            (constructSignatures ??= new List<ConstructorType>(baseType.ConstructSignatures.Count)).AddRange(baseType.ConstructSignatures);
+                            var basePart = MaterializeHeritageBase(TypeRelations.Materialize(rawBasePart));
+                            if (basePart is ObjectType partObject)
+                            {
+                                AddObjectHeritage(partObject, combineDuplicateProperties: true);
+                            }
+                            else if (basePart is ArrayType partArray)
+                            {
+                                properties ??= new List<TsProperty>(declaration.Members.Count + 1);
+                                AddArrayHeritageMembers(partArray, properties);
+                            }
                         }
                     }
                     else if (resolvedBase is ArrayType arrayType)
@@ -8501,21 +8547,13 @@ public sealed class TypeResolver
     private static bool TryExtractHeritageInstanceType(TsType? type, IReadOnlyList<TsType> arguments, out TsType instanceType)
     {
         type = type is null ? null : TypeRelations.Materialize(type);
-        if (type is ConstructorType constructor)
+        if (type is not null && TryGetConstructSignature(type, out var typeParameters, out var signatureInstance))
         {
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
             // internal/checker/checker.go instantiateTypeWithAlias / mapper.go newTypeMapper
             // maps declared type parameters by identity to type arguments.
-            var mapper = CreateTypeParameterMapper(constructor.TypeParameters, arguments);
-            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapper));
-            return true;
-        }
-
-        if (type is ObjectType { ConstructSignatures.Count: > 0 } constructable)
-        {
-            var signature = constructable.ConstructSignatures[0];
-            var mapper = CreateTypeParameterMapper(signature.TypeParameters, arguments);
-            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(signature.InstanceType, mapper));
+            var mapper = CreateTypeParameterMapper(typeParameters, arguments);
+            instanceType = TypeRelations.Materialize(TypeRelations.Substitute(signatureInstance, mapper));
             return true;
         }
 
@@ -8525,6 +8563,40 @@ public sealed class TypeResolver
             return true;
         }
 
+        instanceType = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool TryGetConstructSignature(
+        TsType rawType,
+        out IReadOnlyList<TypeParameterType> typeParameters,
+        out TsType instanceType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case ConstructorType constructor:
+                typeParameters = constructor.TypeParameters;
+                instanceType = constructor.InstanceType;
+                return true;
+            case ObjectType { ConstructSignatures.Count: > 0 } constructable:
+                var signature = constructable.ConstructSignatures[0];
+                typeParameters = signature.TypeParameters;
+                instanceType = signature.InstanceType;
+                return true;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetConstructSignature(member, out typeParameters, out instanceType))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+        }
+
+        typeParameters = [];
         instanceType = PrimitiveType.Any;
         return false;
     }
@@ -8548,6 +8620,19 @@ public sealed class TypeResolver
         }
 
         return TypeMapper.Create(sources, targets);
+    }
+
+    private static int FindPropertyIndex(List<TsProperty> properties, string name)
+    {
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (properties[i].Name == name)
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private static void AddOrReplaceProperty(
