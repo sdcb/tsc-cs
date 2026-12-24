@@ -738,8 +738,16 @@ public sealed partial class JavaScriptEmitter
                 EmitDeferredClassPostStatements();
                 break;
             case EnumDeclarationSyntax enumDeclaration when (enumDeclaration.Modifiers & SyntaxModifiers.Export) != 0:
-                WriteEnumDeclaration(enumDeclaration, suppressExport: true);
-                EmitAttachedExports(plan, enumDeclaration);
+                var integratesEnumExport = TryGetDirectCommonJsEnumExport(plan, enumDeclaration, out var commonJsExportName);
+                WriteEnumDeclaration(
+                    enumDeclaration,
+                    suppressExport: true,
+                    commonJsExportName: integratesEnumExport ? commonJsExportName : null);
+                if (!integratesEnumExport)
+                {
+                    EmitAttachedExports(plan, enumDeclaration);
+                }
+
                 break;
             default:
                 EmitStatement(statement);
@@ -1102,6 +1110,30 @@ public sealed partial class JavaScriptEmitter
                 _writer.WriteLine(";");
             }
         }
+    }
+
+    private static bool TryGetDirectCommonJsEnumExport(
+        CjsModulePlan plan,
+        EnumDeclarationSyntax declaration,
+        out string exportName)
+    {
+        exportName = string.Empty;
+        if (!plan.AttachedExports.TryGetValue(declaration, out var exports) || exports.Count != 1)
+        {
+            return false;
+        }
+
+        var export = exports[0];
+        if (export.ExportNameIsStringLiteral ||
+            export.GetterExpression is not null ||
+            export.SimpleExpression != declaration.Name.Value ||
+            export.ExportName != declaration.Name.Value)
+        {
+            return false;
+        }
+
+        exportName = export.ExportName;
+        return true;
     }
 
     private void EmitDeferredClassPostStatements()

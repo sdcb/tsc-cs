@@ -661,7 +661,8 @@ public sealed partial class JavaScriptEmitter
     private void WriteEnumDeclaration(
         EnumDeclarationSyntax declaration,
         bool suppressExport = false,
-        string? namespaceContainer = null)
+        string? namespaceContainer = null,
+        string? commonJsExportName = null)
     {
         if ((declaration.Modifiers & SyntaxModifiers.Const) != 0 && !_options.PreserveConstEnums)
         {
@@ -798,6 +799,13 @@ public sealed partial class JavaScriptEmitter
         {
             WriteIdentifier(declaration.Name);
             _writer.Write(" || (");
+            if (commonJsExportName is not null)
+            {
+                _writer.Write("exports.");
+                _writer.Write(commonJsExportName);
+                _writer.Write(" = ");
+            }
+
             WriteIdentifier(declaration.Name);
             _writer.WriteLine(" = {}));");
         }
