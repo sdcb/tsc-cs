@@ -5444,6 +5444,12 @@ public sealed partial class Checker
                 expression = parenthesized.Expression;
             }
 
+            if (expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken } comma)
+            {
+                expression = comma.Right;
+                continue;
+            }
+
             ValueSymbol? root = null;
             if (expression is IdentifierExpressionSyntax identifier &&
                 TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
