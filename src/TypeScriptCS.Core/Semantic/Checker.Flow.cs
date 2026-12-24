@@ -1124,6 +1124,19 @@ public sealed partial class Checker
 
     private void ReportSyntacticTruthiness(ExpressionSyntax expression)
     {
+        if (TryGetConstantEnumMemberTruthiness(expression, out var enumTruthy))
+        {
+            if (_reportedConstantEnumConditions.Add((expression.Span.Start, expression.Span.Length)))
+            {
+                Report(
+                    expression.Span,
+                    2845,
+                    DiagnosticMessages.Format(2845, enumTruthy ? "true" : "false"));
+            }
+
+            return;
+        }
+
         var semantics = GetSyntacticTruthiness(expression);
         if (semantics == SyntacticTruthiness.Always)
         {
@@ -1133,6 +1146,40 @@ public sealed partial class Checker
         {
             Report(expression.Span, 2873, DiagnosticMessages.Format(2873));
         }
+    }
+
+    private bool TryGetConstantEnumMemberTruthiness(ExpressionSyntax expression, out bool isTruthy)
+    {
+        while (true)
+        {
+            expression = expression switch
+            {
+                ParenthesizedExpressionSyntax parenthesized => parenthesized.Expression,
+                AsExpressionSyntax assertion => assertion.Expression,
+                TypeAssertionExpressionSyntax assertion => assertion.Expression,
+                NonNullExpressionSyntax nonNull => nonNull.Expression,
+                _ => expression,
+            };
+            if (expression is not (ParenthesizedExpressionSyntax or AsExpressionSyntax or TypeAssertionExpressionSyntax or NonNullExpressionSyntax))
+            {
+                break;
+            }
+        }
+
+        if (expression is PropertyAccessExpressionSyntax
+            {
+                Expression: IdentifierExpressionSyntax enumIdentifier,
+                Name: var member,
+            } &&
+            _types.TryGetValue(enumIdentifier.Value, out var enumTypeSymbol) &&
+            enumTypeSymbol is EnumSymbol enumSymbol &&
+            _resolver.TryGetEnumMemberTruthiness(enumSymbol, member.Value, out isTruthy))
+        {
+            return true;
+        }
+
+        isTruthy = false;
+        return false;
     }
 
     private SyntacticTruthiness GetSyntacticTruthiness(ExpressionSyntax expression)

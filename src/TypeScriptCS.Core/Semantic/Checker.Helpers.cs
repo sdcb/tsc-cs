@@ -3129,12 +3129,13 @@ public sealed partial class Checker
             return false;
         }
 
-        void CheckProperty(int index, string name, ExpressionSyntax valueExpression, TextSpan nameSpan)
+        void CheckProperty(int index, NameSyntax propertyName, ExpressionSyntax valueExpression, TextSpan nameSpan)
         {
+            var name = GetPropertyName(propertyName);
             var targetProperty = context?.Properties.FirstOrDefault(property => property.Name == name);
             var targetType = targetProperty is not null
                 ? GetContextualPropertyType(targetProperty)
-                : context?.GetIndexValueType(PrimitiveType.String) ?? context?.IndexValueType;
+                : context is null ? null : GetContextualIndexValueType(context, propertyName);
             var validationType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
                 : targetType;
@@ -3211,7 +3212,7 @@ public sealed partial class Checker
             }
             else if (context is not null)
             {
-                if (reportMemberErrors)
+                if (reportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
                 {
                     Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, context.DisplayName));
                     hadError = true;
@@ -3228,7 +3229,7 @@ public sealed partial class Checker
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
-                    CheckProperty(elementIndex, GetPropertyName(property.Name), property.Initializer, property.Name.Span);
+                    CheckProperty(elementIndex, property.Name, property.Initializer, property.Name.Span);
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = ResolveIdentifierForProperty(shorthand.Name);
@@ -3976,6 +3977,55 @@ public sealed partial class Checker
         ComputedPropertyNameSyntax computed when computed.Expression is LiteralExpressionSyntax literal => Unquote(literal.Text ?? string.Empty),
         _ => Unquote(name.Value),
     };
+
+    private static TsType? GetContextualIndexValueType(ObjectType context, NameSyntax propertyName)
+    {
+        var keyType = GetContextualPropertyKeyType(propertyName);
+        var indexType = context.GetIndexValueType(keyType);
+        if (indexType is null && keyType == PrimitiveType.Number)
+        {
+            indexType = context.GetIndexValueType(PrimitiveType.String);
+        }
+
+        return indexType;
+    }
+
+    private static bool SuppressComputedExcessPropertyReport(NameSyntax propertyName) =>
+        propertyName is ComputedPropertyNameSyntax { Expression: not LiteralExpressionSyntax };
+
+    private static TsType GetContextualPropertyKeyType(NameSyntax propertyName)
+    {
+        if (propertyName is ComputedPropertyNameSyntax computed)
+        {
+            if (computed.Expression is LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteral })
+            {
+                return PrimitiveType.Number;
+            }
+
+            return PrimitiveType.String;
+        }
+
+        var name = GetPropertyName(propertyName);
+        if (name.Length > 0 && (name[0] != '-' || name.Length > 1))
+        {
+            var allDigits = true;
+            for (var i = name[0] == '-' ? 1 : 0; i < name.Length; i++)
+            {
+                if (!char.IsDigit(name[i]))
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+
+            if (allDigits)
+            {
+                return PrimitiveType.Number;
+            }
+        }
+
+        return PrimitiveType.String;
+    }
 
     private enum JsxReferenceKind
     {

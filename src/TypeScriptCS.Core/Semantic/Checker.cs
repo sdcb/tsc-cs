@@ -109,6 +109,7 @@ public sealed partial class Checker
     private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<TsProperty>> _classStaticMemberCache = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
@@ -3124,11 +3125,24 @@ public sealed partial class Checker
         {
             _flow = _flow.Clone();
             var collectionType = TypeRelations.Materialize(CheckExpression(forOfStatement.Expression));
+            var isIterable = collectionType is ArrayType or TupleType ||
+                collectionType is PrimitiveType { DisplayName: "string" } ||
+                collectionType is LiteralType { BaseType.DisplayName: "string" } ||
+                TryGetIterableElementType(collectionType, out _);
+            if (!isIterable && IsDefinitelyNonIterableForOfType(collectionType))
+            {
+                Report(
+                    forOfStatement.Expression.Span,
+                    2488,
+                    DiagnosticMessages.Format(2488, collectionType.DisplayName));
+            }
+
             var elementType = collectionType switch
             {
                 ArrayType array => array.ElementType,
                 TupleType tuple when tuple.ElementTypes.Count > 0 => new UnionType(tuple.ElementTypes),
                 PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
+                LiteralType { BaseType.DisplayName: "string" } => PrimitiveType.String,
                 _ when TryGetIterableElementType(collectionType, out var iterableElement) => iterableElement,
                 _ => PrimitiveType.Any,
             };
@@ -10382,6 +10396,20 @@ public sealed partial class Checker
         return false;
     }
 
+    private static bool IsDefinitelyNonIterableForOfType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ErrorType or PrimitiveType { IsAny: true } => false,
+            PrimitiveType { DisplayName: "string" or "unknown" or "any" } => false,
+            PrimitiveType => true,
+            LiteralType literal => literal.BaseType.DisplayName != "string",
+            UnionType union when union.Types.Count > 0 => union.Types.All(IsDefinitelyNonIterableForOfType),
+            _ => false,
+        };
+    }
+
     private static bool IsIterableMappedTarget(TsType rawTarget)
     {
         var target = TypeRelations.Materialize(rawTarget);
@@ -11295,17 +11323,20 @@ public sealed partial class Checker
         foreach (var element in literal.Properties)
         {
             string? name = null;
+            NameSyntax? propertyName = null;
             ExpressionSyntax? initializer = null;
             TextSpan nameSpan;
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
                     name = GetPropertyName(property.Name);
+                    propertyName = property.Name;
                     initializer = property.Initializer;
                     nameSpan = property.Name.Span;
                     break;
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     name = shorthand.Name.Value;
+                    propertyName = shorthand.Name;
                     nameSpan = shorthand.Name.Span;
                     break;
                 default:
@@ -11327,7 +11358,7 @@ public sealed partial class Checker
             var targetProperty = target.Properties.FirstOrDefault(property => property.Name == name);
             var targetType = targetProperty is not null
                 ? GetAssignablePropertyType(targetProperty)
-                : target.GetIndexValueType(PrimitiveType.String) ?? target.IndexValueType;
+                : propertyName is null ? null : GetContextualIndexValueType(target, propertyName);
             if (targetProperty is not null)
             {
                 if (targetType is not null && !TypeRelations.IsAssignableTo(sourceProperty.Type, targetType))
@@ -11364,8 +11395,11 @@ public sealed partial class Checker
             }
             else
             {
-                Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, target.DisplayName));
-                hadError = true;
+                if (propertyName is null || !SuppressComputedExcessPropertyReport(propertyName))
+                {
+                    Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, target.DisplayName));
+                    hadError = true;
+                }
             }
         }
 

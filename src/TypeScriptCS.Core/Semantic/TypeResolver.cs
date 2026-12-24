@@ -6784,13 +6784,15 @@ public sealed class TypeResolver
         String,
     }
 
-    private readonly record struct EnumMemberConstant(EnumMemberConstantKind Kind, double Number)
+    private readonly record struct EnumMemberConstant(EnumMemberConstantKind Kind, double Number, bool? Truthiness = null)
     {
         public static EnumMemberConstant Unknown => new(EnumMemberConstantKind.Unknown, 0);
 
-        public static EnumMemberConstant FromNumber(double value) => new(EnumMemberConstantKind.Number, value);
+        public static EnumMemberConstant FromNumber(double value) =>
+            new(EnumMemberConstantKind.Number, value, value != 0 && !double.IsNaN(value));
 
-        public static EnumMemberConstant FromString() => new(EnumMemberConstantKind.String, 0);
+        public static EnumMemberConstant FromString(string? value = null) =>
+            new(EnumMemberConstantKind.String, 0, value is null ? null : value.Length != 0);
     }
 
     private sealed record EnumMemberInfo(string Name, EnumMemberConstant Constant);
@@ -6804,6 +6806,30 @@ public sealed class TypeResolver
     {
         var member = GetEnumMembers(symbol).FirstOrDefault(candidate => candidate.Name == memberName);
         return member is null ? GetEnumType(symbol) : BuildEnumValueMemberType((EnumType)symbol.Type, symbol.Name, member);
+    }
+
+    internal bool TryGetEnumMemberTruthiness(EnumSymbol symbol, string memberName, out bool isTruthy)
+    {
+        foreach (var declaration in symbol.AllDeclarations)
+        {
+            if ((declaration.Modifiers & SyntaxModifiers.Declare) != 0 &&
+                declaration.Members.Any(member =>
+                    UnquotePropertyName(member.Name.Value) == memberName && member.Initializer is null))
+            {
+                isTruthy = false;
+                return false;
+            }
+        }
+
+        var member = GetEnumMembers(symbol).FirstOrDefault(candidate => candidate.Name == memberName);
+        if (member?.Constant.Truthiness is { } truthiness)
+        {
+            isTruthy = truthiness;
+            return true;
+        }
+
+        isTruthy = false;
+        return false;
     }
 
     private TsType GetEnumType(EnumSymbol symbol)
@@ -6909,8 +6935,8 @@ public sealed class TypeResolver
             case LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } literal
                 when TryParseEnumMemberNumber(literal.Text, out var numericValue):
                 return EnumMemberConstant.FromNumber(numericValue);
-            case LiteralExpressionSyntax { Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral }:
-                return EnumMemberConstant.FromString();
+            case LiteralExpressionSyntax literal when literal.Kind is SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral:
+                return EnumMemberConstant.FromString(literal.CookedValue);
             case TemplateExpressionSyntax template:
                 return template.Spans.All(span => EvaluateEnumMemberConstant(span.Expression, known).Kind != EnumMemberConstantKind.Unknown)
                     ? EnumMemberConstant.FromString()
@@ -6949,7 +6975,9 @@ public sealed class TypeResolver
                 if (binary.OperatorToken == SyntaxKind.PlusToken &&
                     (left.Kind == EnumMemberConstantKind.String || right.Kind == EnumMemberConstantKind.String))
                 {
-                    return EnumMemberConstant.FromString();
+                    var leftString = left.Kind == EnumMemberConstantKind.String ? left.Truthiness : null;
+                    var rightString = right.Kind == EnumMemberConstantKind.String ? right.Truthiness : null;
+                    return EnumMemberConstant.FromString(leftString == true || rightString == true ? "x" : null);
                 }
 
                 if (left.Kind != EnumMemberConstantKind.Number || right.Kind != EnumMemberConstantKind.Number)
@@ -6982,9 +7010,10 @@ public sealed class TypeResolver
                     return EnumMemberConstant.Unknown;
                 }
 
-                var isTruthy = condition.Kind == EnumMemberConstantKind.String
-                    ? true
-                    : condition.Number != 0 && !double.IsNaN(condition.Number);
+                var isTruthy = condition.Truthiness ??
+                    (condition.Kind == EnumMemberConstantKind.String
+                        ? true
+                        : condition.Number != 0 && !double.IsNaN(condition.Number));
                 return EvaluateEnumMemberConstant(isTruthy ? conditional.WhenTrue : conditional.WhenFalse, known);
             default:
                 return EnumMemberConstant.Unknown;
