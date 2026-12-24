@@ -2436,13 +2436,7 @@ public sealed class TypeResolver
 
                 if (_values.TryGetValue(identifier.Value, out var valueSymbol))
                 {
-                    if (!valueSymbol.IsTypeResolved && _resolveValueType is not null)
-                    {
-                        valueSymbol.IsTypeResolved = true;
-                        _resolveValueType(valueSymbol);
-                    }
-
-                    return valueSymbol.Type;
+                    return ResolveValueTypeForInference(valueSymbol);
                 }
 
                 if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
@@ -2609,13 +2603,7 @@ public sealed class TypeResolver
                     }
                     else if (_values.TryGetValue(shorthand.Name.Value, out var valueSymbol))
                     {
-                        if (!valueSymbol.IsTypeResolved && _resolveValueType is not null)
-                        {
-                            valueSymbol.IsTypeResolved = true;
-                            _resolveValueType(valueSymbol);
-                        }
-
-                        shorthandType = valueSymbol.Type;
+                        shorthandType = ResolveValueTypeForInference(valueSymbol);
                     }
                     else if (_libraries is not null && _libraries.TryGetValue(shorthand.Name.Value, out var libraryValue))
                     {
@@ -2645,13 +2633,7 @@ public sealed class TypeResolver
             }
             else if (_values.TryGetValue(identifier.Value, out var valueSymbol))
             {
-                if (!valueSymbol.IsTypeResolved && _resolveValueType is not null)
-                {
-                    valueSymbol.IsTypeResolved = true;
-                    _resolveValueType(valueSymbol);
-                }
-
-                callee = valueSymbol.Type;
+                callee = ResolveValueTypeForInference(valueSymbol);
             }
             else if (_libraries is not null && _libraries.TryGetValue(identifier.Value, out var libraryValue))
             {
@@ -4678,13 +4660,7 @@ public sealed class TypeResolver
 
         if (LocalValueLookup?.Invoke(name) is { } localValue)
         {
-            if (!localValue.IsTypeResolved && _resolveValueType is not null)
-            {
-                localValue.IsTypeResolved = true;
-                _resolveValueType(localValue);
-            }
-
-            return localValue.Type;
+            return ResolveValueTypeForInference(localValue);
         }
 
         ValueSymbol? value = null;
@@ -4843,13 +4819,7 @@ public sealed class TypeResolver
     {
         if (LocalValueLookup?.Invoke(name) is { } localValue)
         {
-            if (!localValue.IsTypeResolved && _resolveValueType is not null)
-            {
-                localValue.IsTypeResolved = true;
-                _resolveValueType(localValue);
-            }
-
-            type = localValue.Type;
+            type = ResolveValueTypeForInference(localValue);
             return true;
         }
 
@@ -4861,6 +4831,19 @@ public sealed class TypeResolver
 
         type = ErrorType.Instance;
         return false;
+    }
+
+    private TsType ResolveValueTypeForInference(ValueSymbol symbol)
+    {
+        // ResolveValueForTypeQuery owns the IsTypeResolved transition through
+        // ResolveValueSymbolType. Marking the symbol resolved before invoking the callback
+        // skips resolution of imported class values reached from field/type-query inference.
+        if (!symbol.IsTypeResolved && _resolveValueType is not null)
+        {
+            return _resolveValueType(symbol);
+        }
+
+        return symbol.Type;
     }
 
     private bool TryGetNamespaceType(string rootName, out ModuleNamespaceType namespaceType, out bool alreadyReported)
