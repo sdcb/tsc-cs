@@ -13,13 +13,14 @@ public static class CompilerOptionValidator
     public static IReadOnlyList<Diagnostic> Validate(CompilerProject project)
     {
         var options = project.Options;
-        var locator = new OptionSpanLocator(project);
+        OptionSpanLocator? locator = null;
+        OptionSpanLocator GetLocator() => locator ??= new OptionSpanLocator(project);
         var diagnostics = new List<Diagnostic>();
 
         void Report(int code, TextSpan span, params object?[] args)
         {
             diagnostics.Add(new Diagnostic(
-                locator.FilePath,
+                GetLocator().FilePath,
                 span,
                 DiagnosticSeverity.Error,
                 code,
@@ -28,12 +29,12 @@ public static class CompilerOptionValidator
 
         void ReportOption(int code, string optionName, params object?[] args)
         {
-            Report(code, locator.GetKeySpan(optionName), args);
+            Report(code, GetLocator().GetKeySpan(optionName), args);
         }
 
         void ReportOptionValue(int code, string optionName, params object?[] args)
         {
-            Report(code, locator.GetValueSpan(optionName), args);
+            Report(code, GetLocator().GetValueSpan(optionName), args);
         }
 
         void ReportRemoved(string optionName, string? value)
@@ -101,17 +102,17 @@ public static class CompilerOptionValidator
             (options.EffectiveIsolatedModules || options.EffectiveVerbatimModuleSyntax))
         {
             var flagName = options.EffectiveVerbatimModuleSyntax ? "verbatimModuleSyntax" : "isolatedModules";
-            Report(5091, locator.GetKeySpan(flagName), flagName);
+            Report(5091, GetLocator().GetKeySpan(flagName), flagName);
         }
 
         if (options.SourceMap && options.InlineSourceMap)
         {
-            Report(5053, locator.GetFirstKeySpan("sourceMap", "inlineSourceMap"), "sourceMap", "inlineSourceMap");
+            Report(5053, GetLocator().GetFirstKeySpan("sourceMap", "inlineSourceMap"), "sourceMap", "inlineSourceMap");
         }
 
         if (options.InlineSourceMap && !string.IsNullOrEmpty(options.MapRoot))
         {
-            Report(5053, locator.GetFirstKeySpan("mapRoot", "inlineSourceMap"), "mapRoot", "inlineSourceMap");
+            Report(5053, GetLocator().GetFirstKeySpan("mapRoot", "inlineSourceMap"), "mapRoot", "inlineSourceMap");
         }
 
         if (!options.SourceMap && !options.InlineSourceMap)
@@ -201,13 +202,13 @@ public static class CompilerOptionValidator
         if (!string.IsNullOrEmpty(options.JsxFactory) &&
             !IsIdentifierOrQualifiedName(options.JsxFactory))
         {
-            Report(5067, locator.GetValueSpan("jsxFactory"), options.JsxFactory);
+            Report(5067, GetLocator().GetValueSpan("jsxFactory"), options.JsxFactory);
         }
 
         if (!string.IsNullOrEmpty(options.JsxFragmentFactory) &&
             !IsIdentifierOrQualifiedName(options.JsxFragmentFactory))
         {
-            Report(18035, locator.GetValueSpan("jsxFragmentFactory"), options.JsxFragmentFactory);
+            Report(18035, GetLocator().GetValueSpan("jsxFragmentFactory"), options.JsxFragmentFactory);
         }
 
         diagnostics.Sort(static (left, right) =>
