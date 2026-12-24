@@ -139,6 +139,17 @@ public sealed partial class Compiler
             : ModuleGraph.GetReferencedLibraries(graph.Modules);
         var libraries = new BundledLibraryLoader(options, referencedLibraries);
         var resolveLibrariesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
+
+        // `@ts-expect-error`/`@ts-ignore` can suppress grammar diagnostics (for example Lit's
+        // expected `accessor`/`declare` conflict). Strip those before classifying syntax-error
+        // modules or capturing ProgramDiagnosticState during BindModules; otherwise one expected
+        // parser error would disable semantic checking and runtime export elision for every file
+        // in the program. A final pass after checking still suppresses binder/checker diagnostics.
+        foreach (var module in graph.Modules)
+        {
+            module.Diagnostics.RemoveSuppressedByComments(module.Source);
+        }
+
         var parseDiagnosticCounts = graph.Modules.ToDictionary(static module => module, static module => module.Diagnostics.Count);
         var syntaxErrorModules = graph.Modules
             .Where(module => module.Diagnostics.Diagnostics.Any(static diagnostic =>
