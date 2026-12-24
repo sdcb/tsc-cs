@@ -447,6 +447,261 @@ public sealed partial class Checker
         return hasPreservable;
     }
 
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+    // checkAndAggregateReturnExpressionTypes, getReturnTypeFromBody, and getWidenedType.
+    // Return expressions are collected before any widening. A single unit return widens
+    // unless the contextual return supplies a matching literal context, while a union of
+    // return paths preserves its fresh literal members. Composite values still widen.
+    private TsType FinalizeInferredReturnType(
+        ReturnTypeCollector collector,
+        bool hasReachableEnd,
+        TsType? contextualReturnType,
+        bool isAsync,
+        bool inferNeverForUnreachableEnd)
+    {
+        var hasReturnWithNoExpression = hasReachableEnd || collector.HasBareReturn;
+        TsType inferredReturnType;
+        if (collector.Types.Count == 0)
+        {
+            if (!hasReturnWithNoExpression && inferNeverForUnreachableEnd)
+            {
+                inferredReturnType = PrimitiveType.Never;
+            }
+            else if (hasReturnWithNoExpression && ContextualReturnAllowsUndefined(contextualReturnType))
+            {
+                inferredReturnType = PrimitiveType.Undefined;
+            }
+            else
+            {
+                inferredReturnType = PrimitiveType.Void;
+            }
+        }
+        else
+        {
+            var preservedReturnTypes = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < collector.Expressions.Count && i < collector.Types.Count; i++)
+            {
+                if (IsConstAssertionExpression(collector.Expressions[i]))
+                {
+                    preservedReturnTypes.Add(collector.Types[i]);
+                    preservedReturnTypes.Add(TypeRelations.Materialize(collector.Types[i]));
+                }
+            }
+
+            var returnTypes = collector.Types;
+            if (StrictNullChecks && hasReturnWithNoExpression)
+            {
+                returnTypes = [.. returnTypes, PrimitiveType.Undefined];
+            }
+
+            var combinedReturnType = returnTypes.Count == 1
+                ? returnTypes[0]
+                : new UnionType(returnTypes);
+            inferredReturnType = WidenInferredReturnValueType(combinedReturnType, contextualReturnType, preservedReturnTypes);
+        }
+
+        return isAsync ? WrapPromiseType(inferredReturnType) : inferredReturnType;
+    }
+
+    private static bool ContextualReturnAllowsUndefined(TsType? rawType)
+    {
+        if (rawType is null)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "undefined" } => true,
+            UnionType union => union.Types.Any(ContextualReturnAllowsUndefined),
+            _ => false,
+        };
+    }
+
+    private static TsType WidenInferredReturnValueType(
+        TsType rawType,
+        TsType? contextualReturnType,
+        HashSet<TsType>? preservedReturnTypes = null)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (preservedReturnTypes is not null && preservedReturnTypes.Contains(type))
+        {
+            return type;
+        }
+
+        switch (type)
+        {
+            case LiteralType literal:
+                return literal.IsFresh && !ShouldPreserveInferredReturnLiteral(literal, contextualReturnType)
+                    ? literal.BaseType
+                    : literal;
+            case UnionType union:
+                if (union.Types.Count == 1)
+                {
+                    return WidenInferredReturnValueType(union.Types[0], contextualReturnType, preservedReturnTypes);
+                }
+
+                return WidenInferredReturnUnion(union, contextualReturnType, preservedReturnTypes);
+            case IntersectionType intersection:
+                return WidenInferredReturnIntersection(intersection, contextualReturnType, preservedReturnTypes);
+            default:
+                return contextualReturnType is not null && CanContextualizeInferredReturnComposite(contextualReturnType)
+                    ? type
+                    : WidenType(type);
+        }
+    }
+
+    private static TsType WidenInferredReturnUnion(
+        UnionType union,
+        TsType? contextualReturnType,
+        HashSet<TsType>? preservedReturnTypes)
+    {
+        if (union.Types.Count == 0)
+        {
+            return PrimitiveType.Never;
+        }
+
+        var hasStringPrimitive = false;
+        var hasNumberPrimitive = false;
+        var hasBigIntPrimitive = false;
+        var hasBooleanPrimitive = false;
+        var hasTrueLiteral = false;
+        var hasFalseLiteral = false;
+        foreach (var rawMember in union.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            switch (member)
+            {
+                case PrimitiveType primitive:
+                    hasStringPrimitive |= primitive.DisplayName == "string";
+                    hasNumberPrimitive |= primitive.DisplayName == "number";
+                    hasBigIntPrimitive |= primitive.DisplayName == "bigint";
+                    hasBooleanPrimitive |= primitive.DisplayName == "boolean";
+                    break;
+                case LiteralType literal when literal.BaseType.DisplayName == "boolean":
+                    hasTrueLiteral |= literal.DisplayName == "true";
+                    hasFalseLiteral |= literal.DisplayName == "false";
+                    break;
+            }
+        }
+
+        var collapseBooleanLiterals = hasBooleanPrimitive || hasTrueLiteral && hasFalseLiteral;
+        var widenedMembers = new List<TsType>(union.Types.Count);
+        var changed = false;
+        var addedBoolean = false;
+        foreach (var rawMember in union.Types)
+        {
+            var member = TypeRelations.Materialize(rawMember);
+            if (member is LiteralType literal)
+            {
+                if (literal.BaseType.DisplayName == "boolean" && collapseBooleanLiterals)
+                {
+                    changed = true;
+                    if (!addedBoolean)
+                    {
+                        widenedMembers.Add(PrimitiveType.Boolean);
+                        addedBoolean = true;
+                    }
+
+                    continue;
+                }
+
+                var matchingPrimitive =
+                    literal.BaseType.DisplayName == "string" && hasStringPrimitive ||
+                    literal.BaseType.DisplayName == "number" && hasNumberPrimitive ||
+                    literal.BaseType.DisplayName == "bigint" && hasBigIntPrimitive;
+                if (matchingPrimitive)
+                {
+                    changed = true;
+                    continue;
+                }
+
+                widenedMembers.Add(rawMember);
+                continue;
+            }
+
+            var widened = WidenInferredReturnValueType(member, contextualReturnType, preservedReturnTypes);
+            changed |= !ReferenceEquals(widened, member);
+            widenedMembers.Add(widened);
+        }
+
+        if (!changed)
+        {
+            return union;
+        }
+
+        return widenedMembers.Count == 0
+            ? PrimitiveType.Never
+            : CreateCollapsedUnion(widenedMembers);
+    }
+
+    private static TsType WidenInferredReturnIntersection(
+        IntersectionType intersection,
+        TsType? contextualReturnType,
+        HashSet<TsType>? preservedReturnTypes)
+    {
+        var members = intersection.Types
+            .Select(member => TypeRelations.Materialize(member) is LiteralType
+                ? member
+                : WidenInferredReturnValueType(member, contextualReturnType, preservedReturnTypes))
+            .ToArray();
+        if (members.Length == intersection.Types.Count)
+        {
+            var unchanged = true;
+            for (var i = 0; i < members.Length; i++)
+            {
+                unchanged &= ReferenceEquals(members[i], intersection.Types[i]);
+            }
+
+            if (unchanged)
+            {
+                return intersection;
+            }
+        }
+
+        var widened = IntersectionType.CreateNormalized(members);
+        if (widened is IntersectionType widenedIntersection)
+        {
+            widenedIntersection.AliasDisplayName = intersection.AliasDisplayName;
+        }
+
+        return widened;
+    }
+
+    private static bool CanContextualizeInferredReturnComposite(TsType rawContext) =>
+        TypeRelations.Materialize(rawContext) switch
+        {
+            ObjectType or ArrayType or TupleType or IntersectionType => true,
+            UnionType union => union.Types.Any(CanContextualizeInferredReturnComposite),
+            _ => false,
+        };
+
+    private static bool ShouldPreserveInferredReturnLiteral(LiteralType literal, TsType? rawContext)
+    {
+        if (rawContext is null)
+        {
+            return false;
+        }
+
+        var context = TypeRelations.Materialize(rawContext);
+        return context switch
+        {
+            LiteralType contextualLiteral => contextualLiteral.BaseType.DisplayName == literal.BaseType.DisplayName,
+            UnionType union => union.Types.Any(member => ShouldPreserveInferredReturnLiteral(literal, member)),
+            _ => IsEnumLiteralContext(context, literal) || ShouldPreserveLiteral(context),
+        };
+    }
+
+    private static bool IsConstAssertionExpression(ExpressionSyntax? expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression is AsExpressionSyntax assertion && IsConstAssertion(assertion);
+    }
+
     internal static TsType WidenType(TsType type) => WidenType(type, active: null);
 
     private static TsType WidenType(TsType type, HashSet<TsType>? active)
@@ -5600,11 +5855,11 @@ public sealed partial class Checker
         ReportFunctionBodyEnumScopeConflicts(body, methodScope);
         _hoistedDeclarationScopes.Push(hoisted);
         _typeEnvironments.Push(methodEnvironment);
-        List<TsType>? collectedReturnTypes = null;
+        ReturnTypeCollector? returnTypeCollector = null;
         if (collectInferredReturns)
         {
-            collectedReturnTypes = [];
-            _returnTypeCollectors.Push(collectedReturnTypes);
+            returnTypeCollector = new ReturnTypeCollector();
+            _returnTypeCollectors.Push(returnTypeCollector);
         }
 
         try
@@ -5660,26 +5915,12 @@ public sealed partial class Checker
                 return contextualReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any);
             }
 
-            if (collectedReturnTypes is { Count: > 0 })
-            {
-                var inferredReturnType = collectedReturnTypes.Count == 1
-                    ? collectedReturnTypes[0]
-                    : new UnionType(collectedReturnTypes);
-                return isAsync ? WrapPromiseType(WidenType(inferredReturnType)) : inferredReturnType;
-            }
-
-            // Upstream getReturnTypeFromBody: an unreachable end infers never; a reachable end
-            // without returns infers void (or undefined when contextual return allows it), with
-            // async methods wrapping the result in Promise.
-            var fallbackReturnType = bodyResult.Normals.Count == 0
-                ? PrimitiveType.Never
-                : contextualReturnType is not null &&
-                  ReturnTypeAllowsMissingValue(
-                      method.ReturnType,
-                      isAsync ? UnwrapAwaitType(contextualReturnType) : contextualReturnType)
-                    ? PrimitiveType.Undefined
-                    : PrimitiveType.Void;
-            return isAsync ? WrapPromiseType(fallbackReturnType) : fallbackReturnType;
+            return FinalizeInferredReturnType(
+                returnTypeCollector!,
+                hasReachableEnd: bodyResult.Normals.Count > 0,
+                contextualReturnType: contextualReturnType is null ? null : bodyReturnType,
+                isAsync: isAsync,
+                inferNeverForUnreachableEnd: true);
         }
         finally
         {

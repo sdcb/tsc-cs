@@ -101,7 +101,7 @@ public sealed partial class Checker
     private bool _currentReturnTypeIsContextual;
     private bool _currentReturnTypeWasInferred;
     private bool _hasReturnValue;
-    private readonly Stack<List<TsType>> _returnTypeCollectors = new();
+    private readonly Stack<ReturnTypeCollector> _returnTypeCollectors = new();
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
     private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes =
@@ -163,6 +163,15 @@ public sealed partial class Checker
     private int _onDemandCheckDepth;
 
     private readonly record struct PendingFunctionExpandoAssignment(string Name, TextSpan NameSpan, ExpressionSyntax Value);
+
+    private sealed class ReturnTypeCollector
+    {
+        public List<TsType> Types { get; } = [];
+
+        public List<ExpressionSyntax?> Expressions { get; } = [];
+
+        public bool HasBareReturn { get; set; }
+    }
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
         : this(sourceFile, diagnostics, libraries: null)
@@ -2058,8 +2067,12 @@ public sealed partial class Checker
     private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression, FunctionType? contextualType = null)
     {
         var outerEnvironment = CurrentTypeEnvironment;
-        CheckFunctionDeclaration(expression.Declaration, outerEnvironment, contextualType);
-        return ResolveFunctionSignature(expression.Declaration, out _, outerEnvironment, contextualType);
+        var inferredFunctionType = CheckFunctionDeclaration(
+            expression.Declaration,
+            outerEnvironment,
+            contextualType,
+            isFunctionExpression: true);
+        return inferredFunctionType ?? ResolveFunctionSignature(expression.Declaration, out _, outerEnvironment, contextualType);
     }
 
     private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
@@ -2534,16 +2547,17 @@ public sealed partial class Checker
         });
     }
 
-    private void CheckFunctionDeclaration(
+    private FunctionType? CheckFunctionDeclaration(
         FunctionDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
         FunctionType? contextualType = null,
         TsType? thisType = null,
-        bool isConstructor = false)
+        bool isConstructor = false,
+        bool isFunctionExpression = false)
     {
         if (declaration.Body is null)
         {
-            return;
+            return null;
         }
 
         var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
@@ -2717,11 +2731,11 @@ public sealed partial class Checker
         _currentAsyncReturnExpressionContext = isConstructor ? null : asyncReturnExpressionContext;
         _currentReturnTypeIsContextual = contextualReturnType is not null;
         _currentReturnTypeWasInferred = collectInferredReturns;
-        List<TsType>? collectedReturnTypes = null;
+        ReturnTypeCollector? returnTypeCollector = null;
         if (collectInferredReturns)
         {
-            collectedReturnTypes = [];
-            _returnTypeCollectors.Push(collectedReturnTypes);
+            returnTypeCollector = new ReturnTypeCollector();
+            _returnTypeCollectors.Push(returnTypeCollector);
         }
         _inGeneratorFunction = declaration.IsGenerator;
         _currentGeneratorHasReturnType = declaration.IsGenerator && declaration.ReturnType is not null;
@@ -2735,25 +2749,29 @@ public sealed partial class Checker
         _hasReturnValue = false;
         _functionNestingDepth++;
         _jumpContexts.Push(new JumpContext(JumpContextKind.FunctionBoundary));
+        FunctionType? checkedInferredFunctionType = null;
         try
         {
             var bodyResult = CheckBlockContents(declaration.Body);
             _flow = MergeStates(bodyResult.Normals) ?? new FlowState { IsUnreachable = true };
-            if (collectedReturnTypes is { Count: > 0 })
+            if (collectInferredReturns)
             {
-                var inferredReturnType = collectedReturnTypes.Count == 1
-                    ? collectedReturnTypes[0]
-                    : new UnionType(collectedReturnTypes);
-            inferredReturnType = CollapseSingleMemberUnion(inferredReturnType);
+                var inferredReturnType = FinalizeInferredReturnType(
+                    returnTypeCollector!,
+                    hasReachableEnd: bodyResult.Normals.Count > 0,
+                    contextualReturnType: contextualType is null ? null : bodyReturnType,
+                    isAsync: false,
+                    inferNeverForUnreachableEnd: isFunctionExpression);
+                checkedInferredFunctionType = new FunctionType(
+                    parameters.Parameters,
+                    inferredReturnType,
+                    parameters.Name,
+                    typeParameters: parameters.TypeParameters,
+                    typePredicate: parameters.TypePredicate,
+                    aliasDisplayName: parameters.AliasDisplayName);
                 if (inferredFunctionSymbol is not null)
                 {
-                    inferredFunctionSymbol.Type = new FunctionType(
-                        parameters.Parameters,
-                        inferredReturnType,
-                        parameters.Name,
-                        typeParameters: parameters.TypeParameters,
-                        typePredicate: parameters.TypePredicate,
-                        aliasDisplayName: parameters.AliasDisplayName);
+                    inferredFunctionSymbol.Type = checkedInferredFunctionType;
                     inferredFunctionSymbol.IsTypeResolved = true;
                 }
             }
@@ -2806,6 +2824,8 @@ public sealed partial class Checker
             PopBlockScopes();
             _localScopes.Pop();
         }
+
+        return checkedInferredFunctionType;
     }
 
     private static bool ReturnTypeAllowsMissingValue(TsType rawType)
@@ -4703,7 +4723,7 @@ public sealed partial class Checker
             {
                 if (_returnTypeCollectors.Count > 0)
                 {
-                    _returnTypeCollectors.Peek().Add(PrimitiveType.Undefined);
+                    _returnTypeCollectors.Peek().HasBareReturn = true;
                 }
 
                 ReportNoImplicitReturnForBareReturn(statement);
@@ -4756,7 +4776,9 @@ public sealed partial class Checker
         }
         if (_currentReturnTypeWasInferred && _returnTypeCollectors.Count > 0)
         {
-            _returnTypeCollectors.Peek().Add(expressionType is LiteralType ? WidenType(expressionType) : expressionType);
+            var collector = _returnTypeCollectors.Peek();
+            collector.Types.Add(expressionType);
+            collector.Expressions.Add(statement.Expression);
         }
 
         var matchesDeclaredReturn = IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, returnTargetType);
@@ -19402,11 +19424,11 @@ public sealed partial class Checker
             (allowUncontextualizedBlockReturnInference || contextualType?.ReturnType is not null) &&
             (!isAsync || contextualType?.ReturnType is not { IsAny: true });
         _currentReturnTypeWasInferred = collectInferredReturns;
-        List<TsType>? collectedReturnTypes = null;
+        ReturnTypeCollector? returnTypeCollector = null;
         if (collectInferredReturns)
         {
-            collectedReturnTypes = [];
-            _returnTypeCollectors.Push(collectedReturnTypes);
+            returnTypeCollector = new ReturnTypeCollector();
+            _returnTypeCollectors.Push(returnTypeCollector);
         }
         _inGeneratorFunction = false;
         _currentGeneratorHasReturnType = false;
@@ -19449,7 +19471,17 @@ public sealed partial class Checker
                 }
                 else
                 {
-                    returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
+                    if (declaredReturnType is not null)
+                    {
+                        returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
+                    }
+                    else
+                    {
+                        var inferredReturnType = IsConstAssertionExpression(bodyExpression)
+                            ? expressionType
+                            : WidenInferredReturnValueType(expressionType, contextualReturnType: null);
+                        returnType = isAsync ? WrapPromiseType(inferredReturnType) : inferredReturnType;
+                    }
                 }
             }
             else if (arrow.Body is BlockSyntax bodyBlock)
@@ -19502,14 +19534,20 @@ public sealed partial class Checker
                     }
                 }
 
-                var inferredBlockReturnType = collectedReturnTypes is { Count: > 0 }
-                    ? collectedReturnTypes.Count == 1
-                        ? collectedReturnTypes[0]
-                        : new UnionType(collectedReturnTypes)
-                    : null;
+                var reuseContextualAsyncReturnType =
+                    isAsync &&
+                    collectInferredReturns &&
+                    returnTypeCollector is { Types.Count: 0, HasBareReturn: false } &&
+                    contextualType?.ReturnType is not null &&
+                    !allowsMissingContextualAsyncReturn;
                 returnType = explicitReturnType ??
-                    (inferredBlockReturnType is not null
-                        ? isAsync ? WrapPromiseType(WidenType(inferredBlockReturnType)) : inferredBlockReturnType
+                    (collectInferredReturns && !reuseContextualAsyncReturnType
+                        ? FinalizeInferredReturnType(
+                            returnTypeCollector!,
+                            hasReachableEnd: bodyResult is { Normals.Count: > 0 },
+                            contextualReturnType: declaredReturnType is null ? null : bodyReturnType,
+                            isAsync: isAsync,
+                            inferNeverForUnreachableEnd: true)
                         : contextualType?.ReturnType ?? (isAsync ? WrapPromiseType(PrimitiveType.Any) : PrimitiveType.Any));
             }
             else
