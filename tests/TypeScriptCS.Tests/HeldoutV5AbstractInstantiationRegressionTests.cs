@@ -87,17 +87,41 @@ public sealed class HeldoutV5AbstractInstantiationRegressionTests
             diagnostics);
     }
 
-    private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)
+    [Fact]
+    public void AcceptsLiteralElementAssignmentInAbstractConstructorAtStrictMode()
     {
+        var diagnostics = CompileCheck("""
+            abstract class Schema<T> {
+              "~standard": { version: number };
+              constructor() {
+                this["~standard"] = { version: 1 };
+              }
+              identity(value: T): T {
+                return value;
+              }
+            }
+            """, strict: true);
+
+        Assert.Empty(diagnostics);
+    }
+
+    private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source, bool strict = false)
+    {
+        var compilerOptions = new Dictionary<string, object?>
+        {
+            ["target"] = "es2015",
+            ["noErrorTruncation"] = true,
+            ["skipDefaultLibCheck"] = true,
+            ["noEmit"] = true,
+        };
+        if (strict)
+        {
+            compilerOptions["strict"] = true;
+        }
+
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>
         {
-            ["compilerOptions"] = new Dictionary<string, object?>
-            {
-                ["target"] = "es2015",
-                ["noErrorTruncation"] = true,
-                ["skipDefaultLibCheck"] = true,
-                ["noEmit"] = true,
-            },
+            ["compilerOptions"] = compilerOptions,
             ["files"] = new[] { "index.ts" },
         });
         var directory = Path.Combine(Path.GetTempPath(), "typescriptcs-heldout-v5-abstract", Guid.NewGuid().ToString("N"));

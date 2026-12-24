@@ -1794,6 +1794,13 @@ public sealed partial class Checker
             return;
         }
 
+        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
+        {
+            CheckInstancePropertyInitialization(declaration, typeEnvironment);
+            return;
+        }
+
         CheckInstanceFieldInitializerScoping(declaration);
         CheckInstanceFieldInitializerPropertyAccesses(declaration);
 
@@ -1802,50 +1809,8 @@ public sealed partial class Checker
                 ? typeSymbol.Type
                 : null);
 
-        var assignedInConstructor = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
-        {
-            if (constructor.Body is not null)
-            {
-                CollectThisAssignments(constructor.Body, assignedInConstructor);
-            }
-        }
-
-        var typeEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
         TsType? staticThisType = null;
-        if (Strict)
-        {
-            foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
-            {
-                if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
-                    property.IsOptional ||
-                    property.HasExclamation ||
-                    property.Initializer is not null ||
-                    property.Type is null)
-                {
-                    continue;
-                }
-
-                var propertyType = TypeRelations.Materialize(_resolver.ResolveType(property.Type, typeEnvironment));
-                if (propertyType.IsAny || propertyType is PrimitiveType { DisplayName: "unknown" })
-                {
-                    continue;
-                }
-
-                if (ContainsUndefinedType(propertyType))
-                {
-                    continue;
-                }
-
-                var propertyName = Unquote(property.Name.Value);
-                if (assignedInConstructor.Contains(propertyName))
-                {
-                    continue;
-                }
-
-                Report(property.Name.Span, 2564, DiagnosticMessages.Format(2564, propertyName));
-            }
-        }
+        CheckInstancePropertyInitialization(declaration, typeEnvironment);
 
         CheckAbstractMemberImplementations(declaration);
 
@@ -2622,6 +2587,17 @@ public sealed partial class Checker
                 {
                     assigned.Add(propertyName);
                 }
+                else if (assignment.Left is ElementAccessExpressionSyntax
+                         {
+                             Expression: ThisExpressionSyntax,
+                             ArgumentExpression: LiteralExpressionSyntax
+                             {
+                                 Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                             } literal,
+                         })
+                {
+                    assigned.Add(literal.CookedValue);
+                }
 
                 CollectThisAssignments(assignment.Left, assigned);
                 CollectThisAssignments(assignment.Right, assigned);
@@ -2646,6 +2622,56 @@ public sealed partial class Checker
                 }
 
                 break;
+        }
+    }
+
+    private void CheckInstancePropertyInitialization(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> typeEnvironment)
+    {
+        var assignedInConstructor = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
+        {
+            if (constructor.Body is not null)
+            {
+                CollectThisAssignments(constructor.Body, assignedInConstructor);
+            }
+        }
+
+        if (!Strict)
+        {
+            return;
+        }
+
+        foreach (var property in declaration.Members.OfType<PropertyDeclarationSyntax>())
+        {
+            if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0 ||
+                property.IsOptional ||
+                property.HasExclamation ||
+                property.Initializer is not null ||
+                property.Type is null)
+            {
+                continue;
+            }
+
+            var propertyType = TypeRelations.Materialize(_resolver.ResolveType(property.Type, typeEnvironment));
+            if (propertyType.IsAny || propertyType is PrimitiveType { DisplayName: "unknown" })
+            {
+                continue;
+            }
+
+            if (ContainsUndefinedType(propertyType))
+            {
+                continue;
+            }
+
+            var propertyName = Unquote(property.Name.Value);
+            if (assignedInConstructor.Contains(propertyName))
+            {
+                continue;
+            }
+
+            Report(property.Name.Span, 2564, DiagnosticMessages.Format(2564, propertyName));
         }
     }
 
