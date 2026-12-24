@@ -1801,5 +1801,3 @@ if ($SelfTest) {
 
 $exitCode = Invoke-Benchmark
 exit $exitCode
-
-

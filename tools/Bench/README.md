@@ -153,5 +153,3 @@ unless `-KeepWork` is passed.
   small, the quiet threshold/wait is relaxed, or a measured quiet window was missed.
 - Recording tool hashes proves which binary produced a bundle; it does not make a
   noisy machine quiet or replace a final quiet-machine run.
-
-
