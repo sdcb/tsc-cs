@@ -7940,8 +7940,11 @@ public static class TypeRelations
             .Where(static property => TryGetNumericPropertyIndex(property.Name, out _))
             .ToArray();
         var numericIndex = target.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "number");
+        var stringIndex = target.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string");
+        var hasAnyStringIndex = stringIndex is not null && Materialize(stringIndex.ValueType).IsAny;
         var hasStructuralLength = target.Properties.Any(static property => property.Name == "length");
-        if (!isBuiltInArrayLike && !isDerivedArray && numericProperties.Length == 0 && numericIndex is null && !hasStructuralLength)
+        if (!isBuiltInArrayLike && !isDerivedArray && numericProperties.Length == 0 && numericIndex is null &&
+            !hasStructuralLength && !hasAnyStringIndex)
         {
             return false;
         }

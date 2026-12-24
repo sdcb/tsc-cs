@@ -1582,13 +1582,17 @@ internal sealed class InferenceConditionalType(
                 TupleType tuple => tuple.ElementTypes.Any(element => HasUnresolved(element, allowInfer, active, depth + 1)),
                 UnionType union => union.Types.Any(member => HasUnresolved(member, allowInfer, active, depth + 1)),
                 IntersectionType intersection => intersection.Types.Any(member => HasUnresolved(member, allowInfer, active, depth + 1)),
-                FunctionType function => HasUnresolved(function.ReturnType, allowInfer, active, depth + 1) ||
-                    function.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1)),
-                ConstructorType constructor => HasUnresolved(constructor.InstanceType, allowInfer, active, depth + 1) ||
-                    constructor.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1)),
-                ObjectType obj => obj.TypeArguments is { Count: > 0 } args && args.Values.Any(value => HasUnresolved(value, allowInfer, active, depth + 1)) ||
-                    (obj.Name is null && depth < 4 &&
-                        obj.Properties.Any(property => HasUnresolved(property.Type, allowInfer, active, depth + 1))),
+                FunctionType function => HasUnresolvedErasedCallSignature(
+                    EraseSourceSignatureTypeParameters(function),
+                    allowInfer,
+                    active,
+                    depth),
+                ConstructorType constructor => HasUnresolvedErasedConstructSignature(
+                    EraseSourceSignatureTypeParameters(constructor),
+                    allowInfer,
+                    active,
+                    depth),
+                ObjectType obj => HasUnresolvedObjectType(obj, allowInfer, active, depth),
                 _ => false,
             };
         }
@@ -1596,6 +1600,225 @@ internal sealed class InferenceConditionalType(
         {
             active.Remove(type);
         }
+    }
+
+    private static bool HasUnresolvedErasedCallSignature(
+        FunctionType function,
+        bool allowInfer,
+        HashSet<TsType> active,
+        int depth) =>
+        HasUnresolved(function.ReturnType, allowInfer, active, depth + 1) ||
+        function.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1));
+
+    private static bool HasUnresolvedErasedConstructSignature(
+        ConstructorType constructor,
+        bool allowInfer,
+        HashSet<TsType> active,
+        int depth) =>
+        HasUnresolved(constructor.InstanceType, allowInfer, active, depth + 1) ||
+        constructor.Parameters.Any(parameter => HasUnresolved(parameter.Type, allowInfer, active, depth + 1));
+
+    private static bool HasUnresolvedObjectType(
+        ObjectType obj,
+        bool allowInfer,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (obj.TypeArguments is { Count: > 0 } args)
+        {
+            // A generic class value such as `typeof Keyed` carries its constructor's
+            // type-parameter environment on the static object. Signature inference erases those
+            // parameters to their base constraints before matching, so they do not make the
+            // constructor stop participating in conditional inference.
+            var signatureTypeParameters = new List<TypeParameterType>();
+            foreach (var signature in obj.ConstructSignatures)
+            {
+                signatureTypeParameters.AddRange(signature.TypeParameters);
+            }
+
+            foreach (var signature in obj.CallSignatures)
+            {
+                signatureTypeParameters.AddRange(signature.TypeParameters);
+            }
+
+            var signatureMapping = CreateBaseSignatureTypeParameterMapping(signatureTypeParameters);
+            foreach (var argument in args.Values)
+            {
+                var effective = signatureMapping is null
+                    ? argument
+                    : TypeRelations.Substitute(argument, signatureMapping);
+                if (HasUnresolved(effective, allowInfer, active, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return obj.Name is null && depth < 4 &&
+            obj.Properties.Any(property => HasUnresolved(property.Type, allowInfer, active, depth + 1));
+    }
+
+    private static Dictionary<object, TsType>? CreateBaseSignatureTypeParameterMapping(
+        IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        if (typeParameters.Count == 0)
+        {
+            return null;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in typeParameters)
+        {
+            // Provenance: pinned typescript-go getBaseSignature maps generic signature
+            // parameters to their resolved constraints and falls back to unknown. Explicit
+            // defaults are intentionally not used as base constraints.
+            mapping[parameter.Identity] = parameter.ActualConstraint ?? parameter.Constraint ?? PrimitiveType.Unknown;
+        }
+
+        for (var pass = 0; pass < Math.Max(1, typeParameters.Count - 1); pass++)
+        {
+            var changed = false;
+            foreach (var parameter in typeParameters)
+            {
+                var current = mapping[parameter.Identity];
+                var next = TypeRelations.Materialize(TypeRelations.Substitute(current, mapping));
+                if (!ReferenceEquals(current, next))
+                {
+                    mapping[parameter.Identity] = next;
+                    changed = true;
+                }
+            }
+
+            if (!changed)
+            {
+                break;
+            }
+        }
+
+        var boundIdentities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in typeParameters)
+        {
+            boundIdentities.Add(parameter.Identity);
+        }
+
+        var emptyMapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in typeParameters)
+        {
+            if (TypeRelations.MayContainUnmappedTypeParameter(
+                    mapping[parameter.Identity],
+                    boundIdentities,
+                    emptyMapping,
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance)))
+            {
+                // match upstream getBaseSignature's final eraser for remaining circular
+                // signature-parameter dependencies.
+                mapping[parameter.Identity] = PrimitiveType.Any;
+            }
+        }
+
+        return mapping;
+    }
+
+    private static FunctionType EraseSourceSignatureTypeParameters(FunctionType function)
+    {
+        var mapping = CreateBaseSignatureTypeParameterMapping(function.TypeParameters);
+        if (mapping is null)
+        {
+            return function;
+        }
+
+        return new FunctionType(
+            function.Parameters.Select(parameter => parameter with
+            {
+                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+            }).ToArray(),
+            TypeRelations.Materialize(TypeRelations.Substitute(function.ReturnType, mapping)),
+            function.Name,
+            typeParameters: [],
+            typePredicate: function.TypePredicate is null
+                ? null
+                : function.TypePredicate with
+                {
+                    AssertedType = TypeRelations.Materialize(
+                        TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)),
+                },
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters);
+    }
+
+    private static ConstructorType EraseSourceSignatureTypeParameters(ConstructorType constructor)
+    {
+        var mapping = CreateBaseSignatureTypeParameterMapping(constructor.TypeParameters);
+        if (mapping is null)
+        {
+            return constructor;
+        }
+
+        return new ConstructorType(
+            constructor.Parameters.Select(parameter => parameter with
+            {
+                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+            }).ToArray(),
+            TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapping)),
+            constructor.Name,
+            typeParameters: [],
+            isAbstract: constructor.IsAbstract);
+    }
+
+    private static FunctionType EraseTargetSignatureTypeParameters(FunctionType function)
+    {
+        if (function.TypeParameters.Count == 0)
+        {
+            return function;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in function.TypeParameters)
+        {
+            mapping[parameter.Identity] = PrimitiveType.Any;
+        }
+
+        return new FunctionType(
+            function.Parameters.Select(parameter => parameter with
+            {
+                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+            }).ToArray(),
+            TypeRelations.Materialize(TypeRelations.Substitute(function.ReturnType, mapping)),
+            function.Name,
+            typeParameters: [],
+            typePredicate: function.TypePredicate is null
+                ? null
+                : function.TypePredicate with
+                {
+                    AssertedType = TypeRelations.Materialize(
+                        TypeRelations.Substitute(function.TypePredicate.AssertedType, mapping)),
+                },
+            aliasDisplayName: function.AliasDisplayName,
+            bivariantParameters: function.BivariantParameters);
+    }
+
+    private static ConstructorType EraseTargetSignatureTypeParameters(ConstructorType constructor)
+    {
+        if (constructor.TypeParameters.Count == 0)
+        {
+            return constructor;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var parameter in constructor.TypeParameters)
+        {
+            mapping[parameter.Identity] = PrimitiveType.Any;
+        }
+
+        return new ConstructorType(
+            constructor.Parameters.Select(parameter => parameter with
+            {
+                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+            }).ToArray(),
+            TypeRelations.Materialize(TypeRelations.Substitute(constructor.InstanceType, mapping)),
+            constructor.Name,
+            typeParameters: [],
+            isAbstract: constructor.IsAbstract);
     }
 
     private static void BindInferTypes(
@@ -1848,114 +2071,104 @@ internal sealed class InferenceConditionalType(
             return;
         }
 
-        if (pattern is FunctionType patternFunction && check is FunctionType checkFunction)
+        if (pattern is FunctionType patternFunction)
         {
-            if (patternFunction.TypePredicate is { } patternPredicate &&
-                checkFunction.TypePredicate is { } checkPredicate)
+            var sourceSignatures = GetSourceCallSignatures(check);
+            if (sourceSignatures.Count == 0)
             {
-                BindInferTypes(checkPredicate.AssertedType, patternPredicate.AssertedType, bindings, visited, requiredIdentities, depth + 1);
+                return;
             }
 
-            BindInferTypes(checkFunction.ReturnType, patternFunction.ReturnType, bindings, visited, requiredIdentities, depth + 1);
-            for (var i = 0; i < patternFunction.Parameters.Count; i++)
-            {
-                if (requiredIdentities.All(bindings.ContainsKey))
-                {
-                    return;
-                }
-
-                var patternParameter = patternFunction.Parameters[i];
-                if (patternParameter.IsRest)
-                {
-                    BindInferTypes(
-                        CreateRestParameterInferenceType(checkFunction.Parameters, i),
-                        patternParameter.Type,
-                        bindings,
-                        visited,
-                        requiredIdentities,
-                        depth + 1);
-                    break;
-                }
-
-                if (i >= checkFunction.Parameters.Count)
-                {
-                    break;
-                }
-
-                BindInferTypes(
-                    checkFunction.Parameters[i].Type,
-                    patternParameter.Type,
-                    bindings,
-                    visited,
-                    requiredIdentities,
-                    depth + 1);
-            }
+            var sourceFunction = EraseSourceSignatureTypeParameters(sourceSignatures[^1]);
+            var targetFunction = EraseTargetSignatureTypeParameters(patternFunction);
+            BindInferFromSignature(
+                sourceFunction.Parameters,
+                sourceFunction.ReturnType,
+                sourceFunction.TypePredicate,
+                targetFunction.Parameters,
+                targetFunction.ReturnType,
+                targetFunction.TypePredicate,
+                bindings,
+                visited,
+                requiredIdentities,
+                depth);
+            return;
         }
 
         if (pattern is ConstructorType patternConstructor)
         {
-            // `new (...) => R` extends patterns are represented as ConstructorType, not
-            // FunctionType/ObjectType. Match both standalone constructor types and the construct
-            // signatures carried by `typeof Class` values so infer placeholders in patterns such
-            // as InstanceType<T> and ConstructorParameters<T> receive their concrete types.
-            if (check is ConstructorType checkConstructor)
+            var sourceSignatures = GetSourceConstructSignatures(check);
+            if (sourceSignatures.Count == 0)
             {
-                BindConstructorInferTypes(
-                    patternConstructor,
-                    checkConstructor,
-                    bindings,
-                    visited,
-                    requiredIdentities,
-                    depth);
+                return;
             }
-            else if (check is ObjectType { ConstructSignatures.Count: > 0 } checkConstructable)
-            {
-                foreach (var checkSignature in checkConstructable.ConstructSignatures)
-                {
-                    BindConstructorInferTypes(
-                        patternConstructor,
-                        checkSignature,
-                        bindings,
-                        visited,
-                        requiredIdentities,
-                        depth);
-                    if (requiredIdentities.All(bindings.ContainsKey))
-                    {
-                        break;
-                    }
-                }
-            }
+
+            var sourceConstructor = EraseSourceSignatureTypeParameters(sourceSignatures[^1]);
+            var targetConstructor = EraseTargetSignatureTypeParameters(patternConstructor);
+            BindInferFromSignature(
+                sourceConstructor.Parameters,
+                sourceConstructor.InstanceType,
+                null,
+                targetConstructor.Parameters,
+                targetConstructor.InstanceType,
+                null,
+                bindings,
+                visited,
+                requiredIdentities,
+                depth);
+            return;
         }
     }
 
-    private static void BindConstructorInferTypes(
-        ConstructorType patternConstructor,
-        ConstructorType checkConstructor,
+    private static IReadOnlyList<FunctionType> GetSourceCallSignatures(TsType rawCheck)
+    {
+        var check = TypeRelations.Materialize(rawCheck);
+        return check switch
+        {
+            FunctionType function => [function],
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures,
+            _ => [],
+        };
+    }
+
+    private static IReadOnlyList<ConstructorType> GetSourceConstructSignatures(TsType rawCheck)
+    {
+        var check = TypeRelations.Materialize(rawCheck);
+        return check switch
+        {
+            ConstructorType constructor => [constructor],
+            ObjectType { ConstructSignatures.Count: > 0 } constructable => constructable.ConstructSignatures,
+            _ => [],
+        };
+    }
+
+    private static void BindInferFromSignature(
+        IReadOnlyList<ParameterType> sourceParameters,
+        TsType sourceReturnType,
+        TypePredicateInfo? sourcePredicate,
+        IReadOnlyList<ParameterType> targetParameters,
+        TsType targetReturnType,
+        TypePredicateInfo? targetPredicate,
         Dictionary<object, TsType> bindings,
         HashSet<(object, object)> visited,
         IReadOnlyCollection<object> requiredIdentities,
         int depth)
     {
-        BindInferTypes(
-            checkConstructor.InstanceType,
-            patternConstructor.InstanceType,
-            bindings,
-            visited,
-            requiredIdentities,
-            depth + 1);
-        for (var i = 0; i < patternConstructor.Parameters.Count; i++)
+        // Provenance: pinned typescript-go inferFromSignature applies parameter inference
+        // before return-type inference.
+        for (var i = 0; i < targetParameters.Count; i++)
         {
             if (requiredIdentities.All(bindings.ContainsKey))
             {
                 return;
             }
 
-            var patternParameter = patternConstructor.Parameters[i];
-            if (patternParameter.IsRest)
+            var targetParameter = targetParameters[i];
+            if (targetParameter.IsRest)
             {
                 BindInferTypes(
-                    CreateRestParameterInferenceType(checkConstructor.Parameters, i),
-                    patternParameter.Type,
+                    CreateRestParameterInferenceType(sourceParameters, i),
+                    targetParameter.Type,
                     bindings,
                     visited,
                     requiredIdentities,
@@ -1963,19 +2176,44 @@ internal sealed class InferenceConditionalType(
                 break;
             }
 
-            if (i >= checkConstructor.Parameters.Count)
+            if (i >= sourceParameters.Count)
             {
                 break;
             }
 
             BindInferTypes(
-                checkConstructor.Parameters[i].Type,
-                patternParameter.Type,
+                sourceParameters[i].Type,
+                targetParameter.Type,
                 bindings,
                 visited,
                 requiredIdentities,
                 depth + 1);
         }
+
+        if (requiredIdentities.All(bindings.ContainsKey))
+        {
+            return;
+        }
+
+        if (targetPredicate is not null && sourcePredicate is not null)
+        {
+            BindInferTypes(
+                sourcePredicate.AssertedType,
+                targetPredicate.AssertedType,
+                bindings,
+                visited,
+                requiredIdentities,
+                depth + 1);
+            return;
+        }
+
+        BindInferTypes(
+            sourceReturnType,
+            targetReturnType,
+            bindings,
+            visited,
+            requiredIdentities,
+            depth + 1);
     }
 
     private static TsType CreateRestParameterInferenceType(

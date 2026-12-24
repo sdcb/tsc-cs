@@ -2651,11 +2651,13 @@ public sealed partial class Checker
         if (collectInferredReturns && !isMethod && declaration.Name.Value.Length > 0)
         {
             if (TryLookupLocalValue(declaration.Name.Value, out var localFunction) &&
-                !IsLocalEnumValueSymbol(localFunction))
+                !IsLocalEnumValueSymbol(localFunction) &&
+                SymbolOwnsFunctionDeclaration(localFunction, declaration))
             {
                 inferredFunctionSymbol = localFunction;
             }
-            else if (_values.TryGetValue(declaration.Name.Value, out var globalFunction))
+            else if (_values.TryGetValue(declaration.Name.Value, out var globalFunction) &&
+                     SymbolOwnsFunctionDeclaration(globalFunction, declaration))
             {
                 inferredFunctionSymbol = globalFunction;
             }
@@ -2886,6 +2888,12 @@ public sealed partial class Checker
 
         return checkedInferredFunctionType;
     }
+
+    private static bool SymbolOwnsFunctionDeclaration(
+        ValueSymbol symbol,
+        FunctionDeclarationSyntax declaration) =>
+        ReferenceEquals(symbol.FunctionDeclaration, declaration) ||
+        symbol.FunctionDeclarations.Any(candidate => ReferenceEquals(candidate, declaration));
 
     private static bool ReturnTypeAllowsMissingValue(TsType rawType)
     {

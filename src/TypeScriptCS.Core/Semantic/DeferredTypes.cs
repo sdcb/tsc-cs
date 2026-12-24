@@ -621,6 +621,8 @@ internal static class TypeOperations
             }
 
             var keys = new List<TsType>();
+            var addImplicitNumericKey = false;
+            var hasNumericIndexKey = false;
             foreach (var property in obj.Properties)
             {
                 keys.Add(StringLiteral(property.Name));
@@ -629,6 +631,17 @@ internal static class TypeOperations
             foreach (var signature in obj.IndexSignatures)
             {
                 keys.Add(signature.KeyType);
+                hasNumericIndexKey |= signature.KeyType is PrimitiveType { DisplayName: "number" };
+                if (!obj.IsMaterializedMappedType &&
+                    signature.KeyType is PrimitiveType { DisplayName: "string" })
+                {
+                    addImplicitNumericKey = true;
+                }
+            }
+
+            if (addImplicitNumericKey && !hasNumericIndexKey)
+            {
+                keys.Add(PrimitiveType.Number);
             }
 
             return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
@@ -1609,6 +1622,9 @@ internal static class TypeOperations
     {
         var value = SubstituteMappedParameter(mapped, indexKey);
         var isReadonly = mapped.IsReadonly && !mapped.RemoveReadonly;
+        // Keep the mapped key constraint exact. A string index signature already serves numeric
+        // indexing through MatchesIndexKey, while keyof Record<string, V> must stay `string`
+        // (homomorphic mapping over an ordinary string index expands its key set separately).
         return [new IndexSignatureType(indexKey, value, isReadonly)];
     }
 
@@ -1833,6 +1849,8 @@ internal static class TypeOperations
             }
 
             var indexSignatures = new List<IndexSignatureType>();
+            var hasSourceNumericIndex = obj.IndexSignatures.Any(static signature =>
+                signature.KeyType is PrimitiveType { DisplayName: "number" });
             foreach (var signature in obj.IndexSignatures)
             {
                 var key = signature.KeyType is PrimitiveType primitive ? primitive : PrimitiveType.String;
@@ -1841,6 +1859,15 @@ internal static class TypeOperations
                     : SubstituteMappedParameter(bound, key);
                 var isReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || signature.IsReadonly;
                 indexSignatures.Add(new IndexSignatureType(key, value, isReadonly));
+                if (!obj.IsMaterializedMappedType && !hasSourceNumericIndex &&
+                    key is PrimitiveType { DisplayName: "string" })
+                {
+                    var numericKey = PrimitiveType.Number;
+                    var numericValue = bound.IsOptional && !bound.RemoveOptional
+                        ? new UnionType([SubstituteMappedParameter(bound, numericKey), PrimitiveType.Undefined])
+                        : SubstituteMappedParameter(bound, numericKey);
+                    indexSignatures.Add(new IndexSignatureType(numericKey, numericValue, isReadonly));
+                }
             }
 
             var stringIndex = indexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
