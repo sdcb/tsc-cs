@@ -1249,7 +1249,11 @@ internal static class TypeOperations
                 sourcePropertyType: sourceProperty?.Type);
             if (property is not null)
             {
-                properties.Add(property);
+                properties.Add(ApplyMappedPropertyModifiers(
+                    property,
+                    mapped,
+                    sourceIsOptional: sourceProperty?.IsOptional == true,
+                    sourceIsReadonly: sourceProperty?.IsReadonly == true));
             }
         }
 
@@ -1746,11 +1750,11 @@ internal static class TypeOperations
 
                 if (mappedProperty is not null)
                 {
-                    properties.Add(mappedProperty with
-                    {
-                        IsOptional = bound.IsOptional && !bound.RemoveOptional || (!bound.RemoveOptional && property.IsOptional),
-                        IsReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || property.IsReadonly,
-                    });
+                    properties.Add(ApplyMappedPropertyModifiers(
+                        mappedProperty,
+                        bound,
+                        sourceIsOptional: property.IsOptional,
+                        sourceIsReadonly: property.IsReadonly));
                 }
             }
 
@@ -1841,6 +1845,28 @@ internal static class TypeOperations
         };
     }
 
+    private static TsProperty ApplyMappedPropertyModifiers(
+        TsProperty property,
+        MappedType mapped,
+        bool sourceIsOptional,
+        bool sourceIsReadonly)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // resolveMappedTypeMembers / getTypeOfMappedSymbol. Removing `?` from an
+        // optional source property marks the mapped property as strip-optional and
+        // removes an implicit undefined constituent when the member type is read.
+        var type = mapped.RemoveOptional && sourceIsOptional
+            ? RemoveMappedOptionalUndefined(property.Type)
+            : property.Type;
+        return property with
+        {
+            Type = type,
+            IsOptional = mapped.IsOptional && !mapped.RemoveOptional ||
+                (!mapped.RemoveOptional && sourceIsOptional),
+            IsReadonly = mapped.RemoveReadonly ? false : mapped.IsReadonly || sourceIsReadonly,
+        };
+    }
+
     private static TsType ResolveHomomorphicIntersectionObject(
         MappedType mapped,
         IntersectionType intersection,
@@ -1890,11 +1916,11 @@ internal static class TypeOperations
 
             if (mappedProperty is not null)
             {
-                properties.Add(mappedProperty with
-                {
-                    IsOptional = bound.IsOptional && !bound.RemoveOptional || (!bound.RemoveOptional && shape.IsOptional),
-                    IsReadonly = bound.RemoveReadonly ? false : bound.IsReadonly || shape.IsReadonly,
-                });
+                properties.Add(ApplyMappedPropertyModifiers(
+                    mappedProperty,
+                    bound,
+                    sourceIsOptional: shape.IsOptional,
+                    sourceIsReadonly: shape.IsReadonly));
             }
         }
 
@@ -2194,7 +2220,11 @@ internal static class TypeOperations
         // Optional mapped properties already include undefined in their resolved type on
         // this bootstrap path; preserve the optional modifier as well for callers such as
         // destructuring that inspect both.
-        property = resolved;
+        property = ApplyMappedPropertyModifiers(
+            resolved,
+            mapped,
+            sourceIsOptional: sourceProperty?.IsOptional == true,
+            sourceIsReadonly: sourceProperty?.IsReadonly == true);
         return true;
     }
 
