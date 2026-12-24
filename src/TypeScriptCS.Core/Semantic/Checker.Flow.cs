@@ -1794,6 +1794,48 @@ public sealed partial class Checker
             {
                 NarrowOptionalChainReceivers(state, binary.Left);
             }
+
+            return;
+        }
+
+        // Equality with a value whose type is definitely non-nullish narrows the other
+        // flow-tracked operand in the equal branch, including non-literal comparisons such
+        // as `getDocumentElement(element) === rawOffsetParent`.
+        if (equal &&
+            TryGetStructuralFlowPath(binary.Left, out var leftPath) &&
+            leftPath.Root is not null &&
+            !TryGetStructuralFlowPath(binary.Right, out _) &&
+            IsExpressionDefinitelyNonNull(state, binary.Right))
+        {
+            ApplyNarrowingToPath(state, binary.Left, (type, _) => RemoveNullish(type), truthy: true);
+        }
+
+        if (equal &&
+            TryGetStructuralFlowPath(binary.Right, out var rightPath) &&
+            rightPath.Root is not null &&
+            !TryGetStructuralFlowPath(binary.Left, out _) &&
+            IsExpressionDefinitelyNonNull(state, binary.Left))
+        {
+            ApplyNarrowingToPath(state, binary.Right, (type, _) => RemoveNullish(type), truthy: true);
+        }
+    }
+
+    private bool IsExpressionDefinitelyNonNull(FlowState state, ExpressionSyntax expression)
+    {
+        var previousFlow = _flow;
+        _flow = state.Clone();
+        _diagnosticSuppressionDepth++;
+        try
+        {
+            var type = TypeRelations.Materialize(CheckExpression(expression));
+            return type is not ErrorType and not PrimitiveType { IsAny: true } &&
+                type is not PrimitiveType { DisplayName: "unknown" } &&
+                !ContainsNullish(type);
+        }
+        finally
+        {
+            _diagnosticSuppressionDepth--;
+            _flow = previousFlow;
         }
     }
 
@@ -2709,6 +2751,7 @@ public sealed partial class Checker
         return expression switch
         {
             IdentifierExpressionSyntax => true,
+            CallExpressionSyntax => true,
             PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated =>
                 IsNarrowingConditionAliasExpression(negated.Operand),
             BinaryExpressionSyntax binary when binary.OperatorToken is
