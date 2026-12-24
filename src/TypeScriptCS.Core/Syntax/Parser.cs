@@ -1811,7 +1811,7 @@ public sealed class Parser
     private StatementSyntax ParseBreakOrContinue(SyntaxKind kind)
     {
         var start = _current.Start;
-        NextToken();
+        ConsumeToken();
         IdentifierNameSyntax? label = null;
         if (!CanParseSemicolon())
         {

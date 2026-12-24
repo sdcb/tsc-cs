@@ -75,8 +75,7 @@ public sealed class EmitLineBreakAndOverloadWaveTests
         const string source = """
             function visit(items: any[]) {
                 for (const desc of items) {
-                    if (!desc)
-                        continue; // type guard
+                    if (!desc) continue // type guard
                     use(desc);
                 }
             }

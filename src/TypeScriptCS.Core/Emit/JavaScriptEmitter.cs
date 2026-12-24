@@ -3848,10 +3848,15 @@ public sealed partial class JavaScriptEmitter
             {
                 _writer.WriteLine();
             }
+
+            _writer.Indent();
+            WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+            _writer.Unindent();
         }
         else
         {
             _writer.WriteLine();
+            _writer.Indent();
             if (operatorEnd >= 0)
             {
                 EmitCommentsInRange(binary.Source, operatorEnd, binary.Right.Span.Start);
@@ -3860,11 +3865,10 @@ public sealed partial class JavaScriptEmitter
                     _writer.WriteLine();
                 }
             }
-        }
 
-        _writer.Indent();
-        WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
-        _writer.Unindent();
+            WriteExpressionForContext(binary.Right, parenthesizeLoweredConditional: true);
+            _writer.Unindent();
+        }
     }
 
     private void WriteFunctionExpression(FunctionDeclarationSyntax function)
