@@ -3546,6 +3546,7 @@ public sealed partial class Checker
                             // earlier in the literal. Spread-over-spread is intentional and must not
                             // manufacture an error with an empty/default source span.
                             if (propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
+                                !spreadProperty.IsOptional &&
                                 reportMemberErrors)
                             {
                                 Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));

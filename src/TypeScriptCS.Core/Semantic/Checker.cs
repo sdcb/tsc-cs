@@ -121,6 +121,9 @@ public sealed partial class Checker
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
     private readonly UnionOrIntersectionPropertyResolver _unionOrIntersectionPropertyResolver;
     private TypeResolver? _silentDefaultTypeResolver;
+    private SemanticModel? _checkedSemanticModel;
+    private bool _isChecking;
+    private int _onDemandCheckDepth;
 
     public Checker(SourceFileSyntax sourceFile, DiagnosticBag diagnostics)
         : this(sourceFile, diagnostics, libraries: null)
@@ -166,6 +169,33 @@ public sealed partial class Checker
 
     internal TypeResolver Resolver => _resolver;
 
+    /// <summary>
+    /// Set by Compilation before the module check loop. Modules that Compilation intentionally
+    /// skips (syntax errors, skipped declaration files, option errors) must never be checked
+    /// implicitly while another module resolves an imported symbol.
+    /// </summary>
+    internal bool OnDemandCheckAllowed { get; set; }
+
+    internal bool IsChecking => _isChecking;
+
+    internal void EnsureCheckedForImport()
+    {
+        if (!OnDemandCheckAllowed || _isChecking || _checkedSemanticModel is not null || _onDemandCheckDepth >= 64)
+        {
+            return;
+        }
+
+        _onDemandCheckDepth++;
+        try
+        {
+            _ = Check();
+        }
+        finally
+        {
+            _onDemandCheckDepth--;
+        }
+    }
+
     private IReadOnlyDictionary<string, TsType> CurrentTypeEnvironment =>
         _typeEnvironments.Count > 0 ? _typeEnvironments.Peek() : EmptyTypeEnvironment;
 
@@ -196,6 +226,12 @@ public sealed partial class Checker
 
     public SemanticModel Check()
     {
+        if (_checkedSemanticModel is not null)
+        {
+            return _checkedSemanticModel;
+        }
+
+        _isChecking = true;
         var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
@@ -237,16 +273,18 @@ public sealed partial class Checker
                 runtimeExportSpecifiers = _module.Binder.GetRuntimeValueExportSpecifiers();
             }
 
-            return new SemanticModel(
+            _checkedSemanticModel = new SemanticModel(
                 _sourceFile,
                 _types,
                 _values,
                 _diagnostics,
                 _module?.Imports,
                 runtimeExportSpecifiers);
+            return _checkedSemanticModel;
         }
         finally
         {
+            _isChecking = false;
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
             SemanticDiagnosticContext.Restore(previousContext);
@@ -1192,6 +1230,21 @@ public sealed partial class Checker
         {
             case ValueResolutionStatus.Found when resolution.Owner is not null && resolution.Symbol is not null:
                 var ownerChecker = resolution.Owner.Module.Checker;
+                // Reading an imported symbol before its owner module reaches Check() sees only
+                // the provisional type from ResolveValueFunctionType, whose simplified return
+                // inference drops template literals, generic calls, local-variable returns, and
+                // other full-checker semantics (producing `any` or partial object types). Finish
+                // the owner module's normal check before caching an unannotated function so the
+                // imported alias is independent of module check order.
+                if (!resolution.Owner.Module.IsGeneratedLibrary &&
+                    !resolution.Owner.Module.IsDeclarationFile &&
+                    resolution.Symbol.IsFunction &&
+                    resolution.Symbol.FunctionDeclarations.Any(static declaration =>
+                        declaration.Body is not null && declaration.ReturnType is null))
+                {
+                    ownerChecker.EnsureCheckedForImport();
+                }
+
                 if (resolution.Symbol.VariableDeclaration?.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
                 {
                     ownerChecker.EnsureTopLevelBindingPatternValuesRegistered();
@@ -1886,6 +1939,7 @@ public sealed partial class Checker
                 var inferredReturnType = collectedReturnTypes.Count == 1
                     ? collectedReturnTypes[0]
                     : new UnionType(collectedReturnTypes);
+            inferredReturnType = CollapseSingleMemberUnion(inferredReturnType);
                 if (inferredFunctionSymbol is not null)
                 {
                     inferredFunctionSymbol.Type = new FunctionType(
@@ -4831,7 +4885,7 @@ public sealed partial class Checker
         }
 
         _flow = MergeStates([falsyState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return new UnionType([falsyLeft, right]);
+        return CollapseSingleMemberUnion(new UnionType([falsyLeft, right]));
     }
 
     private TsType CheckLogicalOr(BinaryExpressionSyntax expression, TsType? contextualType = null)
@@ -4885,8 +4939,11 @@ public sealed partial class Checker
         }
 
         _flow = MergeStates([truthyState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return new UnionType([truthyLeft, right]);
+        return CollapseSingleMemberUnion(new UnionType([truthyLeft, right]));
     }
+
+    private static TsType CollapseSingleMemberUnion(TsType type) =>
+        type is UnionType { Types.Count: 1 } union ? union.Types[0] : type;
 
     private TsType CheckLongLogicalChain(
         List<BinaryExpressionSyntax> nodes,

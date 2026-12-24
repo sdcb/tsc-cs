@@ -128,6 +128,15 @@ public sealed class Compiler
                 }
             }
         }
+        if (!hasOptionErrors)
+        {
+            foreach (var module in graph.Modules)
+            {
+                module.Checker.OnDemandCheckAllowed =
+                    !syntaxErrorModules.Contains(module) &&
+                    !(options.SkipLibCheck && module.IsDeclarationFile);
+            }
+        }
         var bindModulesElapsed = Stopwatch.GetElapsedTime(phaseStarted);
 
         phaseStarted = Stopwatch.GetTimestamp();
