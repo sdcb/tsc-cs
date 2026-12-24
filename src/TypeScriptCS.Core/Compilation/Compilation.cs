@@ -282,7 +282,7 @@ public sealed class Compiler
         var relativePaths = files.Select(file => Path.GetRelativePath(emissionRoot, file.Source.FilePath)).ToArray();
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var moduleResolver = new ModuleResolver(project.Options);
-        var javaScriptOptionsCache = new ConcurrentDictionary<string, JavaScriptEmitOptions>(StringComparer.Ordinal);
+        var javaScriptOptionsCache = new ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>>(StringComparer.Ordinal);
         var outputDirectories = new ConcurrentDictionary<string, Lazy<byte>>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var emitSkipped = false;
@@ -452,7 +452,7 @@ public sealed class Compiler
         Dictionary<string, SourceFileSyntax> projectFileIndex,
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
-        ConcurrentDictionary<string, JavaScriptEmitOptions> javaScriptOptionsCache,
+        ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
         ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
     {
         var artifacts = new List<EmitArtifact>(2);
@@ -507,8 +507,8 @@ public sealed class Compiler
             var javaScriptPath = Path.Combine(outputDirectory, generatedFileName);
             var javaScriptOptions = javaScriptOptionsCache.GetOrAdd(
                 moduleResolver.GetJavaScriptEmitModuleKind(file.Source.FilePath),
-                static (moduleKind, options) => CreateJavaScriptEmitOptions(options, moduleKind),
-                project.Options);
+                static (moduleKind, options) => CreateLazyJavaScriptEmitOptions(moduleKind, options),
+                project.Options).Value;
             if (project.Options.SourceMap)
             {
                 var sourceContent = project.Options.InlineSources ? file.Source.ToString(new TextSpan(0, file.Source.Length)) : null;
@@ -654,6 +654,11 @@ public sealed class Compiler
             JsxImportSource = options.JsxImportSource,
             ReactNamespace = options.ReactNamespace,
         };
+
+    private static Lazy<JavaScriptEmitOptions> CreateLazyJavaScriptEmitOptions(
+        string moduleKind,
+        CompilerOptions options) =>
+        new(() => CreateJavaScriptEmitOptions(options, moduleKind), LazyThreadSafetyMode.ExecutionAndPublication);
 
     private static string GetJavaScriptOutputExtension(string sourceFilePath, CompilerOptions options)
     {
