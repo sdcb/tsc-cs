@@ -3123,9 +3123,48 @@ public sealed partial class Checker
     {
         var properties = new List<TsProperty>();
         var propertySpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
+        var directExcessSpans = new Dictionary<string, TextSpan>(StringComparer.Ordinal);
         List<TsType>? spreadUnionMembers = null;
         List<TsType>? genericSpreadTypes = null;
+        Dictionary<SpreadAssignmentSyntax, TsType>? spreadTypes = null;
+        Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>? spreadProperties = null;
+        var hasSpreadAny = false;
         var hadError = false;
+
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
+        // checkObjectLiteral / getSpreadType. Any spread makes the whole literal type
+        // 'any' (suppressing contextual relation diagnostics), and pure object
+        // intersections contribute their merged properties. Spread expressions are
+        // evaluated once up front so the any-spread result is known before property
+        // diagnostics are emitted.
+        if (literal.Properties.Any(static element => element is SpreadAssignmentSyntax))
+        {
+            spreadTypes = new Dictionary<SpreadAssignmentSyntax, TsType>(ReferenceEqualityComparer.Instance);
+            spreadProperties = new Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>(ReferenceEqualityComparer.Instance);
+            foreach (var element in literal.Properties)
+            {
+                if (element is not SpreadAssignmentSyntax spread)
+                {
+                    continue;
+                }
+
+                var spreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
+                spreadTypes[spread] = spreadType;
+                if (spreadType.IsAny)
+                {
+                    hasSpreadAny = true;
+                    spreadProperties[spread] = null;
+                }
+                else
+                {
+                    spreadProperties[spread] = TryCollectPureObjectSpreadProperties(spreadType, out var collected)
+                        ? collected
+                        : null;
+                }
+            }
+        }
+
+        var effectiveReportMemberErrors = reportMemberErrors && !hasSpreadAny;
 
         void SetProperty(TsProperty property)
         {
@@ -3144,8 +3183,24 @@ public sealed partial class Checker
         {
             for (var later = index + 1; later < literal.Properties.Count; later++)
             {
-                if (literal.Properties[later] is SpreadAssignmentSyntax spread &&
-                    GetSpreadLiteralPropertyNames(spread.Expression).Contains(name, StringComparer.Ordinal))
+                if (literal.Properties[later] is not SpreadAssignmentSyntax spread)
+                {
+                    continue;
+                }
+
+                if (spreadProperties is not null &&
+                    spreadProperties.TryGetValue(spread, out var spreadProps) &&
+                    spreadProps is not null)
+                {
+                    if (spreadProps.Any(property => property.Name == name))
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (GetSpreadLiteralPropertyNames(spread.Expression).Contains(name, StringComparer.Ordinal))
                 {
                     return true;
                 }
@@ -3181,13 +3236,13 @@ public sealed partial class Checker
                 valueResult = CheckObjectLiteralWithContext(
                     nestedObject,
                     nestedContext,
-                    reportMemberErrors,
+                    effectiveReportMemberErrors,
                     inConstContext: true);
             }
             else
             {
                 valueResult = targetType is not null && context is not null
-                    ? CheckExpressionWithContextResult(valueExpression, targetType, reportMemberErrors)
+                    ? CheckExpressionWithContextResult(valueExpression, targetType, effectiveReportMemberErrors)
                     : new ContextCheckResult(CheckExpression(valueExpression), false);
             }
             var effectiveValueType = inConstContext
@@ -3213,7 +3268,7 @@ public sealed partial class Checker
                 }
                 else if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveValueType, validationType))
                 {
-                    if (reportMemberErrors)
+                    if (effectiveReportMemberErrors)
                     {
                         ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
                         hadError = true;
@@ -3228,7 +3283,7 @@ public sealed partial class Checker
                 }
                 else if (!TypeRelations.IsAssignableTo(effectiveValueType, targetType))
                 {
-                    if (reportMemberErrors)
+                    if (effectiveReportMemberErrors)
                     {
                         ReportRelationFailure(effectiveValueType, targetType, nameSpan, 2322);
                         hadError = true;
@@ -3237,10 +3292,9 @@ public sealed partial class Checker
             }
             else if (context is not null)
             {
-                if (reportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
+                if (effectiveReportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
                 {
-                    Report(nameSpan, 2353, DiagnosticMessages.Format(2353, name, context.DisplayName));
-                    hadError = true;
+                    directExcessSpans[name] = nameSpan;
                 }
             }
 
@@ -3279,7 +3333,7 @@ public sealed partial class Checker
                     {
                         if (validationType is not null && !TypeRelations.IsAssignableTo(effectiveShorthandType, validationType))
                         {
-                            if (reportMemberErrors)
+                            if (effectiveReportMemberErrors)
                             {
                                 ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
                                 hadError = true;
@@ -3290,7 +3344,7 @@ public sealed partial class Checker
                     {
                         if (!TypeRelations.IsAssignableTo(effectiveShorthandType, targetType))
                         {
-                            if (reportMemberErrors)
+                            if (effectiveReportMemberErrors)
                             {
                                 ReportRelationFailure(effectiveShorthandType, targetType, shorthand.Name.Span, 2322);
                                 hadError = true;
@@ -3299,10 +3353,9 @@ public sealed partial class Checker
                     }
                     else if (context is not null)
                     {
-                        if (reportMemberErrors)
+                        if (effectiveReportMemberErrors)
                         {
-                            Report(shorthand.Name.Span, 2353, DiagnosticMessages.Format(2353, shorthand.Name.Value, context.DisplayName));
-                            hadError = true;
+                            directExcessSpans[shorthand.Name.Value] = shorthand.Name.Span;
                         }
                     }
 
@@ -3372,7 +3425,7 @@ public sealed partial class Checker
                                 var contextualValidationType = GetAssignablePropertyType(contextualMethodProperty);
                                 if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualValidationType))
                                 {
-                                    if (reportMemberErrors)
+                                    if (effectiveReportMemberErrors)
                                     {
                                         ReportRelationFailure(methodFunctionType, contextualValidationType, method.Name.Span, 2322);
                                         hadError = true;
@@ -3386,17 +3439,16 @@ public sealed partial class Checker
                                 {
                                     if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualTargetType))
                                     {
-                                        if (reportMemberErrors)
+                                        if (effectiveReportMemberErrors)
                                         {
                                             ReportRelationFailure(methodFunctionType, contextualTargetType, method.Name.Span, 2322);
                                             hadError = true;
                                         }
                                     }
                                 }
-                                else if (context is not null && reportMemberErrors)
+                                else if (context is not null && effectiveReportMemberErrors)
                                 {
-                                    Report(method.Name.Span, 2353, DiagnosticMessages.Format(2353, methodName, context.DisplayName));
-                                    hadError = true;
+                                    directExcessSpans[methodName] = method.Name.Span;
                                 }
                             }
                         }
@@ -3427,10 +3479,14 @@ public sealed partial class Checker
                     propertySpans[setterName] = setter.Name.Span;
                     break;
                 case SpreadAssignmentSyntax spread:
-                    var spreadType = TypeRelations.Materialize(CheckExpression(spread.Expression));
-                    if (spreadType is ObjectType spreadObject)
+                    var spreadType = spreadTypes is not null && spreadTypes.TryGetValue(spread, out var precomputedSpreadType)
+                        ? precomputedSpreadType
+                        : TypeRelations.Materialize(CheckExpression(spread.Expression));
+                    if (spreadProperties is not null &&
+                        spreadProperties.TryGetValue(spread, out var spreadProps) &&
+                        spreadProps is not null)
                     {
-                        foreach (var spreadProperty in spreadObject.Properties)
+                        foreach (var spreadProperty in spreadProps)
                         {
                             // TS2783 applies only when a spread overwrites an explicit property written
                             // earlier in the literal. Spread-over-spread is intentional and must not
@@ -3441,10 +3497,12 @@ public sealed partial class Checker
                                 Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
                             }
 
+                            directExcessSpans.Remove(spreadProperty.Name);
                             SetProperty(spreadProperty);
                         }
                     }
-                    else if (spreadType is UnionType spreadUnion &&
+                    else if (!hasSpreadAny &&
+                        spreadType is UnionType spreadUnion &&
                         (context is null
                             ? HasSharedRequiredLiteralDiscriminant(spreadUnion)
                             : spreadUnion.Types.All(static member =>
@@ -3453,7 +3511,7 @@ public sealed partial class Checker
                         spreadUnionMembers ??= [];
                         spreadUnionMembers.AddRange(spreadUnion.Types);
                     }
-                    else if (context is null && spreadType is TypeParameterType)
+                    else if (!hasSpreadAny && context is null && spreadType is TypeParameterType)
                     {
                         genericSpreadTypes ??= [];
                         genericSpreadTypes.Add(spreadType);
@@ -3461,6 +3519,11 @@ public sealed partial class Checker
 
                     break;
             }
+        }
+
+        if (hasSpreadAny)
+        {
+            return new ContextCheckResult(PrimitiveType.Any, hadError);
         }
 
         TsType resultType;
@@ -3504,7 +3567,62 @@ public sealed partial class Checker
             resultType = new IntersectionType([resultType, .. genericSpreadTypes]);
         }
 
+        // Provenance: pinned typescript-go 89d5d5b internal/checker/relater.go
+        // hasExcessProperties / shouldCheckAsExcessProperty. Only explicit literal
+        // properties that survive later spreads are checked as excess, and the first
+        // excess property is reported unless a known-property mismatch already failed.
+        if (context is not null &&
+            effectiveReportMemberErrors &&
+            !hadError &&
+            directExcessSpans.Count > 0)
+        {
+            foreach (var property in properties)
+            {
+                if (directExcessSpans.TryGetValue(property.Name, out var excessSpan))
+                {
+                    Report(excessSpan, 2353, DiagnosticMessages.Format(2353, property.Name, context.DisplayName));
+                    hadError = true;
+                    break;
+                }
+            }
+        }
+
         return new ContextCheckResult(resultType, hadError);
+    }
+
+    private static bool TryCollectPureObjectSpreadProperties(TsType rawType, out List<TsProperty> properties)
+    {
+        var collected = new List<TsProperty>();
+        if (!TryCollect(rawType, collected))
+        {
+            properties = [];
+            return false;
+        }
+
+        properties = collected;
+        return true;
+
+        static bool TryCollect(TsType raw, List<TsProperty> target)
+        {
+            switch (TypeRelations.Materialize(raw))
+            {
+                case ObjectType obj:
+                    target.AddRange(obj.Properties);
+                    return true;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        if (!TryCollect(member, target))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                default:
+                    return false;
+            }
+        }
     }
 
     // Provenance: ported from pinned typescript-go 89d5d5b internal/checker/checker.go
@@ -4078,6 +4196,14 @@ public sealed partial class Checker
         public bool HasSpreadAny { get; set; }
 
         public ObjectType RawType { get; set; } = new(null);
+
+        public List<TsType>? ChildTypes { get; set; }
+
+        public List<ExpressionSyntax>? SemanticChildren { get; set; }
+
+        public string? ChildrenPropertyName { get; set; }
+
+        public bool ChildrenPropertyLookupAttempted { get; set; }
     }
 
     private JsxPragmas GetJsxPragmas() => _jsxPragmas ??= JsxEmitHelpers.ParsePragmas(_sourceFile.Source);
@@ -4323,31 +4449,40 @@ public sealed partial class Checker
     private List<TsType> CheckJsxChildren(IReadOnlyList<ExpressionSyntax> children)
     {
         var types = new List<TsType>();
+        foreach (var child in GetSemanticJsxChildren(children))
+        {
+            types.Add(child switch
+            {
+                JsxTextSyntax => PrimitiveType.String,
+                JsxExpressionSyntax expression => CheckJsxExpression(expression),
+                _ => CheckExpression(child),
+            });
+        }
+
+        return types;
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/ast/utilities.go
+    // GetSemanticJsxChildren. Empty JSX expressions and whitespace-only text are
+    // not semantic children and do not synthesize a children property.
+    private static List<ExpressionSyntax> GetSemanticJsxChildren(IReadOnlyList<ExpressionSyntax> children)
+    {
+        var semantic = new List<ExpressionSyntax>();
         foreach (var child in children)
         {
             switch (child)
             {
-                case JsxTextSyntax text:
-                    if (!text.ContainsOnlyTriviaWhiteSpaces)
-                    {
-                        types.Add(PrimitiveType.String);
-                    }
-
+                case JsxTextSyntax text when text.ContainsOnlyTriviaWhiteSpaces:
                     break;
-                case JsxExpressionSyntax expression:
-                    if (expression.Expression is not null)
-                    {
-                        types.Add(CheckJsxExpression(expression));
-                    }
-
+                case JsxExpressionSyntax expression when expression.Expression is null:
                     break;
                 default:
-                    types.Add(CheckExpression(child));
+                    semantic.Add(child);
                     break;
             }
         }
 
-        return types;
+        return semantic;
     }
 
     private TsType CheckJsxElement(JsxElementSyntax element)
@@ -4356,7 +4491,8 @@ public sealed partial class Checker
             element.OpeningElement.TagName,
             element.OpeningElement.TypeArguments,
             element.OpeningElement.Attributes,
-            element.OpeningElement.Span);
+            element.OpeningElement.Span,
+            element.Children);
         if (IsJsxIntrinsicTagName(element.ClosingElement.TagName))
         {
             _ = ResolveJsxIntrinsicAttributesType(element.ClosingElement.TagName, element.ClosingElement.Span, reportDiagnostics: true);
@@ -4366,7 +4502,6 @@ public sealed partial class Checker
             _ = CheckExpression(element.ClosingElement.TagName);
         }
 
-        _ = CheckJsxChildren(element.Children);
         return GetJsxElementType();
     }
 
@@ -4474,7 +4609,8 @@ public sealed partial class Checker
         ExpressionSyntax tagName,
         IReadOnlyList<TypeSyntax> typeArguments,
         JsxAttributesSyntax attributes,
-        TextSpan elementSpan)
+        TextSpan elementSpan,
+        IReadOnlyList<ExpressionSyntax>? children = null)
     {
         if (Options is { HasExplicitJsx: false })
         {
@@ -4487,7 +4623,7 @@ public sealed partial class Checker
         if (IsJsxIntrinsicTagName(tagName))
         {
             var intrinsicProps = ResolveJsxIntrinsicAttributesType(tagName, elementSpan, reportDiagnostics: true);
-            var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
+            var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps, children: children);
             CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
             CheckJsxElementTypeConstraint(
                 tagName,
@@ -4501,7 +4637,7 @@ public sealed partial class Checker
         var tagType = TypeRelations.Materialize(rawTagType);
         if (tagType is ErrorType || tagType.IsAny)
         {
-            _ = BuildJsxAttributes(attributes);
+            _ = BuildJsxAttributes(attributes, children: children);
             return;
         }
 
@@ -4510,14 +4646,14 @@ public sealed partial class Checker
         if (tagType is PrimitiveType { DisplayName: "unknown" } &&
             !TryGetJsxElementTypeConstraint(jsxScope, out _))
         {
-            _ = BuildJsxAttributes(attributes);
+            _ = BuildJsxAttributes(attributes, children: children);
             return;
         }
 
         if (tagType is PrimitiveType { DisplayName: "string" })
         {
             // Dynamic string-typed tag names have an untyped JSX signature in the pinned checker.
-            _ = BuildJsxAttributes(attributes);
+            _ = BuildJsxAttributes(attributes, children: children);
             CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
 
             return;
@@ -4528,7 +4664,7 @@ public sealed partial class Checker
             var intrinsicElementsSymbol = GetJsxNamespaceType(GetJsxNamespaceScope(isOpeningFragment: false), "IntrinsicElements");
             if (intrinsicElementsSymbol is null)
             {
-                _ = BuildJsxAttributes(attributes);
+                _ = BuildJsxAttributes(attributes, children: children);
                 CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
 
                 return;
@@ -4539,21 +4675,24 @@ public sealed partial class Checker
             if (TryFindJsxProperty(intrinsicElementsType, literalTagName, out var intrinsicProperty))
             {
                 var intrinsicProps = GetJsxAssignablePropertyType(intrinsicProperty);
-                var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps);
+                var intrinsicAttributes = BuildJsxAttributes(attributes, intrinsicProps, children: children);
                 CheckJsxAttributes(tagName, intrinsicAttributes, intrinsicProps);
                 CheckJsxElementTypeConstraint(tagName, rawTagType, jsxScope);
 
                 return;
             }
 
-            rawAttributes = BuildJsxAttributes(attributes);
+            rawAttributes = BuildJsxAttributes(attributes, children: children);
             Report(elementSpan, 2339, DiagnosticMessages.Format(2339, literalTagName, "JSX.IntrinsicElements"));
             // The pinned checker falls through to the signature check for string literal tag
             // types, so an unconstructable literal reports TS2604 after TS2339.
         }
 
         var signatures = GetJsxSignatures(tagType);
-        rawAttributes ??= BuildJsxAttributes(attributes, deferCallbackDiagnostics: signatures.Count > 0);
+        rawAttributes ??= BuildJsxAttributes(
+            attributes,
+            deferCallbackDiagnostics: signatures.Count > 0,
+            children: children);
         if (signatures.Count == 0)
         {
             Report(tagName.Span, 2604, DiagnosticMessages.Format(2604, tagName.Text));
@@ -4625,7 +4764,8 @@ public sealed partial class Checker
     private JsxAttributesResult BuildJsxAttributes(
         JsxAttributesSyntax attributes,
         TsType? effectiveProps = null,
-        bool deferCallbackDiagnostics = false)
+        bool deferCallbackDiagnostics = false,
+        IReadOnlyList<ExpressionSyntax>? children = null)
     {
         var result = new JsxAttributesResult();
         foreach (var element in attributes.Properties)
@@ -4687,8 +4827,62 @@ public sealed partial class Checker
             }
         }
 
+        if (children is { Count: > 0 })
+        {
+            // Provenance: pinned typescript-go 89d5d5b internal/checker/jsx.go
+            // createJsxAttributesTypeFromAttributesProperty. Semantic JSX children are
+            // checked after explicit attributes and synthesized as a required
+            // ElementChildrenAttribute-named property (or "children" in automatic JSX modes).
+            var semanticChildren = GetSemanticJsxChildren(children);
+            var childTypes = CheckJsxChildren(children);
+            result.ChildTypes = childTypes;
+            result.SemanticChildren = semanticChildren;
+            if (!result.HasSpreadAny && childTypes.Count > 0)
+            {
+                result.ChildrenPropertyLookupAttempted = true;
+                var childrenPropertyName = GetJsxElementChildrenPropertyName(GetJsxNamespaceScope(isOpeningFragment: false));
+                if (!string.IsNullOrEmpty(childrenPropertyName))
+                {
+                    if (result.Direct.Any(entry => entry.Name == childrenPropertyName))
+                    {
+                        Report(attributes.Span, 2710, DiagnosticMessages.Format(2710, childrenPropertyName));
+                    }
+
+                    result.ChildrenPropertyName = childrenPropertyName;
+                    SetJsxAttributeProperty(
+                        result.RawProperties,
+                        new TsProperty(
+                            childrenPropertyName,
+                            BuildJsxChildrenType(childTypes, effectiveProps, childrenPropertyName),
+                            false,
+                            false));
+                }
+            }
+        }
+
         result.RawType = new ObjectType(null, () => result.RawProperties);
         return result;
+    }
+
+    private TsType BuildJsxChildrenType(
+        IReadOnlyList<TsType> childTypes,
+        TsType? effectiveProps,
+        string childrenPropertyName)
+    {
+        if (childTypes.Count == 1)
+        {
+            return childTypes[0];
+        }
+
+        if (effectiveProps is not null &&
+            !IsJsxUnconstrainedProps(effectiveProps) &&
+            TryFindJsxProperty(effectiveProps, childrenPropertyName, out var targetProperty) &&
+            IsTupleContextualType(targetProperty.Type, 0))
+        {
+            return new TupleType(childTypes);
+        }
+
+        return new ArrayType(CreateCollapsedUnion(childTypes));
     }
 
     private TsType EvaluateRawJsxAttribute(JsxAttributeSyntax attribute, TsType? contextualType = null)
@@ -4812,6 +5006,21 @@ public sealed partial class Checker
             final.DirectSpans[entry.Name] = entry.NameSpan;
         }
 
+        var contextualTupleChildren = raw.ChildTypes is { Count: > 1 } childTypes &&
+            raw.ChildrenPropertyName is { } childrenPropertyName &&
+            effectiveProps is not null &&
+            !IsJsxUnconstrainedProps(effectiveProps) &&
+            TryFindJsxProperty(effectiveProps, childrenPropertyName, out var targetChildrenProperty) &&
+            IsTupleContextualType(targetChildrenProperty.Type, 0)
+                ? childTypes
+                : null;
+        var targetChildrenType = raw.ChildrenPropertyName is not null &&
+            effectiveProps is not null &&
+            !IsJsxUnconstrainedProps(effectiveProps) &&
+            TryFindJsxProperty(effectiveProps, raw.ChildrenPropertyName, out var rawTargetChildrenProperty)
+                ? rawTargetChildrenProperty.Type
+                : null;
+
         foreach (var property in raw.RawProperties)
         {
             TsProperty? targetProperty = null;
@@ -4819,7 +5028,28 @@ public sealed partial class Checker
                 !IsJsxUnconstrainedProps(effectiveProps) &&
                 TryFindJsxProperty(effectiveProps, property.Name, out targetProperty);
             var preserveLiteral = hasTarget && ShouldPreserveJsxLiteral(targetProperty!.Type);
-            var valueType = preserveLiteral ? property.Type : WidenMutableLiteralType(property.Type);
+            TsType valueType;
+            if (property.Name == raw.ChildrenPropertyName &&
+                raw.ChildTypes is { Count: > 1 } rawChildTypes)
+            {
+                if (contextualTupleChildren is not null)
+                {
+                    valueType = new TupleType(contextualTupleChildren);
+                }
+                else if (targetChildrenType is not null && !ShouldPreserveJsxLiteral(targetChildrenType))
+                {
+                    valueType = new ArrayType(CreateCollapsedUnion(rawChildTypes.Select(WidenMutableLiteralType)));
+                }
+                else
+                {
+                    valueType = preserveLiteral ? property.Type : WidenMutableLiteralType(property.Type);
+                }
+            }
+            else
+            {
+                valueType = preserveLiteral ? property.Type : WidenMutableLiteralType(property.Type);
+            }
+
             final.Properties.Add(property with { Type = valueType });
         }
 
@@ -4827,7 +5057,10 @@ public sealed partial class Checker
         return final;
     }
 
-    private static bool ShouldPreserveJsxLiteral(TsType? rawTarget)
+    private static bool ShouldPreserveJsxLiteral(TsType? rawTarget) =>
+        ShouldPreserveJsxLiteral(rawTarget, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+
+    private static bool ShouldPreserveJsxLiteral(TsType? rawTarget, HashSet<TsType> active)
     {
         if (rawTarget is null)
         {
@@ -4835,27 +5068,30 @@ public sealed partial class Checker
         }
 
         var target = TypeRelations.Materialize(rawTarget);
-        if (ShouldPreserveLiteral(target))
+        if (!active.Add(target))
         {
-            return true;
+            return false;
         }
 
-        if (target is ArrayType array)
+        try
         {
-            return ShouldPreserveJsxLiteral(array.ElementType);
-        }
+            if (ShouldPreserveLiteral(target))
+            {
+                return true;
+            }
 
-        if (target is TupleType tuple)
+            return target switch
+            {
+                ArrayType array => ShouldPreserveJsxLiteral(array.ElementType, active),
+                TupleType tuple => tuple.ElementTypes.Any(element => ShouldPreserveJsxLiteral(element, active)),
+                UnionType union => union.Types.Any(member => ShouldPreserveJsxLiteral(member, active)),
+                _ => false,
+            };
+        }
+        finally
         {
-            return tuple.ElementTypes.Any(ShouldPreserveJsxLiteral);
+            active.Remove(target);
         }
-
-        if (target is UnionType union)
-        {
-            return union.Types.Any(member => ShouldPreserveJsxLiteral(TypeRelations.Materialize(member)));
-        }
-
-        return false;
     }
 
     private static bool IsJsxUnconstrainedProps(TsType rawType)
@@ -4912,8 +5148,342 @@ public sealed partial class Checker
 
         if (!TypeRelations.TryCheckAssignable(finalAttributes.Type, effectiveProps, out var failure))
         {
+            if (TryElaborateJsxChildren(tagName, raw, finalAttributes, effectiveProps))
+            {
+                return;
+            }
+
             var code = failure.PreferredCode ?? 2322;
             Report(tagName.Span, code, failure.Format());
+        }
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/jsx.go
+    // elaborateJsxComponents / elaborateIterableOrArrayLikeTargetElementwise.
+    // When the attributes relation fails for a JSX element with semantic children,
+    // report arity/text/element errors against the children prop before falling back
+    // to the whole-attributes relation diagnostic.
+    private bool TryElaborateJsxChildren(
+        ExpressionSyntax tagName,
+        JsxAttributesResult raw,
+        JsxFinalAttributes finalAttributes,
+        TsType effectiveProps)
+    {
+        if (raw.SemanticChildren is not { Count: > 0 } semanticChildren ||
+            raw.ChildTypes is not { Count: > 0 } childTypes ||
+            semanticChildren.Count != childTypes.Count)
+        {
+            return false;
+        }
+
+        var configuredChildrenName = raw.ChildrenPropertyLookupAttempted
+            ? raw.ChildrenPropertyName
+            : GetJsxElementChildrenPropertyName(GetJsxNamespaceScope(isOpeningFragment: false));
+        var childrenPropertyName = string.IsNullOrEmpty(configuredChildrenName)
+            ? "children"
+            : configuredChildrenName;
+        if (!TryFindJsxProperty(effectiveProps, childrenPropertyName, out var targetChildrenProperty))
+        {
+            return false;
+        }
+
+        var targetChildrenType = GetContextualPropertyType(targetChildrenProperty);
+        var sourceChildrenProperty = finalAttributes.Properties.FirstOrDefault(
+            property => property.Name == childrenPropertyName);
+        var sourceChildrenType = sourceChildrenProperty?.Type ?? PrimitiveType.Undefined;
+        var hasGlobalIterable = HasGlobalIterableType();
+        var arrayLikeParts = new List<TsType>();
+        var nonArrayLikeParts = new List<TsType>();
+        var targetMaterialized = TypeRelations.Materialize(targetChildrenType);
+        if (targetMaterialized is UnionType targetUnion)
+        {
+            foreach (var member in targetUnion.Types)
+            {
+                ClassifyTargetPart(member);
+            }
+        }
+        else
+        {
+            ClassifyTargetPart(targetMaterialized);
+        }
+
+        if (semanticChildren.Count == 1)
+        {
+            var child = semanticChildren[0];
+            var childType = childTypes[0];
+            if (nonArrayLikeParts.Count > 0)
+            {
+                var effectiveChildType = ShouldPreserveLiteral(targetChildrenType)
+                    ? childType
+                    : WidenMutableLiteralType(childType);
+                if (TypeRelations.IsAssignableTo(effectiveChildType, targetChildrenType))
+                {
+                    return false;
+                }
+
+                if (child is JsxTextSyntax)
+                {
+                    Report(
+                        child.Span,
+                        2747,
+                        DiagnosticMessages.Format(
+                            2747,
+                            GetJsxTagNameText(tagName),
+                            childrenPropertyName,
+                            targetChildrenType.DisplayName));
+                    return true;
+                }
+
+                ReportRelationFailure(effectiveChildType, targetChildrenType, child.Span, 2322);
+                return true;
+            }
+
+            var singleChildType = ShouldPreserveLiteral(targetChildrenType)
+                ? sourceChildrenType
+                : WidenMutableLiteralType(sourceChildrenType);
+            if (TypeRelations.IsAssignableTo(singleChildType, targetChildrenType))
+            {
+                return false;
+            }
+
+            Report(
+                tagName.Span,
+                2745,
+                DiagnosticMessages.Format(2745, childrenPropertyName, targetChildrenType.DisplayName));
+            return true;
+        }
+
+        if (arrayLikeParts.Count == 0)
+        {
+            if (TypeRelations.IsAssignableTo(sourceChildrenType, targetChildrenType))
+            {
+                return false;
+            }
+
+            Report(
+                tagName.Span,
+                2746,
+                DiagnosticMessages.Format(2746, childrenPropertyName, targetChildrenType.DisplayName));
+            return true;
+        }
+
+        var iterationTypes = new List<TsType>();
+        foreach (var part in arrayLikeParts.Concat(nonArrayLikeParts))
+        {
+            if (TryGetJsxChildrenIterationElementType(part, out var iterationElement))
+            {
+                iterationTypes.Add(iterationElement);
+            }
+        }
+
+        var iterationType = iterationTypes.Count == 0 ? null : CreateCollapsedUnion(iterationTypes);
+        var arrayOrTupleParts = arrayLikeParts
+            .Where(static part => TypeRelations.Materialize(part) is ArrayType or TupleType)
+            .ToArray();
+        var reported = false;
+        for (var i = 0; i < semanticChildren.Count; i++)
+        {
+            TsType? targetElementType = null;
+            if (arrayOrTupleParts.Length > 0)
+            {
+                var indexedTypes = new List<TsType>();
+                foreach (var part in arrayOrTupleParts)
+                {
+                    if (TryGetJsxChildrenIndexedElementType(part, i, out var indexedElement))
+                    {
+                        indexedTypes.Add(indexedElement);
+                    }
+                }
+
+                if (indexedTypes.Count > 0)
+                {
+                    targetElementType = CreateCollapsedUnion(indexedTypes);
+                }
+            }
+
+            if (iterationType is not null)
+            {
+                targetElementType = targetElementType is null
+                    ? iterationType
+                    : CreateCollapsedUnion([targetElementType, iterationType]);
+            }
+
+            if (targetElementType is null)
+            {
+                continue;
+            }
+
+            var child = semanticChildren[i];
+            var childType = childTypes[i];
+            var effectiveChildType = ShouldPreserveLiteral(targetElementType)
+                ? childType
+                : WidenMutableLiteralType(childType);
+            if (TypeRelations.IsAssignableTo(effectiveChildType, targetElementType))
+            {
+                continue;
+            }
+
+            if (child is JsxTextSyntax)
+            {
+                Report(
+                    child.Span,
+                    2747,
+                    DiagnosticMessages.Format(
+                        2747,
+                        GetJsxTagNameText(tagName),
+                        childrenPropertyName,
+                        targetChildrenType.DisplayName));
+            }
+            else
+            {
+                ReportRelationFailure(effectiveChildType, targetElementType, child.Span, 2322);
+            }
+
+            reported = true;
+        }
+
+        return reported;
+
+        void ClassifyTargetPart(TsType part)
+        {
+            if (IsJsxChildrenArrayLikeType(part, hasGlobalIterable))
+            {
+                arrayLikeParts.Add(part);
+            }
+            else
+            {
+                nonArrayLikeParts.Add(part);
+            }
+        }
+    }
+
+    private bool HasGlobalIterableType()
+    {
+        if (Options is { NoLib: true })
+        {
+            return false;
+        }
+
+        if (Options?.Lib is { Count: > 0 } lib)
+        {
+            foreach (var rawName in lib)
+            {
+                var name = rawName.Trim().Replace('\\', '/').ToLowerInvariant();
+                var slash = name.LastIndexOf('/');
+                if (slash >= 0)
+                {
+                    name = name[(slash + 1)..];
+                }
+
+                if (name.StartsWith("lib.", StringComparison.Ordinal))
+                {
+                    name = name[4..];
+                }
+
+                if (name.EndsWith(".d.ts", StringComparison.Ordinal))
+                {
+                    name = name[..^5];
+                }
+
+                var dot = name.IndexOf('.');
+                var root = dot >= 0 ? name[..dot] : name;
+                if (root == "esnext" ||
+                    root == "es6" ||
+                    (root is "es2015" or "es2016" or "es2017" or "es2018" or "es2019" or "es2020" or "es2021" or "es2022" or "es2023" or "es2024" or "es2025") &&
+                    (dot < 0 || name.EndsWith(".full", StringComparison.Ordinal) || name.Contains(".iterable", StringComparison.Ordinal)) ||
+                    name.Contains("iterable", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var target = (Options?.Target ?? "es2025").Trim().ToLowerInvariant();
+        return target is not ("es3" or "es5");
+    }
+
+    private bool IsJsxChildrenArrayLikeType(TsType rawType, bool hasGlobalIterable)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ArrayType or TupleType => true,
+            UnionType union => union.Types.Any(member => IsJsxChildrenArrayLikeType(member, hasGlobalIterable)),
+            IntersectionType intersection => intersection.Types.Any(member => IsJsxChildrenArrayLikeType(member, hasGlobalIterable)),
+            TypeParameterType { Constraint: { } constraint } => IsJsxChildrenArrayLikeType(constraint, hasGlobalIterable),
+            PrimitiveType { DisplayName: "string" } => hasGlobalIterable,
+            LiteralType { BaseType.DisplayName: "string" } => hasGlobalIterable,
+            _ => hasGlobalIterable && TryGetIterableElementType(type, out _),
+        };
+    }
+
+    private bool TryGetJsxChildrenIterationElementType(TsType rawPart, out TsType elementType)
+    {
+        switch (TypeRelations.Materialize(rawPart))
+        {
+            case ArrayType array:
+                elementType = array.ElementType;
+                return true;
+            case TupleType tuple when tuple.ElementTypes.Count > 0:
+                elementType = CreateCollapsedUnion(tuple.ElementTypes);
+                return true;
+            case PrimitiveType { DisplayName: "string" } or LiteralType { BaseType.DisplayName: "string" }:
+                elementType = PrimitiveType.String;
+                return true;
+            case IntersectionType intersection:
+                foreach (var member in intersection.Types)
+                {
+                    if (TryGetJsxChildrenIterationElementType(member, out elementType))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+            case TypeParameterType { Constraint: { } constraint }:
+                return TryGetJsxChildrenIterationElementType(constraint, out elementType);
+            default:
+                if (TryGetIterableElementType(TypeRelations.Materialize(rawPart), out elementType))
+                {
+                    return true;
+                }
+
+                break;
+        }
+
+        elementType = null!;
+        return false;
+    }
+
+    private bool TryGetJsxChildrenIndexedElementType(TsType rawPart, int index, out TsType elementType)
+    {
+        switch (TypeRelations.Materialize(rawPart))
+        {
+            case ArrayType array:
+                elementType = array.ElementType;
+                return true;
+            case TupleType tuple:
+                if (index < tuple.ElementTypes.Count)
+                {
+                    elementType = tuple.ElementTypes[index] is ArrayType rest && index == tuple.ElementTypes.Count - 1
+                        ? rest.ElementType
+                        : GetContextualTupleElementType(tuple, index);
+                    return true;
+                }
+
+                if (tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType restElement)
+                {
+                    elementType = restElement.ElementType;
+                    return true;
+                }
+
+                elementType = PrimitiveType.Undefined;
+                return true;
+            default:
+                elementType = null!;
+                return false;
         }
     }
 
@@ -5129,9 +5699,26 @@ public sealed partial class Checker
         return TypeRelations.Materialize(TypeRelations.Substitute(rawPropsParameter, contextualMapping));
     }
 
-    private string? GetJsxElementPropertiesName(NamespaceScope? scope)
+    private string? GetJsxElementPropertiesName(NamespaceScope? scope) =>
+        GetJsxElementAttributesContainerName(scope, "ElementAttributesProperty");
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/jsx.go
+    // getJsxElementChildrenPropertyName / getNameFromJsxElementAttributesContainer.
+    private string? GetJsxElementChildrenPropertyName(NamespaceScope? scope)
     {
-        var symbol = GetJsxNamespaceType(scope, "ElementAttributesProperty");
+        var jsx = Options?.Jsx ?? "preserve";
+        if (string.Equals(jsx, "react-jsx", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(jsx, "react-jsxdev", StringComparison.OrdinalIgnoreCase))
+        {
+            return "children";
+        }
+
+        return GetJsxElementAttributesContainerName(scope, "ElementChildrenAttribute");
+    }
+
+    private string? GetJsxElementAttributesContainerName(NamespaceScope? scope, string containerName)
+    {
+        var symbol = GetJsxNamespaceType(scope, containerName);
         if (symbol is null)
         {
             return null;
@@ -5152,7 +5739,7 @@ public sealed partial class Checker
 
             Report(symbol is InterfaceSymbol interfaceSymbol ? interfaceSymbol.Declaration.Name.Span : symbol.Span,
                 2608,
-                DiagnosticMessages.Format(2608, "ElementAttributesProperty"));
+                DiagnosticMessages.Format(2608, containerName));
         }
 
         return null;
