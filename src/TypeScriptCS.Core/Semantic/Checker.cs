@@ -83,7 +83,8 @@ public sealed partial class Checker
     private readonly Stack<List<TsType>> _returnTypeCollectors = new();
     private readonly Stack<IReadOnlyDictionary<string, TsType>> _typeEnvironments = new();
     private readonly Stack<Dictionary<VariableDeclarationSyntax, ValueSymbol>> _hoistedDeclarationScopes = new();
-    private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<VariableDeclarationSyntax, (TsType InitializerType, TsType FlowType)> _precheckedTopLevelInitializerTypes =
+        new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, List<VariableDeclarationSyntax>> _secondaryTopLevelVarDeclarations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, TsType>> _functionExpandoProperties = new(ReferenceEqualityComparer.Instance);
     private FlowState _flow = new();
@@ -108,15 +109,19 @@ public sealed partial class Checker
     private bool _jsxImplicitImportPresent;
     private ModuleBinder? _jsxImplicitImportBinder;
     private bool _jsxImplicitImportReported;
-    private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<TsProperty>> _classStaticMemberCache = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ClassDeclarationSyntax, IReadOnlyList<TsProperty>> _classStaticMemberCache =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly Dictionary<string, TsType> _jsxManagedAttributesCache = new(StringComparer.Ordinal);
-    private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ExpressionSyntax, TsType> _contextualExpressionTypes =
+        new(SyntaxIdentityComparer<ExpressionSyntax>.Instance);
     private readonly HashSet<(int Start, int Length)> _reportedConstantEnumConditions = [];
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
-    private readonly HashSet<GetAccessorDeclarationSyntax> _checkedObjectLiteralGetters = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<GetAccessorDeclarationSyntax> _checkedObjectLiteralGetters =
+        new(SyntaxIdentityComparer<GetAccessorDeclarationSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, ValueSymbol>> _lexicalDeclarationScopes = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, Func<TsType>> _predeclaredLexicalTypeResolvers = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ExpressionSyntax, TsType> _expandedPropertyOverloads =
+        new(SyntaxIdentityComparer<ExpressionSyntax>.Instance);
     private readonly Dictionary<(ObjectType Owner, string PropertyName), TsType?> _classMethodOverloadCache = new();
     private readonly Dictionary<FunctionType, FunctionType> _resolvedGenericDefaultFunctions = new(ReferenceEqualityComparer.Instance);
     private readonly UnionOrIntersectionPropertyResolver _unionOrIntersectionPropertyResolver;
@@ -1144,7 +1149,7 @@ public sealed partial class Checker
                 parameter.IsRest)).ToArray();
         }
 
-        visited ??= new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance);
+        visited ??= new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
         if (!visited.Add(declaration))
         {
             return [];
@@ -2089,7 +2094,7 @@ public sealed partial class Checker
         Dictionary<string, ValueSymbol> functionScope,
         IReadOnlyDictionary<string, TsType> typeEnvironment)
     {
-        var hoisted = new Dictionary<VariableDeclarationSyntax, ValueSymbol>(ReferenceEqualityComparer.Instance);
+        var hoisted = new Dictionary<VariableDeclarationSyntax, ValueSymbol>(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
 
         void Visit(StatementSyntax statement)
         {
