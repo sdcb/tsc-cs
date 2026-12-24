@@ -1,6 +1,6 @@
 # Experiment 0016: v0.1.0 post-release correctness wave and performance probes
 
-Date: 2026-12-24. Compiler snapshot: `cdb55e0` (Native AOT win-x64 unless marked
+Date: 2026-12-24. Compiler snapshot: `d4a2084` (Native AOT win-x64 unless marked
 CoreCLR).
 
 ## Question
@@ -34,7 +34,13 @@ profile-guided changes improve the remaining medium/declarations AOT gap?
 - **Parser and declaration grammar**: JSX attribute/list recovery and TSX
   non-JSX angle handling align with the pinned parser; parameter-property
   modifiers accept object binding patterns then report `TS1187`; `NoInfer<T>`
-  is implemented as a transparent intrinsic inference barrier.
+  is implemented as a transparent intrinsic inference barrier; type-predicate
+  recovery ports `parseFunctionBlockOrSemicolon`/`scanTypeMemberStart` list
+  recovery and defers checker-stage `TS1108`.
+- **Decorators**: use-before checking moves after flow initialization, covers
+  class/member/parameter decorators and enum member property initialization,
+  preserves non-IIFE deferral, and anchors decorated-parameter `TS7006` at the
+  parameter node span.
 - **Generic indexed relations**: generic `T[K]`, `keyof T`, and homomorphic
   mapped element accesses retain deferred indexed types, validate generic keys
   at the element-access span, report readonly mapped writes, and apply
@@ -42,15 +48,15 @@ profile-guided changes improve the remaining medium/declarations AOT gap?
 
 ## Verification snapshot
 
-| Gate | Result at `cdb55e0` |
+| Gate | Result at `d4a2084` |
 | --- | --- |
-| xUnit (`dotnet test TypeScriptCS.slnx -c Release`) | **1,580 passed / 0 failed / 0 skipped** |
+| xUnit (`dotnet test TypeScriptCS.slnx -c Release`) | **1,582 passed / 0 failed / 0 skipped** |
 | Curated gate (209 configurations) | **179 passed / 27 retained oracle-baseline failures / 3 skipped**; candidate regressions 0, new skips 0, integrity failures 0 |
 | Held-out v1 (64 configurations) | 50 passed / 2 oracle-baseline-only failures / 12 skipped; **52/52 candidate-clean** |
 | Held-out v2 (81 configurations) | 49 passed / 5 oracle-baseline-only failures / 27 skipped; **54/54 candidate-clean** |
 | Held-out v3 (76 configurations) | 52 passed / 3 oracle-baseline-only failures / 21 skipped; **55/55 candidate-clean** |
 | Held-out v4 (84 configurations) | 58 passed / 5 oracle-baseline-only failures / 21 skipped; **63/63 candidate-clean** |
-| Held-out v5 (60 configurations) | **47 passed / 8 failed / 5 skipped**; 2 candidate mismatches (7 oracle-baseline discrepancies); **53/55 executed candidate-clean** |
+| Held-out v5 (60 configurations) | **48 passed / 7 failed / 5 skipped**; **0 candidate mismatches** (7 retained oracle-baseline discrepancies); **55/55 executed candidate-clean** |
 | Held-out v6 (60 configurations) | 54 passed / 3 oracle-baseline-only failures / 3 skipped; **57/57 candidate-clean** |
 
 Canonical projects (`20261223`):
@@ -77,54 +83,54 @@ Reproduction:
 
 ```powershell
 dotnet test TypeScriptCS.slnx -c Release --no-restore --nologo --blame-hang-timeout 30s
-pwsh ./eng/conformance.ps1 -Mode run -NoBuild -Candidate artifacts/publish/win-x64-aot/tsc-cs.exe -Oracle artifacts/tools/tsgo.exe -OutputDirectory artifacts/session-20261224/final-curated-cdb55e0 -Gate
-pwsh ./eng/conformance.ps1 -Mode run -Manifest benchmarks/conformance/heldout-20261224-stratified-v5.json -Candidate artifacts/publish/win-x64-aot/tsc-cs.exe -Oracle artifacts/tools/tsgo.exe -OutputDirectory artifacts/session-20261224/final3-v5 -NoBuild -Baseline ''
-pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant check -OutputDirectory artifacts/session-20261224/final3-canonical-check
-pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant emit -OutputDirectory artifacts/session-20261224/final3-canonical-emit
+pwsh ./eng/conformance.ps1 -Mode run -NoBuild -Candidate artifacts/publish/win-x64-aot/tsc-cs.exe -Oracle artifacts/tools/tsgo.exe -OutputDirectory artifacts/session-20261224/final-curated-all -Gate
+pwsh ./eng/conformance.ps1 -Mode run -Manifest benchmarks/conformance/heldout-20261224-stratified-v5.json -Candidate artifacts/publish/win-x64-aot/tsc-cs.exe -Oracle artifacts/tools/tsgo.exe -OutputDirectory artifacts/session-20261224/final3-v5-all -NoBuild -Baseline ''
+pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant check -OutputDirectory artifacts/session-20261224/canonical-final-check
+pwsh ./eng/real-projects.ps1 -Mode run -Batch 20261223 -Variant emit -OutputDirectory artifacts/session-20261224/canonical-final-emit
 ```
 
 ## Native AOT paired benchmark
 
-Final `cdb55e0` versus pinned Go oracle, 3 warmups + 5 samples, byte-identical
-output fingerprint gating. Paired noise control p95: version 8.5%, medium 5.9%.
+Final `d4a2084` versus pinned Go oracle, 5 warmups + 7 samples, byte-identical
+output fingerprint gating. Paired noise control p95: version 9.1%, medium 6.6%.
 
 | Workload | Go median | C# AOT median | C# / Go | Go CPU | C# CPU | Peak RSS C# / Go |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `version` | 24.35 ms | 24.20 ms | **0.994x** | 15.6 ms | 0.0 ms* | **8.1 / 10.7 MiB** |
-| `medium` | 94.81 ms | 105.95 ms | **1.118x** | 406.3 ms | 171.9 ms | **34.6 / 56.0 MiB** |
-| `declarations` | 76.02 ms | 82.80 ms | **1.089x** | 187.5 ms | 93.8 ms | **33.3 / 50.7 MiB** |
-| `huge-file` | 482.97 ms | 321.60 ms | **0.666x** | 703.1 ms | 296.9 ms | **92.0 / 167.6 MiB** |
+| `version` | 23.16 ms | 21.66 ms | **0.936x** | 15.6 ms | 0.0 ms* | **8.1 / 10.8 MiB** |
+| `medium` | 90.21 ms | 101.90 ms | **1.130x** | 234.4 ms | 125.0 ms | **34.5 / 56.5 MiB** |
+| `declarations` | 70.62 ms | 78.70 ms | **1.114x** | 312.5 ms | 78.1 ms | **33.6 / 50.9 MiB** |
+| `huge-file` | 484.38 ms | 316.51 ms | **0.653x** | 734.4 ms | 281.3 ms | **92.1 / 173.4 MiB** |
 
 *Windows CPU sampling is quantized in 15.625 ms ticks, so very short workloads
 can read zero. This run was recorded with a slower host baseline than the
-clean `d56c55c` snapshot (Go medium 83.38 -> 94.81 ms), so absolute times should
+clean `d56c55c` snapshot (Go medium 83.38 -> 90.21 ms), so absolute times should
 not be compared across runs; paired ratios are the performance signal.
 
 Direct paired baseline-to-final comparison (`9caa13a` as first process,
-`cdb55e0` as second, 3 warmups + 5 samples, medium noise p95 4.9%):
+`d4a2084` as second, 5 warmups + 7 samples, medium noise p95 6.3%):
 
-| Workload | `9caa13a` median | `cdb55e0` median | Final / baseline |
+| Workload | `9caa13a` median | `d4a2084` median | Final / baseline |
 | --- | ---: | ---: | ---: |
-| `version` | 24.25 ms | 24.90 ms | 1.027x |
-| `medium` | 183.35 ms | 106.99 ms | **0.584x (1.71x faster)** |
-| `declarations` | 130.99 ms | 85.17 ms | **0.650x (1.54x faster)** |
-| `huge-file` | 393.95 ms | 291.82 ms | **0.741x (1.35x faster)** |
+| `version` | 24.21 ms | 24.11 ms | 0.996x |
+| `medium` | 173.13 ms | 102.24 ms | **0.591x (1.69x faster)** |
+| `declarations` | 127.96 ms | 79.39 ms | **0.620x (1.61x faster)** |
+| `huge-file` | 400.58 ms | 291.74 ms | **0.728x (1.37x faster)** |
 
-- Binary size: final C# **13,842,432 bytes (13.20 MiB)**; baseline `9caa13a`
+- Binary size: final C# **13,849,088 bytes (13.21 MiB)**; baseline `9caa13a`
   12,263,424 bytes (11.70 MiB); Go oracle 29,468,672 bytes (28.10 MiB).
 - Peak working set remains below Go on all four paired workloads.
 
 ### CoreCLR comparison
 
 Framework-dependent `dotnet` launch of `tsc-cs.dll`, paired against Go
-(medium noise p95 4.4%; version noise p95 21.3%):
+(medium noise p95 6.7%; version noise p95 27.7%):
 
 | Workload | Go oracle | CoreCLR C# | C# / Go | Peak RSS C# / Go |
 | --- | ---: | ---: | ---: | ---: |
-| `version` | 24.85 ms | 61.69 ms | 2.482x | 22.4 / 10.7 MiB |
-| `medium` | 89.33 ms | 331.19 ms | 3.707x | 59.6 / 56.2 MiB |
-| `declarations` | 67.63 ms | 326.04 ms | 4.821x | 59.4 / 50.8 MiB |
-| `huge-file` | 461.74 ms | 921.52 ms | 1.996x | 119.8 / 179.7 MiB |
+| `version` | 25.26 ms | 57.54 ms | 2.278x | 22.7 / 10.8 MiB |
+| `medium` | 90.91 ms | 332.55 ms | 3.658x | 59.3 / 56.7 MiB |
+| `declarations` | 69.63 ms | 330.66 ms | 4.749x | 59.5 / 50.8 MiB |
+| `huge-file` | 481.71 ms | 973.51 ms | 2.021x | 119.9 / 176.5 MiB |
 
 Native AOT remains essential for competitive CLI throughput and startup.
 
@@ -151,10 +157,9 @@ evidence.
 
 ## Remaining risks
 
-- Held-out v5 still has two candidate mismatches:
-  `control-flow/typeguardfunctionerrors` (parser recovery around type
-  predicates) and `decorators/decoratorusedbeforedeclaration` (decorator
-  evaluation/use-before spans). These are the immediate coverage targets.
+- Held-out v5 now has **zero candidate mismatches** across all 55 executed
+  configurations. Its seven retained failures are frozen oracle-vs-official
+  baseline discrepancies and remain visible in reports.
 - Floating-UI emits 97/97 byte-identical files but still produces 67 extra
   check diagnostics, mainly recursive `Prettify` contextual inference,
   unknown-array assignability, and narrowing/implicit-any edges.
