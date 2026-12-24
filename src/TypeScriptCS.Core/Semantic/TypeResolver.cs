@@ -5153,7 +5153,14 @@ public sealed class TypeResolver
         {
             symbol = libraryType;
         }
-        else if (!_types.TryGetValue(name, out symbol) && !(_libraries is not null && _libraries.TryGetType(name, out symbol)))
+        else if (_types.TryGetValue(name, out symbol))
+        {
+            if (symbol is InterfaceSymbol scriptInterface && LocalTypeLookup?.Target is Checker checker)
+            {
+                checker.TryMergeGlobalScriptInterface(scriptInterface);
+            }
+        }
+        else if (!(_libraries is not null && _libraries.TryGetType(name, out symbol)))
         {
             _diagnostics.ReportError(_source, reference.Span, 2304, DiagnosticMessages.Format(2304, name));
             return ErrorType.Instance;

@@ -10,6 +10,7 @@ namespace TypeScriptCS.Semantic;
 public sealed partial class Checker
 {
     private readonly record struct ContextCheckResult(TsType Type, bool HadError);
+    private HashSet<InterfaceSymbol>? _mergedGlobalScriptInterfaces;
 
     // Mirrors getFeatureMap in the pinned typescript-go checker (internal/checker/utilities.go).
     // The map lets missing-property diagnostics suggest the target library that introduced a
@@ -267,6 +268,7 @@ public sealed partial class Checker
 
     private void InitializeTopLevelFlow()
     {
+        MergeGlobalScriptInterfaceAugmentations();
         _flow = new FlowState();
         foreach (var symbol in _values.Values)
         {
@@ -279,6 +281,107 @@ public sealed partial class Checker
 
         ActivateFlowChecker();
         CheckClassAccessorBodies();
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go mergeSymbol/declareSymbol.
+    // A script's top-level `interface` declarations live in the global symbol table and merge
+    // with same-named library interfaces (for example a script `interface Number` merges with
+    // lib.es5's `Number` and the `NumberConstructor.prototype` instance type). Register the
+    // script symbol with the bundled library loader and fold the library declarations into the
+    // script symbol so both the script's own references and library types that resolve the
+    // global interface observe the combined member set.
+    private void MergeGlobalScriptInterfaceAugmentations()
+    {
+        if (!IsGlobalScriptModule || _types.Count == 0)
+        {
+            return;
+        }
+
+        List<InterfaceSymbol>? scriptInterfaces = null;
+        foreach (var pair in _types)
+        {
+            if (pair.Value is InterfaceSymbol symbol)
+            {
+                (scriptInterfaces ??= []).Add(symbol);
+            }
+        }
+
+        if (scriptInterfaces is null)
+        {
+            return;
+        }
+
+        foreach (var scriptInterface in scriptInterfaces)
+        {
+            TryMergeGlobalScriptInterface(scriptInterface);
+        }
+    }
+
+    internal bool IsGlobalScriptModule =>
+        _libraries is not null &&
+        _module is { IsDeclarationFile: false } module &&
+        !module.Syntax.IsExternalModule;
+
+    // Called from TypeResolver when a script type reference names a top-level interface so the
+    // merge is in place before dependent annotations or library constructor types are resolved.
+    internal void TryMergeGlobalScriptInterface(InterfaceSymbol symbol)
+    {
+        if (_libraries is null || !IsGlobalScriptModule)
+        {
+            return;
+        }
+
+        var processed = _mergedGlobalScriptInterfaces ??= new HashSet<InterfaceSymbol>(ReferenceEqualityComparer.Instance);
+        if (!processed.Add(symbol))
+        {
+            return;
+        }
+
+        if (!_libraries.TryGetType(symbol.Name, out var libraryType) ||
+            libraryType is not InterfaceSymbol libraryInterface ||
+            ReferenceEquals(libraryInterface, symbol) ||
+            !AreInterfaceTypeParametersMergeCompatible(libraryInterface, symbol))
+        {
+            return;
+        }
+
+        foreach (var (declaration, resolver) in libraryInterface.AllDeclarations)
+        {
+            symbol.AddMergedDeclaration(declaration, resolver);
+        }
+
+        _libraries.AddProgramType(symbol);
+        _ = _libraries.TryGetType(symbol.Name, out _);
+    }
+
+    private static bool AreInterfaceTypeParametersMergeCompatible(
+        InterfaceSymbol canonical,
+        InterfaceSymbol candidate)
+    {
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go areTypeParametersIdentical accepts an augmentation
+        // whose arity lies between the canonical declaration's required and maximum arity.
+        var parameters = canonical.Declaration.TypeParameters;
+        var maximum = parameters.Count;
+        var minimum = 0;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (parameters[i].Default is null)
+            {
+                minimum = i + 1;
+            }
+        }
+
+        foreach (var (declaration, _) in candidate.AllDeclarations)
+        {
+            var count = declaration.TypeParameters.Count;
+            if (count < minimum || count > maximum)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ShouldPreserveLiteral(TsType? context)
