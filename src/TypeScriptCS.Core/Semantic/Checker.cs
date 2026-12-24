@@ -10256,6 +10256,20 @@ public sealed partial class Checker
             return;
         }
 
+        if (parameterType is ConditionalType identityConditional &&
+            identityConditional.CheckParameter is { } identityParameter &&
+            state.TargetIdentities.Contains(identityParameter.Identity) &&
+            identityConditional.ExtendsType is PrimitiveType { DisplayName: "any" or "unknown" } &&
+            identityConditional.FalseType is TypeParameterType identityFalseType &&
+            ReferenceEquals(identityFalseType.Identity, identityParameter.Identity))
+        {
+            // Identity-style distributive aliases such as React's `PropsWithoutRef<P>` expose
+            // the original type parameter in their false branch; infer that parameter from the
+            // supplied function parameter/property shape so defaults like P = {} do not win.
+            state.TryBind(identityParameter.Identity, argumentType);
+            return;
+        }
+
         if (!TypeRelations.MayContainUnmappedTypeParameter(
                 parameterType,
                 state.TargetIdentities,

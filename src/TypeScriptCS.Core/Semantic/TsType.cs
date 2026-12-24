@@ -1546,7 +1546,8 @@ public sealed class FunctionType(
     IReadOnlyList<string>? typeParameterNames = null,
     IReadOnlyList<TypeParameterType>? typeParameters = null,
     TypePredicateInfo? typePredicate = null,
-    string? aliasDisplayName = null) : TsType
+    string? aliasDisplayName = null,
+    bool bivariantParameters = false) : TsType
 {
     public IReadOnlyList<ParameterType> Parameters { get; } = parameters;
 
@@ -1563,6 +1564,12 @@ public sealed class FunctionType(
     public TypePredicateInfo? TypePredicate { get; } = typePredicate;
 
     public string? AliasDisplayName { get; internal set; } = aliasDisplayName;
+
+    /// <summary>
+    /// True when this callable comes from method signature syntax (for example React's
+    /// `EventHandler` indexed access). TypeScript compares method parameters bivariantly.
+    /// </summary>
+    public bool BivariantParameters { get; } = bivariantParameters;
 
     public override bool IsObjectLike => true;
 
@@ -3487,7 +3494,12 @@ public static class TypeRelations
 
             if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
             {
-                return IsFunctionAssignableTo(sourceFunction, targetFunction, active, out failure);
+                return IsFunctionAssignableTo(
+                    sourceFunction,
+                    targetFunction,
+                    active,
+                    out failure,
+                    bivariantParameters: sourceFunction.BivariantParameters || targetFunction.BivariantParameters);
             }
 
             if (source is ConstructorType sourceConstructor && target is ConstructorType directTargetConstructor)
@@ -5927,11 +5939,12 @@ public static class TypeRelations
                 sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             }
 
-            var methodLikePair = IsMethodLikeProperty(targetProperty);
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
                 : targetPropertyTypeBound;
+            var methodLikePair = IsMethodLikeProperty(targetProperty) ||
+                Materialize(targetPropertyTypeBound) is FunctionType { BivariantParameters: true };
             RelationFailure? methodFailure;
             bool propertyAssignable;
             var sourcePropertyType = Materialize(sourcePropertyTypeBound);
@@ -6231,7 +6244,12 @@ public static class TypeRelations
             var matched = false;
             foreach (var sourceSignature in sourceSignatures)
             {
-                if (IsFunctionAssignableTo(sourceSignature, targetSignature, active, out var signatureFailure))
+                if (IsFunctionAssignableTo(
+                        sourceSignature,
+                        targetSignature,
+                        active,
+                        out var signatureFailure,
+                        bivariantParameters: sourceSignature.BivariantParameters || targetSignature.BivariantParameters))
                 {
                     matched = true;
                     break;
@@ -6415,7 +6433,7 @@ public static class TypeRelations
 
     internal static bool IsAssignableToPropertyValue(TsType source, TsProperty targetProperty, TsType targetType)
     {
-        if (IsMethodLikeProperty(targetProperty) &&
+        if ((IsMethodLikeProperty(targetProperty) || Materialize(targetType) is FunctionType { BivariantParameters: true }) &&
             Materialize(source) is FunctionType sourceFunction &&
             Materialize(targetType) is FunctionType targetFunction)
         {
@@ -9832,7 +9850,8 @@ public static class TypeRelations
                     typeParameterNames: effectiveTypeParameters.Select(static parameter => parameter.Name).ToArray(),
                     typeParameters: effectiveTypeParameters,
                     typePredicate: typePredicate,
-                    aliasDisplayName: function.AliasDisplayName)
+                    aliasDisplayName: function.AliasDisplayName,
+                    bivariantParameters: function.BivariantParameters)
                 : function;
             _functions[function] = result;
             return result;

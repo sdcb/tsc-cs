@@ -737,6 +737,16 @@ public sealed partial class Checker
                     literal,
                     objectContext,
                     reportMemberErrors: reportContextualMismatches);
+                if (literal.Properties.Count == 0 &&
+                    objectContext.CallSignatures.Count == 0 &&
+                    objectContext.ConstructSignatures.Count == 0 &&
+                    objectContext.Properties.All(static property => property.IsOptional))
+                {
+                    // Contextually typed `{}` under an all-optional object (for example the
+                    // `?? {}` fallback for Partial<T>) adopts that contextual object type.
+                    return new ContextCheckResult(objectContext, result.HadError);
+                }
+
                 return new ContextCheckResult(result.Type, result.HadError);
             }
 

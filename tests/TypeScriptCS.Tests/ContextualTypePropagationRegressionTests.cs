@@ -119,4 +119,75 @@ public sealed class ContextualTypePropagationRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
     }
+
+    [Fact]
+    public void GenericIdentityConditionalInfersForwardRefPropsParameter()
+    {
+        const string source = """
+            type PropsWithoutRef<P> =
+              P extends any ? ('ref' extends keyof P ? Omit<P, 'ref'> : P) : P;
+            interface Render<T, P = {}> {
+              (props: P, ref: T): unknown;
+            }
+            declare function forwardRef<T, P = {}>(
+              render: Render<T, PropsWithoutRef<P>>,
+            ): { props: PropsWithoutRef<P> & { ref: T } };
+            interface FloatingArrowProps {
+              context: { placement: string };
+              ref?: unknown;
+            }
+            declare function FloatingArrow(
+              props: FloatingArrowProps,
+              ref: { tag: 'div' },
+            ): unknown;
+            const component = forwardRef(FloatingArrow);
+            const props: FloatingArrowProps = component.props;
+            const context = component.props.context;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
+
+    [Fact]
+    public void IndexedMethodEventHandlerRemainsBivariant()
+    {
+        const string source = """
+            type EventHandler<E> = { bivarianceHack(event: E): void }['bivarianceHack'];
+            interface BaseEvent { type: string }
+            interface MouseEvent extends BaseEvent { clientX: number }
+            interface PointerEvent extends MouseEvent { pointerId: number }
+            declare const pointerHandler: (event: PointerEvent) => void;
+            const clickHandler: EventHandler<MouseEvent> = pointerHandler;
+            declare const invalid: (event: number) => void;
+            const bad: EventHandler<MouseEvent> = invalid;
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+        Assert.Equal(2322, diagnostic.Code);
+    }
+
+    [Fact]
+    public void EmptyObjectFallbackAdoptsAllOptionalNullishContextType()
+    {
+        const string source = """
+            interface Config { platform?: { name: string }; x?: number }
+            declare const options: Partial<Config> | undefined;
+            const merged = options ?? {};
+            const platform = merged.platform;
+            const name: string | undefined = platform?.name;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+    }
+
+    [Fact]
+    public void EmptyObjectLiteralStillReportsMissingRequiredProperty()
+    {
+        const string source = """
+            const missing: { required: number } = {};
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+        Assert.Equal(2741, diagnostic.Code);
+    }
 }
