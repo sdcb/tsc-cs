@@ -1189,38 +1189,70 @@ public sealed partial class Compiler
             return emitSkipped;
         }
 
-        // Output path uniqueness was checked above, so generation and writes can run in
-        // parallel without racing or changing last-writer-wins behavior. A single parallel
-        // pass avoids batch-boundary stragglers; collected paths are committed to the result
-        // in source order.
+        return EmitFilesInParallel(
+            project,
+            files,
+            relativePaths,
+            projectFileIndex,
+            resolveJsonModule,
+            moduleResolver,
+            javaScriptOptionsCache,
+            outputDirectories,
+            maxDegree,
+            utf8,
+            emitted,
+            emitSkipped);
+    }
+
+    private static bool EmitFilesInParallel(
+        CompilerProject project,
+        IReadOnlyList<FileCompilation> files,
+        string[] relativePaths,
+        Dictionary<string, SourceFileSyntax> projectFileIndex,
+        bool resolveJsonModule,
+        ModuleResolver moduleResolver,
+        ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
+        OutputDirectoryCache outputDirectories,
+        int maxDegree,
+        UTF8Encoding utf8,
+        List<string> emitted,
+        bool emitSkipped)
+    {
+        // Output path uniqueness was checked above. Generate a bounded batch in parallel,
+        // then write it in source order on this thread to avoid concurrent directory
+        // metadata contention while keeping memory bounded for large projects.
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
-        var batchPaths = new List<string>[files.Count];
-        var batchSkipped = new bool[files.Count];
-        Parallel.For(
-            0,
-            files.Count,
-            parallelOptions,
-            fileIndex =>
+        var batchSize = maxDegree;
+        for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
+        {
+            var batchCount = Math.Min(batchSize, files.Count - batchStart);
+            var batchResults = new FileEmitResult[batchCount];
+            Parallel.For(
+                0,
+                batchCount,
+                parallelOptions,
+                offset =>
+                {
+                    var fileIndex = batchStart + offset;
+                    batchResults[offset] = GenerateFileEmit(
+                        project,
+                        files[fileIndex],
+                        relativePaths[fileIndex],
+                        projectFileIndex,
+                        resolveJsonModule,
+                        moduleResolver,
+                        javaScriptOptionsCache,
+                        outputDirectories);
+                });
+
+            for (var offset = 0; offset < batchCount; offset++)
             {
-                var result = GenerateFileEmit(
-                    project,
-                    files[fileIndex],
-                    relativePaths[fileIndex],
-                    projectFileIndex,
-                    resolveJsonModule,
-                    moduleResolver,
-                    javaScriptOptionsCache,
-                    outputDirectories);
+                var result = batchResults[offset];
                 var paths = new List<string>(result.Artifacts.Count);
                 WriteFileEmit(result, paths, utf8);
-                batchPaths[fileIndex] = paths;
-                batchSkipped[fileIndex] = result.Skipped;
-            });
-
-        for (var fileIndex = 0; fileIndex < files.Count; fileIndex++)
-        {
-            emitted.AddRange(batchPaths[fileIndex]);
-            emitSkipped |= batchSkipped[fileIndex];
+                emitted.AddRange(paths);
+                emitSkipped |= result.Skipped;
+            }
         }
 
         return emitSkipped;
