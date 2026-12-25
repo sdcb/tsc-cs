@@ -64,6 +64,7 @@ unchanged.
 | [Overnight implementation log — 2026-12-22](logs/20261222-overnight-goal.md) | 2026-12-22/23 | First eight-hour continuously verified implementation and optimization session |
 | [Six-hour continuation — 2026-12-23](logs/20261223-six-hour-continuation.md) | 2026-12-23 | Continuation after provider gateway recovery; source maps, modules, JSX and semantic work |
 | [tscs 11-hour overnight wave — 2026-12-24/25](logs/20261225-nightly-tscs-goal.md) | 2026-12-24/25 | Frozen v7/v8 and real-project r5 coverage, harness upgrades, real-project correctness closure, subagent record, final verification and four-tool performance position |
+| [Structural performance sprint — 2026-12-25](logs/20261225-performance-sprint.md) | 2026-12-25 | Profile-guided sprint, subagent dispositions, 3800X quiet-host benchmark migration, sequential emit-write follow-up, final gates and evidence index |
 
 ## Architecture and decisions
 
