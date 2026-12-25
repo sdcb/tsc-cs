@@ -23,6 +23,10 @@ public sealed partial class Checker
     {
         public TsType SourceType { get; } = sourceType;
 
+        public ValueSymbol? SourceSymbol { get; set; }
+
+        public string? SourcePropertyPath { get; set; }
+
         public List<DestructuredBindingAlias> Aliases { get; } = [];
     }
 
@@ -44,6 +48,9 @@ public sealed partial class Checker
     private readonly Dictionary<ValueSymbol, DestructuredBindingAlias> _destructuredBindingAliases = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ValueSymbol, ExpressionSyntax> _narrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ValueSymbol> _activeNarrowingConditionAliases = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<ValueSymbol> _activeDiscriminantAliasPropagation = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ValueSymbol, List<FlowAssignmentSite>> _flowAssignmentSitesBySymbol = new(ReferenceEqualityComparer.Instance);
+    private Dictionary<VariableDeclarationSyntax, SyntaxKind>? _flowVariableDeclarationKinds;
     private readonly Dictionary<ValueSymbol, string> _flowElementKeyTokens = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, ValueSymbol> _flowElementKeySymbols = new(StringComparer.Ordinal);
     private int _nextFlowElementKeyToken;
@@ -159,6 +166,18 @@ public sealed partial class Checker
     }
 
     private readonly record struct FlowPath(ValueSymbol Root, string? Property);
+
+    private sealed record FlowAssignmentSite(
+        TextSpan Span,
+        ExpressionSyntax? Right,
+        SyntaxKind Operator,
+        bool InNestedFunction);
+
+    private sealed record RawFlowAssignmentSite(
+        TextSpan Span,
+        ExpressionSyntax? Right,
+        SyntaxKind Operator,
+        SyntaxNode? Container);
 
     /// <summary>
     /// Preserves the widened right-hand type written to an <c>any</c>-typed target so
@@ -655,7 +674,28 @@ public sealed partial class Checker
 
         foreach (var pair in _flow.Narrowed)
         {
-            if (pair.Key.IsConst)
+            if (pair.Key.IsEvolvingAny)
+            {
+                if (_localScopes.Count > 0 &&
+                    !_localScopes.Peek().ContainsKey(pair.Key.Name) &&
+                    CanCaptureEvolvingAnyFlow(pair.Key, pair.Value))
+                {
+                    var capturedSymbol = new ValueSymbol(pair.Key.Name, pair.Key.Span)
+                    {
+                        Type = pair.Value,
+                        IsTypeResolved = true,
+                        IsConst = true,
+                    };
+                    _localScopes.Peek()[pair.Key.Name] = capturedSymbol;
+                    target.Narrowed[capturedSymbol] = pair.Value;
+                    target.Assigned[capturedSymbol] = true;
+                }
+
+                continue;
+            }
+
+            if (pair.Key.IsConst ||
+                IsCapturedMutableLocalSymbol(pair.Key) && !HasNestedFunctionAssignments(pair.Key))
             {
                 target.Narrowed[pair.Key] = pair.Value;
             }
@@ -676,6 +716,126 @@ public sealed partial class Checker
                 target.UnionFilteredPaths.Add(path);
             }
         }
+    }
+
+    private bool IsCapturedMutableLocalSymbol(ValueSymbol symbol)
+    {
+        if (symbol.IsConst || symbol.VariableDeclaration is not { } declaration)
+        {
+            return false;
+        }
+
+        if (symbol.DeclarationKind == SyntaxKind.VarKeyword ||
+            GetVariableDeclarationKind(declaration) == SyntaxKind.VarKeyword ||
+            (symbol.Modifiers & SyntaxModifiers.Export) != 0)
+        {
+            return false;
+        }
+
+        return !(_values.TryGetValue(symbol.Name, out var topLevel) &&
+            ReferenceEquals(topLevel, symbol) &&
+            !_sourceFile.IsExternalModule);
+    }
+
+    private bool CanCaptureEvolvingAnyFlow(ValueSymbol symbol, TsType narrowedType)
+    {
+        var sites = GetFlowAssignmentSites(symbol);
+        if (sites.Count == 0 || sites.Any(static site => site.InNestedFunction))
+        {
+            return false;
+        }
+
+        var typedSites = new List<(int Start, TsType Type)>();
+        foreach (var site in sites)
+        {
+            if (site.Right is null ||
+                !TryInferLiteralAssignmentType(site.Right, out var assignedType))
+            {
+                return false;
+            }
+
+            typedSites.Add((site.Span.Start, assignedType));
+        }
+
+        var lastSite = typedSites.OrderByDescending(static site => site.Start).First();
+        if (!MatchesWidenedAssignmentType(narrowedType, lastSite.Type))
+        {
+            return false;
+        }
+
+        return typedSites.Count(site => MatchesWidenedAssignmentType(narrowedType, site.Type)) == 1;
+    }
+
+    private static bool TryInferLiteralAssignmentType(ExpressionSyntax expression, out TsType type)
+    {
+        expression = UnwrapParentheses(expression);
+        switch (expression)
+        {
+            case LiteralExpressionSyntax literal:
+                switch (literal.Kind)
+                {
+                    case SyntaxKind.StringLiteralExpression:
+                    case SyntaxKind.NoSubstitutionTemplateLiteral:
+                        type = PrimitiveType.String;
+                        return true;
+                    case SyntaxKind.NumericLiteralExpression:
+                        type = PrimitiveType.Number;
+                        return true;
+                    case SyntaxKind.TrueLiteralExpression:
+                    case SyntaxKind.FalseLiteralExpression:
+                        type = PrimitiveType.Boolean;
+                        return true;
+                    case SyntaxKind.BigIntLiteralExpression:
+                        type = PrimitiveType.BigInt;
+                        return true;
+                    case SyntaxKind.NullLiteralExpression:
+                        type = PrimitiveType.Null;
+                        return true;
+                    default:
+                        type = PrimitiveType.Any;
+                        return false;
+                }
+
+            case PrefixUnaryExpressionSyntax prefix:
+                if (prefix.OperatorToken is SyntaxKind.PlusToken or SyntaxKind.MinusToken or SyntaxKind.TildeToken &&
+                    UnwrapParentheses(prefix.Operand) is LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression })
+                {
+                    type = PrimitiveType.Number;
+                    return true;
+                }
+
+                if (prefix.OperatorToken == SyntaxKind.ExclamationToken)
+                {
+                    type = PrimitiveType.Boolean;
+                    return true;
+                }
+
+                break;
+            case IdentifierExpressionSyntax { Value: "undefined" }:
+                type = PrimitiveType.Undefined;
+                return true;
+            case IdentifierExpressionSyntax { Value: "null" }:
+                type = PrimitiveType.Null;
+                return true;
+        }
+
+        type = PrimitiveType.Any;
+        return false;
+    }
+
+    private static bool MatchesWidenedAssignmentType(TsType rawActual, TsType rawAssigned)
+    {
+        var actual = TypeRelations.Materialize(rawActual);
+        if (actual is LiteralType literal)
+        {
+            actual = literal.BaseType;
+        }
+
+        var assigned = TypeRelations.Materialize(rawAssigned);
+        return actual is PrimitiveType actualPrimitive &&
+            assigned is PrimitiveType assignedPrimitive &&
+            actualPrimitive.DisplayName == assignedPrimitive.DisplayName ||
+            FlowTypesMatch(actual, assigned);
     }
 
     private static bool HasConditionOrigin(FlowState? state, ExpressionSyntax condition, bool whenTrue)
@@ -1102,6 +1262,22 @@ public sealed partial class Checker
                 continue;
             }
 
+            if (hasLeft != hasRight)
+            {
+                var narrowedType = hasLeft ? leftType! : rightType!;
+                var combined = new UnionType((IEnumerable<TsType>)new[] { narrowedType, symbol.Type });
+                if (FlowTypesMatch(combined, symbol.Type))
+                {
+                    merged.Narrowed.Remove(symbol);
+                }
+                else
+                {
+                    merged.Narrowed[symbol] = combined;
+                }
+
+                continue;
+            }
+
             merged.Narrowed.Remove(symbol);
         }
     }
@@ -1213,6 +1389,18 @@ public sealed partial class Checker
     {
         ActivateFlowChecker();
         state.Owner ??= this;
+        if (StrictNullChecks &&
+            _nonNullOperandDepth == 0 &&
+            _decoratorOuterFlowDepth == 0 &&
+            state.Assigned.TryGetValue(symbol, out var flowAssigned) &&
+            !flowAssigned &&
+            !IsBenignUnassigned(symbol))
+        {
+            // Mirror checkIdentifier: a read that still contains the unassigned state
+            // reports TS2454 and returns the declared type to avoid follow-on errors.
+            return symbol.Type;
+        }
+
         if (state.Narrowed.TryGetValue(symbol, out var narrowed))
         {
             return HasImpossibleRequiredPropertyPath(state, symbol, narrowed)
@@ -1744,7 +1932,10 @@ public sealed partial class Checker
         {
             try
             {
-                ApplyNarrowing(state, aliasedCondition, whenTrue);
+                if (AreNarrowingConditionAliasTargetsStable(aliasedCondition))
+                {
+                    ApplyNarrowing(state, aliasedCondition, whenTrue);
+                }
             }
             finally
             {
@@ -2251,22 +2442,24 @@ public sealed partial class Checker
         var rightIsValue = TryEvalComparisonValue(binary.Right, out var rightValue);
         if (leftIsValue && !rightIsValue)
         {
-            ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
             if (!equal && IsNullishType(leftValue))
             {
                 NarrowOptionalChainReceivers(state, binary.Right);
             }
+
+            ApplyNarrowingToPath(state, binary.Right, (type, keep) => NarrowTypeForEquality(type, leftValue, keep, loose), equal);
 
             return;
         }
 
         if (rightIsValue && !leftIsValue)
         {
-            ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
             if (!equal && IsNullishType(rightValue))
             {
                 NarrowOptionalChainReceivers(state, binary.Left);
             }
+
+            ApplyNarrowingToPath(state, binary.Left, (type, keep) => NarrowTypeForEquality(type, rightValue, keep, loose), equal);
 
             return;
         }
@@ -2759,7 +2952,7 @@ public sealed partial class Checker
                     : parameter.Narrow(narrowedConstraint);
             }
 
-            return whenTrue ? new IntersectionType([type, instanceType]) : type;
+            return whenTrue ? CreateInstanceofIntersection(type, instanceType) : type;
         }
 
         var relation = GetInstanceofRelation(type, instanceType);
@@ -2772,8 +2965,67 @@ public sealed partial class Checker
         {
             InstanceofRelation.MemberDerivedFromTarget => type,
             InstanceofRelation.TargetDerivedFromMember or InstanceofRelation.Equivalent => instanceType,
-            _ => new IntersectionType([type, instanceType]),
+            _ => CreateInstanceofIntersection(type, instanceType),
         };
+    }
+
+    private static TsType CreateInstanceofIntersection(TsType left, TsType right)
+    {
+        var intersection = IntersectFlowTypes(left, right);
+        if (intersection is IntersectionType normalized &&
+            HasConflictingRequiredProperty(normalized))
+        {
+            return PrimitiveType.Never;
+        }
+
+        return intersection;
+    }
+
+    private static bool HasConflictingRequiredProperty(IntersectionType intersection)
+    {
+        var constituents = intersection.Types
+            .Select(TypeRelations.Materialize)
+            .OfType<ObjectType>()
+            .ToArray();
+        for (var i = 0; i < constituents.Length; i++)
+        {
+            foreach (var property in constituents[i].Properties)
+            {
+                if (property.IsOptional)
+                {
+                    continue;
+                }
+
+                for (var j = i + 1; j < constituents.Length; j++)
+                {
+                    var other = constituents[j].Properties.FirstOrDefault(
+                        candidate => candidate.Name == property.Name);
+                    if (other is not null &&
+                        !other.IsOptional &&
+                        AreDisjointFlowPropertyTypes(property.Type, other.Type))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AreDisjointFlowPropertyTypes(TsType left, TsType right)
+    {
+        var leftType = TypeRelations.Materialize(left);
+        var rightType = TypeRelations.Materialize(right);
+        if (FlowTypesMatch(leftType, rightType))
+        {
+            return false;
+        }
+
+        var combined = IntersectFlowTypes(leftType, rightType);
+        return IsFlowNeverType(combined) ||
+            combined is IntersectionType intersection &&
+            IsDisjointPredicateIntersection(intersection.Types);
     }
 
     private enum InstanceofRelation
@@ -3331,6 +3583,7 @@ public sealed partial class Checker
 
             SetFlowType(state, path.Root, narrowed);
             PropagateDestructuredBindingAliasNarrowing(state, path.Root, narrowed);
+            PropagateDiscriminantAliasNarrowing(state, path.Root, narrow);
             return;
         }
 
@@ -3343,6 +3596,10 @@ public sealed partial class Checker
 
         if (effectiveRootType is UnionType rootUnion)
         {
+            var leafPropertyName = GetLeafFlowPropertyName(path.Property);
+            var isDiscriminantProperty =
+                IsDiscriminantKeyProperty(effectiveRootType, leafPropertyName) ||
+                IsTupleOrArrayLengthProperty(effectiveRootType, leafPropertyName);
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
             var hasPreviousPathType = state.Paths.TryGetValue(path, out var previousPathType);
@@ -3383,6 +3640,18 @@ public sealed partial class Checker
                     kept.Add(constituent);
                     narrowedPaths.Add(narrowedProperty);
                 }
+            }
+
+            if (!isDiscriminantProperty)
+            {
+                if (kept.Count == rootUnion.Types.Count && narrowedPaths.Count > 0)
+                {
+                    state.Paths[path] = narrowedPaths.Count == 1
+                        ? narrowedPaths[0]
+                        : new UnionType(narrowedPaths);
+                }
+
+                return;
             }
 
             TsType result = kept.Count switch
@@ -3462,6 +3731,13 @@ public sealed partial class Checker
         state.Paths[path] = nextPathType;
     }
 
+    private static string GetLeafFlowPropertyName(string propertyPath)
+    {
+        var separatorIndex = propertyPath.LastIndexOf(FlowPathSeparator);
+        var leaf = separatorIndex < 0 ? propertyPath : propertyPath[(separatorIndex + 1)..];
+        return DecodeFlowPathProperty(leaf);
+    }
+
     private TsType IntersectNarrowedPathTypes(TsType rawSourceType, TsType rawFilterType)
     {
         var sourceMembers = FlattenUnionMembers(rawSourceType).ToArray();
@@ -3511,6 +3787,15 @@ public sealed partial class Checker
             return;
         }
 
+        if (group.SourceSymbol is null &&
+            symbol.VariableDeclaration?.Initializer is { } initializer &&
+            TryGetStructuralFlowPath(initializer, out var sourcePath) &&
+            sourcePath.Root is not null)
+        {
+            group.SourceSymbol = sourcePath.Root;
+            group.SourcePropertyPath = sourcePath.Property;
+        }
+
         var alias = new DestructuredBindingAlias(group, symbol, propertyPath, isConst);
         group.Aliases.Add(alias);
         _destructuredBindingAliases[symbol] = alias;
@@ -3518,7 +3803,16 @@ public sealed partial class Checker
 
     private void RecordNarrowingConditionAlias(ValueSymbol symbol, ExpressionSyntax? initializer, bool isConst)
     {
-        if (!isConst || initializer is null || !IsNarrowingConditionAliasExpression(initializer))
+        if (!isConst ||
+            initializer is null ||
+            symbol.VariableDeclaration is not { Type: null } ||
+            !IsNarrowingConditionAliasExpression(initializer))
+        {
+            return;
+        }
+
+        if (ContainsTypeofNarrowingCondition(initializer) &&
+            !AreNarrowingConditionAliasTargetsStable(initializer))
         {
             return;
         }
@@ -3545,6 +3839,491 @@ public sealed partial class Checker
                 SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken => true,
             _ => false,
         };
+    }
+
+    private static bool ContainsTypeofNarrowingCondition(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.TypeOfKeyword } => true,
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated =>
+                ContainsTypeofNarrowingCondition(negated.Operand),
+            BinaryExpressionSyntax binary =>
+                ContainsTypeofNarrowingCondition(binary.Left) ||
+                ContainsTypeofNarrowingCondition(binary.Right),
+            CallExpressionSyntax call =>
+                call.Arguments.Any(ContainsTypeofNarrowingCondition),
+            _ => false,
+        };
+    }
+
+    private bool AreNarrowingConditionAliasTargetsStable(ExpressionSyntax condition)
+    {
+        condition = UnwrapParentheses(condition);
+        switch (condition)
+        {
+            case PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated:
+                return AreNarrowingConditionAliasTargetsStable(negated.Operand);
+            case BinaryExpressionSyntax binary:
+                switch (binary.OperatorToken)
+                {
+                    case SyntaxKind.AmpersandAmpersandToken:
+                    case SyntaxKind.BarBarToken:
+                        return AreNarrowingConditionAliasTargetsStable(binary.Left) &&
+                            AreNarrowingConditionAliasTargetsStable(binary.Right);
+                    case SyntaxKind.InstanceOfKeyword:
+                        return IsAliasTargetStableIfReference(binary.Left, allowMutableDiscriminantLeaf: false);
+                    case SyntaxKind.InKeyword:
+                        return IsAliasTargetStableIfReference(binary.Right, allowMutableDiscriminantLeaf: false);
+                    case SyntaxKind.EqualsEqualsEqualsToken:
+                    case SyntaxKind.ExclamationEqualsEqualsToken:
+                    case SyntaxKind.EqualsEqualsToken:
+                    case SyntaxKind.ExclamationEqualsToken:
+                        if (TryUnwrapTypeof(binary.Left, out var leftTypeofOperand))
+                        {
+                            return IsAliasTargetStableIfReference(leftTypeofOperand, allowMutableDiscriminantLeaf: false);
+                        }
+
+                        if (TryUnwrapTypeof(binary.Right, out var rightTypeofOperand))
+                        {
+                            return IsAliasTargetStableIfReference(rightTypeofOperand, allowMutableDiscriminantLeaf: false);
+                        }
+
+                        var leftIsConstant = IsStaticComparisonLiteral(binary.Left);
+                        var rightIsConstant = IsStaticComparisonLiteral(binary.Right);
+                        if (rightIsConstant && !leftIsConstant)
+                        {
+                            return IsAliasTargetStableIfReference(binary.Left, allowMutableDiscriminantLeaf: true);
+                        }
+
+                        if (leftIsConstant && !rightIsConstant)
+                        {
+                            return IsAliasTargetStableIfReference(binary.Right, allowMutableDiscriminantLeaf: true);
+                        }
+
+                        return IsAliasTargetStableIfReference(binary.Left, allowMutableDiscriminantLeaf: false) &&
+                            IsAliasTargetStableIfReference(binary.Right, allowMutableDiscriminantLeaf: false);
+                    default:
+                        return true;
+                }
+
+            case CallExpressionSyntax call:
+                foreach (var argument in call.Arguments)
+                {
+                    if (!IsAliasTargetStableIfReference(argument, allowMutableDiscriminantLeaf: false))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            default:
+                return IsAliasTargetStableIfReference(condition, allowMutableDiscriminantLeaf: false);
+        }
+    }
+
+    private static bool IsStaticComparisonLiteral(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression switch
+        {
+            LiteralExpressionSyntax => true,
+            IdentifierExpressionSyntax { Value: "undefined" or "null" } => true,
+            PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.MinusToken or SyntaxKind.PlusToken } unary =>
+                UnwrapParentheses(unary.Operand) is LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression },
+            _ => false,
+        };
+    }
+
+    private bool IsAliasTargetStableIfReference(
+        ExpressionSyntax expression,
+        bool allowMutableDiscriminantLeaf)
+    {
+        expression = UnwrapParentheses(expression);
+        while (expression is NonNullExpressionSyntax nonNull)
+        {
+            expression = UnwrapParentheses(nonNull.Expression);
+        }
+
+        if (!TryGetAliasReferencePath(expression, out var rootSymbol, out var isThis, out var segments))
+        {
+            return true;
+        }
+
+        return IsAliasReferencePathStable(
+            rootSymbol,
+            isThis,
+            segments,
+            allowMutableDiscriminantLeaf);
+    }
+
+    private bool TryGetAliasReferencePath(
+        ExpressionSyntax expression,
+        out ValueSymbol? rootSymbol,
+        out bool isThis,
+        out string[] segments)
+    {
+        var propertySegments = new List<string>();
+        while (true)
+        {
+            expression = UnwrapParentheses(expression);
+            while (expression is NonNullExpressionSyntax nonNull)
+            {
+                expression = UnwrapParentheses(nonNull.Expression);
+            }
+
+            if (expression is PropertyAccessExpressionSyntax propertyAccess)
+            {
+                propertySegments.Add(propertyAccess.Name.Value);
+                expression = propertyAccess.Expression;
+                continue;
+            }
+
+            if (expression is ElementAccessExpressionSyntax elementAccess)
+            {
+                if (!TryEvalPropertyKey(elementAccess.ArgumentExpression, out var propertyKey))
+                {
+                    rootSymbol = null;
+                    isThis = false;
+                    segments = [];
+                    return false;
+                }
+
+                propertySegments.Add(propertyKey);
+                expression = elementAccess.Expression;
+                continue;
+            }
+
+            break;
+        }
+
+        propertySegments.Reverse();
+        segments = propertySegments.ToArray();
+        if (expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
+        {
+            rootSymbol = symbol;
+            isThis = false;
+            return true;
+        }
+
+        if (expression is ThisExpressionSyntax)
+        {
+            rootSymbol = TryGetThisFlowSymbol();
+            isThis = true;
+            return rootSymbol is not null;
+        }
+
+        rootSymbol = null;
+        isThis = false;
+        return false;
+    }
+
+    private bool IsAliasReferencePathStable(
+        ValueSymbol? rootSymbol,
+        bool isThis,
+        string[] segments,
+        bool allowMutableDiscriminantLeaf)
+    {
+        var rootType = isThis ? _currentThisType : rootSymbol?.Type;
+        if (rootType is null)
+        {
+            return false;
+        }
+
+        if (!isThis && (rootSymbol is null || !IsStableFlowReferenceSymbol(rootSymbol)))
+        {
+            return false;
+        }
+
+        var allowMutableLeaf = false;
+        if (allowMutableDiscriminantLeaf && segments.Length > 0)
+        {
+            var prefixType = rootType;
+            for (var i = 0; i + 1 < segments.Length; i++)
+            {
+                if (!TryAdvanceAliasPropertyType(prefixType, segments[i], out prefixType, out _, out _))
+                {
+                    return false;
+                }
+            }
+
+            allowMutableLeaf = IsDiscriminantKeyProperty(prefixType, segments[^1]);
+        }
+
+        var currentType = rootType;
+        for (var i = 0; i < segments.Length; i++)
+        {
+            if (!TryAdvanceAliasPropertyType(
+                    currentType,
+                    segments[i],
+                    out var nextType,
+                    out var isReadonly,
+                    out var exists))
+            {
+                return false;
+            }
+
+            if (!exists)
+            {
+                return false;
+            }
+
+            var isLeaf = i + 1 == segments.Length;
+            if ((!isLeaf || !allowMutableLeaf) && !isReadonly)
+            {
+                return false;
+            }
+
+            currentType = nextType;
+        }
+
+        return true;
+    }
+
+    private bool TryAdvanceAliasPropertyType(
+        TsType rawType,
+        string propertyName,
+        out TsType nextType,
+        out bool isReadonly,
+        out bool exists)
+    {
+        if (TryGetPropertyMetadataForWrite(rawType, propertyName, out var property))
+        {
+            nextType = property.Type;
+            isReadonly = property.IsReadonly;
+            exists = true;
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type is TupleType tuple &&
+            int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var tupleIndex) &&
+            tupleIndex >= 0 &&
+            tupleIndex < tuple.ElementTypes.Count)
+        {
+            nextType = tuple.ElementTypes[tupleIndex];
+            isReadonly = tuple.IsReadonly;
+            exists = true;
+            return true;
+        }
+
+        if (type is ArrayType array &&
+            int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _))
+        {
+            nextType = array.ElementType;
+            isReadonly = array.IsReadonly;
+            exists = true;
+            return true;
+        }
+
+        nextType = PrimitiveType.Any;
+        isReadonly = false;
+        exists = false;
+        return false;
+    }
+
+    private bool IsDiscriminantKeyProperty(TsType rawType, string propertyName)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is not UnionType union || union.Types.Count < 2)
+        {
+            return false;
+        }
+
+        var discriminatorValues = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var member in FlattenUnionMembers(union))
+        {
+            if (!TryAdvanceAliasPropertyType(member, propertyName, out var propertyType, out _, out var exists) ||
+                !exists)
+            {
+                return false;
+            }
+
+            if (TryGetDiscriminantValueKey(propertyType, out var discriminatorKey))
+            {
+                discriminatorValues.Add(discriminatorKey);
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return discriminatorValues.Count >= 2;
+    }
+
+    private static bool TryGetDiscriminantValueKey(TsType rawType, out string key)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case LiteralType literal:
+                key = literal.DisplayName;
+                return true;
+            case EnumType enumType:
+                key = enumType.DisplayName;
+                return true;
+            case PrimitiveType { DisplayName: "null" or "undefined" }:
+                key = type.DisplayName;
+                return true;
+            case UnionType union when union.Types.Count > 0:
+                if (union.AliasDisplayName is { Length: > 0 } alias)
+                {
+                    key = alias;
+                    return true;
+                }
+
+                var memberKeys = new List<string>(union.Types.Count);
+                foreach (var member in union.Types)
+                {
+                    if (!TryGetDiscriminantValueKey(member, out var memberKey))
+                    {
+                        key = string.Empty;
+                        return false;
+                    }
+
+                    memberKeys.Add(memberKey);
+                }
+
+                key = string.Join("|", memberKeys);
+                return true;
+            default:
+                key = string.Empty;
+                return false;
+        }
+    }
+
+    private static bool IsTupleOrArrayLengthProperty(TsType rawType, string propertyName)
+    {
+        if (propertyName != "length")
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type is UnionType union &&
+            union.Types.Count >= 2 &&
+            FlattenUnionMembers(union).All(static member =>
+                TypeRelations.Materialize(member) is TupleType or ArrayType);
+    }
+
+    private bool IsStableFlowReferenceSymbol(ValueSymbol symbol)
+    {
+        if (symbol.IsConst && symbol.VariableDeclaration is not null)
+        {
+            return true;
+        }
+
+        if (symbol.VariableDeclaration is not null)
+        {
+            if (symbol.DeclarationKind == SyntaxKind.VarKeyword ||
+                GetVariableDeclarationKind(symbol.VariableDeclaration) == SyntaxKind.VarKeyword ||
+                (symbol.Modifiers & SyntaxModifiers.Export) != 0)
+            {
+                return false;
+            }
+
+            if (_values.TryGetValue(symbol.Name, out var topLevel) &&
+                ReferenceEquals(topLevel, symbol) &&
+                !_sourceFile.IsExternalModule)
+            {
+                return false;
+            }
+
+            return !IsSymbolAssignedInDeclaringFunction(symbol);
+        }
+
+        if (symbol.IsConst &&
+            symbol.DeclarationKind is null &&
+            (symbol.Span.Start != 0 || symbol.Span.Length != 0) &&
+            symbol.FunctionDeclaration is null &&
+            symbol.ClassDeclaration is null &&
+            symbol.EnumDeclaration is null &&
+            symbol.ExportExpressionDeclaration is null)
+        {
+            return !IsSymbolAssignedInDeclaringFunction(symbol);
+        }
+
+        return false;
+    }
+
+    private void PropagateDiscriminantAliasNarrowing(
+        FlowState state,
+        ValueSymbol aliasSymbol,
+        Func<TsType, TsType> narrow)
+    {
+        if (!_activeDiscriminantAliasPropagation.Add(aliasSymbol))
+        {
+            return;
+        }
+
+        try
+        {
+            ValueSymbol? sourceRoot = null;
+            string? propertyPath = null;
+            if (aliasSymbol.IsConst &&
+                aliasSymbol.VariableDeclaration is { Type: null, Initializer: { } initializer })
+            {
+                var unwrapped = UnwrapParentheses(initializer);
+                if (unwrapped is PropertyAccessExpressionSyntax or ElementAccessExpressionSyntax &&
+                    TryGetStructuralFlowPath(unwrapped, out var initializerPath) &&
+                    initializerPath.Root is not null &&
+                    initializerPath.Property is not null)
+                {
+                    sourceRoot = initializerPath.Root;
+                    propertyPath = initializerPath.Property;
+                }
+            }
+
+            if (sourceRoot is null &&
+                _destructuredBindingAliases.TryGetValue(aliasSymbol, out var destructuredAlias) &&
+                destructuredAlias.IsConst &&
+                destructuredAlias.Group.SourceSymbol is { } destructuredSource)
+            {
+                sourceRoot = destructuredSource;
+                propertyPath = string.IsNullOrEmpty(destructuredAlias.Group.SourcePropertyPath)
+                    ? destructuredAlias.PropertyPath
+                    : destructuredAlias.Group.SourcePropertyPath + FlowPathSeparator + destructuredAlias.PropertyPath;
+            }
+
+            if (sourceRoot is null ||
+                propertyPath is null ||
+                ReferenceEquals(sourceRoot, aliasSymbol) ||
+                !IsStableFlowReferenceSymbol(sourceRoot))
+            {
+                return;
+            }
+
+            var segments = propertyPath.Split(FlowPathSeparator).Select(DecodeFlowPathProperty).ToArray();
+            if (segments.Length == 0)
+            {
+                return;
+            }
+
+            var referenceType = sourceRoot.Type;
+            for (var i = 0; i + 1 < segments.Length; i++)
+            {
+                if (!TryAdvanceAliasPropertyType(referenceType, segments[i], out referenceType, out var isReadonly, out var exists) ||
+                    !exists ||
+                    !isReadonly)
+                {
+                    return;
+                }
+            }
+
+            if (!IsDiscriminantKeyProperty(referenceType, segments[^1]))
+            {
+                return;
+            }
+
+            NarrowFlowPath(state, new FlowPath(sourceRoot, propertyPath), narrow);
+        }
+        finally
+        {
+            _activeDiscriminantAliasPropagation.Remove(aliasSymbol);
+        }
     }
 
     private void PropagateDestructuredBindingAliasNarrowing(
@@ -5861,5 +6640,968 @@ public sealed partial class Checker
         }
 
         return expression;
+    }
+
+    private List<FlowAssignmentSite> GetFlowAssignmentSites(ValueSymbol symbol)
+    {
+        if (_flowAssignmentSitesBySymbol.TryGetValue(symbol, out var cached))
+        {
+            return cached;
+        }
+
+        var raw = new List<RawFlowAssignmentSite>();
+        var containers = new HashSet<SyntaxNode>(ReferenceEqualityComparer.Instance);
+        IReadOnlyList<StatementSyntax> statementsToScan = _sourceFile.Statements;
+        var isTopLevelBinding = _values.TryGetValue(symbol.Name, out var topLevelBinding) &&
+            ReferenceEquals(topLevelBinding, symbol);
+        if (!isTopLevelBinding)
+        {
+            var containingStatement = _sourceFile.Statements.FirstOrDefault(
+                statement => ContainsSpan(statement.Span, symbol.Span));
+            if (containingStatement is not null)
+            {
+                statementsToScan = [containingStatement];
+            }
+        }
+
+        foreach (var statement in statementsToScan)
+        {
+            ScanStatementAssignments(
+                statement,
+                symbol.Name,
+                symbol.Span,
+                container: null,
+                raw,
+                containers);
+        }
+
+        var declaringContainer = containers
+            .Where(candidate => ContainsSpan(candidate.Span, symbol.Span))
+            .OrderBy(static candidate => candidate.Span.Length)
+            .FirstOrDefault();
+        var sites = raw
+            .Select(site => new FlowAssignmentSite(
+                site.Span,
+                site.Right,
+                site.Operator,
+                !ReferenceEquals(site.Container, declaringContainer)))
+            .ToList();
+        _flowAssignmentSitesBySymbol[symbol] = sites;
+        return sites;
+    }
+
+    private static bool ContainsSpan(TextSpan outer, TextSpan inner) =>
+        inner.Start >= outer.Start && inner.End <= outer.End;
+
+    private bool IsSymbolAssignedInDeclaringFunction(ValueSymbol symbol) =>
+        GetFlowAssignmentSites(symbol).Count > 0;
+
+    private bool HasNestedFunctionAssignments(ValueSymbol symbol) =>
+        GetFlowAssignmentSites(symbol).Any(static site => site.InNestedFunction);
+
+    private SyntaxKind GetVariableDeclarationKind(VariableDeclarationSyntax declaration)
+    {
+        if (_flowVariableDeclarationKinds is null)
+        {
+            _flowVariableDeclarationKinds = new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
+            foreach (var statement in _sourceFile.Statements)
+            {
+                ScanStatementAssignments(
+                    statement,
+                    "\0",
+                    default,
+                    container: null,
+                    raw: null,
+                    containers: null);
+            }
+        }
+
+        return _flowVariableDeclarationKinds.TryGetValue(declaration, out var kind)
+            ? kind
+            : SyntaxKind.Unknown;
+    }
+
+    private void RegisterVariableDeclarationList(VariableDeclarationListSyntax? list)
+    {
+        if (list is null)
+        {
+            return;
+        }
+
+        _flowVariableDeclarationKinds ??= new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
+        foreach (var declaration in list.Declarations)
+        {
+            _flowVariableDeclarationKinds[declaration] = list.DeclarationKind;
+        }
+    }
+
+    private void ScanStatementAssignments(
+        StatementSyntax statement,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        switch (statement)
+        {
+            case BlockSyntax block:
+                if (BlockShadowsName(block, name, declarationSpan))
+                {
+                    return;
+                }
+
+                foreach (var nested in block.Statements)
+                {
+                    ScanStatementAssignments(nested, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case VariableStatementSyntax variableStatement:
+                RegisterVariableDeclarationList(variableStatement.DeclarationList);
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    ScanNameExpressions(declaration.Name, name, declarationSpan, container, raw, containers);
+                    if (declaration.Initializer is { } initializer)
+                    {
+                        ScanExpressionAssignments(initializer, name, declarationSpan, container, raw, containers);
+                    }
+                }
+
+                break;
+            case ExpressionStatementSyntax expressionStatement:
+                ScanExpressionAssignments(expressionStatement.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case ReturnStatementSyntax returnStatement when returnStatement.Expression is { } returnValue:
+                ScanExpressionAssignments(returnValue, name, declarationSpan, container, raw, containers);
+                break;
+            case ThrowStatementSyntax throwStatement:
+                ScanExpressionAssignments(throwStatement.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case IfStatementSyntax ifStatement:
+                ScanExpressionAssignments(ifStatement.Condition, name, declarationSpan, container, raw, containers);
+                ScanStatementAssignments(ifStatement.ThenStatement, name, declarationSpan, container, raw, containers);
+                if (ifStatement.ElseStatement is { } elseStatement)
+                {
+                    ScanStatementAssignments(elseStatement, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                ScanExpressionAssignments(whileStatement.Condition, name, declarationSpan, container, raw, containers);
+                ScanStatementAssignments(whileStatement.Statement, name, declarationSpan, container, raw, containers);
+                break;
+            case DoStatementSyntax doStatement:
+                ScanStatementAssignments(doStatement.Statement, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(doStatement.Condition, name, declarationSpan, container, raw, containers);
+                break;
+            case ForStatementSyntax forStatement:
+                RegisterVariableDeclarationList(forStatement.InitializerDeclaration);
+                if (forStatement.InitializerDeclaration is { } forDeclaration &&
+                    DeclarationListShadowsName(forDeclaration, name, declarationSpan))
+                {
+                    break;
+                }
+
+                if (forStatement.InitializerDeclaration is { } forInitializer)
+                {
+                    foreach (var declaration in forInitializer.Declarations)
+                    {
+                        if (declaration.Initializer is { } initializer)
+                        {
+                            ScanExpressionAssignments(initializer, name, declarationSpan, container, raw, containers);
+                        }
+                    }
+                }
+
+                if (forStatement.InitializerExpression is { } initializerExpression)
+                {
+                    ScanExpressionAssignments(initializerExpression, name, declarationSpan, container, raw, containers);
+                }
+
+                if (forStatement.Condition is { } forCondition)
+                {
+                    ScanExpressionAssignments(forCondition, name, declarationSpan, container, raw, containers);
+                }
+
+                if (forStatement.Incrementor is { } forIncrementor)
+                {
+                    ScanExpressionAssignments(forIncrementor, name, declarationSpan, container, raw, containers);
+                }
+
+                ScanStatementAssignments(forStatement.Statement, name, declarationSpan, container, raw, containers);
+                break;
+            case ForInStatementSyntax forInStatement:
+                ScanForEachAssignments(
+                    forInStatement.InitializerDeclaration,
+                    forInStatement.InitializerExpression,
+                    forInStatement.Expression,
+                    forInStatement.Statement,
+                    name,
+                    declarationSpan,
+                    container,
+                    raw,
+                    containers);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                ScanForEachAssignments(
+                    forOfStatement.InitializerDeclaration,
+                    forOfStatement.InitializerExpression,
+                    forOfStatement.Expression,
+                    forOfStatement.Statement,
+                    name,
+                    declarationSpan,
+                    container,
+                    raw,
+                    containers);
+                break;
+            case SwitchStatementSyntax switchStatement:
+                ScanExpressionAssignments(switchStatement.Expression, name, declarationSpan, container, raw, containers);
+                if (SwitchClausesShadowName(switchStatement, name, declarationSpan))
+                {
+                    break;
+                }
+
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    if (clause is CaseClauseSyntax caseClause)
+                    {
+                        ScanExpressionAssignments(caseClause.Expression, name, declarationSpan, container, raw, containers);
+                    }
+
+                    foreach (var clauseStatement in clause.Statements)
+                    {
+                        ScanStatementAssignments(clauseStatement, name, declarationSpan, container, raw, containers);
+                    }
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                ScanStatementAssignments(tryStatement.TryBlock, name, declarationSpan, container, raw, containers);
+                if (tryStatement.CatchClause is { } catchClause &&
+                    !CatchShadowsName(catchClause, name, declarationSpan))
+                {
+                    ScanStatementAssignments(catchClause.Block, name, declarationSpan, container, raw, containers);
+                }
+
+                if (tryStatement.FinallyBlock is { } finallyBlock)
+                {
+                    ScanStatementAssignments(finallyBlock, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                ScanStatementAssignments(labeledStatement.Statement, name, declarationSpan, container, raw, containers);
+                break;
+            case WithStatementSyntax withStatement:
+                ScanExpressionAssignments(withStatement.Expression, name, declarationSpan, container, raw, containers);
+                ScanStatementAssignments(withStatement.Statement, name, declarationSpan, container, raw, containers);
+                break;
+            case FunctionDeclarationSyntax functionDeclaration:
+                if (!FunctionDeclarationShadowsName(functionDeclaration, name, declarationSpan))
+                {
+                    containers?.Add(functionDeclaration);
+                    ScanFunctionDeclaration(functionDeclaration, name, declarationSpan, functionDeclaration, raw, containers);
+                }
+
+                break;
+            case ClassDeclarationSyntax classDeclaration:
+                ScanClassMembers(classDeclaration.Members, name, declarationSpan, container, raw, containers);
+                break;
+            case ModuleDeclarationSyntax { ModuleBlock: { } moduleBlock }:
+                if (!StatementsShadowName(moduleBlock.Statements, name, declarationSpan))
+                {
+                    foreach (var moduleStatement in moduleBlock.Statements)
+                    {
+                        ScanStatementAssignments(moduleStatement, name, declarationSpan, container, raw, containers);
+                    }
+                }
+
+                break;
+            case EnumDeclarationSyntax enumDeclaration:
+                foreach (var member in enumDeclaration.Members)
+                {
+                    if (member.Initializer is { } memberInitializer)
+                    {
+                        ScanExpressionAssignments(memberInitializer, name, declarationSpan, container, raw, containers);
+                    }
+                }
+
+                break;
+            case ExportAssignmentSyntax exportAssignment:
+                ScanExpressionAssignments(exportAssignment.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case ExportDeclarationSyntax { ModuleSpecifier: null, IsTypeOnly: false } exportDeclaration:
+                foreach (var specifier in exportDeclaration.NamedExports)
+                {
+                    if (!specifier.IsTypeOnly &&
+                        specifier.LocalName is IdentifierNameSyntax localName &&
+                        localName.Value == name)
+                    {
+                        raw?.Add(new RawFlowAssignmentSite(localName.Span, null, SyntaxKind.EqualsToken, container));
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private void ScanForEachAssignments(
+        VariableDeclarationListSyntax? initializerDeclaration,
+        ExpressionSyntax? initializerExpression,
+        ExpressionSyntax collectionExpression,
+        StatementSyntax body,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        RegisterVariableDeclarationList(initializerDeclaration);
+        ScanExpressionAssignments(collectionExpression, name, declarationSpan, container, raw, containers);
+        if (initializerDeclaration is not null &&
+            DeclarationListShadowsName(initializerDeclaration, name, declarationSpan))
+        {
+            return;
+        }
+
+        if (initializerExpression is { } target)
+        {
+            AddAssignmentTargetSites(target, collectionExpression, SyntaxKind.EqualsToken, name, raw, container);
+            ScanExpressionAssignments(target, name, declarationSpan, container, raw, containers);
+        }
+
+        ScanStatementAssignments(body, name, declarationSpan, container, raw, containers);
+    }
+
+    private void ScanFunctionDeclaration(
+        FunctionDeclarationSyntax declaration,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        foreach (var parameter in declaration.Parameters)
+        {
+            if (parameter.Initializer is { } initializer)
+            {
+                ScanExpressionAssignments(initializer, name, declarationSpan, container, raw, containers);
+            }
+        }
+
+        if (declaration.Body is { } body)
+        {
+            ScanStatementAssignments(body, name, declarationSpan, container, raw, containers);
+        }
+    }
+
+    private void ScanClassMembers(
+        IReadOnlyList<ClassElementSyntax> members,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property:
+                    ScanNameExpressions(property.Name, name, declarationSpan, container, raw, containers);
+                    if (property.Initializer is { } propertyInitializer)
+                    {
+                        ScanExpressionAssignments(propertyInitializer, name, declarationSpan, container, raw, containers);
+                    }
+
+                    break;
+                case MethodDeclarationSyntax method:
+                    if (!MemberShadowsName(method.Parameters, method.Body, name, declarationSpan))
+                    {
+                        containers?.Add(method);
+                        foreach (var parameter in method.Parameters)
+                        {
+                            if (parameter.Initializer is { } initializer)
+                            {
+                                ScanExpressionAssignments(initializer, name, declarationSpan, method, raw, containers);
+                            }
+                        }
+
+                        if (method.Body is { } methodBody)
+                        {
+                            ScanStatementAssignments(methodBody, name, declarationSpan, method, raw, containers);
+                        }
+                    }
+
+                    break;
+                case ConstructorDeclarationSyntax constructor:
+                    if (!MemberShadowsName(constructor.Parameters, constructor.Body, name, declarationSpan))
+                    {
+                        containers?.Add(constructor);
+                        foreach (var parameter in constructor.Parameters)
+                        {
+                            if (parameter.Initializer is { } initializer)
+                            {
+                                ScanExpressionAssignments(initializer, name, declarationSpan, constructor, raw, containers);
+                            }
+                        }
+
+                        if (constructor.Body is { } constructorBody)
+                        {
+                            ScanStatementAssignments(constructorBody, name, declarationSpan, constructor, raw, containers);
+                        }
+                    }
+
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    if (!MemberShadowsName(getter.Parameters, getter.Body, name, declarationSpan))
+                    {
+                        containers?.Add(getter);
+                        if (getter.Body is { } getterBody)
+                        {
+                            ScanStatementAssignments(getterBody, name, declarationSpan, getter, raw, containers);
+                        }
+                    }
+
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    if (!MemberShadowsName(setter.Parameters, setter.Body, name, declarationSpan))
+                    {
+                        containers?.Add(setter);
+                        if (setter.Body is { } setterBody)
+                        {
+                            ScanStatementAssignments(setterBody, name, declarationSpan, setter, raw, containers);
+                        }
+                    }
+
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    containers?.Add(staticBlock);
+                    ScanStatementAssignments(staticBlock.Body, name, declarationSpan, staticBlock, raw, containers);
+                    break;
+            }
+        }
+    }
+
+    private void ScanExpressionAssignments(
+        ExpressionSyntax expression,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case AssignmentExpressionSyntax assignment:
+                AddAssignmentTargetSites(assignment.Left, assignment.Right, assignment.OperatorToken, name, raw, container);
+                ScanExpressionAssignments(assignment.Left, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(assignment.Right, name, declarationSpan, container, raw, containers);
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                if (prefix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
+                {
+                    AddAssignmentTargetSites(prefix.Operand, null, prefix.OperatorToken, name, raw, container);
+                }
+
+                ScanExpressionAssignments(prefix.Operand, name, declarationSpan, container, raw, containers);
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                if (postfix.OperatorToken is SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken)
+                {
+                    AddAssignmentTargetSites(postfix.Operand, null, postfix.OperatorToken, name, raw, container);
+                }
+
+                ScanExpressionAssignments(postfix.Operand, name, declarationSpan, container, raw, containers);
+                break;
+            case BinaryExpressionSyntax binary:
+                ScanExpressionAssignments(binary.Left, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(binary.Right, name, declarationSpan, container, raw, containers);
+                break;
+            case ConditionalExpressionSyntax conditional:
+                ScanExpressionAssignments(conditional.Condition, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(conditional.WhenTrue, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(conditional.WhenFalse, name, declarationSpan, container, raw, containers);
+                break;
+            case CallExpressionSyntax call:
+                ScanExpressionAssignments(call.Expression, name, declarationSpan, container, raw, containers);
+                foreach (var argument in call.Arguments)
+                {
+                    ScanExpressionAssignments(argument, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case NewExpressionSyntax creation:
+                ScanExpressionAssignments(creation.Expression, name, declarationSpan, container, raw, containers);
+                foreach (var argument in creation.Arguments)
+                {
+                    ScanExpressionAssignments(argument, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case PropertyAccessExpressionSyntax propertyAccess:
+                ScanExpressionAssignments(propertyAccess.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case ElementAccessExpressionSyntax elementAccess:
+                ScanExpressionAssignments(elementAccess.Expression, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(elementAccess.ArgumentExpression, name, declarationSpan, container, raw, containers);
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    ScanObjectLiteralElement(property, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                foreach (var element in arrayLiteral.Elements)
+                {
+                    ScanExpressionAssignments(element, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case SpreadElementSyntax spread:
+                ScanExpressionAssignments(spread.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case TemplateExpressionSyntax template:
+                foreach (var span in template.Spans)
+                {
+                    ScanExpressionAssignments(span.Expression, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                ScanExpressionAssignments(taggedTemplate.Tag, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(taggedTemplate.Template, name, declarationSpan, container, raw, containers);
+                break;
+            case ArrowFunctionSyntax arrow:
+                if (!ArrowShadowsName(arrow, name, declarationSpan))
+                {
+                    containers?.Add(arrow);
+                    foreach (var parameter in arrow.Parameters)
+                    {
+                        if (parameter.Initializer is { } initializer)
+                        {
+                            ScanExpressionAssignments(initializer, name, declarationSpan, arrow, raw, containers);
+                        }
+                    }
+
+                    if (arrow.Body is BlockSyntax arrowBlock)
+                    {
+                        ScanStatementAssignments(arrowBlock, name, declarationSpan, arrow, raw, containers);
+                    }
+                    else if (arrow.Body is ExpressionSyntax arrowExpression)
+                    {
+                        ScanExpressionAssignments(arrowExpression, name, declarationSpan, arrow, raw, containers);
+                    }
+                }
+
+                break;
+            case FunctionExpressionSyntax functionExpression:
+                if (!FunctionDeclarationShadowsName(functionExpression.Declaration, name, declarationSpan))
+                {
+                    containers?.Add(functionExpression);
+                    ScanFunctionDeclaration(
+                        functionExpression.Declaration,
+                        name,
+                        declarationSpan,
+                        functionExpression,
+                        raw,
+                        containers);
+                }
+
+                break;
+            case ClassExpressionSyntax classExpression:
+                ScanClassMembers(classExpression.Members, name, declarationSpan, container, raw, containers);
+                break;
+            case AsExpressionSyntax assertion:
+                ScanExpressionAssignments(assertion.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                ScanExpressionAssignments(typeAssertion.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case NonNullExpressionSyntax nonNull:
+                ScanExpressionAssignments(nonNull.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case InstantiationExpressionSyntax instantiation:
+                ScanExpressionAssignments(instantiation.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case YieldExpressionSyntax { Expression: { } yielded }:
+                ScanExpressionAssignments(yielded, name, declarationSpan, container, raw, containers);
+                break;
+            case JsxOpeningElementSyntax opening:
+                ScanExpressionAssignments(opening.TagName, name, declarationSpan, container, raw, containers);
+                foreach (var attribute in opening.Attributes.Properties)
+                {
+                    ScanObjectLiteralElement(attribute, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case JsxSelfClosingElementSyntax selfClosing:
+                ScanExpressionAssignments(selfClosing.TagName, name, declarationSpan, container, raw, containers);
+                foreach (var attribute in selfClosing.Attributes.Properties)
+                {
+                    ScanObjectLiteralElement(attribute, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case JsxElementSyntax element:
+                ScanExpressionAssignments(element.OpeningElement, name, declarationSpan, container, raw, containers);
+                foreach (var child in element.Children)
+                {
+                    ScanExpressionAssignments(child, name, declarationSpan, container, raw, containers);
+                }
+
+                ScanExpressionAssignments(element.ClosingElement.TagName, name, declarationSpan, container, raw, containers);
+                break;
+            case JsxFragmentSyntax fragment:
+                foreach (var child in fragment.Children)
+                {
+                    ScanExpressionAssignments(child, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case JsxExpressionSyntax { Expression: { } jsxExpression }:
+                ScanExpressionAssignments(jsxExpression, name, declarationSpan, container, raw, containers);
+                break;
+            case JsxAttributesSyntax attributes:
+                foreach (var attribute in attributes.Properties)
+                {
+                    ScanObjectLiteralElement(attribute, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+        }
+    }
+
+    private void ScanObjectLiteralElement(
+        ObjectLiteralElementSyntax element,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        switch (element)
+        {
+            case PropertyAssignmentSyntax property:
+                ScanNameExpressions(property.Name, name, declarationSpan, container, raw, containers);
+                ScanExpressionAssignments(property.Initializer, name, declarationSpan, container, raw, containers);
+                break;
+            case ShorthandPropertyAssignmentSyntax shorthand:
+                if (shorthand.Initializer is { } initializer)
+                {
+                    ScanExpressionAssignments(initializer, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case SpreadAssignmentSyntax spread:
+                ScanExpressionAssignments(spread.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case JsxAttributeSyntax attribute:
+                if (attribute.Initializer is { } attributeInitializer)
+                {
+                    ScanExpressionAssignments(attributeInitializer, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case JsxSpreadAttributeSyntax spreadAttribute:
+                ScanExpressionAssignments(spreadAttribute.Expression, name, declarationSpan, container, raw, containers);
+                break;
+        }
+    }
+
+    private void ScanNameExpressions(
+        NameSyntax nameSyntax,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        switch (nameSyntax)
+        {
+            case ComputedPropertyNameSyntax computed:
+                ScanExpressionAssignments(computed.Expression, name, declarationSpan, container, raw, containers);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    ScanBindingElementExpressions(element, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    ScanBindingElementExpressions(element, name, declarationSpan, container, raw, containers);
+                }
+
+                break;
+        }
+    }
+
+    private void ScanBindingElementExpressions(
+        BindingElementSyntax element,
+        string name,
+        TextSpan declarationSpan,
+        SyntaxNode? container,
+        List<RawFlowAssignmentSite>? raw,
+        HashSet<SyntaxNode>? containers)
+    {
+        if (element.PropertyName is { } propertyName)
+        {
+            ScanNameExpressions(propertyName, name, declarationSpan, container, raw, containers);
+        }
+
+        ScanNameExpressions(element.Name, name, declarationSpan, container, raw, containers);
+        if (element.Initializer is { } initializer)
+        {
+            ScanExpressionAssignments(initializer, name, declarationSpan, container, raw, containers);
+        }
+    }
+
+    private void AddAssignmentTargetSites(
+        ExpressionSyntax target,
+        ExpressionSyntax? right,
+        SyntaxKind assignmentOperator,
+        string name,
+        List<RawFlowAssignmentSite>? raw,
+        SyntaxNode? container)
+    {
+        if (raw is null)
+        {
+            return;
+        }
+
+        var matchedSpans = new List<TextSpan>();
+        CollectAssignmentTargetIdentifierSpans(target, name, matchedSpans);
+        foreach (var span in matchedSpans)
+        {
+            raw.Add(new RawFlowAssignmentSite(span, right, assignmentOperator, container));
+        }
+    }
+
+    private static void CollectAssignmentTargetIdentifierSpans(
+        ExpressionSyntax target,
+        string name,
+        List<TextSpan> spans)
+    {
+        target = UnwrapParentheses(target);
+        switch (target)
+        {
+            case IdentifierExpressionSyntax identifier when identifier.Value == name:
+                spans.Add(identifier.Span);
+                break;
+            case AssignmentExpressionSyntax assignment:
+                CollectAssignmentTargetIdentifierSpans(assignment.Left, name, spans);
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var element in objectLiteral.Properties)
+                {
+                    switch (element)
+                    {
+                        case PropertyAssignmentSyntax property:
+                            CollectAssignmentTargetIdentifierSpans(property.Initializer, name, spans);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand when shorthand.Name.Value == name:
+                            spans.Add(shorthand.Name.Span);
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                            CollectAssignmentTargetIdentifierSpans(spread.Expression, name, spans);
+                            break;
+                    }
+                }
+
+                break;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                foreach (var element in arrayLiteral.Elements)
+                {
+                    CollectAssignmentTargetIdentifierSpans(element, name, spans);
+                }
+
+                break;
+        }
+    }
+
+    private static bool DeclarationListShadowsName(
+        VariableDeclarationListSyntax list,
+        string name,
+        TextSpan declarationSpan)
+    {
+        foreach (var declaration in list.Declarations)
+        {
+            var identifiers = new List<(string Name, TextSpan Span)>();
+            CollectProgramBindingIdentifiers(declaration.Name, identifiers);
+            if (identifiers.Any(identifier =>
+                    identifier.Name == name && identifier.Span != declarationSpan))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool BlockShadowsName(BlockSyntax block, string name, TextSpan declarationSpan)
+    {
+        return StatementsShadowName(block.Statements, name, declarationSpan);
+    }
+
+    private static bool StatementsShadowName(
+        IReadOnlyList<StatementSyntax> statements,
+        string name,
+        TextSpan declarationSpan)
+    {
+        foreach (var statement in statements)
+        {
+            switch (statement)
+            {
+                case VariableStatementSyntax variableStatement
+                    when variableStatement.DeclarationList.DeclarationKind != SyntaxKind.VarKeyword &&
+                         DeclarationListShadowsName(variableStatement.DeclarationList, name, declarationSpan):
+                    return true;
+                case FunctionDeclarationSyntax function when
+                    function.Name.Value == name && function.Name.Span != declarationSpan:
+                    return true;
+                case ClassDeclarationSyntax classDeclaration when
+                    classDeclaration.Name is { } className &&
+                    className.Value == name && className.Span != declarationSpan:
+                    return true;
+                case EnumDeclarationSyntax enumDeclaration when
+                    enumDeclaration.Name.Value == name && enumDeclaration.Name.Span != declarationSpan:
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool SwitchClausesShadowName(
+        SwitchStatementSyntax switchStatement,
+        string name,
+        TextSpan declarationSpan)
+    {
+        foreach (var clause in switchStatement.Clauses)
+        {
+            foreach (var statement in clause.Statements)
+            {
+                if (statement is VariableStatementSyntax variableStatement &&
+                    variableStatement.DeclarationList.DeclarationKind != SyntaxKind.VarKeyword &&
+                    DeclarationListShadowsName(variableStatement.DeclarationList, name, declarationSpan))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool CatchShadowsName(
+        CatchClauseSyntax catchClause,
+        string name,
+        TextSpan declarationSpan)
+    {
+        if (catchClause.VariableDeclaration is not { } variableDeclaration)
+        {
+            return false;
+        }
+
+        var identifiers = new List<(string Name, TextSpan Span)>();
+        CollectProgramBindingIdentifiers(variableDeclaration.Name, identifiers);
+        return identifiers.Any(identifier =>
+            identifier.Name == name && identifier.Span != declarationSpan);
+    }
+
+    private static bool FunctionDeclarationShadowsName(
+        FunctionDeclarationSyntax declaration,
+        string name,
+        TextSpan declarationSpan)
+    {
+        if (ParametersShadowName(declaration.Parameters, name, declarationSpan))
+        {
+            return true;
+        }
+
+        return declaration.Body is not null &&
+            HoistedFunctionScopeShadowsName(declaration.Body, name, declarationSpan);
+    }
+
+    private static bool ArrowShadowsName(
+        ArrowFunctionSyntax arrow,
+        string name,
+        TextSpan declarationSpan)
+    {
+        if (ParametersShadowName(arrow.Parameters, name, declarationSpan))
+        {
+            return true;
+        }
+
+        return arrow.Body is BlockSyntax body &&
+            HoistedFunctionScopeShadowsName(body, name, declarationSpan);
+    }
+
+    private static bool MemberShadowsName(
+        IReadOnlyList<ParameterSyntax> parameters,
+        BlockSyntax? body,
+        string name,
+        TextSpan declarationSpan)
+    {
+        if (ParametersShadowName(parameters, name, declarationSpan))
+        {
+            return true;
+        }
+
+        return body is not null && HoistedFunctionScopeShadowsName(body, name, declarationSpan);
+    }
+
+    private static bool ParametersShadowName(
+        IReadOnlyList<ParameterSyntax> parameters,
+        string name,
+        TextSpan declarationSpan)
+    {
+        foreach (var parameter in parameters)
+        {
+            var identifiers = new List<(string Name, TextSpan Span)>();
+            CollectProgramBindingIdentifiers(parameter.Name, identifiers);
+            if (identifiers.Any(identifier =>
+                    identifier.Name == name && identifier.Span != declarationSpan))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HoistedFunctionScopeShadowsName(
+        BlockSyntax body,
+        string name,
+        TextSpan declarationSpan)
+    {
+        foreach (var statement in body.Statements)
+        {
+            if (statement is VariableStatementSyntax variableStatement &&
+                DeclarationListShadowsName(variableStatement.DeclarationList, name, declarationSpan))
+            {
+                return true;
+            }
+
+            if (statement is FunctionDeclarationSyntax functionDeclaration &&
+                functionDeclaration.Name.Value == name &&
+                functionDeclaration.Name.Span != declarationSpan)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

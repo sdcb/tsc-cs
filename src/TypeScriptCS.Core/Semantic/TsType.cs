@@ -381,7 +381,12 @@ public sealed class UnionType : TsType
 
     public string? AliasDisplayName { get; internal set; }
 
-    public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => type.DisplayName));
+    public override string DisplayName => AliasDisplayName ?? string.Join(" | ", _displayTypes.Select(static type => FormatUnionMember(type)));
+
+    private static string FormatUnionMember(TsType type) =>
+        type is FunctionType or ConstructorType or IntersectionType
+            ? "(" + type.DisplayName + ")"
+            : type.DisplayName;
 
     private static TsType[] ReduceStructuralSubtypes(TsType[] types)
     {
@@ -1200,7 +1205,11 @@ public sealed record TsProperty(
     SyntaxNode? Declaration = null,
     bool IsObjectLiteralDirectProperty = false);
 
-public sealed record IndexSignatureType(TsType KeyType, TsType ValueType, bool IsReadonly = false);
+public sealed record IndexSignatureType(
+    TsType KeyType,
+    TsType ValueType,
+    bool IsReadonly = false,
+    string ParameterName = "x");
 
 public sealed class ObjectType : TsType
 {
@@ -1680,15 +1689,15 @@ public sealed class ObjectType : TsType
             var properties = Properties;
             if (properties.Count == 0)
             {
-                if (IndexValueType is not null)
-                {
-                    return $"{{ [x: string]: {IndexValueType.DisplayName}; }}";
-                }
-
                 var signatures = IndexSignatures;
                 if (signatures.Count > 0)
                 {
-                    return $"{{ {string.Join("; ", signatures.Select(static signature => $"{(signature.IsReadonly ? "readonly " : string.Empty)}[x: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}"))}; }}";
+                    return $"{{ {string.Join("; ", signatures.Select(static signature => FormatIndexSignature(signature)))}; }}";
+                }
+
+                if (IndexValueType is not null)
+                {
+                    return $"{{ [x: string]: {IndexValueType.DisplayName}; }}";
                 }
 
                 if (CallSignatures.Count == 1 && ConstructSignatures.Count == 0)
@@ -1706,6 +1715,12 @@ public sealed class ObjectType : TsType
 
             return $"{{ {string.Join("; ", properties.Select(static property => FormatProperty(property)))}; }}";
         }
+    }
+
+    private static string FormatIndexSignature(IndexSignatureType signature)
+    {
+        var parameterName = string.IsNullOrEmpty(signature.ParameterName) ? "x" : signature.ParameterName;
+        return $"{(signature.IsReadonly ? "readonly " : string.Empty)}[{parameterName}: {signature.KeyType.DisplayName}]: {signature.ValueType.DisplayName}";
     }
 
     internal static string FormatConstructSignature(ConstructorType signature)
@@ -4044,6 +4059,18 @@ public static class TypeRelations
                 return false;
             }
 
+            if (source is FunctionType or ConstructorType &&
+                target is ObjectType targetIndexOnly &&
+                targetIndexOnly.Name != "Function" &&
+                !IsGlobalObjectType(targetIndexOnly) &&
+                targetIndexOnly.Properties.Count == 0 &&
+                targetIndexOnly.CallSignatures.Count == 0 &&
+                targetIndexOnly.ConstructSignatures.Count == 0 &&
+                targetIndexOnly.IndexSignatures.Count > 0)
+            {
+                return RelateSignatureToTargetIndexSignatures(source, targetIndexOnly, out failure);
+            }
+
             if (source is ObjectType constructable && target is ConstructorType targetConstructor &&
                 constructable.ConstructSignatures.Count > 0)
             {
@@ -4106,6 +4133,13 @@ public static class TypeRelations
                         : callSignature;
                     if (IsFunctionAssignableTo(sourceCallableFunction, boundSignature, active, out var signatureFailure))
                     {
+                        if (targetCallableObject.Properties.Count == 0 &&
+                            targetCallableObject.ConstructSignatures.Count == 0 &&
+                            targetCallableObject.IndexSignatures.Count > 0)
+                        {
+                            return RelateSignatureToTargetIndexSignatures(sourceCallableFunction, targetCallableObject, out failure);
+                        }
+
                         return true;
                     }
 
@@ -4487,6 +4521,46 @@ public static class TypeRelations
         RelationFailure.Simple(
             $"Type '{FormatMismatchSourceDisplay(source, target)}' is not assignable to type '{FormatDiagnosticTypeDisplay(target)}'.",
             2322);
+
+    // Provenance: pinned typescript-go internal/checker/relater.go indexSignaturesRelatedTo /
+    // typeRelatedToIndexInfo. Callable and constructable signatures have no applicable index
+    // signature of their own, so a target index signature is missing unless the target also has
+    // a string index signature and the current target value type is `any`.
+    private static bool RelateSignatureToTargetIndexSignatures(
+        TsType source,
+        ObjectType target,
+        out RelationFailure? failure)
+    {
+        failure = null;
+        var targetIndexSignatures = target.IndexSignatures;
+        var targetHasStringIndex = false;
+        for (var i = 0; i < targetIndexSignatures.Count; i++)
+        {
+            if (targetIndexSignatures[i].KeyType.DisplayName == "string")
+            {
+                targetHasStringIndex = true;
+                break;
+            }
+        }
+
+        for (var i = 0; i < targetIndexSignatures.Count; i++)
+        {
+            var targetSignature = targetIndexSignatures[i];
+            if (targetHasStringIndex && Materialize(targetSignature.ValueType).IsAny)
+            {
+                continue;
+            }
+
+            var mismatch = Mismatch(source, target);
+            failure = new RelationFailure(
+                mismatch.Message,
+                [$"  Index signature for type '{targetSignature.KeyType.DisplayName}' is missing in type '{FormatDiagnosticTypeDisplay(source)}'."],
+                mismatch.PreferredCode);
+            return false;
+        }
+
+        return true;
+    }
 
     private static string FormatMismatchSourceDisplay(TsType source, TsType target)
     {
@@ -10977,7 +11051,7 @@ public static class TypeRelations
                             !ReferenceEquals(valueType, signature.ValueType);
                         changed |= signatureChanged;
                         substituted[i] = signatureChanged
-                            ? new IndexSignatureType(keyType, valueType)
+                            ? new IndexSignatureType(keyType, valueType, signature.IsReadonly, signature.ParameterName)
                             : signature;
                     }
 

@@ -3687,7 +3687,134 @@ public sealed class TypeResolver
         var objectType = ResolveType(indexed.ObjectType, environment);
         var indexType = ResolveType(indexed.IndexType, environment);
         CheckPrivateIndexedAccessOnTypeParameter(indexed, objectType, indexType);
+        ReportNegativeTupleIndexedAccess(indexed, objectType, indexType);
         return new IntersectionAwareIndexedAccess(objectType, indexType, uniqueSymbolPropertyName);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getPropertyTypeForIndexType reports TS2514 for a negative numeric property name on a
+    // fixed tuple. Tuples with a variable/rest element deliberately fall back to their index
+    // signature and do not report this error.
+    private void ReportNegativeTupleIndexedAccess(
+        IndexedAccessTypeSyntax indexed,
+        TsType objectType,
+        TsType indexType)
+    {
+        if (TypeRelations.Materialize(objectType) is not TupleType tuple ||
+            TupleHasVariableElement(tuple) ||
+            !ContainsNegativeTupleIndex(indexType))
+        {
+            return;
+        }
+
+        _diagnostics.ReportError(_source, indexed.IndexType.Span, 2514, DiagnosticMessages.Format(2514));
+    }
+
+    internal static bool TupleHasVariableElement(TupleType tuple)
+    {
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (tuple.IsRestElement(i) ||
+                i == tuple.ElementTypes.Count - 1 && tuple.ElementTypes[i] is ArrayType)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool ContainsNegativeTupleIndex(TsType rawIndexType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        switch (indexType)
+        {
+            case UnionType union:
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    if (ContainsNegativeTupleIndex(union.Types[i], depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case LiteralType literal:
+                return IsNegativeNumericLiteralIndex(literal);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsNegativeNumericLiteralIndex(LiteralType literal)
+    {
+        if (literal.BaseType.DisplayName == "number")
+        {
+            return double.TryParse(
+                literal.Value,
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out var numericValue) && numericValue < 0;
+        }
+
+        if (literal.BaseType.DisplayName != "string" ||
+            !TypeOperations.TryGetLiteralKey(literal, out var keyName) ||
+            !double.TryParse(
+                keyName,
+                NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture,
+                out var stringNumericValue) ||
+            stringNumericValue >= 0 ||
+            stringNumericValue > -1e-6 ||
+            stringNumericValue <= -1e21)
+        {
+            return false;
+        }
+
+        return IsCanonicalNegativeDecimalName(keyName);
+    }
+
+    private static bool IsCanonicalNegativeDecimalName(string name)
+    {
+        if (name.Length < 2 || name[0] != '-')
+        {
+            return false;
+        }
+
+        var decimalPoint = -1;
+        for (var i = 1; i < name.Length; i++)
+        {
+            var character = name[i];
+            if (character == '.')
+            {
+                if (decimalPoint >= 0)
+                {
+                    return false;
+                }
+
+                decimalPoint = i;
+                continue;
+            }
+
+            if (character is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        var integerEnd = decimalPoint < 0 ? name.Length : decimalPoint;
+        if (integerEnd == 1 || integerEnd > 2 && name[1] == '0')
+        {
+            return false;
+        }
+
+        return decimalPoint < 0 ||
+            decimalPoint < name.Length - 1 && name[^1] != '0';
     }
 
     private void CheckPrivateIndexedAccessOnTypeParameter(
@@ -5246,7 +5373,8 @@ public sealed class TypeResolver
                             (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
                                 classIndexKeyType,
                                 classIndexValueType,
-                                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+                                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
+                                indexSignature.ParameterName.Value));
                         }
 
                         break;
@@ -5371,7 +5499,8 @@ public sealed class TypeResolver
             signatures.Add(new IndexSignatureType(
                 keyType,
                 valueType,
-                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+                (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
+                indexSignature.ParameterName.Value));
         }
 
         // ObjectType.GetIndexValueType uses first-match lookup; put an explicit numeric
@@ -11467,7 +11596,8 @@ public sealed class TypeResolver
                     (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
                         indexKeyType,
                         ResolveType(indexSignature.ValueType, environment),
-                        (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0));
+                        (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        indexSignature.ParameterName.Value));
                     break;
                 case CallSignatureSyntax callSignature:
                     IReadOnlyDictionary<string, TsType> callEnvironment;

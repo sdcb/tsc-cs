@@ -749,7 +749,11 @@ public sealed partial class Checker
                         constructSignatures: obj.ConstructSignatures,
                         callSignatures: obj.CallSignatures,
                         indexSignatures: obj.IndexSignatures.Select(signature =>
-                            new IndexSignatureType(signature.KeyType, WidenType(signature.ValueType), signature.IsReadonly)).ToArray())
+                            new IndexSignatureType(
+                                signature.KeyType,
+                                WidenType(signature.ValueType),
+                                signature.IsReadonly,
+                                signature.ParameterName)).ToArray())
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
@@ -1383,7 +1387,8 @@ public sealed partial class Checker
                 normalizedIndexSignatures[i] = new IndexSignatureType(
                     keyType,
                     valueType,
-                    signature.IsReadonly);
+                    signature.IsReadonly,
+                    signature.ParameterName);
             }
             else
             {

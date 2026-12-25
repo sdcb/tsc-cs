@@ -135,6 +135,7 @@ public sealed partial class Checker
     // enclosing control flow container for evolving-any implicit-any diagnostics.
     private int _controlFlowNestingDepth;
     private SyntaxNode? _pendingIifeFunction;
+    private CallExpressionSyntax? _pendingIifeCall;
     private int _diagnosticSuppressionDepth;
     private int _topLevelInitializerFlowDepth;
     private int _nonNullOperandDepth;
@@ -2059,7 +2060,8 @@ public sealed partial class Checker
         FunctionDeclarationSyntax declaration,
         out IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyDictionary<string, TsType>? outerEnvironment = null,
-        FunctionType? contextualType = null)
+        FunctionType? contextualType = null,
+        IReadOnlyList<ParameterType>? contextualParameters = null)
     {
         var resolvedEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters, outerEnvironment);
         environment = resolvedEnvironment;
@@ -2072,7 +2074,9 @@ public sealed partial class Checker
             var parameter = runtimeParameters[runtimeParameterIndex];
             var contextualParameter = contextualType is not null && runtimeParameterIndex < contextualType.Parameters.Count
                 ? contextualType.Parameters[runtimeParameterIndex]
-                : null;
+                : contextualParameters is not null && runtimeParameterIndex < contextualParameters.Count
+                    ? contextualParameters[runtimeParameterIndex]
+                    : null;
             parameters[runtimeParameterIndex] = _resolver.ResolveParameterWithTypeQueryBindings(
                 parameter,
                 resolvedEnvironment,
@@ -2124,15 +2128,24 @@ public sealed partial class Checker
         return functionType;
     }
 
-    private FunctionType CheckFunctionExpression(FunctionExpressionSyntax expression, FunctionType? contextualType = null)
+    private FunctionType CheckFunctionExpression(
+        FunctionExpressionSyntax expression,
+        FunctionType? contextualType = null,
+        IReadOnlyList<ParameterType>? contextualParameters = null)
     {
         var outerEnvironment = CurrentTypeEnvironment;
         var inferredFunctionType = CheckFunctionDeclaration(
             expression.Declaration,
             outerEnvironment,
             contextualType,
-            isFunctionExpression: true);
-        return inferredFunctionType ?? ResolveFunctionSignature(expression.Declaration, out _, outerEnvironment, contextualType);
+            isFunctionExpression: true,
+            contextualParameters: contextualParameters);
+        return inferredFunctionType ?? ResolveFunctionSignature(
+            expression.Declaration,
+            out _,
+            outerEnvironment,
+            contextualType,
+            contextualParameters);
     }
 
     private TsType ResolveValueFunctionType(ValueSymbol symbol, FunctionDeclarationSyntax function)
@@ -2614,7 +2627,8 @@ public sealed partial class Checker
         TsType? thisType = null,
         bool isConstructor = false,
         bool isFunctionExpression = false,
-        bool isMethod = false)
+        bool isMethod = false,
+        IReadOnlyList<ParameterType>? contextualParameters = null)
     {
         if (declaration.Body is null)
         {
@@ -2627,7 +2641,12 @@ public sealed partial class Checker
             _pendingIifeFunction = null;
         }
 
-        var parameters = ResolveFunctionSignature(declaration, out var environment, outerEnvironment, contextualType);
+        var parameters = ResolveFunctionSignature(
+            declaration,
+            out var environment,
+            outerEnvironment,
+            contextualType,
+            contextualParameters);
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
         var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
         var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
@@ -2660,7 +2679,9 @@ public sealed partial class Checker
             {
                 var parameterSyntax = declaration.Parameters[i];
                 var isThisParameter = parameterSyntax.Name is IdentifierNameSyntax { Value: "this" };
-                var hasContextualParameter = !isThisParameter && contextualType is not null && contextualParameterIndex < contextualType.Parameters.Count;
+                var hasContextualParameter = !isThisParameter &&
+                    (contextualType is not null && contextualParameterIndex < contextualType.Parameters.Count ||
+                     contextualParameters is not null && contextualParameterIndex < contextualParameters.Count);
                 if (!isThisParameter)
                 {
                     contextualParameterIndex++;
@@ -5000,13 +5021,22 @@ public sealed partial class Checker
             ArrowFunctionSyntax arrow => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } contextualFunction
                 ? CheckArrow(arrow, contextualFunction)
-                : CheckArrow(arrow, allowUncontextualizedBlockReturnInference: contextualType is null),
+                : CheckArrow(
+                    arrow,
+                    allowUncontextualizedBlockReturnInference: contextualType is null,
+                    contextualParameters: contextualType is null
+                        ? TryGetIifeContextualParameters(arrow, arrow.Parameters)
+                        : null),
             AsExpressionSyntax assertion => CheckAssertion(assertion, contextualType),
             NonNullExpressionSyntax nonNull => CheckNonNullExpressionType(nonNull, contextualType),
             FunctionExpressionSyntax functionExpression => contextualType is not null &&
                 FindContextualFunctionType(contextualType) is { } functionContext
                 ? CheckFunctionExpression(functionExpression, functionContext)
-                : CheckFunctionExpression(functionExpression),
+                : CheckFunctionExpression(
+                    functionExpression,
+                    contextualParameters: contextualType is null
+                        ? TryGetIifeContextualParameters(functionExpression, functionExpression.Declaration.Parameters)
+                        : null),
             TypeAssertionExpressionSyntax typeAssertion => CheckTypeAssertion(typeAssertion),
             ClassExpressionSyntax classExpression => CheckClassExpression(classExpression),
             YieldExpressionSyntax yieldExpression => CheckYieldExpression(yieldExpression, contextualType),
@@ -7310,12 +7340,14 @@ public sealed partial class Checker
             _ => false,
         };
         var previousPendingIifeFunction = _pendingIifeFunction;
+        var previousPendingIifeCall = _pendingIifeCall;
         if (isIife)
         {
             _iifeCallDepth++;
             _pendingIifeFunction = iifeTarget is ArrowFunctionSyntax
                 ? iifeTarget
                 : ((FunctionExpressionSyntax)iifeTarget).Declaration;
+            _pendingIifeCall = call;
         }
 
         TsType callee;
@@ -7328,6 +7360,7 @@ public sealed partial class Checker
             if (isIife)
             {
                 _pendingIifeFunction = previousPendingIifeFunction;
+                _pendingIifeCall = previousPendingIifeCall;
                 _iifeCallDepth--;
             }
         }
@@ -18407,7 +18440,19 @@ public sealed partial class Checker
     {
         var expressionType = TypeRelations.Materialize(rawExpressionType);
         if (expressionType is not TupleType tuple ||
-            TypeOperations.TryGetLiteralKey(TypeRelations.Materialize(rawIndexType), out var key) is false ||
+            TypeResolver.TupleHasVariableElement(tuple))
+        {
+            return;
+        }
+
+        var indexType = TypeRelations.Materialize(rawIndexType);
+        if (TypeResolver.ContainsNegativeTupleIndex(indexType))
+        {
+            Report(indexSpan, 2514, DiagnosticMessages.Format(2514));
+            return;
+        }
+
+        if (TypeOperations.TryGetLiteralKey(indexType, out var key) is false ||
             !int.TryParse(
                 key,
                 System.Globalization.NumberStyles.Integer,
@@ -18416,14 +18461,6 @@ public sealed partial class Checker
             index < 0)
         {
             return;
-        }
-
-        for (var i = 0; i < tuple.ElementTypes.Count; i++)
-        {
-            if (tuple.IsRestElement(i) || i == tuple.ElementTypes.Count - 1 && tuple.ElementTypes[i] is ArrayType)
-            {
-                return;
-            }
         }
 
         if (index >= tuple.ElementTypes.Count)
@@ -19790,7 +19827,8 @@ public sealed partial class Checker
         ArrowFunctionSyntax arrow,
         FunctionType? contextualType = null,
         bool checkBody = true,
-        bool allowUncontextualizedBlockReturnInference = true)
+        bool allowUncontextualizedBlockReturnInference = true,
+        IReadOnlyList<ParameterType>? contextualParameters = null)
     {
         var isImmediatelyInvoked = checkBody && ReferenceEquals(_pendingIifeFunction, arrow);
         if (isImmediatelyInvoked)
@@ -19875,7 +19913,9 @@ public sealed partial class Checker
             for (var i = 0; i < arrow.Parameters.Count; i++)
             {
                 var parameter = arrow.Parameters[i];
-                var hasContextualParameter = contextualType is not null && i < contextualType.Parameters.Count;
+                var hasContextualParameter =
+                    contextualType is not null && i < contextualType.Parameters.Count ||
+                    contextualParameters is not null && i < contextualParameters.Count;
                 if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter && parameter.Name is IdentifierNameSyntax parameterName)
                 {
                     Report(parameter.Span, 7006, DiagnosticMessages.Format(7006, parameterName.Value, "any"));
@@ -19889,7 +19929,9 @@ public sealed partial class Checker
         {
             var contextualParameter = contextualType is not null && i < contextualType.Parameters.Count
                 ? contextualType.Parameters[i]
-                : null;
+                : contextualParameters is not null && i < contextualParameters.Count
+                    ? contextualParameters[i]
+                    : null;
             parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
                 arrow.Parameters[i],
                 environment,
@@ -20174,6 +20216,142 @@ public sealed partial class Checker
             }
         }
     }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getContextuallyTypedParameterType. When a function expression or arrow is the direct
+    // callee of a call, its parameters receive contextual types from the effective call
+    // arguments. A rest parameter receives the tuple of the remaining argument types.
+    private IReadOnlyList<ParameterType>? TryGetIifeContextualParameters(
+        SyntaxNode callee,
+        IReadOnlyList<ParameterSyntax> parameters)
+    {
+        if (_pendingIifeCall is not { } call ||
+            parameters.Count == 0 ||
+            !ReferenceEquals(UnwrapParentheses(call.Expression), callee) ||
+            parameters.Any(static parameter => parameter.Name is IdentifierNameSyntax { Value: "this" }))
+        {
+            return null;
+        }
+
+        if (!TryGetIifeArgumentTypes(call.Arguments, out var argumentTypes))
+        {
+            return null;
+        }
+
+        var contextual = new ParameterType[parameters.Count];
+        var argumentIndex = 0;
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            if (parameter.IsRest)
+            {
+                var remaining = new TsType[argumentTypes.Count - argumentIndex];
+                argumentTypes.CopyTo(argumentIndex, remaining, 0, remaining.Length);
+                contextual[i] = new ParameterType(
+                    parameter.Name.Value,
+                    new TupleType(remaining),
+                    parameter.IsOptional,
+                    isRest: true);
+                argumentIndex = argumentTypes.Count;
+                continue;
+            }
+
+            if (argumentIndex >= argumentTypes.Count)
+            {
+                return null;
+            }
+
+            contextual[i] = new ParameterType(
+                parameter.Name.Value,
+                argumentTypes[argumentIndex++],
+                parameter.IsOptional || parameter.Initializer is not null,
+                isRest: false);
+        }
+
+        return contextual;
+    }
+
+    private bool TryGetIifeArgumentTypes(
+        IReadOnlyList<ExpressionSyntax> arguments,
+        out List<TsType> argumentTypes)
+    {
+        argumentTypes = new List<TsType>(arguments.Count);
+        foreach (var argument in arguments)
+        {
+            if (argument is SpreadElementSyntax spread)
+            {
+                if (!TryCheckPureIifeArgument(spread.Expression, out var spreadType))
+                {
+                    return false;
+                }
+
+                var materialized = TypeRelations.Materialize(spreadType);
+                if (!StrictNullChecks)
+                {
+                    materialized = RemoveNullish(materialized);
+                }
+
+                if (materialized is not TupleType tuple ||
+                    TypeResolver.TupleHasVariableElement(tuple) ||
+                    tuple.OptionalElements is { } optionals && optionals.Any(static optional => optional))
+                {
+                    return false;
+                }
+
+                argumentTypes.AddRange(tuple.ElementTypes);
+            }
+            else
+            {
+                if (!TryCheckPureIifeArgument(argument, out var argumentType))
+                {
+                    return false;
+                }
+
+                argumentTypes.Add(argumentType);
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryCheckPureIifeArgument(ExpressionSyntax expression, out TsType type)
+    {
+        expression = UnwrapParentheses(expression);
+        if (expression is IdentifierExpressionSyntax or
+            LiteralExpressionSyntax or
+            ThisExpressionSyntax ||
+            expression is PropertyAccessExpressionSyntax propertyAccess &&
+                IsPureIifeArgument(propertyAccess.Expression) ||
+            expression is ElementAccessExpressionSyntax elementAccess &&
+                IsPureIifeArgument(elementAccess.Expression) &&
+                IsPureIifeArgument(elementAccess.ArgumentExpression))
+        {
+            _diagnosticSuppressionDepth++;
+            try
+            {
+                type = CheckExpression(expression);
+                return true;
+            }
+            finally
+            {
+                _diagnosticSuppressionDepth--;
+            }
+        }
+
+        type = null!;
+        return false;
+    }
+
+    private static bool IsPureIifeArgument(ExpressionSyntax expression) =>
+        UnwrapParentheses(expression) switch
+        {
+            IdentifierExpressionSyntax or LiteralExpressionSyntax or ThisExpressionSyntax => true,
+            PropertyAccessExpressionSyntax propertyAccess => IsPureIifeArgument(propertyAccess.Expression),
+            ElementAccessExpressionSyntax elementAccess =>
+                IsPureIifeArgument(elementAccess.Expression) &&
+                IsPureIifeArgument(elementAccess.ArgumentExpression),
+            _ => false,
+        };
 
     private static void SeedCapturedParameterNarrowings(
         FlowState outer,
