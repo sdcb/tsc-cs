@@ -1705,6 +1705,14 @@ public sealed partial class Checker
                 {
                     flowType = declaredType;
                 }
+                else if (TypeRelations.Materialize(declaredType) is UnionType)
+                {
+                    // Provenance: pinned typescript-go internal/checker/flow.go
+                    // getAssignmentReducedType. Keep an annotated union binding narrowed to
+                    // the declared constituents satisfied by the initializer instead of the
+                    // fresh object literal shape, which can omit optional properties.
+                    flowType = WidenFlowInitializerType(initializerType, declaredType, preserveInitializer: false);
+                }
                 else
                 {
                     flowType = checkedInitializerType ?? initializerType;
@@ -3101,14 +3109,39 @@ public sealed partial class Checker
             explicitThisType = thisParameter.Type is not null
                 ? _resolver.ResolveType(thisParameter.Type, environment)
                 : PrimitiveType.Any;
-            BindParameterPattern(thisParameter.Name, explicitThisType, functionScope, functionFlow);
         }
 
-        for (var i = 0; i < parameters.Parameters.Count; i++)
+        var thisTypeBeforeParameterBinding = _currentThisType;
+        _currentThisType = explicitThisType ?? thisType ?? thisTypeBeforeParameterBinding;
+        _typeEnvironments.Push(environment);
+        try
         {
-            var parameter = parameters.Parameters[i];
-            var parameterSyntax = declaration.Parameters[i + runtimeParameterOffset];
-            BindParameterPattern(parameterSyntax.Name, parameter.Type, functionScope, functionFlow);
+            if (explicitThisType is not null)
+            {
+                BindParameterPattern(declaration.Parameters[0].Name, explicitThisType, functionScope, functionFlow);
+            }
+
+            for (var i = 0; i < parameters.Parameters.Count; i++)
+            {
+                var parameter = parameters.Parameters[i];
+                var parameterSyntax = declaration.Parameters[i + runtimeParameterOffset];
+                var contextualParameter = contextualType is not null && i < contextualType.Parameters.Count
+                    ? contextualType.Parameters[i]
+                    : contextualParameters is not null && i < contextualParameters.Count
+                        ? contextualParameters[i]
+                        : null;
+                var parameterType = ResolveFunctionBodyParameterType(
+                    parameterSyntax,
+                    parameter,
+                    contextualParameter,
+                    environment);
+                BindParameterPattern(parameterSyntax.Name, parameterType, functionScope, functionFlow);
+            }
+        }
+        finally
+        {
+            _typeEnvironments.Pop();
+            _currentThisType = thisTypeBeforeParameterBinding;
         }
 
         PushBlockScopes(declaration.Body, isFunctionBody: true, lexicalTypeEnvironment: environment);
@@ -5821,6 +5854,15 @@ public sealed partial class Checker
     {
         source = TypeRelations.Materialize(source);
         target = TypeRelations.Materialize(target);
+        if (reduceToDeclared && target is UnionType)
+        {
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getAssignmentReducedType. Narrow a declared union to the constituents that
+            // accept the assigned type instead of using a fresh initializer shape that
+            // omits optional properties declared by the target union.
+            return GetAssignmentReducedType(target, source);
+        }
+
         if (target.IsAny ||
             (target is ObjectType || reduceToDeclared && target is not UnionType) &&
             TypeRelations.IsAssignableTo(source, target) ||
@@ -5892,6 +5934,53 @@ public sealed partial class Checker
         {
             active.Remove(source);
         }
+    }
+
+    private static TsType GetAssignmentReducedType(TsType declaredType, TsType assignedType)
+    {
+        assignedType = TypeRelations.Materialize(assignedType);
+        if (assignedType.IsAny || assignedType.IsNever)
+        {
+            // Preserve the existing any/never assignment flow; explicitly typed declaration
+            // initializers already override an any initializer with their declared type.
+            return assignedType;
+        }
+
+        if (TypeRelations.Materialize(declaredType) is not UnionType)
+        {
+            return declaredType;
+        }
+
+        var declaredMembers = FlattenUnionMembers(declaredType).ToArray();
+        var kept = new List<TsType>(declaredMembers.Length);
+        foreach (var constituent in declaredMembers)
+        {
+            if (TypeMaybeAssignableTo(assignedType, constituent))
+            {
+                kept.Add(constituent);
+            }
+        }
+
+        TsType reducedType = kept.Count switch
+        {
+            0 => PrimitiveType.Never,
+            1 => kept[0],
+            _ => new UnionType(kept),
+        };
+        return IsSameInstantiationOrAssignable(assignedType, reducedType)
+            ? reducedType
+            : declaredType;
+    }
+
+    private static bool TypeMaybeAssignableTo(TsType source, TsType target)
+    {
+        source = TypeRelations.Materialize(source);
+        if (source is UnionType)
+        {
+            return FlattenUnionMembers(source).Any(member => IsSameInstantiationOrAssignable(member, target));
+        }
+
+        return IsSameInstantiationOrAssignable(source, target);
     }
 
     private static bool ContainsUniqueSymbolLiteral(TsType type)
@@ -21787,9 +21876,27 @@ public sealed partial class Checker
         _functionBodyValueScopes.Add(arrowScope);
         var arrowFlow = new FlowState();
         CopyCapturedArrowFlow(arrowFlow);
-        for (var i = 0; i < arrow.Parameters.Count; i++)
+        _typeEnvironments.Push(environment);
+        try
         {
-            BindParameterPattern(arrow.Parameters[i].Name, parameters[i].Type, arrowScope, arrowFlow);
+            for (var i = 0; i < arrow.Parameters.Count; i++)
+            {
+                var contextualParameter = contextualType is not null && i < contextualType.Parameters.Count
+                    ? contextualType.Parameters[i]
+                    : contextualParameters is not null && i < contextualParameters.Count
+                        ? contextualParameters[i]
+                        : null;
+                var parameterType = ResolveFunctionBodyParameterType(
+                    arrow.Parameters[i],
+                    parameters[i],
+                    contextualParameter,
+                    environment);
+                BindParameterPattern(arrow.Parameters[i].Name, parameterType, arrowScope, arrowFlow);
+            }
+        }
+        finally
+        {
+            _typeEnvironments.Pop();
         }
 
         var previousReturn = _currentReturnType;
@@ -22217,6 +22324,77 @@ public sealed partial class Checker
             }
 
             inner.Narrowed[symbol] = pair.Value;
+        }
+    }
+
+    // ParameterType folds call-signature optionality into Type for optional/initialized
+    // parameters. The parameter binding inside the function body must use the declared or
+    // inferred parameter type instead. Mirrors removeOptionalityFromDeclaredType: an
+    // initialized parameter drops undefined from its declared type when the initializer itself
+    // cannot be undefined, while an explicit `| undefined` remains when the initializer can be
+    // undefined. Signature ParameterTypes remain unchanged so callers can still omit the
+    // argument.
+    private TsType ResolveFunctionBodyParameterType(
+        ParameterSyntax parameterSyntax,
+        ParameterType parameter,
+        ParameterType? contextualParameter,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (parameterSyntax.Initializer is null)
+        {
+            return parameter.Type;
+        }
+
+        if (parameterSyntax.Type is not null)
+        {
+            var declaredType = _resolver.ResolveType(parameterSyntax.Type, environment);
+            if (declaredType is ErrorType)
+            {
+                return parameter.Type;
+            }
+
+            if (ContainsUndefinedInUnion(declaredType))
+            {
+                var initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                if (!ContainsUndefinedInUnion(initializerType))
+                {
+                    return RemoveUndefinedType(declaredType);
+                }
+            }
+
+            return declaredType;
+        }
+
+        if (contextualParameter is not null)
+        {
+            var contextualType = contextualParameter.Type;
+            if (contextualParameter.IsOptional && !contextualParameter.IsRest)
+            {
+                var initializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+                if (!ContainsUndefinedInUnion(initializerType))
+                {
+                    return RemoveUndefinedType(contextualType);
+                }
+            }
+
+            return contextualType;
+        }
+
+        var inferredInitializerType = CheckParameterInitializerExpression(parameterSyntax.Initializer);
+        return WidenInferredVariableType(parameterSyntax.Initializer, inferredInitializerType, isConst: false);
+    }
+
+    private TsType CheckParameterInitializerExpression(ExpressionSyntax initializer)
+    {
+        var previousFlow = _flow;
+        _flow = previousFlow.Clone();
+        try
+        {
+            return CheckExpression(initializer);
+        }
+        finally
+        {
+            _flow = previousFlow;
         }
     }
 
