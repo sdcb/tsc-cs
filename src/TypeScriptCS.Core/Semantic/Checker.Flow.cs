@@ -5130,7 +5130,13 @@ public sealed partial class Checker
                 return PrimitiveType.Number;
             case ArrayType array:
                 exists = true;
-                return PrimitiveType.Any;
+                return int.TryParse(
+                    propertyName,
+                    System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out _)
+                    ? array.ElementType
+                    : PrimitiveType.Any;
             case TupleType tuple when propertyName == "length":
                 exists = true;
                 return tuple.OptionalElements is null &&

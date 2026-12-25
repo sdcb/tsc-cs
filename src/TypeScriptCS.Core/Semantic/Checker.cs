@@ -20407,7 +20407,10 @@ public sealed partial class Checker
             return tupleElementType;
         }
 
-        return CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+        var resolvedType = CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+        return hasFlowPath && flowPath.Property is not null
+            ? NarrowUnionByDescendantFlowPaths(resolvedType, flowPath)
+            : resolvedType;
     }
 
     private void ReportTupleIndexOutOfRange(TsType rawExpressionType, TsType rawIndexType, TextSpan indexSpan)
