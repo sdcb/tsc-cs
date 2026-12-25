@@ -6,7 +6,7 @@ to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
 - **Current remaining gaps:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
-- **Latest wave record:** [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **Latest wave record:** [`Experiment 0018`](experiments/0018-tscs-structural-performance-sprint.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
@@ -23,6 +23,7 @@ are Asia/Shanghai.
 | 3 | 2026-12-24 00:00–09:00 | TypeScript-Go alignment overnight wave and clean acceptance | [Alignment inventory 2026-12-24](../architecture/tsgo-alignment-20261224.md); [Experiments 0013–0014](experiments/0013-overnight-alignment-rejections.md) | Staged semantic alignment with rejected experiments recorded; clean acceptance snapshot [`9caa13a`](https://github.com/sdcb/tscs/commit/9caa13a) and v0.1.0 release preparation |
 | 4 | 2026-12-24 afternoon–20:17 | v0.1.0 post-release correctness and performance wave | [Experiment 0015](experiments/0015-official-heldout-v6-and-performance-wave.md); [Experiment 0016](experiments/0016-v010-postrelease-correctness-wave.md); [Remaining gaps](../research/remaining-gaps-20261224.md) | Held-out v1–v6 reached 336/336 executed candidate-clean; 11 real projects pass check; 520 emitted files byte-identical; Native AOT `medium` 1.129× and `declarations` 1.104× Go |
 | 5 | 2026-12-24 evening → 12-25 09:00 | tscs 11-hour correctness, verification, and Rust/Go parity wave | [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md); [Overnight log 2026-12-25](logs/20261225-nightly-tscs-goal.md) | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16/16 real projects check PASS; 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
+| 6 | 2026-12-25 | Structural performance sprint and quiet-host four-tool comparison | [Experiment 0018](experiments/0018-tscs-structural-performance-sprint.md) | 2,122 tests; all frozen gates unchanged and passing; final `v0.3.0`→`73bd21e` wall improved ~28–30% medium, ~37–39% declarations, ~41–43% huge-file on 3800X; final tscs beats Go default on all four gated workloads and reaches Rust default territory on medium/declarations |
 
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented
@@ -53,7 +54,8 @@ unchanged.
 | 0014 | [Experiment 0014: overload relation alignment and existing-test boundary](experiments/0014-overload-relation-existing-test-conflict.md) | 2026-12-24 | Historical (rejections) | Overload-relation alignment accepted for object/intersection cases; wider rule rejected at existing-test boundary |
 | 0015 | [Experiment 0015: held-out v6 and performance parity wave](experiments/0015-official-heldout-v6-and-performance-wave.md) | 2026-12-24 | Historical snapshot | New held-out v6; 1,564 tests; AOT `medium` 1.129× / `declarations` 1.104× / `huge-file` 0.596× Go; CoreCLR slower |
 | 0016 | [Experiment 0016: v0.1.0 post-release correctness wave and performance probes](experiments/0016-v010-postrelease-correctness-wave.md) | 2026-12-24 | Historical snapshot | 1,583 tests; held-out v1–v6 336/336 executed candidate-clean; 11 real projects check PASS; floating-ui emit 97/97 but 65 extra check diagnostics; AOT `version` 0.951×, `medium` 1.129×, `declarations` 1.104×, `huge-file` 0.644× Go |
-| 0017 | [Experiment 0017: tscs 11-hour correctness, verification and performance wave](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) | 2026-12-24/25 | **Latest** | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16 real projects check PASS and 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
+| 0017 | [Experiment 0017: tscs 11-hour correctness, verification and performance wave](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) | 2026-12-24/25 | Historical snapshot | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16 real projects check PASS and 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
+| 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | **Latest** | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.721× / 0.628× / 0.573×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.949× / 0.796× / 0.631× / 0.381×`; four-tool run PASS, 252 samples |
 
 ## Wave logs
 
@@ -85,7 +87,7 @@ unchanged.
 
 ## Recommended reading paths
 
-- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0018`](experiments/0018-tscs-structural-performance-sprint.md)
 - **Next-wave backlog:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
 - **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
