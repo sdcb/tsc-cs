@@ -4578,6 +4578,13 @@ public sealed partial class Checker
         return false;
     }
 
+    // Provenance: pinned typescript-go internal/checker/relater.go isDiscriminantProperty with
+    // internal/checker/checker.go createUnionOrIntersectionProperty. A union property is a
+    // discriminant when its constituent property types are non-uniform, at least one constituent
+    // property type is a literal type (a unit type, boolean, or a union of unit types), and the
+    // property type is not generic. Optional declarations contribute undefined to their property
+    // type exactly as getTypeOfSymbol does when building the synthetic union property, so
+    // `err?: never` participates as undefined while `err?: { a: 1 }` stays a non-literal union.
     private bool IsDiscriminantKeyProperty(TsType rawType, string propertyName)
     {
         var type = TypeRelations.Materialize(rawType);
@@ -4586,67 +4593,85 @@ public sealed partial class Checker
             return false;
         }
 
-        var discriminatorValues = new HashSet<string>(StringComparer.Ordinal);
+        TsType? firstType = null;
+        var hasNonUniformType = false;
+        var hasLiteralType = false;
+        var hasGenericType = false;
         foreach (var member in FlattenUnionMembers(union))
         {
-            if (!TryAdvanceAliasPropertyType(member, propertyName, out var propertyType, out _, out var exists) ||
-                !exists)
+            if (!TryGetDiscriminantKeyPropertyType(member, propertyName, out var propertyType))
             {
                 return false;
             }
 
-            if (TryGetDiscriminantValueKey(propertyType, out var discriminatorKey))
+            propertyType = TypeRelations.Materialize(propertyType);
+            if (firstType is null)
             {
-                discriminatorValues.Add(discriminatorKey);
+                firstType = propertyType;
             }
-            else
+            else if (!AreSameDiscriminantType(firstType, propertyType))
             {
-                return false;
+                hasNonUniformType = true;
             }
+
+            if (IsDiscriminantLiteralFlowType(propertyType))
+            {
+                hasLiteralType = true;
+            }
+
+            hasGenericType |= ContainsUnresolvedTypeParameter(propertyType);
         }
 
-        return discriminatorValues.Count >= 2;
+        return hasNonUniformType && hasLiteralType && !hasGenericType;
     }
 
-    private static bool TryGetDiscriminantValueKey(TsType rawType, out string key)
+    private bool TryGetDiscriminantKeyPropertyType(TsType rawMember, string propertyName, out TsType propertyType)
+    {
+        if (!TryGetPropertyMetadataForWrite(rawMember, propertyName, out var property))
+        {
+            propertyType = PrimitiveType.Undefined;
+            return false;
+        }
+
+        propertyType = property.IsOptional
+            ? AddOptionalUndefinedForDiscriminant(property.Type)
+            : property.Type;
+        return true;
+    }
+
+    private static TsType AddOptionalUndefinedForDiscriminant(TsType rawType)
     {
         var type = TypeRelations.Materialize(rawType);
-        switch (type)
+        if (type is PrimitiveType { DisplayName: "undefined" or "never" })
         {
-            case LiteralType literal:
-                key = literal.DisplayName;
-                return true;
-            case EnumType enumType:
-                key = enumType.DisplayName;
-                return true;
-            case PrimitiveType { DisplayName: "null" or "undefined" }:
-                key = type.DisplayName;
-                return true;
-            case UnionType union when union.Types.Count > 0:
-                if (union.AliasDisplayName is { Length: > 0 } alias)
-                {
-                    key = alias;
-                    return true;
-                }
-
-                var memberKeys = new List<string>(union.Types.Count);
-                foreach (var member in union.Types)
-                {
-                    if (!TryGetDiscriminantValueKey(member, out var memberKey))
-                    {
-                        key = string.Empty;
-                        return false;
-                    }
-
-                    memberKeys.Add(memberKey);
-                }
-
-                key = string.Join("|", memberKeys);
-                return true;
-            default:
-                key = string.Empty;
-                return false;
+            return PrimitiveType.Undefined;
         }
+
+        var union = new UnionType([type, PrimitiveType.Undefined]);
+        return union.Types.Count == 1 ? union.Types[0] : union;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go isLiteralType/isUnitType.
+    // C# enum member types keep their nominal and numeric literal spellings in an aliased
+    // union (for example `BarEnum.bar1 | 1`), and optionality can wrap that union with
+    // undefined, so literal-ness is evaluated recursively across union constituents.
+    private static bool IsDiscriminantLiteralFlowType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        var flags = TypeFlagsClassifier.GetFlags(type);
+        if ((flags & TypeFlags.Boolean) != 0)
+        {
+            return true;
+        }
+
+        if (type is UnionType union)
+        {
+            return (flags & TypeFlags.EnumLiteral) != 0 ||
+                union.Types.Count > 0 &&
+                union.Types.All(static member => IsDiscriminantLiteralFlowType(member));
+        }
+
+        return (flags & (TypeFlags.Unit | TypeFlags.EnumLiteral)) != 0;
     }
 
     private static bool IsTupleOrArrayLengthProperty(TsType rawType, string propertyName)
