@@ -2544,7 +2544,7 @@ public sealed partial class Checker
                 return true;
             }
 
-            type = GetPropertyPathTypeForNarrowing(rootType, path.Property, out var exists);
+            type = GetPropertyPathTypeForNarrowing(state, path, rootType, out var exists);
             return exists;
         }
 
@@ -3984,6 +3984,21 @@ public sealed partial class Checker
             var isDiscriminantProperty =
                 IsDiscriminantKeyProperty(discriminantRootType, leafPropertyName) ||
                 IsTupleOrArrayLengthProperty(discriminantRootType, leafPropertyName);
+            TsType? narrowedPrefixPathType = null;
+            if (propertyPath.Contains(FlowPathSeparator))
+            {
+                var candidatePathType = GetPropertyPathTypeForNarrowing(
+                    state,
+                    path,
+                    effectiveRootType,
+                    out var candidateExists,
+                    out var usedNarrowedPrefix);
+                if (candidateExists && usedNarrowedPrefix)
+                {
+                    narrowedPrefixPathType = candidatePathType;
+                }
+            }
+
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
             // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByDiscriminant.
@@ -4027,6 +4042,14 @@ public sealed partial class Checker
                     }
 
                     continue;
+                }
+
+                if (narrowedPrefixPathType is not null)
+                {
+                    propertyType = IntersectNarrowedPathTypes(
+                        propertyType,
+                        narrowedPrefixPathType,
+                        enumMemberSymbol: enumMemberSymbol);
                 }
 
                 var currentPropertyType = hasPreviousPathType
@@ -4116,7 +4139,7 @@ public sealed partial class Checker
         }
         else
         {
-            currentPathType = GetPropertyPathTypeForNarrowing(effectiveRootType, propertyPath, out exists);
+            currentPathType = GetPropertyPathTypeForNarrowing(state, path, effectiveRootType, out exists);
         }
         if (!exists && rootType is not UnionType)
         {
@@ -5231,6 +5254,76 @@ public sealed partial class Checker
         }
     }
 
+    private TsType GetPropertyPathTypeForNarrowing(
+        FlowState state,
+        FlowPath path,
+        TsType rootType,
+        out bool exists) =>
+        GetPropertyPathTypeForNarrowing(state, path, rootType, out exists, out _);
+
+    private TsType GetPropertyPathTypeForNarrowing(
+        FlowState state,
+        FlowPath path,
+        TsType rootType,
+        out bool exists,
+        out bool usedStatePath)
+    {
+        usedStatePath = false;
+        if (path.Property is null)
+        {
+            exists = true;
+            return rootType;
+        }
+
+        if (state.Paths.TryGetValue(path, out var exactType))
+        {
+            exists = true;
+            usedStatePath = true;
+            return exactType;
+        }
+
+        // Descendant conditions such as `node.children.type === ...` must be evaluated
+        // against the already narrowed parent path. Re-reading the declared root type
+        // would reintroduce members removed by an earlier guard (for example an array
+        // removed by `!isArray(node.children)`), and its non-index `any` property type
+        // would then prevent the discriminant from narrowing the parent path.
+        var propertyPath = path.Property;
+        var remaining = propertyPath;
+        var prefixLength = 0;
+        var current = rootType;
+        while (remaining.Length > 0)
+        {
+            var separatorIndex = remaining.IndexOf(FlowPathSeparator);
+            var segment = separatorIndex < 0 ? remaining : remaining[..separatorIndex];
+            prefixLength += segment.Length;
+            var prefixPath = new FlowPath(path.Root, propertyPath[..prefixLength]);
+            if (state.Paths.TryGetValue(prefixPath, out var narrowedPrefix))
+            {
+                current = narrowedPrefix;
+                usedStatePath = true;
+            }
+            else
+            {
+                current = GetFlowPathSegmentTypeForNarrowing(current, segment, out exists);
+                if (!exists)
+                {
+                    return PrimitiveType.Undefined;
+                }
+            }
+
+            if (separatorIndex < 0)
+            {
+                break;
+            }
+
+            prefixLength++;
+            remaining = remaining[(separatorIndex + 1)..];
+        }
+
+        exists = true;
+        return current;
+    }
+
     private TsType GetPropertyPathTypeForNarrowing(TsType type, string propertyPath, out bool exists)
     {
         if (!propertyPath.Contains(FlowPathSeparator))
@@ -5825,7 +5918,7 @@ public sealed partial class Checker
                 return type;
             }
 
-            var propertyType = GetPropertyPathTypeForNarrowing(type, path.Property, out var exists);
+            var propertyType = GetPropertyPathTypeForNarrowing(state, path, type, out var exists);
             return exists ? propertyType : PrimitiveType.Any;
         }
 
