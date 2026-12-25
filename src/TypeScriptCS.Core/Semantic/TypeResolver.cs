@@ -2888,11 +2888,9 @@ public sealed class TypeResolver
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         if (DeclarationTypeResolvers.TryGetValue(type, out var declaringResolver) &&
-            !ReferenceEquals(declaringResolver, this))
+            !ReferenceEquals(declaringResolver, this) &&
+            (RouteDiagnosticsBySource || declaringResolver.RouteDiagnosticsBySource))
         {
-            // Synthetic namespace binders are exposed through ModuleNamespaceType, and the
-            // checker may resolve their variable annotations from a consumer's resolver.
-            // Resolve the annotation in its declaring lexical scope instead.
             return declaringResolver.ResolveDeclarationType(type);
         }
 
@@ -2905,7 +2903,7 @@ public sealed class TypeResolver
     private TsType ResolveTypeInSource(TypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
     {
         var source = type.Source;
-        if (!RouteDiagnosticsBySource && ReferenceEquals(source, _source))
+        if (!RouteDiagnosticsBySource)
         {
             return ResolveTypeCore(type, environment);
         }
@@ -8726,14 +8724,10 @@ public sealed class TypeResolver
             return [];
         }
 
-        var declaringResolver = symbol switch
-        {
-            InterfaceSymbol interfaceSymbol => interfaceSymbol.Resolver,
-            ClassSymbol classSymbol => classSymbol.Resolver,
-            TypeAliasSymbol aliasSymbol => aliasSymbol.Resolver,
-            _ => this,
-        };
-        if (!ReferenceEquals(declaringResolver, this))
+        var declaringResolver = GetDeclaringResolver(symbol);
+        if (declaringResolver is not null &&
+            !ReferenceEquals(declaringResolver, this) &&
+            (RouteDiagnosticsBySource || declaringResolver.RouteDiagnosticsBySource))
         {
             var resolvedByDeclaration = declaringResolver.GetDeclaredTypeParameters(symbol, parameters);
             _declaredTypeParametersCache[symbol] = resolvedByDeclaration;
@@ -8764,13 +8758,15 @@ public sealed class TypeResolver
         var previousSource = _source;
         var previousDiagnostics = _diagnostics;
         var previousSuppression = _diagnosticSuppressionDepth;
-        var pushedDeclarationNamespace = symbol switch
+        var previousNamespaceScopeCount = _namespaceScopes.Count;
+        _ = symbol switch
         {
             InterfaceSymbol interfaceSymbol => PushDeclarationNamespace(interfaceSymbol.Declaration),
             ClassSymbol classSymbol => PushDeclarationNamespace(classSymbol.Declaration),
             TypeAliasSymbol aliasSymbol => PushDeclarationNamespace(aliasSymbol.Declaration),
             _ => false,
         };
+        PushDeclaringNamespaceScopes(symbol);
         _source = declarationSource;
         _diagnostics = new DiagnosticBag();
         _diagnosticSuppressionDepth++;
@@ -8791,7 +8787,7 @@ public sealed class TypeResolver
         }
         finally
         {
-            if (pushedDeclarationNamespace)
+            while (_namespaceScopes.Count > previousNamespaceScopeCount)
             {
                 _namespaceScopes.Pop();
             }
@@ -8800,6 +8796,86 @@ public sealed class TypeResolver
             _diagnostics = previousDiagnostics;
             _diagnosticSuppressionDepth = previousSuppression;
         }
+    }
+
+    private static TypeResolver? GetDeclaringResolver(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.Resolver,
+        ClassSymbol classSymbol => classSymbol.Resolver,
+        TypeAliasSymbol aliasSymbol => aliasSymbol.Resolver,
+        _ => null,
+    };
+
+    private void PushDeclaringNamespaceScopes(TypeSymbol symbol)
+    {
+        var declaringResolver = GetDeclaringResolver(symbol);
+        if (declaringResolver is null || ReferenceEquals(declaringResolver, this))
+        {
+            return;
+        }
+
+        var declaration = symbol switch
+        {
+            InterfaceSymbol interfaceSymbol => (SyntaxNode?)interfaceSymbol.Declaration,
+            ClassSymbol classSymbol => classSymbol.Declaration,
+            TypeAliasSymbol aliasSymbol => aliasSymbol.Declaration,
+            _ => null,
+        };
+        NamespaceScope? target = null;
+        if (declaration is not null &&
+            declaringResolver._declarationNamespaces.TryGetValue(declaration, out var mapped))
+        {
+            target = mapped;
+        }
+        else
+        {
+            target = FindNamespaceScopeContaining(
+                declaringResolver._namespaces.Values,
+                symbol.Name,
+                new HashSet<NamespaceScope>(ReferenceEqualityComparer.Instance));
+        }
+
+        if (target is null)
+        {
+            return;
+        }
+
+        var chain = new List<NamespaceScope>();
+        for (var scope = target; scope is not null; scope = scope.Parent)
+        {
+            chain.Add(scope);
+        }
+
+        for (var i = chain.Count - 1; i >= 0; i--)
+        {
+            _namespaceScopes.Push(chain[i]);
+        }
+    }
+
+    private static NamespaceScope? FindNamespaceScopeContaining(
+        IEnumerable<NamespaceScope> scopes,
+        string name,
+        HashSet<NamespaceScope> visited)
+    {
+        foreach (var scope in scopes)
+        {
+            if (!visited.Add(scope))
+            {
+                continue;
+            }
+
+            if (scope.Types.ContainsKey(name) || scope.ExportedTypes.ContainsKey(name))
+            {
+                return scope;
+            }
+
+            if (FindNamespaceScopeContaining(scope.Namespaces.Values, name, visited) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private static bool HasAnyConcretizedTypeBinding(IReadOnlyDictionary<string, TsType> environment)

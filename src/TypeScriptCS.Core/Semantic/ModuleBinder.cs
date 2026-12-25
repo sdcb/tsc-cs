@@ -691,6 +691,15 @@ internal sealed class ModuleLinkContext
             binder.BindImports();
         }
 
+        // Global and nested namespace projections created from a module resolve their
+        // declaration annotations through the enclosing module's scope. Populate that outer
+        // scope before eagerly initializing program globals so declarations such as
+        // `declare global { var x: Local; }` can resolve module-local types.
+        foreach (var binder in binders)
+        {
+            binder.PropagateOuterScopeToNestedNamespaces();
+        }
+
         // Ambient module blocks can reference global/script namespaces from the files that
         // contribute them. Ensure the shared program scope is available before export= and
         // declaration annotations are resolved in a synthetic ambient module binder.
@@ -3660,9 +3669,7 @@ internal sealed partial class ModuleBinder
         if (NamespacePath.Count > 0)
         {
             var exportedScope = CreateExportedNamespaceScope(NamespacePath[^1]);
-            _resolver.RegisterExportedNamespaceScope(
-                NamespacePath,
-                exportedScope);
+            _resolver.RegisterExportedNamespaceScope(NamespacePath, exportedScope);
             RegisterNestedExportedNamespaceScopes(this, NamespacePath, exportedScope);
         }
 
@@ -3706,7 +3713,7 @@ internal sealed partial class ModuleBinder
         }
     }
 
-    private void PropagateOuterScopeToNestedNamespaces()
+    internal void PropagateOuterScopeToNestedNamespaces()
     {
         if (_nestedNamespaceBinders is null)
         {

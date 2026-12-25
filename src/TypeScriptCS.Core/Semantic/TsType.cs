@@ -10054,20 +10054,80 @@ public static class TypeRelations
         return -1;
     }
 
-    private static bool ContainsTypeParameter(TsType type, object identity) => type switch
+    private static bool ContainsTypeParameter(TsType type, object identity)
     {
-        TypeParameterType parameter => ReferenceEquals(parameter.Identity, identity),
-        ArrayType array => ContainsTypeParameter(array.ElementType, identity),
-        TupleType tuple => tuple.ElementTypes.Any(element => ContainsTypeParameter(element, identity)),
-        UnionType union => union.Types.Any(item => ContainsTypeParameter(item, identity)),
-        IntersectionType intersection => intersection.Types.Any(item => ContainsTypeParameter(item, identity)),
-        FunctionType function => function.ReturnType is var _ &&
-            (ContainsTypeParameter(function.ReturnType, identity) || function.Parameters.Any(parameter => ContainsTypeParameter(parameter.Type, identity))),
-        ConstructorType constructor => ContainsTypeParameter(constructor.InstanceType, identity) || constructor.Parameters.Any(parameter => ContainsTypeParameter(parameter.Type, identity)),
-        ObjectType obj => obj.Properties.Any(property => ContainsTypeParameter(property.Type, identity)) ||
-            obj.IndexValueType is not null && ContainsTypeParameter(obj.IndexValueType, identity),
-        _ => false,
-    };
+        var pending = new Stack<TsType>();
+        var visited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        pending.Push(type);
+        while (pending.TryPop(out var current))
+        {
+            if (current is TypeParameterType parameter)
+            {
+                if (ReferenceEquals(parameter.Identity, identity))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (!visited.Add(current))
+            {
+                continue;
+            }
+
+            switch (current)
+            {
+                case ArrayType array:
+                    pending.Push(array.ElementType);
+                    break;
+                case TupleType tuple:
+                    for (var i = tuple.ElementTypes.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(tuple.ElementTypes[i]);
+                    }
+                    break;
+                case UnionType union:
+                    for (var i = union.Types.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(union.Types[i]);
+                    }
+                    break;
+                case IntersectionType intersection:
+                    for (var i = intersection.Types.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(intersection.Types[i]);
+                    }
+                    break;
+                case FunctionType function:
+                    for (var i = function.Parameters.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(function.Parameters[i].Type);
+                    }
+                    pending.Push(function.ReturnType);
+                    break;
+                case ConstructorType constructor:
+                    for (var i = constructor.Parameters.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(constructor.Parameters[i].Type);
+                    }
+                    pending.Push(constructor.InstanceType);
+                    break;
+                case ObjectType obj:
+                    if (obj.IndexValueType is not null)
+                    {
+                        pending.Push(obj.IndexValueType);
+                    }
+                    for (var i = obj.Properties.Count - 1; i >= 0; i--)
+                    {
+                        pending.Push(obj.Properties[i].Type);
+                    }
+                    break;
+            }
+        }
+
+        return false;
+    }
 
     private static void InferFunctionTypeParameters(
         FunctionType source,
