@@ -2657,8 +2657,13 @@ public sealed partial class Checker
             contextualType,
             contextualParameters);
         var isAsync = (declaration.Modifiers & SyntaxModifiers.Async) != 0 && !declaration.IsGenerator;
-        var bodyReturnType = isAsync ? UnwrapAwaitType(parameters.ReturnType) : parameters.ReturnType;
         var asyncReturnType = isAsync && IsPromiseReturnType(parameters.ReturnType) ? parameters.ReturnType : null;
+        var asyncReturnDiagnosticSpan = isAsync && declaration.ReturnType is not null && asyncReturnType is not null
+            ? declaration.Name.Value.Length > 0 ? declaration.Name.Span : declaration.Span
+            : (TextSpan?)null;
+        var bodyReturnType = isAsync
+            ? UnwrapAwaitType(parameters.ReturnType, asyncReturnDiagnosticSpan, asyncReturn: true)
+            : parameters.ReturnType;
         var asyncReturnExpressionContext = isAsync &&
             asyncReturnType is not null &&
             (declaration.ReturnType is not null || contextualType is not null)
@@ -3044,9 +3049,14 @@ public sealed partial class Checker
             return null;
         }
 
-        if (TryGetPromiseAwaitType(context, out _) ||
+        if ((TryGetPromisedTypeOfPromise(context, out _, out _)) ||
             context is UnionType union &&
-            union.Types.Any(static member => TryGetPromiseAwaitType(TypeRelations.Materialize(member), out _)))
+            union.Types.Any(member =>
+            {
+                var materialized = TypeRelations.Materialize(member);
+                return materialized is not UnionType &&
+                    TryGetPromisedTypeOfPromise(materialized, out _, out _);
+            }))
         {
             return context;
         }
@@ -5777,7 +5787,7 @@ public sealed partial class Checker
             SyntaxKind.ExclamationToken => PrimitiveType.Boolean,
             SyntaxKind.TypeOfKeyword => PrimitiveType.String,
             SyntaxKind.VoidKeyword => PrimitiveType.Undefined,
-            SyntaxKind.AwaitKeyword => UnwrapAwaitType(operand),
+            SyntaxKind.AwaitKeyword => UnwrapAwaitType(operand, expression.Span),
             SyntaxKind.PlusPlusToken or SyntaxKind.MinusMinusToken => operand,
             SyntaxKind.MinusToken when TypeRelations.Materialize(operand) is LiteralType { BaseType.DisplayName: "number", Value: var numericValue } =>
                 new LiteralType(
@@ -5788,83 +5798,581 @@ public sealed partial class Checker
         };
     }
 
-    private static TsType UnwrapAwaitType(TsType rawType, int depth = 0)
+    private enum AwaitUnwrapFailure
     {
-        if (depth > 16)
+        None,
+        InvalidThenable,
+        RecursiveFulfillment,
+    }
+
+    private readonly record struct AwaitUnwrapResult(
+        TsType Type,
+        bool Changed,
+        AwaitUnwrapFailure Failure);
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getAwaitedTypeNoAliasEx,
+    // getPromisedTypeOfPromiseEx, and isThenableType. Awaiting follows the callable `then`
+    // property structurally rather than matching library type names, recursively unwraps
+    // promised types, distributes over unions, and rejects recursive fulfillment cycles.
+    private TsType UnwrapAwaitType(
+        TsType rawType,
+        TextSpan? diagnosticSpan = null,
+        bool asyncReturn = false)
+    {
+        var result = UnwrapAwaitTypeCore(
+            rawType,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        if (result.Failure == AwaitUnwrapFailure.None)
         {
-            return rawType;
+            return result.Type;
         }
 
+        if (diagnosticSpan is { } span)
+        {
+            var code = result.Failure == AwaitUnwrapFailure.RecursiveFulfillment
+                ? 1062
+                : asyncReturn ? 1058 : 1320;
+            Report(span, code, DiagnosticMessages.Format(code));
+        }
+
+        return ErrorType.Instance;
+    }
+
+    private AwaitUnwrapResult UnwrapAwaitTypeCore(
+        TsType rawType,
+        HashSet<TsType> active,
+        int depth)
+    {
         var type = TypeRelations.Materialize(rawType);
+        if (depth > 64 || type.IsAny)
+        {
+            return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.None);
+        }
+
         if (type is UnionType union)
         {
-            return new UnionType(union.Types.Select(member => UnwrapAwaitType(member, depth + 1)));
-        }
-
-        if (type is IntersectionType intersection)
-        {
-            var awaitedMembers = new List<TsType>();
-            CollectIntersectionAwaitedTypes(intersection, awaitedMembers, depth);
-            if (awaitedMembers.Count > 0)
+            if (!active.Add(union))
             {
-                return awaitedMembers.Count == 1
-                    ? awaitedMembers[0]
-                    : IntersectionType.CreateNormalized(awaitedMembers);
+                return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.RecursiveFulfillment);
+            }
+
+            try
+            {
+                var changed = false;
+                var awaitedMembers = new List<TsType>(union.Types.Count);
+                foreach (var member in union.Types)
+                {
+                    var memberResult = UnwrapAwaitTypeCore(member, active, depth + 1);
+                    if (memberResult.Failure != AwaitUnwrapFailure.None)
+                    {
+                        return new AwaitUnwrapResult(type, Changed: false, memberResult.Failure);
+                    }
+
+                    awaitedMembers.Add(memberResult.Type);
+                    changed |= memberResult.Changed;
+                }
+
+                return changed
+                    ? new AwaitUnwrapResult(new UnionType(awaitedMembers), Changed: true, AwaitUnwrapFailure.None)
+                    : new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.None);
+            }
+            finally
+            {
+                active.Remove(union);
             }
         }
 
-        if (TryGetPromiseAwaitType(type, out var awaitedType))
+        if (type is TypeParameterType { Constraint: not null } parameter)
         {
-            return UnwrapAwaitType(awaitedType, depth + 1);
+            if (!active.Add(type))
+            {
+                return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.RecursiveFulfillment);
+            }
+
+            try
+            {
+                var constraintResult = UnwrapAwaitTypeCore(parameter.Constraint, active, depth + 1);
+                if (constraintResult.Failure != AwaitUnwrapFailure.None)
+                {
+                    return new AwaitUnwrapResult(type, Changed: false, constraintResult.Failure);
+                }
+
+                return constraintResult.Changed
+                    ? constraintResult
+                    : new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.None);
+            }
+            finally
+            {
+                active.Remove(type);
+            }
         }
 
-        return type;
+        if (IsPrimitiveAwaitBase(type))
+        {
+            return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.None);
+        }
+
+        if (!TryGetPromisedTypeOfPromise(type, out var promisedType, out var invalidThenable))
+        {
+            return new AwaitUnwrapResult(
+                type,
+                Changed: false,
+                invalidThenable ? AwaitUnwrapFailure.InvalidThenable : AwaitUnwrapFailure.None);
+        }
+
+        promisedType = TypeRelations.Materialize(promisedType);
+        if (ReferenceEquals(type, promisedType) || active.Contains(promisedType))
+        {
+            return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.RecursiveFulfillment);
+        }
+
+        if (!active.Add(type))
+        {
+            return new AwaitUnwrapResult(type, Changed: false, AwaitUnwrapFailure.RecursiveFulfillment);
+        }
+
+        try
+        {
+            var promisedResult = UnwrapAwaitTypeCore(promisedType, active, depth + 1);
+            return promisedResult.Failure != AwaitUnwrapFailure.None
+                ? new AwaitUnwrapResult(type, Changed: false, promisedResult.Failure)
+                : new AwaitUnwrapResult(promisedResult.Type, Changed: true, AwaitUnwrapFailure.None);
+        }
+        finally
+        {
+            active.Remove(type);
+        }
     }
 
-    private static void CollectIntersectionAwaitedTypes(TsType rawType, List<TsType> awaitedMembers, int depth)
+    private static bool IsPrimitiveAwaitBase(TsType type) =>
+        type is PrimitiveType or LiteralType or EnumType or OpaqueType;
+
+    private bool TryGetPromisedTypeOfPromise(
+        TsType rawType,
+        out TsType promisedType,
+        out bool invalidThenable)
     {
+        promisedType = PrimitiveType.Never;
+        invalidThenable = false;
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny || IsPrimitiveAwaitBase(type))
+        {
+            return false;
+        }
+
+        if (TryGetGlobalPromiseAwaitType(type, out promisedType))
+        {
+            return true;
+        }
+
+        if (!TryGetAwaitPropertyType(type, "then", out var thenFunction))
+        {
+            return false;
+        }
+
+        thenFunction = TypeRelations.Materialize(thenFunction);
+        if (thenFunction.IsAny)
+        {
+            return false;
+        }
+
+        var thenSignatures = new List<FunctionType>();
+        if (!TryGetCallSignaturesOfType(thenFunction, thenSignatures))
+        {
+            invalidThenable = IsThenableType(type);
+            return false;
+        }
+
+        var onfulfilledParameterTypes = new List<TsType>(thenSignatures.Count);
+        foreach (var signature in thenSignatures)
+        {
+            onfulfilledParameterTypes.Add(
+                TryGetSignatureParameterTypeAtPosition(signature, 0) ?? PrimitiveType.Never);
+        }
+
+        var onfulfilledParameterType = RemoveNullOrUndefined(
+            onfulfilledParameterTypes.Count == 1
+                ? onfulfilledParameterTypes[0]
+                : new UnionType(onfulfilledParameterTypes));
+        if (onfulfilledParameterType.IsAny)
+        {
+            invalidThenable = true;
+            return false;
+        }
+
+        var fulfilledSignatures = new List<FunctionType>();
+        if (!TryGetCallSignaturesOfType(onfulfilledParameterType, fulfilledSignatures))
+        {
+            invalidThenable = true;
+            return false;
+        }
+
+        var promisedTypes = new List<TsType>(fulfilledSignatures.Count);
+        foreach (var signature in fulfilledSignatures)
+        {
+            promisedTypes.Add(
+                TypeRelations.Materialize(
+                    TryGetSignatureParameterTypeAtPosition(signature, 0) ?? PrimitiveType.Never));
+        }
+
+        promisedType = promisedTypes.Count == 1
+            ? promisedTypes[0]
+            : new UnionType(promisedTypes);
+        return true;
+    }
+
+    private bool TryGetGlobalPromiseAwaitType(TsType type, out TsType promisedType)
+    {
+        promisedType = PrimitiveType.Never;
+        if (type is not ObjectType promise)
+        {
+            return false;
+        }
+
+        var hasGlobalPromise = _libraries is not null && _libraries.TryGetType("Promise", out _);
+        var isGlobalPromise = hasGlobalPromise &&
+            _libraries!.TryGetType("Promise", out var promiseSymbol) &&
+            promiseSymbol is InterfaceSymbol promiseInterface &&
+            ReferenceEquals(promise.GenericSymbol, promiseInterface);
+        if (!isGlobalPromise && hasGlobalPromise)
+        {
+            return false;
+        }
+
+        if (!isGlobalPromise)
+        {
+            var name = promise.Name;
+            if (name is null || !name.StartsWith("Promise", StringComparison.Ordinal) ||
+                name.Length > "Promise".Length && name["Promise".Length] != '<')
+            {
+                return false;
+            }
+        }
+
+        var argument = promise.GenericArguments is { Count: > 0 } genericArguments
+            ? genericArguments[0]
+            : promise.TypeArguments is { Count: > 0 } typeArguments
+                ? typeArguments.Values.FirstOrDefault()
+                : null;
+        if (argument is null)
+        {
+            return false;
+        }
+
+        promisedType = argument;
+        return true;
+    }
+
+    private bool TryGetAwaitPropertyType(
+        TsType rawType,
+        string propertyName,
+        out TsType propertyType,
+        int depth = 0)
+    {
+        propertyType = PrimitiveType.Any;
         if (depth > 16)
         {
-            return;
+            return false;
         }
 
         var type = TypeRelations.Materialize(rawType);
-        if (type is IntersectionType nestedIntersection)
+        switch (type)
         {
-            foreach (var member in nestedIntersection.Types)
-            {
-                CollectIntersectionAwaitedTypes(member, awaitedMembers, depth + 1);
-            }
+            case ErrorType or PrimitiveType:
+                return false;
+            case ObjectType objectType:
+                var property = objectType.GetProperty(propertyName);
+                if (property is not null)
+                {
+                    var boundType = WithResolvedDeclaredDefaults(
+                        TypeRelations.SubstituteThis(property.Type, type),
+                        type);
+                    propertyType = property.IsOptional
+                        ? new UnionType([boundType, PrimitiveType.Undefined])
+                        : boundType;
+                    return true;
+                }
 
-            return;
-        }
+                if ((objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0) &&
+                    TryGetFunctionLikePropertyType(propertyName, out var functionLikeType))
+                {
+                    propertyType = functionLikeType;
+                    return true;
+                }
 
-        if (TryGetPromiseAwaitType(type, out var awaitedType))
-        {
-            awaitedMembers.Add(UnwrapAwaitType(awaitedType, depth + 1));
+                if (TryGetObjectPrototypePropertyType(propertyName, out var objectPrototypeType))
+                {
+                    propertyType = objectPrototypeType;
+                    return true;
+                }
+
+                return false;
+            case MappedType mappedType when
+                TypeOperations.TryResolveMappedProperty(mappedType, propertyName, out var mappedProperty):
+                propertyType = mappedProperty.IsOptional
+                    ? new UnionType([mappedProperty.Type, PrimitiveType.Undefined])
+                    : mappedProperty.Type;
+                return true;
+            case UnionType union:
+                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(union, propertyName) is { } unionProperty)
+                {
+                    propertyType = GetResolvedPropertyReadType(unionProperty);
+                    return true;
+                }
+
+                return false;
+            case IntersectionType intersection:
+                if (_unionOrIntersectionPropertyResolver.GetPropertyOfUnionOrIntersectionType(intersection, propertyName) is { } intersectionProperty)
+                {
+                    propertyType = GetResolvedPropertyReadType(intersectionProperty);
+                    return true;
+                }
+
+                return false;
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryGetAwaitPropertyType(parameter.Constraint, propertyName, out propertyType, depth + 1);
+            case ArrayType or TupleType or FunctionType or ConstructorType or ModuleNamespaceType:
+                return TryGetPropertyType(type, propertyName, out propertyType);
+            default:
+                return false;
         }
     }
 
-    private static bool TryGetPromiseAwaitType(TsType type, out TsType awaitedType)
+    private bool IsThenableType(TsType rawType)
     {
-        if (type is ObjectType { Name: { } name } promise)
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny || IsPrimitiveAwaitBase(type))
         {
-            var genericStart = name.IndexOf('<');
-            var baseName = genericStart < 0 ? name : name[..genericStart];
-            if (baseName is "Promise" or "PromiseLike" &&
-                promise.TypeArguments is { Count: > 0 } arguments)
-            {
-                var awaited = arguments.Values.FirstOrDefault();
-                if (awaited is not null)
+            return false;
+        }
+
+        if (!TryGetAwaitPropertyType(type, "then", out var thenFunction))
+        {
+            return false;
+        }
+
+        var signatures = new List<FunctionType>();
+        return TryGetCallSignaturesOfType(RemoveNullOrUndefined(thenFunction), signatures);
+    }
+
+    private static TsType RemoveNullOrUndefined(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is not UnionType union)
+        {
+            return type;
+        }
+
+        var kept = union.Types
+            .Where(static member =>
+                TypeRelations.Materialize(member) is not PrimitiveType { DisplayName: "null" or "undefined" })
+            .ToArray();
+        return kept.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => kept[0],
+            _ => new UnionType(kept),
+        };
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getSignaturesOfType,
+    // resolveUnionTypeMembers/getUnionSignatures, and resolveIntersectionTypeMembers.
+    private static bool TryGetCallSignaturesOfType(
+        TsType rawType,
+        List<FunctionType> signatures,
+        HashSet<TsType>? active = null,
+        int depth = 0)
+    {
+        if (depth > 32)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        switch (type)
+        {
+            case TypeParameterType { Constraint: not null } parameter:
+                return TryGetCallSignaturesOfType(parameter.Constraint, signatures, active, depth + 1);
+            case FunctionType function:
+                signatures.Add(function);
+                return true;
+            case ObjectType objectType:
+                var callSignatures = objectType.CallSignatures;
+                if (ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
+                    callSignatures.Count == 0)
                 {
-                    awaitedType = awaited;
+                    return false;
+                }
+
+                signatures.AddRange(callSignatures);
+                return true;
+            case IntersectionType intersection:
+                active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(intersection))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    var initialCount = signatures.Count;
+                    foreach (var member in intersection.Types)
+                    {
+                        var memberSignatures = new List<FunctionType>();
+                        if (TryGetCallSignaturesOfType(member, memberSignatures, active, depth + 1))
+                        {
+                            signatures.AddRange(memberSignatures);
+                        }
+                    }
+
+                    return signatures.Count > initialCount;
+                }
+                finally
+                {
+                    active.Remove(intersection);
+                }
+            case UnionType union:
+                active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(union))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    var signatureLists = new List<List<FunctionType>>(union.Types.Count);
+                    foreach (var member in union.Types)
+                    {
+                        var memberSignatures = new List<FunctionType>();
+                        if (!TryGetCallSignaturesOfType(member, memberSignatures, active, depth + 1) ||
+                            memberSignatures.Count == 0)
+                        {
+                            return false;
+                        }
+
+                        signatureLists.Add(memberSignatures);
+                    }
+
+                    var combinedSignatures = CombineUnionCallSignatures(signatureLists);
+                    if (combinedSignatures.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    signatures.AddRange(combinedSignatures);
                     return true;
                 }
+                finally
+                {
+                    active.Remove(union);
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static List<FunctionType> CombineUnionCallSignatures(
+        IReadOnlyList<List<FunctionType>> signatureLists)
+    {
+        var combined = new List<FunctionType>();
+        if (signatureLists.Count == 0)
+        {
+            return combined;
+        }
+
+        var overloadedLists = new List<int>();
+        for (var i = 0; i < signatureLists.Count; i++)
+        {
+            if (signatureLists[i].Count == 0)
+            {
+                return combined;
+            }
+
+            if (signatureLists[i].Count > 1)
+            {
+                overloadedLists.Add(i);
             }
         }
 
-        awaitedType = type;
-        return false;
+        if (overloadedLists.Count <= 1)
+        {
+            var masterIndex = overloadedLists.Count == 1 ? overloadedLists[0] : 0;
+            foreach (var masterSignature in signatureLists[masterIndex])
+            {
+                var candidate = masterSignature;
+                var compatible = true;
+                for (var i = 0; i < signatureLists.Count; i++)
+                {
+                    if (i == masterIndex)
+                    {
+                        continue;
+                    }
+
+                    var other = signatureLists[i][0];
+                    if (!AreAwaitSignaturesCompatibleForUnion(candidate, other))
+                    {
+                        compatible = false;
+                        break;
+                    }
+
+                    candidate = CombineUnionOrIntersectionMemberSignatures(candidate, other, isUnion: true);
+                }
+
+                if (compatible)
+                {
+                    combined.Add(candidate);
+                }
+            }
+
+            return combined;
+        }
+
+        foreach (var firstSignature in signatureLists[0])
+        {
+            var candidate = firstSignature;
+            var compatible = true;
+            for (var i = 1; i < signatureLists.Count; i++)
+            {
+                var match = signatureLists[i].FirstOrDefault(signature =>
+                    AreAwaitSignaturesCompatibleForUnion(candidate, signature));
+                if (match is null)
+                {
+                    compatible = false;
+                    break;
+                }
+
+                candidate = CombineUnionOrIntersectionMemberSignatures(candidate, match, isUnion: true);
+            }
+
+            if (compatible)
+            {
+                combined.Add(candidate);
+            }
+        }
+
+        return combined;
+    }
+
+    private static bool AreAwaitSignaturesCompatibleForUnion(
+        FunctionType left,
+        FunctionType right)
+    {
+        if (left.TypeParameters.Count > 0 &&
+            right.TypeParameters.Count > 0 &&
+            !CompareTypeParametersIdentical(left.TypeParameters, right.TypeParameters))
+        {
+            return false;
+        }
+
+        return left.TypeParameters.Count == right.TypeParameters.Count ||
+            left.TypeParameters.Count == 0 ||
+            right.TypeParameters.Count == 0;
     }
 
     private TsType CheckYieldExpression(YieldExpressionSyntax expression, TsType? contextualType = null)
@@ -20470,8 +20978,13 @@ public sealed partial class Checker
         _constructorWritablePropertyNames = null;
         SeedCapturedParameterNarrowings(previousFlow, arrowFlow, arrowScope);
         var declaredReturnType = explicitReturnType ?? contextualType?.ReturnType;
+        var arrowAsyncReturnDiagnosticSpan = isAsync &&
+            explicitReturnType is not null &&
+            IsPromiseReturnType(explicitReturnType)
+                ? arrow.Span
+                : (TextSpan?)null;
         var bodyReturnType = isAsync && declaredReturnType is not null
-            ? UnwrapAwaitType(declaredReturnType)
+            ? UnwrapAwaitType(declaredReturnType, arrowAsyncReturnDiagnosticSpan, asyncReturn: true)
             : declaredReturnType ?? PrimitiveType.Any;
         var asyncReturnType = isAsync && declaredReturnType is not null && IsPromiseReturnType(declaredReturnType)
             ? declaredReturnType
