@@ -16,6 +16,8 @@ public sealed partial class Checker
 
     private readonly Dictionary<TsType, ValueSymbol> _flowThisSymbols = new(ReferenceEqualityComparer.Instance);
 
+    private readonly Stack<ExpressionSyntax> _pendingThisTypePredicateCallCallees = new();
+
     private readonly ValueSymbol _optionalFlowSymbol = new("$optional", default)
     {
         Type = PrimitiveType.Any,
@@ -339,7 +341,32 @@ public sealed partial class Checker
             return CheckExpressionWithEvolvingArrayOperationTarget(expression, symbol);
         }
 
-        return CheckExpression(expression);
+        var callee = CheckExpression(expression);
+        if (HasThisTypePredicateSignature(callee))
+        {
+            _pendingThisTypePredicateCallCallees.Push(expression);
+        }
+
+        return callee;
+    }
+
+    private static bool HasThisTypePredicateSignature(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            FunctionType direct => direct.TypePredicate?.Kind is TypePredicateKind.This or TypePredicateKind.AssertsThis,
+            ObjectType { CallSignatures.Count: > 0 } callable => callable.CallSignatures.Any(signature =>
+                HasThisTypePredicateSignature(signature, depth + 1)),
+            UnionType union => union.Types.Any(member => HasThisTypePredicateSignature(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasThisTypePredicateSignature(member, depth + 1)),
+            _ => false,
+        };
     }
 
     private void RecordEvolvingArrayCallMutation(CallExpressionSyntax call, TsType[] argumentTypes)
@@ -3805,6 +3832,11 @@ public sealed partial class Checker
             }
 
             SetFlowType(state, path.Root, narrowed);
+            if (!FlowTypesMatch(narrowed, current))
+            {
+                PropagateNarrowedThisProperties(state, path.Root, narrowed);
+            }
+
             PropagateDestructuredBindingAliasNarrowing(state, path.Root, narrowed);
             PropagateDiscriminantAliasNarrowing(state, path.Root, narrow);
             return;
@@ -3963,6 +3995,101 @@ public sealed partial class Checker
         }
 
         state.Paths[path] = nextPathType;
+    }
+
+    private void PropagateNarrowedThisProperties(FlowState state, ValueSymbol root, TsType narrowedType)
+    {
+        if (TryGetThisFlowSymbol() is not { } thisSymbol || !ReferenceEquals(root, thisSymbol))
+        {
+            return;
+        }
+
+        var propertyNames = new HashSet<string>(StringComparer.Ordinal);
+        CollectAccessibleFlowPropertyNames(
+            narrowedType,
+            propertyNames,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+        foreach (var propertyName in propertyNames)
+        {
+            var path = new FlowPath(root, EncodeFlowPathProperty(propertyName));
+            if (state.Paths.ContainsKey(path))
+            {
+                continue;
+            }
+
+            var propertyType = GetPropertyTypeForNarrowing(narrowedType, propertyName, out var exists);
+            if (exists)
+            {
+                state.Paths[path] = propertyType;
+            }
+        }
+    }
+
+    private static void CollectAccessibleFlowPropertyNames(
+        TsType rawType,
+        HashSet<string> names,
+        HashSet<TsType> active)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (!active.Add(type))
+        {
+            return;
+        }
+
+        try
+        {
+            switch (type)
+            {
+                case TypeParameterType { Constraint: not null } parameter:
+                    CollectAccessibleFlowPropertyNames(parameter.Constraint, names, active);
+                    return;
+                case UnionType union:
+                    HashSet<string>? commonNames = null;
+                    foreach (var member in FlattenUnionMembers(union))
+                    {
+                        var memberNames = new HashSet<string>(StringComparer.Ordinal);
+                        CollectAccessibleFlowPropertyNames(member, memberNames, active);
+                        if (commonNames is null)
+                        {
+                            commonNames = memberNames;
+                        }
+                        else
+                        {
+                            commonNames.IntersectWith(memberNames);
+                        }
+
+                        if (commonNames.Count == 0)
+                        {
+                            return;
+                        }
+                    }
+
+                    if (commonNames is not null)
+                    {
+                        names.UnionWith(commonNames);
+                    }
+
+                    return;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        CollectAccessibleFlowPropertyNames(member, names, active);
+                    }
+
+                    return;
+                case ObjectType obj:
+                    foreach (var property in obj.Properties)
+                    {
+                        names.Add(property.Name);
+                    }
+
+                    return;
+            }
+        }
+        finally
+        {
+            active.Remove(type);
+        }
     }
 
     private static string GetLeafFlowPropertyName(string propertyPath)
@@ -5166,11 +5293,6 @@ public sealed partial class Checker
     {
         argument = null!;
         assertedType = null!;
-        if (call.Arguments.Count == 0)
-        {
-            return false;
-        }
-
         TsType? calleeType = null;
         if (call.Expression is IdentifierExpressionSyntax identifier &&
             TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
@@ -5212,7 +5334,23 @@ public sealed partial class Checker
             return false;
         }
 
-        argument = call.Arguments[0];
+        if (predicate.Kind is TypePredicateKind.This or TypePredicateKind.AssertsThis)
+        {
+            if (!TryGetTypePredicateReceiver(call.Expression, out argument))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            if (call.Arguments.Count == 0)
+            {
+                return false;
+            }
+
+            argument = call.Arguments[0];
+        }
+
         var asserted = predicate.AssertedType;
         if (function.TypeParameters.Count > 0)
         {
@@ -5243,8 +5381,11 @@ public sealed partial class Checker
         IReadOnlyList<TsType> explicitTypeArguments,
         IReadOnlyDictionary<object, TsType>? inferredTypeArguments)
     {
+        var calleeExpression = HasThisTypePredicateSignature(rawCallee) &&
+            _pendingThisTypePredicateCallCallees.Count > 0
+                ? _pendingThisTypePredicateCallCallees.Pop()
+                : null;
         if (_diagnosticSuppressionDepth > 0 ||
-            invocationArguments.Count == 0 ||
             !TryGetAssertionSignature(
                 rawCallee,
                 argumentTypes,
@@ -5253,6 +5394,25 @@ public sealed partial class Checker
                 out var function,
                 out var predicate))
         {
+            return;
+        }
+
+        if (predicate.Kind == TypePredicateKind.AssertsThis)
+        {
+            if (!TryGetTypePredicateReceiver(calleeExpression, out var receiver))
+            {
+                return;
+            }
+
+            if (predicate.IsAssertionCondition)
+            {
+                ApplyNarrowing(_flow, receiver, whenTrue: true);
+            }
+            else
+            {
+                ApplyTypePredicateArgumentNarrowing(_flow, receiver, predicate.AssertedType, whenTrue: true);
+            }
+
             return;
         }
 
@@ -5285,6 +5445,58 @@ public sealed partial class Checker
                 _flow,
                 path,
                 type => NarrowTypeForTypePredicate(type, predicate.AssertedType, whenTrue: true));
+        }
+    }
+
+    private static bool TryGetTypePredicateReceiver(ExpressionSyntax? calleeExpression, out ExpressionSyntax receiver)
+    {
+        receiver = null!;
+        if (calleeExpression is null)
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            if (calleeExpression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                calleeExpression = parenthesized.Expression;
+                continue;
+            }
+
+            if (calleeExpression is NonNullExpressionSyntax nonNull)
+            {
+                calleeExpression = nonNull.Expression;
+                continue;
+            }
+
+            break;
+        }
+
+        switch (calleeExpression)
+        {
+            case PropertyAccessExpressionSyntax { IsOptional: false } access when
+                !IsOptionalChainParticipant(access.Expression):
+                receiver = UnwrapParentheses(access.Expression);
+                return true;
+            case ElementAccessExpressionSyntax { IsOptional: false } element when
+                !IsOptionalChainParticipant(element.Expression):
+                receiver = UnwrapParentheses(element.Expression);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void ApplyTypePredicateArgumentNarrowing(
+        FlowState state,
+        ExpressionSyntax argument,
+        TsType assertedType,
+        bool whenTrue)
+    {
+        if (TryGetStructuralFlowPath(argument, out var path) && path.Root is not null)
+        {
+            NarrowFlowPath(state, path, type => NarrowTypeForTypePredicate(type, assertedType, whenTrue));
         }
     }
 
