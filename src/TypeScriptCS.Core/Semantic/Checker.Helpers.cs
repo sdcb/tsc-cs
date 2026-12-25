@@ -403,6 +403,36 @@ public sealed partial class Checker
         };
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getWidenedLiteralLikeTypeForContextualType / isLiteralOfContextualType. A fresh
+    // literal keeps its literal display only when the contextual type offers a literal
+    // slot of the same primitive kind; otherwise it widens before reporting a mismatch.
+    private static TsType GetContextualReturnDisplayType(TsType rawSource, TsType rawTarget)
+    {
+        var source = TypeRelations.Materialize(rawSource);
+        if (source is LiteralType { IsFresh: true } literal &&
+            !IsLiteralOfContextualType(literal, rawTarget))
+        {
+            return literal.BaseType;
+        }
+
+        return source;
+    }
+
+    private static bool IsLiteralOfContextualType(TsType candidate, TsType rawContext)
+    {
+        var context = TypeRelations.Materialize(rawContext);
+        return context switch
+        {
+            UnionType union => union.Types.Any(member => IsLiteralOfContextualType(candidate, member)),
+            IntersectionType intersection => intersection.Types.Any(member => IsLiteralOfContextualType(candidate, member)),
+            TypeParameterType { ActualConstraint: { } constraint } => IsLiteralOfContextualType(candidate, constraint),
+            LiteralType contextualLiteral => candidate is LiteralType sourceLiteral &&
+                ReferenceEquals(sourceLiteral.BaseType, contextualLiteral.BaseType),
+            _ => false,
+        };
+    }
+
     private static bool ShouldPreserveLiteralInMutableLocation(TsType? context)
     {
         // Provenance: pinned typescript-go isLiteralOfContextualType returns false for
@@ -1474,7 +1504,8 @@ public sealed partial class Checker
     private ContextCheckResult CheckExpressionWithContextResult(
         ExpressionSyntax expression,
         TsType? context,
-        bool reportContextualMismatches = true)
+        bool reportContextualMismatches = true,
+        bool reportContextualReturnMismatch = false)
     {
         SyncTypeRelationStrictness();
         while (expression is ParenthesizedExpressionSyntax parenthesized)
@@ -1528,7 +1559,10 @@ public sealed partial class Checker
                     : FindContextualFunctionType(materializedContext);
             if (expression is ArrowFunctionSyntax arrow && contextualFunction is not null)
             {
-                var arrowType = CheckArrow(arrow, WithoutLeadingThisParameter(contextualFunction));
+                var arrowType = CheckArrow(
+                    arrow,
+                    WithoutLeadingThisParameter(contextualFunction),
+                    reportContextualReturnMismatch: reportContextualReturnMismatch);
                 arrowType = AdoptContextualTypeParameters(arrowType, contextualFunction, arrow.TypeParameters.Count);
                 return new ContextCheckResult(arrowType, false);
             }
@@ -7664,6 +7698,30 @@ public sealed partial class Checker
         public string? ChildrenPropertyName { get; set; }
 
         public bool ChildrenPropertyLookupAttempted { get; set; }
+
+        public HashSet<int> DeferredDirectIndexes { get; } = [];
+
+        public HashSet<int> DeferredChildIndexes { get; } = [];
+    }
+
+    // A context-sensitive JSX callback is non-inferrable during the first generic
+    // signature pass, matching upstream CheckMode.SkipContextSensitive (which produces
+    // anyFunctionType). Outside type-argument inference it materializes as `any`, so
+    // object-level inference still observes the property while direct callback returns
+    // cannot clobber candidates from sibling attributes.
+    private sealed class JsxDeferredCallbackType : DeferredType
+    {
+        public static readonly JsxDeferredCallbackType Instance = new();
+
+        private JsxDeferredCallbackType()
+        {
+        }
+
+        public override string DisplayName => "any";
+
+        internal override TsType Materialize() => PrimitiveType.Any;
+
+        internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) => this;
     }
 
     private JsxPragmas GetJsxPragmas() => _jsxPragmas ??= JsxEmitHelpers.ParsePragmas(_sourceFile.Source);
@@ -7908,19 +7966,15 @@ public sealed partial class Checker
 
     private List<TsType> CheckJsxChildren(IReadOnlyList<ExpressionSyntax> children)
     {
-        var types = new List<TsType>();
-        foreach (var child in GetSemanticJsxChildren(children))
-        {
-            types.Add(child switch
-            {
-                JsxTextSyntax => PrimitiveType.String,
-                JsxExpressionSyntax expression => CheckJsxExpression(expression),
-                _ => CheckExpression(child),
-            });
-        }
-
-        return types;
+        return GetSemanticJsxChildren(children).Select(CheckJsxChildType).ToList();
     }
+
+    private TsType CheckJsxChildType(ExpressionSyntax child) => child switch
+    {
+        JsxTextSyntax => PrimitiveType.String,
+        JsxExpressionSyntax expression => CheckJsxExpression(expression),
+        _ => CheckExpression(child),
+    };
 
     // Provenance: pinned typescript-go 89d5d5b internal/ast/utilities.go
     // GetSemanticJsxChildren. Empty JSX expressions and whitespace-only text are
@@ -8175,7 +8229,7 @@ public sealed partial class Checker
             var returnType = signature.ReturnType;
             if (signature.TypeParameters.Count > 0)
             {
-                var mapping = BindJsxTypeArguments(signature, explicitTypeArguments, propsParameter, rawAttributes.RawType);
+                var mapping = BindJsxTypeArguments(signature, explicitTypeArguments, propsParameter, rawAttributes);
                 contextualPropsParameter = BuildJsxContextualParameter(rawPropsParameter, signature, mapping);
                 propsParameter = TypeRelations.Materialize(TypeRelations.Substitute(propsParameter, mapping));
                 returnType = TypeRelations.Materialize(TypeRelations.Substitute(returnType, mapping));
@@ -8269,6 +8323,10 @@ public sealed partial class Checker
                     result.Direct.Add((attribute, name, attribute.Name.Span, rawType));
                     result.Operations.Add(new JsxAttributeOperation(directIndex, -1, false));
                     SetJsxAttributeProperty(result.RawProperties, new TsProperty(name, rawType, false, false));
+                    if (deferredCallback)
+                    {
+                        result.DeferredDirectIndexes.Add(directIndex);
+                    }
                     break;
                 case JsxSpreadAttributeSyntax spread:
                     result.HasSpread = true;
@@ -8328,7 +8386,31 @@ public sealed partial class Checker
             // checked after explicit attributes and synthesized as a required
             // ElementChildrenAttribute-named property (or "children" in automatic JSX modes).
             var semanticChildren = GetSemanticJsxChildren(children);
-            var childTypes = CheckJsxChildren(children);
+            var childTypes = new List<TsType>(semanticChildren.Count);
+            var deferChildCallbacks = deferCallbackDiagnostics && effectiveProps is null;
+            for (var i = 0; i < semanticChildren.Count; i++)
+            {
+                var child = semanticChildren[i];
+                if (deferChildCallbacks &&
+                    child is JsxExpressionSyntax { Expression: { } childExpression } &&
+                    UnwrapParentheses(childExpression) is ArrowFunctionSyntax or FunctionExpressionSyntax)
+                {
+                    result.DeferredChildIndexes.Add(i);
+                    _diagnosticSuppressionDepth++;
+                    try
+                    {
+                        childTypes.Add(CheckJsxChildType(child));
+                    }
+                    finally
+                    {
+                        _diagnosticSuppressionDepth--;
+                    }
+
+                    continue;
+                }
+
+                childTypes.Add(CheckJsxChildType(child));
+            }
             result.ChildTypes = childTypes;
             result.SemanticChildren = semanticChildren;
             if (!result.HasSpreadAny && childTypes.Count > 0)
@@ -8474,6 +8556,7 @@ public sealed partial class Checker
         var fallbackContext = propsForContext is null
             ? null
             : DiscriminateJsxContextualProps(attributes, propsForContext);
+        var changed = false;
         for (var i = 0; i < raw.Direct.Count; i++)
         {
             var entry = raw.Direct[i];
@@ -8483,33 +8566,58 @@ public sealed partial class Checker
                 continue;
             }
 
-            FunctionType? checkedFunction = null;
-            if (checkedContext is not null &&
-                !IsJsxUnconstrainedProps(checkedContext) &&
-                TryFindJsxProperty(checkedContext, entry.Name, out var checkedProperty))
-            {
-                checkedFunction = FindContextualFunctionType(checkedProperty.Type);
-            }
-
-            FunctionType? contextualFunction = null;
-            if (fallbackContext is not null &&
-                !IsJsxUnconstrainedProps(fallbackContext) &&
-                TryFindJsxProperty(fallbackContext, entry.Name, out var contextualProperty))
-            {
-                contextualFunction = FindContextualFunctionType(contextualProperty.Type);
-            }
-
-            var checkedParametersAreAny = checkedFunction is not null &&
-                checkedFunction.Parameters.All(static parameter =>
-                    TypeRelations.Materialize(parameter.Type).IsAny);
-            var useContextualFunction = contextualFunction is not null &&
-                (checkedFunction is null || checkedParametersAreAny);
-            var selectedContext = useContextualFunction ? contextualFunction : checkedFunction;
-            var updatedType = selectedContext is not null
-                ? CheckExpressionWithContextResult(expression, selectedContext).Type
-                : CheckExpression(expression);
+            var selectedContext = SelectJsxCallbackContext(
+                FindJsxContextualFunction(checkedContext, entry.Name),
+                FindJsxContextualFunction(fallbackContext, entry.Name));
+            var updatedType = CheckJsxCallbackWithContext(expression, selectedContext);
             raw.Direct[i] = (entry.Attribute, entry.Name, entry.NameSpan, updatedType);
-            SetJsxAttributeProperty(raw.RawProperties, new TsProperty(entry.Name, updatedType, false, false));
+            changed = true;
+        }
+
+        if (raw.DeferredChildIndexes.Count > 0 &&
+            raw.SemanticChildren is { Count: > 0 } semanticChildren &&
+            raw.ChildTypes is { } childTypes &&
+            childTypes.Count == semanticChildren.Count)
+        {
+            var childrenPropertyName = raw.ChildrenPropertyName;
+            foreach (var childIndex in raw.DeferredChildIndexes)
+            {
+                if ((uint)childIndex >= (uint)semanticChildren.Count ||
+                    semanticChildren[childIndex] is not JsxExpressionSyntax { Expression: { } childExpression })
+                {
+                    continue;
+                }
+
+                FunctionType? selectedContext = null;
+                if (!string.IsNullOrEmpty(childrenPropertyName))
+                {
+                    var checkedChildType = GetJsxChildContextType(
+                        checkedContext,
+                        childrenPropertyName,
+                        semanticChildren.Count,
+                        childIndex);
+                    var fallbackChildType = GetJsxChildContextType(
+                        fallbackContext,
+                        childrenPropertyName,
+                        semanticChildren.Count,
+                        childIndex);
+                    selectedContext = SelectJsxCallbackContext(
+                        checkedChildType is null ? null : FindContextualFunctionType(checkedChildType),
+                        fallbackChildType is null ? null : FindContextualFunctionType(fallbackChildType));
+                }
+
+                childTypes[childIndex] = CheckJsxCallbackWithContext(childExpression, selectedContext);
+                changed = true;
+            }
+
+            if (raw.ChildrenProperty is { } childrenProperty &&
+                !string.IsNullOrEmpty(childrenPropertyName))
+            {
+                raw.ChildrenProperty = childrenProperty with
+                {
+                    Type = BuildJsxChildrenType(childTypes, propsForCheck, childrenProperty.Name),
+                };
+            }
         }
 
         if (raw.Spreads.Count > 0)
@@ -8535,8 +8643,80 @@ public sealed partial class Checker
             }
 
             raw.HasSpreadAny = hasSpreadAny;
+            changed = true;
+        }
+
+        if (changed)
+        {
             RebuildJsxRawProperties(raw);
         }
+    }
+
+    private static FunctionType? FindJsxContextualFunction(TsType? rawContext, string propertyName)
+    {
+        if (rawContext is null ||
+            IsJsxUnconstrainedProps(rawContext) ||
+            !TryFindJsxProperty(rawContext, propertyName, out var property))
+        {
+            return null;
+        }
+
+        return FindContextualFunctionType(property.Type);
+    }
+
+    private static FunctionType? SelectJsxCallbackContext(
+        FunctionType? checkedFunction,
+        FunctionType? contextualFunction)
+    {
+        var checkedParametersAreAny = checkedFunction is not null &&
+            checkedFunction.Parameters.All(static parameter =>
+                TypeRelations.Materialize(parameter.Type).IsAny);
+        return contextualFunction is not null && (checkedFunction is null || checkedParametersAreAny)
+            ? contextualFunction
+            : checkedFunction;
+    }
+
+    private TsType? GetJsxChildContextType(
+        TsType? rawProps,
+        string childrenPropertyName,
+        int childCount,
+        int childIndex)
+    {
+        if (rawProps is null ||
+            IsJsxUnconstrainedProps(rawProps) ||
+            !TryFindJsxProperty(rawProps, childrenPropertyName, out var childrenProperty))
+        {
+            return null;
+        }
+
+        var targetType = childrenProperty.Type;
+        if (childCount <= 1)
+        {
+            return targetType;
+        }
+
+        var materialized = TypeRelations.Materialize(targetType);
+        if (materialized is ArrayType or TupleType &&
+            TryGetJsxChildrenIndexedElementType(materialized, childIndex, out var indexedElement))
+        {
+            return indexedElement;
+        }
+
+        return targetType;
+    }
+
+    private TsType CheckJsxCallbackWithContext(ExpressionSyntax expression, FunctionType? context)
+    {
+        if (context is null)
+        {
+            return CheckExpression(expression);
+        }
+
+        return CheckExpressionWithContextResult(
+            expression,
+            context,
+            reportContextualMismatches: true,
+            reportContextualReturnMismatch: true).Type;
     }
 
     private sealed class JsxFinalAttributes
@@ -9095,13 +9275,17 @@ public sealed partial class Checker
                 var direct = objectType.Properties.FirstOrDefault(candidate => candidate.Name == name);
                 if (direct is not null)
                 {
-                    property = direct;
+                    property = BindJsxPropertyThis(direct, objectType);
                     return true;
                 }
 
                 if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValue)
                 {
-                    property = new TsProperty(name, indexValue, false, false);
+                    property = new TsProperty(
+                        name,
+                        TypeRelations.SubstituteThis(indexValue, objectType),
+                        false,
+                        false);
                     return true;
                 }
 
@@ -9166,6 +9350,17 @@ public sealed partial class Checker
 
         property = null!;
         return false;
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getTypeOfPropertyOfContextualType applies getTypeWithThisArgument to substitute the
+    // polymorphic `this` in a property signature with its containing JSX props type.
+    private static TsProperty BindJsxPropertyThis(TsProperty property, ObjectType owner)
+    {
+        var boundType = TypeRelations.SubstituteThis(property.Type, owner);
+        return ReferenceEquals(boundType, property.Type)
+            ? property
+            : property with { Type = boundType };
     }
 
     private static bool IsJsxContextualReference(JsxAttributeSyntax attribute)
@@ -9362,7 +9557,7 @@ public sealed partial class Checker
         JsxSignatureInfo signature,
         IReadOnlyList<TsType> explicitTypeArguments,
         TsType propsParameter,
-        TsType rawAttributesType)
+        JsxAttributesResult rawAttributes)
     {
         var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < signature.TypeParameters.Count && i < explicitTypeArguments.Count; i++)
@@ -9370,7 +9565,19 @@ public sealed partial class Checker
             mapping[signature.TypeParameters[i].Identity] = explicitTypeArguments[i];
         }
 
-        InferTypeArguments(propsParameter, rawAttributesType, mapping, signature.TypeParameters);
+        InferTypeArguments(
+            propsParameter,
+            BuildJsxInferenceType(rawAttributes),
+            mapping,
+            signature.TypeParameters);
+        if (signature.TypeParameters.Any(typeParameter => !mapping.ContainsKey(typeParameter.Identity)))
+        {
+            // Callback-only generics still infer from their explicit annotations or raw
+            // shape in the normal contextual pass. Parameters already bound from sibling
+            // non-callback attributes keep their higher-priority candidates.
+            InferTypeArguments(propsParameter, rawAttributes.RawType, mapping, signature.TypeParameters);
+        }
+
         foreach (var typeParameter in signature.TypeParameters)
         {
             if (!mapping.ContainsKey(typeParameter.Identity))
@@ -9380,6 +9587,43 @@ public sealed partial class Checker
         }
 
         return mapping;
+    }
+
+    private static TsType BuildJsxInferenceType(JsxAttributesResult raw)
+    {
+        if (raw.DeferredDirectIndexes.Count == 0 && raw.DeferredChildIndexes.Count == 0)
+        {
+            return raw.RawType;
+        }
+
+        var properties = new List<TsProperty>();
+        foreach (var operation in raw.Operations)
+        {
+            if (operation.DirectIndex >= 0)
+            {
+                var entry = raw.Direct[operation.DirectIndex];
+                var propertyType = raw.DeferredDirectIndexes.Contains(operation.DirectIndex)
+                    ? JsxDeferredCallbackType.Instance
+                    : entry.RawType;
+                SetJsxAttributeProperty(properties, new TsProperty(entry.Name, propertyType, false, false));
+            }
+            else if (operation.SpreadIndex >= 0)
+            {
+                foreach (var property in raw.Spreads[operation.SpreadIndex].Properties)
+                {
+                    SetJsxAttributeProperty(properties, property);
+                }
+            }
+            else if (operation.IsChildren && raw.ChildrenProperty is { } childrenProperty)
+            {
+                var propertyType = raw.DeferredChildIndexes.Count > 0
+                    ? JsxDeferredCallbackType.Instance
+                    : childrenProperty.Type;
+                SetJsxAttributeProperty(properties, childrenProperty with { Type = propertyType });
+            }
+        }
+
+        return new ObjectType(null, () => properties);
     }
 
     private static TsType BuildJsxContextualParameter(

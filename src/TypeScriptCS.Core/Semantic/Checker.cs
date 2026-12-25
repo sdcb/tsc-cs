@@ -1628,7 +1628,11 @@ public sealed partial class Checker
             if (declaredType is null && declaration.Name is IdentifierNameSyntax &&
                 (declaration.Initializer is null || nullishInitializedEvolvingAny))
             {
-                if (declaration.Initializer is null && (symbol.Modifiers & SyntaxModifiers.Declare) != 0)
+                var isAmbientVariableDeclaration =
+                    (symbol.Modifiers & SyntaxModifiers.Declare) != 0 ||
+                    _module?.IsAmbientContext == true ||
+                    _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+                if (declaration.Initializer is null && isAmbientVariableDeclaration)
                 {
                     if (Strict && !_sourceFile.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal))
                     {
@@ -12108,6 +12112,14 @@ public sealed partial class Checker
             return;
         }
 
+        if (argumentType is JsxDeferredCallbackType)
+        {
+            // A deferred JSX callback contributes no type-argument candidates in the
+            // initial pass (upstream CheckMode.SkipContextSensitive returns anyFunctionType).
+            // Outside inference the marker materializes as `any`, preserving property shape.
+            return;
+        }
+
         // Provenance: pinned typescript-go internal/checker/inference.go inferFromTypes skips
         // NoInfer targets before descending into their substitution base type.
         if (parameterType is NoInferType || parameterType is KeyOfType { Target: NoInferType })
@@ -19828,7 +19840,8 @@ public sealed partial class Checker
         FunctionType? contextualType = null,
         bool checkBody = true,
         bool allowUncontextualizedBlockReturnInference = true,
-        IReadOnlyList<ParameterType>? contextualParameters = null)
+        IReadOnlyList<ParameterType>? contextualParameters = null,
+        bool reportContextualReturnMismatch = false)
     {
         var isImmediatelyInvoked = checkBody && ReferenceEquals(_pendingIifeFunction, arrow);
         if (isImmediatelyInvoked)
@@ -20068,7 +20081,23 @@ public sealed partial class Checker
                 {
                     if (declaredReturnType is not null)
                     {
-                        returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
+                        if (reportContextualReturnMismatch &&
+                            TypeRelations.Materialize(bodyReturnType) is not PrimitiveType { DisplayName: "void" } &&
+                            !IsAssignableToConsideringUnconstrainedTypeParameter(expressionType, bodyReturnType))
+                        {
+                            var displayedExpressionType = GetContextualReturnDisplayType(
+                                GetFreshLiteralRelationDisplayType(
+                                    expressionType,
+                                    bodyReturnType,
+                                    bodyExpression),
+                                bodyReturnType);
+                            ReportRelationFailure(displayedExpressionType, bodyReturnType, bodyExpression.Span, 2322);
+                            returnType = declaredReturnType;
+                        }
+                        else
+                        {
+                            returnType = isAsync ? WrapPromiseType(WidenType(expressionType)) : expressionType;
+                        }
                     }
                     else
                     {
@@ -21723,11 +21752,12 @@ public sealed partial class Checker
         globalModules.AddRange(_linkContext.AmbientModules);
         foreach (var module in globalModules)
         {
-            if (!module.Syntax.IsExternalModule && module.IsDeclarationFile)
+            if (!module.Syntax.IsExternalModule)
             {
                 foreach (var globalStatement in module.Syntax.Statements)
                 {
-                    if (globalStatement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword })
+                    if (globalStatement is not ModuleDeclarationSyntax { Keyword: SyntaxKind.GlobalKeyword } &&
+                        (module.IsDeclarationFile || IsAmbientScriptProgramGlobalStatement(globalStatement)))
                     {
                         RegisterProgramGlobalStatement(scope, module, globalStatement);
                     }
@@ -21750,6 +21780,9 @@ public sealed partial class Checker
 
         return scope;
     }
+
+    private static bool IsAmbientScriptProgramGlobalStatement(StatementSyntax? globalStatement) =>
+        globalStatement is ModuleDeclarationSyntax { Keyword: not SyntaxKind.GlobalKeyword };
 
     private bool TryLookupProgramGlobalValue(string name, out ValueSymbol symbol)
     {
@@ -21815,13 +21848,15 @@ public sealed partial class Checker
                     _libraries?.MergeProgramNamespace(
                         namespaceName.Value,
                         namespaceBinder.CreateExportedNamespaceScope(namespaceName.Value));
-                    AddProgramGlobalValue(
-                        scope,
-                        new ValueSymbol(namespaceName.Value, namespaceName.Span)
-                        {
-                            Type = new ModuleNamespaceType(namespaceBinder, isTypeOnlyImport: false),
-                            IsTypeResolved = true,
-                        });
+                    var namespaceValue = new ValueSymbol(namespaceName.Value, namespaceName.Span)
+                    {
+                        Type = new ModuleNamespaceType(namespaceBinder, isTypeOnlyImport: false),
+                        IsTypeResolved = true,
+                    };
+                    if (scope.Values.TryAdd(namespaceName.Value, namespaceValue) && module.IsDeclarationFile)
+                    {
+                        _libraries?.AddProgramValue(namespaceValue);
+                    }
                 }
 
                 break;
