@@ -1013,7 +1013,7 @@ public sealed partial class Checker
 
             foreach (var implemented in clause.Types)
             {
-                var resolved = TypeRelations.Materialize(_resolver.ResolveClassHeritageType(implemented, environment));
+                var resolved = TypeRelations.Materialize(_resolver.ResolveImplementedInterfaceType(implemented, environment));
                 if (resolved is not ObjectType targetType)
                 {
                     continue;

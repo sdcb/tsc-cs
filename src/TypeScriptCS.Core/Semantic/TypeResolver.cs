@@ -9008,6 +9008,74 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType> environment) =>
         MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
 
+    internal TsType ResolveImplementedInterfaceType(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (TryCreateQualifiedName(heritage.Expression, out var qualifiedName))
+        {
+            var arguments = new TsType[heritage.TypeArguments.Count];
+            for (var i = 0; i < arguments.Length; i++)
+            {
+                arguments[i] = ResolveType(heritage.TypeArguments[i], environment);
+            }
+
+            return MaterializeHeritageBase(
+                ResolveQualifiedTypeReference(
+                    qualifiedName,
+                    arguments,
+                    heritage.Span,
+                    environment,
+                    heritage.TypeArguments));
+        }
+
+        return ResolveClassHeritageType(heritage, environment);
+    }
+
+    private static bool TryCreateQualifiedName(ExpressionSyntax expression, out QualifiedNameSyntax qualifiedName)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is PropertyAccessExpressionSyntax { IsOptional: false } access &&
+            TryCreateNameSyntax(access.Expression, out var left))
+        {
+            qualifiedName = new QualifiedNameSyntax(
+                access.Source,
+                access.Span,
+                left,
+                access.Name);
+            return true;
+        }
+
+        qualifiedName = null!;
+        return false;
+    }
+
+    private static bool TryCreateNameSyntax(ExpressionSyntax expression, out NameSyntax name)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                name = new IdentifierNameSyntax(identifier.Source, identifier.Span);
+                return true;
+            case PropertyAccessExpressionSyntax { IsOptional: false } access
+                when TryCreateNameSyntax(access.Expression, out var left):
+                name = new QualifiedNameSyntax(access.Source, access.Span, left, access.Name);
+                return true;
+            default:
+                name = null!;
+                return false;
+        }
+    }
+
     private TsType ResolveHeritageType(ExpressionWithTypeArgumentsSyntax heritage, IReadOnlyDictionary<string, TsType> environment)
     {
         if (heritage.Expression is ClassExpressionSyntax classExpression)
