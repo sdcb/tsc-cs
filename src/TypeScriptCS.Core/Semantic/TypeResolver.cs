@@ -13024,7 +13024,11 @@ public sealed class TypeResolver
         String,
     }
 
-    private readonly record struct EnumMemberConstant(EnumMemberConstantKind Kind, double Number, bool? Truthiness = null)
+    private readonly record struct EnumMemberConstant(
+        EnumMemberConstantKind Kind,
+        double Number,
+        bool? Truthiness = null,
+        string? StringValue = null)
     {
         public static EnumMemberConstant Unknown => new(EnumMemberConstantKind.Unknown, 0);
 
@@ -13032,7 +13036,7 @@ public sealed class TypeResolver
             new(EnumMemberConstantKind.Number, value, value != 0 && !double.IsNaN(value));
 
         public static EnumMemberConstant FromString(string? value = null) =>
-            new(EnumMemberConstantKind.String, 0, value is null ? null : value.Length != 0);
+            new(EnumMemberConstantKind.String, 0, value is null ? null : value.Length != 0, value);
     }
 
     private sealed record EnumMemberInfo(string Name, EnumMemberConstant Constant);
@@ -13237,7 +13241,14 @@ public sealed class TypeResolver
                 {
                     var leftString = left.Kind == EnumMemberConstantKind.String ? left.Truthiness : null;
                     var rightString = right.Kind == EnumMemberConstantKind.String ? right.Truthiness : null;
-                    return EnumMemberConstant.FromString(leftString == true || rightString == true ? "x" : null);
+                    var concatenated = left.StringValue is { } leftValue && right.StringValue is { } rightValue
+                        ? leftValue + rightValue
+                        : null;
+                    return new EnumMemberConstant(
+                        EnumMemberConstantKind.String,
+                        0,
+                        leftString == true || rightString == true ? true : null,
+                        concatenated);
                 }
 
                 if (left.Kind != EnumMemberConstantKind.Number || right.Kind != EnumMemberConstantKind.Number)
@@ -13819,6 +13830,30 @@ public sealed class TypeResolver
                 value.VariableDeclaration?.Initializer is LiteralExpressionSyntax initializer)
             {
                 return UnquotePropertyName(initializer.Text ?? string.Empty);
+            }
+
+            if (computed.Expression is PropertyAccessExpressionSyntax
+                {
+                    Expression: IdentifierExpressionSyntax enumIdentifier,
+                    Name: IdentifierNameSyntax enumMemberName,
+                } &&
+                TryGetRootEnumSymbol(enumIdentifier.Value, computed.Expression.Span, out var enumSymbol))
+            {
+                var member = GetEnumMembers(enumSymbol).FirstOrDefault(
+                    candidate => candidate.Name == enumMemberName.Value);
+                if (member is not null)
+                {
+                    if (member.Constant.Kind == EnumMemberConstantKind.String &&
+                        member.Constant.StringValue is { } stringValue)
+                    {
+                        return stringValue;
+                    }
+
+                    if (member.Constant.Kind == EnumMemberConstantKind.Number)
+                    {
+                        return FormatEnumMemberNumber(member.Constant.Number);
+                    }
+                }
             }
 
             return computed.Value;
