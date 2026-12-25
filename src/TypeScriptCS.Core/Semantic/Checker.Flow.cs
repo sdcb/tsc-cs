@@ -5874,6 +5874,15 @@ public sealed partial class Checker
         type = TypeRelations.Materialize(type);
         assertedType = TypeRelations.Materialize(assertedType);
 
+        // Provenance: pinned typescript-go internal/checker/flow.go
+        // narrowTypeByTypePredicate. Do not narrow `any` to the global `Object` or
+        // `Function` interfaces; the original untyped value must survive both the true
+        // and false branches (and `asserts` calls) so arbitrary property access remains valid.
+        if (IsFlowAnyType(type) && IsGlobalObjectOrFunctionInstance(assertedType))
+        {
+            return type;
+        }
+
         // The pinned checker substitutes a union constraint for a generic reference before
         // applying control-flow narrowing (getNarrowableTypeForReference). Predicates are one
         // such narrowing context, so narrow the constraint itself instead of preserving a bare
