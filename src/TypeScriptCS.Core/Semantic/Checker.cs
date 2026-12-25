@@ -341,9 +341,11 @@ public sealed partial class Checker
         var previousContext = SemanticDiagnosticContext.Push(_sourceFile.Source, _diagnostics);
         var previousExactOptional = TypeRelations.ExactOptionalPropertyTypes;
         var previousStrictNullChecks = TypeRelations.StrictNullChecks;
+        var previousFunctionLikePropertyResolver = TypeRelations.FunctionLikePropertyResolver;
         TypeRelations.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes;
         TypeRelations.StrictNullChecks = StrictNullChecks;
-            SyncTypeRelationStrictness();
+        TypeRelations.FunctionLikePropertyResolver = ResolveFunctionLikePropertyTypeForRelation;
+        SyncTypeRelationStrictness();
         try
         {
             if (_linkContext is not null)
@@ -400,6 +402,7 @@ public sealed partial class Checker
             _isChecking = false;
             TypeRelations.ExactOptionalPropertyTypes = previousExactOptional;
             TypeRelations.StrictNullChecks = previousStrictNullChecks;
+            TypeRelations.FunctionLikePropertyResolver = previousFunctionLikePropertyResolver;
             SemanticDiagnosticContext.Restore(previousContext);
         }
     }
@@ -20017,6 +20020,56 @@ public sealed partial class Checker
         return TryGetPrimitiveWrapperPropertyType("Function", PrimitiveType.Object, propertyName, out propertyType);
     }
 
+    private TsType? ResolveFunctionLikePropertyTypeForRelation(
+        bool hasCallSignatures,
+        bool hasConstructSignatures,
+        string propertyName)
+    {
+        if (!hasCallSignatures && !hasConstructSignatures)
+        {
+            return null;
+        }
+
+        if (Strict)
+        {
+            var strictInterfaceName = hasCallSignatures ? "CallableFunction" : "NewableFunction";
+            if (TryGetGlobalInterfaceProperty(strictInterfaceName, propertyName, out var strictPropertyType))
+            {
+                return strictPropertyType;
+            }
+        }
+
+        if (TryGetGlobalInterfaceProperty("Function", propertyName, out var functionPropertyType))
+        {
+            return functionPropertyType;
+        }
+
+        return TryGetGlobalInterfaceProperty("Object", propertyName, out var objectPropertyType)
+            ? objectPropertyType
+            : null;
+    }
+
+    private bool TryGetGlobalInterfaceProperty(string interfaceName, string propertyName, out TsType propertyType)
+    {
+        if (_libraries is not null &&
+            _libraries.TryGetType(interfaceName, out var libraryType) &&
+            libraryType is InterfaceSymbol libraryInterface &&
+            TryGetInstantiatedInterfaceProperty(libraryInterface, PrimitiveType.Object, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        if (_types.TryGetValue(interfaceName, out var localType) &&
+            localType is InterfaceSymbol localInterface &&
+            TryGetInstantiatedInterfaceProperty(localInterface, PrimitiveType.Object, propertyName, out propertyType))
+        {
+            return true;
+        }
+
+        propertyType = PrimitiveType.Any;
+        return false;
+    }
+
     private bool TryGetArrayLikePropertyType(TsType elementType, bool isReadonly, string propertyName, out TsType propertyType)
     {
         if (_types.TryGetValue("Array", out var localArray) &&
@@ -23422,6 +23475,23 @@ public sealed partial class Checker
     private static bool AssertionComparableToConstraint(TsType source, TsType rawConstraint)
     {
         var constraint = TypeRelations.Materialize(rawConstraint);
+        if (source is IntersectionType sourceIntersection && constraint is UnionType constraintUnion)
+        {
+            // Provenance: pinned relater.go unionOrIntersectionRelatedTo. Under the comparable
+            // relation, an intersection can be covered by a constraint union when each source
+            // constituent matches some union constituent (for example defineComponent's
+            // constructor & options intersection against Component).
+            foreach (var member in sourceIntersection.Types)
+            {
+                if (!constraintUnion.Types.Any(candidate => AssertionComparableToConstraint(member, candidate)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         if (constraint is UnionType union)
         {
             return union.Types.Any(member => AssertionComparableToConstraint(source, member));

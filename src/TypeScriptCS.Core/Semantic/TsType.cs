@@ -2581,6 +2581,15 @@ public static class TypeRelations
     private static int t_relationDepth;
 
     [ThreadStatic]
+    private static Func<bool, bool, string, TsType?>? t_functionLikePropertyResolver;
+
+    internal static Func<bool, bool, string, TsType?>? FunctionLikePropertyResolver
+    {
+        get => t_functionLikePropertyResolver;
+        set => t_functionLikePropertyResolver = value;
+    }
+
+    [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
 
     private sealed class ClassSymbolsBySource
@@ -4369,6 +4378,39 @@ public static class TypeRelations
                     out failure);
             }
 
+            // A function type is structurally related to object targets through its apparent
+            // Function/CallableFunction/NewableFunction members. Route direct function sources
+            // through the same property-origin augmentation used for callable object sources.
+            if (source is FunctionType directFunctionSource &&
+                target is ObjectType directFunctionTarget &&
+                directFunctionTarget.Name != "Function" &&
+                !IsGlobalObjectType(directFunctionTarget) &&
+                directFunctionTarget.Properties.Count > 0)
+            {
+                var sourceView = CreateFunctionLikeRelationView(directFunctionSource, null);
+                return IsObjectAssignableTo(
+                    sourceView,
+                    directFunctionTarget,
+                    active,
+                    out failure,
+                    enforceLoneConstructSignature: true);
+            }
+
+            if (source is ConstructorType directConstructorSource &&
+                target is ObjectType directConstructorTarget &&
+                directConstructorTarget.Name != "Function" &&
+                !IsGlobalObjectType(directConstructorTarget) &&
+                directConstructorTarget.Properties.Count > 0)
+            {
+                var sourceView = CreateFunctionLikeRelationView(null, directConstructorSource);
+                return IsObjectAssignableTo(
+                    sourceView,
+                    directConstructorTarget,
+                    active,
+                    out failure,
+                    enforceLoneConstructSignature: true);
+            }
+
             if (source is FunctionType sourceCallableFunction &&
                 target is ObjectType targetCallableObject &&
                 (targetCallableObject.CallSignatures.Count > 0 || targetCallableObject.Name == "Function"))
@@ -4555,7 +4597,19 @@ public static class TypeRelations
                 }
             }
 
+            List<TsType>? syntheticPropertyTypes = null;
             if (matchingProperties.Count == 0)
+            {
+                foreach (var member in sources)
+                {
+                    if (TryGetFunctionLikeSyntheticPropertyTypeForRelation(member, targetProperty.Name, out var syntheticType))
+                    {
+                        (syntheticPropertyTypes ??= []).Add(syntheticType);
+                    }
+                }
+            }
+
+            if (matchingProperties.Count == 0 && syntheticPropertyTypes is null)
             {
                 if (!targetProperty.IsOptional)
                 {
@@ -4568,17 +4622,29 @@ public static class TypeRelations
                 continue;
             }
 
-            var boundSourcePropertyTypes = matchingProperties
-                .Select(static item => GetRelationPropertyType(item.Owner, item.Property, CanBindReceiverThis(item.Owner)))
-                .ToArray();
-            var sourcePropertyType = boundSourcePropertyTypes.Length == 1
-                ? boundSourcePropertyTypes[0]
-                : new IntersectionType(boundSourcePropertyTypes);
+            TsType sourcePropertyType;
+            var sourcePropertyIsOptional = false;
+            if (matchingProperties.Count > 0)
+            {
+                var boundSourcePropertyTypes = matchingProperties
+                    .Select(static item => GetRelationPropertyType(item.Owner, item.Property, CanBindReceiverThis(item.Owner)))
+                    .ToArray();
+                sourcePropertyType = boundSourcePropertyTypes.Length == 1
+                    ? boundSourcePropertyTypes[0]
+                    : new IntersectionType(boundSourcePropertyTypes);
+                sourcePropertyIsOptional = matchingProperties.All(static item => item.Property.IsOptional);
+            }
+            else
+            {
+                sourcePropertyType = syntheticPropertyTypes!.Count == 1
+                    ? syntheticPropertyTypes[0]
+                    : new IntersectionType(syntheticPropertyTypes!);
+            }
+
             var targetPropertyTypeBound = GetRelationPropertyType(target, targetProperty, bindTargetThis);
             var targetPropertyType = targetProperty.IsOptional && !ExactOptionalPropertyTypes
                 ? new UnionType([targetPropertyTypeBound, PrimitiveType.Undefined])
                 : targetPropertyTypeBound;
-            var sourcePropertyIsOptional = matchingProperties.All(static item => item.Property.IsOptional);
             if (sourcePropertyIsOptional && StrictNullChecks)
             {
                 if (ExactOptionalPropertyTypes)
@@ -6930,7 +6996,26 @@ public static class TypeRelations
         return bound;
     }
 
-    private static bool IsObjectAssignableTo(ObjectType source, ObjectType target, HashSet<ComparisonPair> active, out RelationFailure? failure)
+    private static ObjectType CreateFunctionLikeRelationView(FunctionType? function, ConstructorType? constructor)
+    {
+        var view = new ObjectType(
+            null,
+            constructSignatures: constructor is null ? null : [constructor],
+            callSignatures: function is null ? null : [function]);
+        if (constructor is not null)
+        {
+            view.AliasDisplayName = constructor.DisplayName;
+        }
+
+        return view;
+    }
+
+    private static bool IsObjectAssignableTo(
+        ObjectType source,
+        ObjectType target,
+        HashSet<ComparisonPair> active,
+        out RelationFailure? failure,
+        bool enforceLoneConstructSignature = false)
     {
         failure = null;
         if (source.GenericSymbol is InterfaceSymbol sourceGeneric &&
@@ -6987,6 +7072,12 @@ public static class TypeRelations
 
         if (missingCount > 0)
         {
+            if (!ShouldReportUnmatchedPropertyError(source, target))
+            {
+                failure = Mismatch(source, target);
+                return false;
+            }
+
             var missing = new TsProperty[Math.Min(missingCount, 4)];
             var captured = 0;
             for (var i = 0; i < targetProperties.Count; i++)
@@ -7230,9 +7321,11 @@ public static class TypeRelations
         // Preserve lone construct signatures on generic instantiations through the existing
         // generic-instantiation path; enforcing that pair here exposes contextual-return
         // inference in generic alias arguments. Multi-signature construct relations still run.
-        var checkConstructSignatures = target.ConstructSignatures.Count > 1 ||
-            target.ConstructSignatures.Count == 1 &&
-            (source.ConstructSignatures.Count != 1 || target.GenericSymbol is null);
+        var checkConstructSignatures = enforceLoneConstructSignature
+            ? target.ConstructSignatures.Count > 0
+            : target.ConstructSignatures.Count > 1 ||
+              target.ConstructSignatures.Count == 1 &&
+              (source.ConstructSignatures.Count != 1 || target.GenericSymbol is null);
         if (checkConstructSignatures)
         {
             var sourceConstructSignatures = BindConstructSignaturesForRelation(source.ConstructSignatures, source, bindSourceThis);
@@ -7248,6 +7341,22 @@ public static class TypeRelations
                 failure = constructorFailure;
                 return false;
             }
+        }
+
+        return true;
+    }
+
+    private static bool ShouldReportUnmatchedPropertyError(ObjectType source, ObjectType target)
+    {
+        // Provenance: pinned internal/checker/relater.go shouldReportUnmatchedPropertyError.
+        // A callable/constructable source with no own properties reports only the outer
+        // mismatch unless the target requires the same kind of signature.
+        var hasCallSignatures = source.CallSignatures.Count > 0;
+        var hasConstructSignatures = source.ConstructSignatures.Count > 0;
+        if ((hasCallSignatures || hasConstructSignatures) && source.Properties.Count == 0)
+        {
+            return hasCallSignatures && target.CallSignatures.Count > 0 ||
+                hasConstructSignatures && target.ConstructSignatures.Count > 0;
         }
 
         return true;
@@ -8279,12 +8388,66 @@ public static class TypeRelations
     private static bool TryGetFunctionLikeSyntheticPropertyType(
         ObjectType source,
         string propertyName,
+        out TsType propertyType) =>
+        TryGetFunctionLikeSyntheticPropertyType(
+            source.CallSignatures.Count > 0,
+            source.ConstructSignatures.Count > 0,
+            source.ConstructSignatures.Count > 0 ? source.ConstructSignatures[0].InstanceType : null,
+            propertyName,
+            out propertyType);
+
+    private static bool TryGetFunctionLikeSyntheticPropertyTypeForRelation(
+        TsType source,
+        string propertyName,
         out TsType propertyType)
     {
-        if (source.CallSignatures.Count == 0 && source.ConstructSignatures.Count == 0)
+        switch (source)
+        {
+            case FunctionType:
+                return TryGetFunctionLikeSyntheticPropertyType(
+                    hasCallSignatures: true,
+                    hasConstructSignatures: false,
+                    constructPrototypeType: null,
+                    propertyName,
+                    out propertyType);
+            case ConstructorType constructor:
+                return TryGetFunctionLikeSyntheticPropertyType(
+                    hasCallSignatures: false,
+                    hasConstructSignatures: true,
+                    constructor.InstanceType,
+                    propertyName,
+                    out propertyType);
+            case ObjectType sourceObject when sourceObject.CallSignatures.Count > 0 || sourceObject.ConstructSignatures.Count > 0:
+                return TryGetFunctionLikeSyntheticPropertyType(sourceObject, propertyName, out propertyType);
+            default:
+                propertyType = PrimitiveType.Any;
+                return false;
+        }
+    }
+
+    private static bool TryGetFunctionLikeSyntheticPropertyType(
+        bool hasCallSignatures,
+        bool hasConstructSignatures,
+        TsType? constructPrototypeType,
+        string propertyName,
+        out TsType propertyType)
+    {
+        if (!hasCallSignatures && !hasConstructSignatures)
         {
             propertyType = PrimitiveType.Any;
             return false;
+        }
+
+        if (hasConstructSignatures && propertyName == "prototype")
+        {
+            propertyType = constructPrototypeType ?? PrimitiveType.Any;
+            return true;
+        }
+
+        if (t_functionLikePropertyResolver?.Invoke(hasCallSignatures, hasConstructSignatures, propertyName) is { } resolvedPropertyType)
+        {
+            propertyType = resolvedPropertyType;
+            return true;
         }
 
         switch (propertyName)
@@ -8294,9 +8457,6 @@ public static class TypeRelations
                 return true;
             case "length":
                 propertyType = PrimitiveType.Number;
-                return true;
-            case "prototype" when source.ConstructSignatures.Count > 0:
-                propertyType = source.ConstructSignatures[0].InstanceType;
                 return true;
             default:
                 propertyType = PrimitiveType.Any;
