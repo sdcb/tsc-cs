@@ -239,6 +239,11 @@ public sealed partial class Checker
 
     internal TypeResolver Resolver => _resolver;
 
+    internal void EnsureProgramGlobalScope()
+    {
+        _ = GetProgramGlobalScope();
+    }
+
     /// <summary>
     /// Set by Compilation before the module check loop. Modules that Compilation intentionally
     /// skips (syntax errors, skipped declaration files, option errors) must never be checked

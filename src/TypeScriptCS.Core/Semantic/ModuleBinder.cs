@@ -691,6 +691,14 @@ internal sealed class ModuleLinkContext
             binder.BindImports();
         }
 
+        // Ambient module blocks can reference global/script namespaces from the files that
+        // contribute them. Ensure the shared program scope is available before export= and
+        // declaration annotations are resolved in a synthetic ambient module binder.
+        if (binders.Count > 0)
+        {
+            binders[0].Module.Checker?.EnsureProgramGlobalScope();
+        }
+
         foreach (var binder in binders)
         {
             binder.BindExports();
@@ -3651,9 +3659,11 @@ internal sealed partial class ModuleBinder
         PropagateOuterScopeToNestedNamespaces();
         if (NamespacePath.Count > 0)
         {
+            var exportedScope = CreateExportedNamespaceScope(NamespacePath[^1]);
             _resolver.RegisterExportedNamespaceScope(
                 NamespacePath,
-                CreateExportedNamespaceScope(NamespacePath[^1]));
+                exportedScope);
+            RegisterNestedExportedNamespaceScopes(this, NamespacePath, exportedScope);
         }
 
         if (_nestedNamespaceBinders is not null)
@@ -3662,6 +3672,37 @@ internal sealed partial class ModuleBinder
             {
                 nested.BindExports();
             }
+        }
+    }
+
+    private void RegisterNestedExportedNamespaceScopes(
+        ModuleBinder binder,
+        IReadOnlyList<string> parentPath,
+        NamespaceScope parentExportedScope)
+    {
+        if (binder._nestedNamespaceBindersByName is null)
+        {
+            return;
+        }
+
+        foreach (var pair in binder._nestedNamespaceBindersByName)
+        {
+            if (!parentExportedScope.ExportedValues.ContainsKey(pair.Key) &&
+                !parentExportedScope.ExportedTypes.ContainsKey(pair.Key))
+            {
+                continue;
+            }
+
+            var childPath = new string[parentPath.Count + 1];
+            for (var i = 0; i < parentPath.Count; i++)
+            {
+                childPath[i] = parentPath[i];
+            }
+
+            childPath[^1] = pair.Key;
+            var childScope = pair.Value.CreateExportedNamespaceScope(pair.Key);
+            _resolver.RegisterExportedNamespaceScope(childPath, childScope);
+            RegisterNestedExportedNamespaceScopes(pair.Value, childPath, childScope);
         }
     }
 
