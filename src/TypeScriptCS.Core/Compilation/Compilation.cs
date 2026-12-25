@@ -252,8 +252,24 @@ public sealed partial class Compiler
         var externalHelperModuleCache = options.ImportHelpers
             ? new Dictionary<string, SourceModule?>(StringComparer.Ordinal)
             : null;
+        var parallelModuleResults = TryCheckIsolatedModulesInParallel(
+            project,
+            graph,
+            libraries,
+            moduleResolver,
+            externalHelperModuleCache,
+            hasOptionErrors,
+            hasMissingCoreGlobals,
+            syntaxErrorModules,
+            allProjectDiagnostics.Count);
         foreach (var module in graph.Modules)
         {
+            if (parallelModuleResults.TryGetValue(module, out var completedParallelModule))
+            {
+                checkedModules.Add(completedParallelModule);
+                continue;
+            }
+
             if (hasOptionErrors)
             {
                 // tsgo suppresses semantic diagnostics when configuration validation fails, but
@@ -303,14 +319,13 @@ public sealed partial class Compiler
             }
             else
             {
-                semantics = module.Checker.Check();
-                ReportExternalHelperDiagnostics(
+                checkedModules.Add(CheckNormalModule(
                     module,
                     project,
-                    graph.Context,
+                    graph,
                     moduleResolver,
-                    externalHelperModuleCache);
-                module.Diagnostics.SortAndDeduplicate();
+                    externalHelperModuleCache));
+                continue;
             }
             module.Diagnostics.SortAndDeduplicate();
             module.Diagnostics.RemoveSuppressedByComments(module.Source);
@@ -848,6 +863,298 @@ public sealed partial class Compiler
 
         return false;
     }
+
+    private static (
+        SourceModule Module,
+        SemanticModel Semantics,
+        DiagnosticBag Diagnostics) CheckNormalModule(
+        SourceModule module,
+        CompilerProject project,
+        ModuleGraph graph,
+        ModuleResolver moduleResolver,
+        Dictionary<string, SourceModule?>? externalHelperModuleCache)
+    {
+        var semantics = module.Checker.Check();
+        ReportExternalHelperDiagnostics(
+            module,
+            project,
+            graph.Context,
+            moduleResolver,
+            externalHelperModuleCache);
+        module.Diagnostics.SortAndDeduplicate();
+        module.Diagnostics.RemoveSuppressedByComments(module.Source);
+        return (module, semantics, module.Diagnostics);
+    }
+
+    /// <summary>
+    /// Conservatively finds independent data modules that only touch per-module symbols and
+    /// keyword types. All shared checker state is prepared on this thread first, and every
+    /// other module in the program keeps the existing sequential path and source order.
+    /// </summary>
+    private static Dictionary<
+        SourceModule,
+        (SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)> TryCheckIsolatedModulesInParallel(
+        CompilerProject project,
+        ModuleGraph graph,
+        BundledLibraryLoader libraries,
+        ModuleResolver moduleResolver,
+        Dictionary<string, SourceModule?>? externalHelperModuleCache,
+        bool hasOptionErrors,
+        bool hasMissingCoreGlobals,
+        IReadOnlySet<SourceModule> syntaxErrorModules,
+        int projectDiagnosticCount)
+    {
+        var results = new Dictionary<
+            SourceModule,
+            (SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(
+            ReferenceEqualityComparer.Instance);
+        if (hasOptionErrors ||
+            hasMissingCoreGlobals ||
+            projectDiagnosticCount != 0 ||
+            syntaxErrorModules.Count != 0 ||
+            project.Options.NoLib ||
+            project.Options.ImportHelpers ||
+            graph.Modules.Count < 3 ||
+            Environment.ProcessorCount <= 1 ||
+            graph.Context.AmbientModules.Count != 0)
+        {
+            return results;
+        }
+
+        var pathComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var incomingPaths = new HashSet<string>(pathComparer);
+        foreach (var module in graph.Modules)
+        {
+            if (module.IsDeclarationFile ||
+                module.IsJsonFile ||
+                module.IsGeneratedLibrary ||
+                module.IsAmbientContext ||
+                !module.Syntax.IsExternalModule ||
+                !module.FilePath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+                module.Diagnostics.HasErrors ||
+                module.Source.Memory.Span.IndexOf("///"u8) >= 0 ||
+                module.Syntax.Statements.Any(static statement => statement is ModuleDeclarationSyntax))
+            {
+                return results;
+            }
+
+            foreach (var edge in module.Edges.Values)
+            {
+                if (edge.Resolution is { } resolution)
+                {
+                    incomingPaths.Add(resolution.FilePath);
+                }
+            }
+        }
+
+        var eligibleModules = new List<SourceModule>(graph.Modules.Count);
+        foreach (var module in graph.Modules)
+        {
+            if (module.Edges.Count != 0 ||
+                module.Imports.Count != 0 ||
+                module.Diagnostics.Count != 0 ||
+                incomingPaths.Contains(module.FilePath) ||
+                !IsParallelEligibleIsolatedModule(module.Syntax))
+            {
+                continue;
+            }
+
+            eligibleModules.Add(module);
+        }
+
+        if (eligibleModules.Count < 3)
+        {
+            return results;
+        }
+
+        Checker.PrepareForParallelModuleChecking();
+        var loadedLibraryCountBeforeWarmup = libraries.LoadedFileNames.Count;
+        var firstModule = eligibleModules[0];
+        results[firstModule] = CheckNormalModule(
+            firstModule,
+            project,
+            graph,
+            moduleResolver,
+            externalHelperModuleCache);
+        if (libraries.LoadedFileNames.Count != loadedLibraryCountBeforeWarmup)
+        {
+            // The warmup module unexpectedly touched the mutable bundled-library cache.
+            // Leave every remaining module on the sequential path.
+            return results;
+        }
+
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, eligibleModules.Count - 1),
+        };
+        var parallelResults = new (
+            SourceModule Module,
+            SemanticModel Semantics,
+            DiagnosticBag Diagnostics)?[eligibleModules.Count];
+        Parallel.For(
+            1,
+            eligibleModules.Count,
+            parallelOptions,
+            offset =>
+            {
+                var module = eligibleModules[offset];
+                BundledLibraryLoader.EnterParallelReadOnlyCheck();
+                try
+                {
+                    parallelResults[offset] = CheckNormalModule(
+                        module,
+                        project,
+                        graph,
+                        moduleResolver,
+                        externalHelperModuleCache);
+                }
+                finally
+                {
+                    BundledLibraryLoader.ExitParallelReadOnlyCheck();
+                }
+            });
+        for (var offset = 1; offset < eligibleModules.Count; offset++)
+        {
+            var completed = parallelResults[offset]!.Value;
+            results[completed.Module] = completed;
+        }
+
+        return results;
+    }
+
+    private static bool IsParallelEligibleIsolatedModule(SourceFileSyntax syntax)
+    {
+        if (!syntax.IsExternalModule)
+        {
+            return false;
+        }
+
+        var declaredTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var statement in syntax.Statements)
+        {
+            if (statement.HasDecorators)
+            {
+                return false;
+            }
+
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax declaration
+                    when HasOnlyExportModifier(declaration.Modifiers) &&
+                         declaration.TypeParameters.Count == 0 &&
+                         declaration.Extends.Count == 0:
+                    if (!declaredTypes.Add(declaration.Name.Value))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case VariableStatementSyntax variableStatement
+                    when HasOnlyExportModifier(variableStatement.Modifiers) &&
+                         variableStatement.DeclarationList.DeclarationKind == SyntaxKind.ConstKeyword:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        foreach (var statement in syntax.Statements)
+        {
+            switch (statement)
+            {
+                case InterfaceDeclarationSyntax declaration:
+                    foreach (var member in declaration.Members)
+                    {
+                        if (member is not PropertySignatureSyntax
+                            {
+                                HasDecorators: false,
+                                Name: IdentifierNameSyntax,
+                                IsOptional: false,
+                                Type: { } propertyType,
+                            } property ||
+                            (property.Modifiers & ~SyntaxModifiers.Readonly) != SyntaxModifiers.None ||
+                            !IsParallelSafeType(propertyType, declaredTypes))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                case VariableStatementSyntax variableStatement:
+                    foreach (var variable in variableStatement.DeclarationList.Declarations)
+                    {
+                        if (variable.Name is not IdentifierNameSyntax ||
+                            variable.HasExclamation ||
+                            variable.Initializer is null ||
+                            (variable.Type is not null && !IsParallelSafeType(variable.Type, declaredTypes)) ||
+                            !IsParallelSafeInitializer(variable.Initializer))
+                        {
+                            return false;
+                        }
+                    }
+
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasOnlyExportModifier(SyntaxModifiers modifiers) =>
+        (modifiers & ~SyntaxModifiers.Export) == SyntaxModifiers.None;
+
+    private static bool IsParallelSafeType(TypeSyntax type, IReadOnlySet<string> declaredTypes) =>
+        type switch
+        {
+            KeywordTypeSyntax => true,
+            ArrayTypeSyntax { OperatorKeyword: null } array =>
+                IsParallelSafeType(array.ElementType, declaredTypes),
+            TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: ArrayTypeSyntax array } =>
+                IsParallelSafeType(array.ElementType, declaredTypes),
+            TypeReferenceSyntax { TypeName: IdentifierNameSyntax name, TypeArguments.Count: 0 } =>
+                declaredTypes.Contains(name.Value),
+            ParenthesizedTypeSyntax parenthesized =>
+                IsParallelSafeType(parenthesized.Type, declaredTypes),
+            _ => false,
+        };
+
+    private static bool IsParallelSafeInitializer(ExpressionSyntax expression) =>
+        expression switch
+        {
+            LiteralExpressionSyntax literal => literal.Kind is
+                SyntaxKind.StringLiteralExpression or
+                SyntaxKind.NoSubstitutionTemplateLiteral or
+                SyntaxKind.NumericLiteralExpression or
+                SyntaxKind.BigIntLiteralExpression or
+                SyntaxKind.TrueLiteralExpression or
+                SyntaxKind.FalseLiteralExpression or
+                SyntaxKind.NullLiteralExpression,
+            ArrayLiteralExpressionSyntax array =>
+                array.Elements.All(IsParallelSafeInitializer),
+            ObjectLiteralExpressionSyntax objectLiteral =>
+                objectLiteral.Properties.All(static property =>
+                    property is PropertyAssignmentSyntax
+                    {
+                        HasDecorators: false,
+                        Name: IdentifierNameSyntax or LiteralNameSyntax,
+                        Initializer: { } initializer,
+                    } assignment && IsParallelSafeInitializer(initializer)),
+            ParenthesizedExpressionSyntax parenthesized =>
+                IsParallelSafeInitializer(parenthesized.Expression),
+            PrefixUnaryExpressionSyntax
+            {
+                OperatorToken: SyntaxKind.PlusToken or SyntaxKind.MinusToken,
+                Operand: LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.NumericLiteralExpression or SyntaxKind.BigIntLiteralExpression,
+                },
+            } => true,
+            _ => false,
+        };
 
     private static bool EmitFiles(CompilerProject project, IReadOnlyList<FileCompilation> files, List<string> emitted)
     {

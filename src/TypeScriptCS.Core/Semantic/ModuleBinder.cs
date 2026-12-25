@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TypeScriptCS.Compilation;
@@ -357,6 +358,100 @@ internal static class ModuleScopeVarScanner
     }
 }
 
+public sealed partial class Checker
+{
+    private static readonly object ParallelPreparationLock = new();
+
+    /// <summary>
+    /// Initializes the small set of process-wide checker types that can be observed by an
+    /// isolated module. Compilation only calls this after proving that no program globals,
+    /// cross-module edges, or bundled-library lookups are reachable from the parallel batch.
+    /// </summary>
+    internal static void PrepareForParallelModuleChecking()
+    {
+        lock (ParallelPreparationLock)
+        {
+            var primitives = new[]
+            {
+                PrimitiveType.Any,
+                PrimitiveType.Unknown,
+                PrimitiveType.Number,
+                PrimitiveType.String,
+                PrimitiveType.Boolean,
+                PrimitiveType.Void,
+                PrimitiveType.Undefined,
+                PrimitiveType.Null,
+                PrimitiveType.Never,
+                PrimitiveType.BigInt,
+                PrimitiveType.Symbol,
+                PrimitiveType.Object,
+            };
+            foreach (var primitive in primitives)
+            {
+                _ = primitive.EnsureIdentityHashCode();
+            }
+
+            _ = ErrorType.Instance.EnsureIdentityHashCode();
+            _ = InferenceContextPlaceholder.EnsureIdentityHashCode();
+            _ = ContextSensitivePlaceholderType.Instance.EnsureIdentityHashCode();
+            _ = TypeResolver.ThisType.EnsureIdentityHashCode();
+            _ = NumberOrBigIntType.EnsureIdentityHashCode();
+            _ = AnyReadonlyArrayType.EnsureIdentityHashCode();
+            _ = BooleanTrueLiteral.EnsureIdentityHashCode();
+            _ = BooleanFalseLiteral.EnsureIdentityHashCode();
+            _ = FlowEmptyObjectType.EnsureIdentityHashCode();
+            _ = FlowEmptyObjectType.Properties;
+            _ = FlowEmptyObjectType.IndexSignatures;
+            _ = FlowEmptyObjectType.CallSignatures;
+            _ = FlowEmptyObjectType.ConstructSignatures;
+            _ = TypeRelations.IsAssignableTo(
+                FlowEmptyObjectType,
+                new ObjectType("__parallel_warmup_target__"));
+
+            // Primitive apparent types are shared ObjectTypes with lazy member caches. Warm
+            // each member once while single-threaded so isolated modules only perform reads.
+            var warmPropertyNames = new[]
+            {
+                "length", "toString", "valueOf", "charAt", "charCodeAt", "concat",
+                "indexOf", "lastIndexOf", "localeCompare", "slice", "substring", "substr",
+                "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase", "trim",
+                "trimStart", "trimEnd", "repeat", "startsWith", "endsWith", "includes", "replace",
+                "split", "at", "toFixed", "toExponential", "toPrecision", "toLocaleString",
+                "description",
+            };
+            var dummy = new ObjectType("__parallel_warmup_value__", static () => []);
+            var targets = new ObjectType[warmPropertyNames.Length];
+            for (var i = 0; i < warmPropertyNames.Length; i++)
+            {
+                var name = warmPropertyNames[i];
+                targets[i] = new ObjectType(
+                    "__parallel_warmup_target__",
+                    () => [new TsProperty(name, dummy, IsOptional: true, IsReadonly: false)]);
+            }
+
+            foreach (var primitive in new[]
+                     {
+                         PrimitiveType.String,
+                         PrimitiveType.Number,
+                         PrimitiveType.Boolean,
+                         PrimitiveType.BigInt,
+                         PrimitiveType.Symbol,
+                     })
+            {
+                // A target named Function forces relation probing to materialize the
+                // apparent object's call and construct signature caches as well.
+                _ = TypeRelations.IsAssignableTo(
+                    primitive,
+                    new ObjectType("Function", propertyResolver: static () => []));
+                foreach (var target in targets)
+                {
+                    _ = TypeRelations.IsAssignableTo(primitive, target);
+                }
+            }
+        }
+    }
+}
+
 internal sealed class ModuleLinkContext
 {
     private readonly Dictionary<string, SourceModule> _modules;
@@ -365,7 +460,7 @@ internal sealed class ModuleLinkContext
     private readonly Dictionary<string, SourceModule> _ambientModules = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SourceModule> _ambientPatternModules = new(StringComparer.Ordinal);
     private readonly List<SourceModule> _ambientModuleSources = [];
-    private readonly Dictionary<ExportLookupKey, ExportLookupResult> _exportLookupCache = new();
+    private readonly ConcurrentDictionary<ExportLookupKey, ExportLookupResult> _exportLookupCache = new();
     private bool _exportLookupCacheEnabled;
 
     [ThreadStatic]

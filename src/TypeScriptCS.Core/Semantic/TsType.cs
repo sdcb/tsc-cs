@@ -22,22 +22,33 @@ public abstract class TsType
 
     internal string? InstantiationKeyCache { get; set; }
 
-    // Lazily assigned identity hash for reference-keyed caches (zero means unassigned).
+    // Lazily assigned atomic identity hash for reference-keyed caches (zero means unassigned).
     internal int IdentityHashCode;
 
     private static int s_nextIdentityHashCode;
 
     internal int EnsureIdentityHashCode()
     {
-        var hash = IdentityHashCode;
+        var hash = System.Threading.Volatile.Read(ref IdentityHashCode);
         if (hash != 0)
         {
             return hash;
         }
 
-        hash = System.Threading.Interlocked.Increment(ref s_nextIdentityHashCode);
-        IdentityHashCode = hash;
-        return hash;
+        while (true)
+        {
+            var candidate = System.Threading.Interlocked.Increment(ref s_nextIdentityHashCode);
+            if (candidate == 0)
+            {
+                continue;
+            }
+
+            var existing = System.Threading.Interlocked.CompareExchange(
+                ref IdentityHashCode,
+                candidate,
+                0);
+            return existing == 0 ? candidate : existing;
+        }
     }
 
     public abstract string DisplayName { get; }

@@ -17,7 +17,26 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 {
     private readonly IReadOnlyList<string> _additionalLibs = additionalLibs ?? [];
 
+    // Parallel checker workers are only admitted for modules that cannot resolve any
+    // bundled-library symbol. Keep that invariant explicit so an eligibility regression
+    // fails deterministically instead of racing the loader's lazy declaration caches.
+    [ThreadStatic]
+    private static int t_parallelReadOnlyCheckCount;
+
     internal CompilerOptions Options => options;
+
+    internal static void EnterParallelReadOnlyCheck() => t_parallelReadOnlyCheckCount++;
+
+    internal static void ExitParallelReadOnlyCheck() => t_parallelReadOnlyCheckCount--;
+
+    private static void ThrowIfInParallelReadOnlyCheck()
+    {
+        if (t_parallelReadOnlyCheckCount != 0)
+        {
+            throw new InvalidOperationException(
+                "A parallel-eligible module attempted to access bundled library state.");
+        }
+    }
 
     private static readonly Regex ReferenceLibPattern = new(
         "///\\s*<reference\\s+lib\\s*=\\s*\"(?<name>[^\"]+)\"\\s*/>",
@@ -43,6 +62,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     internal void AddProgramType(TypeSymbol symbol)
     {
+        ThrowIfInParallelReadOnlyCheck();
         if (!_programTypes.TryGetValue(symbol.Name, out var symbols))
         {
             symbols = [];
@@ -59,11 +79,15 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         }
     }
 
-    internal void AddProgramValue(ValueSymbol symbol) =>
+    internal void AddProgramValue(ValueSymbol symbol)
+    {
+        ThrowIfInParallelReadOnlyCheck();
         _programValues.TryAdd(symbol.Name, symbol);
+    }
 
     internal void MergeProgramNamespace(string name, NamespaceScope source)
     {
+        ThrowIfInParallelReadOnlyCheck();
         _mergedNamespaceScopes.Remove(name);
         if (!_programNamespaceScopes.TryGetValue(name, out var target))
         {
@@ -92,11 +116,15 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
         }
     }
 
-    internal NamespaceScope? GetProgramNamespaceScope(string name) =>
-        _programNamespaceScopes.GetValueOrDefault(name);
+    internal NamespaceScope? GetProgramNamespaceScope(string name)
+    {
+        ThrowIfInParallelReadOnlyCheck();
+        return _programNamespaceScopes.GetValueOrDefault(name);
+    }
 
     internal NamespaceScope? GetNamespaceScope(string name)
     {
+        ThrowIfInParallelReadOnlyCheck();
         EnsureCandidatesLoaded(name);
         if (_mergedNamespaceScopes.TryGetValue(name, out var cached))
         {
@@ -133,6 +161,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     public bool TryGetType(string name, out TypeSymbol symbol)
     {
+        ThrowIfInParallelReadOnlyCheck();
         EnsureCandidatesLoaded(name);
         MergeLoadedInterfaces(name);
         if (_mergedTypes.TryGetValue(name, out symbol!))
@@ -160,6 +189,7 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
 
     public bool TryGetValue(string name, out ValueSymbol symbol)
     {
+        ThrowIfInParallelReadOnlyCheck();
         EnsureCandidatesLoaded(name);
         MergeLoadedInterfaces(name);
         if (_mergedNamespaceValues.TryGetValue(name, out symbol!))
