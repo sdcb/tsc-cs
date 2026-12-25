@@ -33,6 +33,8 @@ introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs`
 The public `v0.3.0` release packages the wave 0017 snapshot (`e19b8cf`) and moves release
 archives, executables and the .NET tool command to `tscs` while keeping the package IDs
 unchanged.
+The public `v0.3.1` release packages the wave 0018 performance snapshot (`73f5ca6`) and keeps
+the `tscs` naming and package IDs unchanged.
 
 ## Experiment records (chronological)
 
