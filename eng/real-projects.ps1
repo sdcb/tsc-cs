@@ -2,7 +2,7 @@
 param(
     [ValidateSet('freeze', 'verify', 'run')]
     [string]$Mode = 'verify',
-    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4', '20261225-r5')]
+    [ValidateSet('20261223', '20261224', '20261224-r2', '20261224-r3', '20261224-r4', '20261225-r5', '20261225-r6')]
     [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
     [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
@@ -55,6 +55,79 @@ function Get-TreeDigest([object[]]$Entries) {
 }
 
 function Get-FrozenProjectSpecs {
+    if ($Batch -eq '20261225-r6') {
+        return @(
+            [ordered]@{
+                id = 'vue'
+                repoUrl = 'https://github.com/vuejs/core.git'
+                tag = 'v3.5.48'
+                commit = '66fe123e2cf87e5e9ee752e0d90af2494ca3048c'
+                checkoutDirectory = 'vue'
+                rationale = 'Framework monorepo subset built from source (shared, reactivity, runtime-core, compiler-core): strict TypeScript, path-mapped internal packages, conditional/mapped/template-literal types, AST transforms, and runtime core without DOM.'
+                externalDependencies = [ordered]@{
+                    '@babel/parser' = '7.29.21'
+                    '@babel/types' = '7.29.20'
+                    '@types/node' = '26.6.12'
+                    entities = '7.0.1'
+                    'estree-walker' = '2.0.2'
+                    'source-map-js' = '1.3.0'
+                }
+                configs = [ordered]@{
+                    check = 'configs/vue/check.tsconfig.json'
+                    emit = 'configs/vue/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'hono'
+                repoUrl = 'https://github.com/honojs/hono.git'
+                tag = 'v5.0.5'
+                commit = '10314ab3bf8d90105a520dda1090aebeafc322e8'
+                checkoutDirectory = 'hono'
+                rationale = 'Web-standards Node/edge framework with 157 strict TypeScript source modules: generic route inference, middleware composition, JSX runtime, validators, and Node core module references.'
+                externalDependencies = [ordered]@{
+                    '@types/node' = '24.19.5'
+                }
+                configs = [ordered]@{
+                    check = 'configs/hono/check.tsconfig.json'
+                    emit = 'configs/hono/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'routing-controllers'
+                repoUrl = 'https://github.com/typestack/routing-controllers.git'
+                tag = 'v0.11.3'
+                commit = '4cb8880050baeb40c0f96e019db5f4566be86baa'
+                checkoutDirectory = 'routing-controllers'
+                rationale = 'Decorator-heavy TypeScript controller framework: 107 production source modules using experimental decorators, emitDecoratorMetadata, class-transformer/class-validator declarations, CommonJS emit, and Node core APIs.'
+                externalDependencies = [ordered]@{
+                    '@types/node' = '16.18.126'
+                    'class-transformer' = '0.5.1'
+                    'class-validator' = '0.14.4'
+                    cookie = '1.1.1'
+                    glob = '11.1.0'
+                    'reflect-metadata' = '0.2.2'
+                    'template-url' = '1.0.0'
+                }
+                configs = [ordered]@{
+                    check = 'configs/routing-controllers/check.tsconfig.json'
+                    emit = 'configs/routing-controllers/emit.tsconfig.json'
+                }
+            }
+            [ordered]@{
+                id = 'ts-essentials'
+                repoUrl = 'https://github.com/ts-essentials/ts-essentials.git'
+                tag = 'v9.4.2'
+                commit = '8e625d9f554fe2607e5cf53706bdf23301643247'
+                checkoutDirectory = 'ts-essentials'
+                rationale = 'Pure type-level library with 73 modules: deep mapped/conditional/tuple transformations, opaque types, strict omit/pick helpers, and declaration compilation without runtime dependencies.'
+                configs = [ordered]@{
+                    check = 'configs/ts-essentials/check.tsconfig.json'
+                    emit = 'configs/ts-essentials/emit.tsconfig.json'
+                }
+            }
+        )
+    }
+
     if ($Batch -eq '20261225-r5') {
         return @(
             [ordered]@{
@@ -365,6 +438,55 @@ function Get-SelectedSourcePaths([string]$CheckoutRoot, [string]$ProjectId) {
     }
 
     switch ($ProjectId) {
+        'vue' {
+            $paths.Add('packages/global.d.ts')
+            foreach ($packageName in @('shared', 'reactivity', 'runtime-core', 'compiler-core')) {
+                $paths.Add("packages/$packageName/package.json")
+                $packageSource = Join-Path $CheckoutRoot "packages\$packageName\src"
+                Get-ChildItem -LiteralPath $packageSource -Recurse -File -Filter '*.ts' | ForEach-Object {
+                    $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                    if ($relative -notmatch '(^|/)__tests__/' -and $relative -notmatch '\.spec\.ts$') {
+                        $paths.Add($relative)
+                    }
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'hono' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -File -Include '*.ts', '*.mts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '\.test\.tsx?$') {
+                    $paths.Add($relative)
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'routing-controllers' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'src') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $relative = [IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/')
+                if ($relative -notmatch '^src/test/' -and $relative -notmatch '\.spec\.ts$') {
+                    $paths.Add($relative)
+                }
+            }
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'node_modules') -Directory | Where-Object { $_.Name -ne '.bin' } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+                }
+            }
+        }
+        'ts-essentials' {
+            Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'lib') -Recurse -File -Filter '*.ts' | ForEach-Object {
+                $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))
+            }
+        }
         'ky' {
             Get-ChildItem -LiteralPath (Join-Path $CheckoutRoot 'source') -Recurse -File -Filter '*.ts' | ForEach-Object {
                 $paths.Add([IO.Path]::GetRelativePath($CheckoutRoot, $_.FullName).Replace('\', '/'))

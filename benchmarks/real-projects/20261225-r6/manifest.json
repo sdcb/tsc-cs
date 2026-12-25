@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "name": "ten-hour-real-projects-20261225-r6",
+  "frozenAtUtc": "2026-12-25T05:32:13.2961837+00:00",
+  "toolchain": {
+    "dotnetSdk": "11.0.101",
+    "dotnetRuntime": "Microsoft.NETCore.App 11.0.1 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App]",
+    "typescriptGoCommit": "89d5d5b2849a0db0957065889ca58536fa6d2e4a",
+    "typescriptSubmoduleCommit": "5848bc5157b22ff7f4e3369f4645a514a433b15f",
+    "goOracleToolchain": "go1.26.3 (from upstream.lock.json)"
+  },
+  "projects": [
+    {
+      "id": "vue",
+      "repoUrl": "https://github.com/vuejs/core.git",
+      "tag": "v3.5.48",
+      "commit": "66fe123e2cf87e5e9ee752e0d90af2494ca3048c",
+      "checkoutDirectory": "vue",
+      "rationale": "Framework monorepo subset built from source (shared, reactivity, runtime-core, compiler-core): strict TypeScript, path-mapped internal packages, conditional/mapped/template-literal types, AST transforms, and runtime core without DOM.",
+      "materializedDirectory": "artifacts/real-projects/vue",
+      "sourceManifest": "sources/vue.json",
+      "sourceManifestSha256": "059F4B1D7C897007CC1909FE3560E0846267CAE0D4C500C881158D652ACE0711",
+      "fileCount": 614,
+      "totalBytes": 9385731,
+      "treeDigest": "2E7D26355CF66BE102EC1636A20B43F58E950B45CE8CF2E9E5F2474F141080A4",
+      "configs": {
+        "check": {
+          "path": "configs/vue/check.tsconfig.json",
+          "sha256": "C5A7FC52ED207D85555E614D6799ED62ABF1D9A677FD2106BB6F72FD0C8C25B4"
+        },
+        "emit": {
+          "path": "configs/vue/emit.tsconfig.json",
+          "sha256": "84B1485F2995703517BBD36BD097D2944E64B2484502256CADD0C9010942FDCF"
+        }
+      },
+      "externalDependencies": {
+        "@babel/parser": "7.29.21",
+        "@babel/types": "7.29.20",
+        "@types/node": "26.6.12",
+        "entities": "7.0.1",
+        "estree-walker": "2.0.2",
+        "source-map-js": "1.3.0"
+      }
+    },
+    {
+      "id": "hono",
+      "repoUrl": "https://github.com/honojs/hono.git",
+      "tag": "v5.0.5",
+      "commit": "10314ab3bf8d90105a520dda1090aebeafc322e8",
+      "checkoutDirectory": "hono",
+      "rationale": "Web-standards Node/edge framework with 157 strict TypeScript source modules: generic route inference, middleware composition, JSX runtime, validators, and Node core module references.",
+      "materializedDirectory": "artifacts/real-projects/hono",
+      "sourceManifest": "sources/hono.json",
+      "sourceManifestSha256": "0A3DEE629D89D6C52BC2790EDF257B5B5C9FD367E488DFC0DBF6507B37049682",
+      "fileCount": 280,
+      "totalBytes": 3553115,
+      "treeDigest": "5A56FFCBE90D3ED5B4A198500D6DEED96A3BB0826467FF1EF1F3E0C9C20781FC",
+      "configs": {
+        "check": {
+          "path": "configs/hono/check.tsconfig.json",
+          "sha256": "763E640BBA81E83D1F3E4FD413E472F66D16F7E49E014F9C5691F76F24066BB5"
+        },
+        "emit": {
+          "path": "configs/hono/emit.tsconfig.json",
+          "sha256": "C6A76D3BECD115848CE1935EEB7304C2A488FB9703F067DA1369758199A24550"
+        }
+      },
+      "externalDependencies": {
+        "@types/node": "24.19.5"
+      }
+    },
+    {
+      "id": "routing-controllers",
+      "repoUrl": "https://github.com/typestack/routing-controllers.git",
+      "tag": "v0.11.3",
+      "commit": "4cb8880050baeb40c0f96e019db5f4566be86baa",
+      "checkoutDirectory": "routing-controllers",
+      "rationale": "Decorator-heavy TypeScript controller framework: 107 production source modules using experimental decorators, emitDecoratorMetadata, class-transformer/class-validator declarations, CommonJS emit, and Node core APIs.",
+      "materializedDirectory": "artifacts/real-projects/routing-controllers",
+      "sourceManifest": "sources/routing-controllers.json",
+      "sourceManifestSha256": "1DB6EF54AE9F8981ADCEA65E2E7BBF75EC3347CB8DCDFD24A057ABA1DF71461D",
+      "fileCount": 3285,
+      "totalBytes": 25290753,
+      "treeDigest": "7D30A0B5B5AE4C082AC1B34DA3C9B60D872A595422FA455DB9826056AEFB48ED",
+      "configs": {
+        "check": {
+          "path": "configs/routing-controllers/check.tsconfig.json",
+          "sha256": "212050A9C3222E10E8DC955ED1DD0CCF4128C8775B60E3DC913AFFDB9F7ECC12"
+        },
+        "emit": {
+          "path": "configs/routing-controllers/emit.tsconfig.json",
+          "sha256": "8ED8BC357372845A2AA05A92D717EDCA62A69D69BD11D488BC955204FBE8E252"
+        }
+      },
+      "externalDependencies": {
+        "@types/node": "16.18.126",
+        "class-transformer": "0.5.1",
+        "class-validator": "0.14.4",
+        "cookie": "1.1.1",
+        "glob": "11.1.0",
+        "reflect-metadata": "0.2.2",
+        "template-url": "1.0.0"
+      }
+    },
+    {
+      "id": "ts-essentials",
+      "repoUrl": "https://github.com/ts-essentials/ts-essentials.git",
+      "tag": "v9.4.2",
+      "commit": "8e625d9f554fe2607e5cf53706bdf23301643247",
+      "checkoutDirectory": "ts-essentials",
+      "rationale": "Pure type-level library with 73 modules: deep mapped/conditional/tuple transformations, opaque types, strict omit/pick helpers, and declaration compilation without runtime dependencies.",
+      "materializedDirectory": "artifacts/real-projects/ts-essentials",
+      "sourceManifest": "sources/ts-essentials.json",
+      "sourceManifestSha256": "DBB63D99B22A68E41F0EB37AC23D8B100B15ABC909EC7FB15DCDD30587D594D4",
+      "fileCount": 74,
+      "totalBytes": 29907,
+      "treeDigest": "0E1DEA1A91B3003AB8E775C039EADD310B0B78591CADB24EF179DE3C970BF3A3",
+      "configs": {
+        "check": {
+          "path": "configs/ts-essentials/check.tsconfig.json",
+          "sha256": "6F58F88645B7B0F7052B9222FA94D2FD6B49DF7D22CFE23E58E82CAAE5409026"
+        },
+        "emit": {
+          "path": "configs/ts-essentials/emit.tsconfig.json",
+          "sha256": "C2DF307AAFD72A8AC5B6F1A8417482F00D15AB05D4A1274C46C9C13EBB0F4354"
+        }
+      }
+    }
+  ]
+}

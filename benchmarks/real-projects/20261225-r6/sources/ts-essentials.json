@@ -1,0 +1,380 @@
+{
+  "schemaVersion": 1,
+  "projectId": "ts-essentials",
+  "commit": "8e625d9f554fe2607e5cf53706bdf23301643247",
+  "fileCount": 74,
+  "totalBytes": 29907,
+  "treeDigest": "0E1DEA1A91B3003AB8E775C039EADD310B0B78591CADB24EF179DE3C970BF3A3",
+  "files": [
+    {
+      "path": "lib/any-array/index.ts",
+      "bytes": 71,
+      "sha256": "36A10C28909E3F34F0ABDC084B4542A1B05E4CA9FEA7172F380A4310B47EC0C2"
+    },
+    {
+      "path": "lib/any-function/index.ts",
+      "bytes": 104,
+      "sha256": "3EEEE431E43640D3F8D3D70F57B52076ED2D17857C3F7B9962AF3A025097335E"
+    },
+    {
+      "path": "lib/any-record.ts",
+      "bytes": 102,
+      "sha256": "F506E0A192C550DC2578D79396D46C55070469833364AA381F29EFDBDD64C7DC"
+    },
+    {
+      "path": "lib/array-or-single/index.ts",
+      "bytes": 50,
+      "sha256": "B4E6A19415FA2199A5FCAF8B4504799036CF27814E15DAC9B46052B908FAD3B2"
+    },
+    {
+      "path": "lib/async-or-sync-type/index.ts",
+      "bytes": 163,
+      "sha256": "028C5478BCA4A8362E385A01F0AE58650D6DE9B63D50299A5D204829E110FA26"
+    },
+    {
+      "path": "lib/async-or-sync/index.ts",
+      "bytes": 59,
+      "sha256": "D829092516EE4B52565DF446E453D662FB33274D0074FDC423806CF7089EDB13"
+    },
+    {
+      "path": "lib/awaited/index.ts",
+      "bytes": 133,
+      "sha256": "E39B9BBCA4D2A0D60680CC9B41BDDD8A2A47A7D8628C54AE577E1AA7CDB84949"
+    },
+    {
+      "path": "lib/buildable/index.ts",
+      "bytes": 164,
+      "sha256": "739CDCE70170595751929AC51A57A62BA190FA6843205BD4B162E1895FA87ABE"
+    },
+    {
+      "path": "lib/built-in/index.ts",
+      "bytes": 114,
+      "sha256": "2FD7AE7BCC2A14BEE8C17E3BFDA4260CEAB7A7BCD0E4E99F84585435E1E68DF1"
+    },
+    {
+      "path": "lib/camel-case/index.ts",
+      "bytes": 2577,
+      "sha256": "1109A9028A5DD769961952F7FB8284EC157B2C78EE61AEA2D46C31D40C691B6E"
+    },
+    {
+      "path": "lib/deep-camel-case-properties/index.ts",
+      "bytes": 222,
+      "sha256": "E9F003867156BAE32C21044E2DDB3437A626D6007A30A547EAFB89AEC6956D21"
+    },
+    {
+      "path": "lib/deep-modify.ts",
+      "bytes": 1218,
+      "sha256": "5E0B4047D12ED99EE964049F627E91632C6D8BA82414182AEF4AA79686B7F823"
+    },
+    {
+      "path": "lib/deep-non-nullable/index.ts",
+      "bytes": 876,
+      "sha256": "4478277E72B23712EC07EC319BDDDC03BEA4307BE4AB7097ABCA7ABE74BAFA95"
+    },
+    {
+      "path": "lib/deep-nullable/index.ts",
+      "bytes": 1513,
+      "sha256": "B464ACAD3203B7A5EB3B71201E5E01DD3D6C884AF6A4EB498C84390259137618"
+    },
+    {
+      "path": "lib/deep-omit/index.ts",
+      "bytes": 2334,
+      "sha256": "20C3D052BF1DE105F7E9F6F9C15A45FF6C755EC50716B572413D001FD08492FC"
+    },
+    {
+      "path": "lib/deep-partial/index.ts",
+      "bytes": 1225,
+      "sha256": "AE6D6F384BBD217559E6B1891A9FDAC6D08FFD865986CDAC90EE5B5AEFC0D8F0"
+    },
+    {
+      "path": "lib/deep-pick/index.ts",
+      "bytes": 2433,
+      "sha256": "DCF23224069F7B855A2CF478B29F86D64E8248907D4E931F0BADB23A5715FF3F"
+    },
+    {
+      "path": "lib/deep-readonly/index.ts",
+      "bytes": 1217,
+      "sha256": "C6AD606C28C2716160E235F7109DA23AE281351B522EA21858ACE7E82F4A6687"
+    },
+    {
+      "path": "lib/deep-required/index.ts",
+      "bytes": 868,
+      "sha256": "BCDE01F6AE7CD39993BF297241949028A18E0F979FD07A9B45769F9FE7110E22"
+    },
+    {
+      "path": "lib/deep-undefinable/index.ts",
+      "bytes": 1579,
+      "sha256": "7DD638313C709E1170312D28255A87895F76D7E622729755C0F47038B86BADCF"
+    },
+    {
+      "path": "lib/deep-writable/index.ts",
+      "bytes": 901,
+      "sha256": "D459719037D9314255DA3E7CC4B8174597B4F4B4C51527982C592FCC022E4B87"
+    },
+    {
+      "path": "lib/dictionary-values/index.ts",
+      "bytes": 56,
+      "sha256": "F62E2D3E5B08F9FA5EACC76709F4A17322732483D62D9C54369CD36E51DBE0FB"
+    },
+    {
+      "path": "lib/dictionary/index.ts",
+      "bytes": 137,
+      "sha256": "58F2476DA8EE580530045506FAD7305F6EB4C7838A72DAC486899B47A1AC658A"
+    },
+    {
+      "path": "lib/element-of/index.ts",
+      "bytes": 111,
+      "sha256": "442073FDD4A01CE14BA3861EA493ACE3FEEB26A24DA62C78E3591E2BD6FC9A02"
+    },
+    {
+      "path": "lib/exact/index.ts",
+      "bytes": 142,
+      "sha256": "265B2C7C9F87412762E1ADABDB851BA6E0717BCA4B43ECC4CA10C69F6F8C1F88"
+    },
+    {
+      "path": "lib/functions/assert/index.ts",
+      "bytes": 192,
+      "sha256": "FE2E22FAFBFA87309642FF16B9A5A6DA098A5FCBD71BEB377217A83D1EB71AAB"
+    },
+    {
+      "path": "lib/functions/create-factory-with-constraint/index.ts",
+      "bytes": 131,
+      "sha256": "EACAEE1471A52DC2DDB431FA3D84449D5CCC9D6158108ECD71FC543A883534F9"
+    },
+    {
+      "path": "lib/functions/is-exact/index.ts",
+      "bytes": 169,
+      "sha256": "2B1BB9ED19959FD870AB90CA48BA9409BE3FB9D906B0AA4B268BC239BC051429"
+    },
+    {
+      "path": "lib/functions/noop/index.ts",
+      "bytes": 52,
+      "sha256": "EBC77F72217DA16F132ABA723987804C9BAF1B773E350F0049BDB44E417C8371"
+    },
+    {
+      "path": "lib/functions/unreachable-case-error/index.ts",
+      "bytes": 132,
+      "sha256": "9C5E23BCB2AC77C73290D014896801C21A8C21907E905098BB53674549E3FB2E"
+    },
+    {
+      "path": "lib/head/index.ts",
+      "bytes": 131,
+      "sha256": "CB58ECB25C26951BD645FE5932046B71633B1C874AC965A3D711A0C32BCB6A39"
+    },
+    {
+      "path": "lib/index.ts",
+      "bytes": 2459,
+      "sha256": "DD5C98EE901778867274046AD934EEC2731BBC67727FD92F541588274C305AB0"
+    },
+    {
+      "path": "lib/is-any/index.ts",
+      "bytes": 152,
+      "sha256": "5E43DEF95DCF56A644D79AD5B09DBF7BD9D43736A1CA6B41F6070A25CA3CBC50"
+    },
+    {
+      "path": "lib/is-equal-considering-writability.ts",
+      "bytes": 495,
+      "sha256": "D0B2BA45FF0424A143C23806EB549D0E465520B08DC36D704D8EF52E9C0FDEB2"
+    },
+    {
+      "path": "lib/is-fully-writable.ts",
+      "bytes": 602,
+      "sha256": "88F982700E8A773E7A5D3DD3694A19FB2D1A4D2035E27D80836CC94A81312183"
+    },
+    {
+      "path": "lib/is-never/index.ts",
+      "bytes": 68,
+      "sha256": "5EE26598A10012EB2E4E1E757A44F10C9771B6F015260F31D61C20AF2B7F75F1"
+    },
+    {
+      "path": "lib/is-tuple/index.ts",
+      "bytes": 104,
+      "sha256": "B2ADEDEDA870AAEBF625A6DBA3E08D9E31ADB08334F7F695E74A7B0267C9DBDB"
+    },
+    {
+      "path": "lib/is-unknown/index.ts",
+      "bytes": 141,
+      "sha256": "1040232673F9EC89BBA0E0772699C5236F2C8A7BD8B5A0437357BB807B6CF8EA"
+    },
+    {
+      "path": "lib/key-of-base/index.ts",
+      "bytes": 36,
+      "sha256": "8FA2D50FFD5BA69069D6A25795DFF377E993E4A22DE75C3FF5D09CFAE6DD5D23"
+    },
+    {
+      "path": "lib/mark-optional/index.ts",
+      "bytes": 139,
+      "sha256": "053A649DC515062CFE90BDE499294D7C918B915CB6ECB3BDC886962B45C97277"
+    },
+    {
+      "path": "lib/mark-readonly/index.ts",
+      "bytes": 140,
+      "sha256": "A0CF955607953A64A1AA3D0BE12FFC67B11ECE7F4A0ACA37AB38112834592BBF"
+    },
+    {
+      "path": "lib/mark-required/index.ts",
+      "bytes": 140,
+      "sha256": "78DFA60ACBF92D18CE379A3DEAB6B7F88302CA42D03746CC736DE0D52EE832AE"
+    },
+    {
+      "path": "lib/mark-writable/index.ts",
+      "bytes": 183,
+      "sha256": "FED32C86C6BA38D51712062ABD0E2E1F4D5EF23286100CC1A82527D0E0C23C98"
+    },
+    {
+      "path": "lib/merge-n/index.ts",
+      "bytes": 269,
+      "sha256": "B9E79A4BEE15622FC33AD11AD082960326AB4C9152258A9D2FAC9B97AF62DAE5"
+    },
+    {
+      "path": "lib/merge/index.ts",
+      "bytes": 79,
+      "sha256": "A9536FE56C02C7B32E89E98086CE5B890A42A7D620BB25528BFBF6A9121C5556"
+    },
+    {
+      "path": "lib/newable/index.ts",
+      "bytes": 80,
+      "sha256": "DAE1F776794012E812A7EFF0AA191F85A42509C22A90181769D6DBF2C06E2BD1"
+    },
+    {
+      "path": "lib/non-empty-array/index.ts",
+      "bytes": 54,
+      "sha256": "34A9C6D84A75437509ABB2E707C88ACF463A8C8F980B02FF7B3173428D113125"
+    },
+    {
+      "path": "lib/non-empty-object/index.ts",
+      "bytes": 147,
+      "sha256": "4244C165308A3E035E618AFE1F629C96BE0EB33CFC5775E661929670A794B522"
+    },
+    {
+      "path": "lib/non-never/index.ts",
+      "bytes": 138,
+      "sha256": "123B1361F20914D48C52E2400856399F7409E70EAAA13E2D7E9F58EFB26405CB"
+    },
+    {
+      "path": "lib/non-undefinable.ts",
+      "bytes": 75,
+      "sha256": "A2A62BE717B1566B2BAFE154F2E82CC9CDB927C854DEBEE80D551842B96FD71B"
+    },
+    {
+      "path": "lib/omit-properties/index.ts",
+      "bytes": 145,
+      "sha256": "7688827481B7D6675B32A56BCD239F778FACAE0BFB88E61ECD2A27D1CE41C88C"
+    },
+    {
+      "path": "lib/opaque/index.ts",
+      "bytes": 362,
+      "sha256": "1AE63C80E87F7E8E697C6B7E749A6B395FDB8EF9F4F122FF5FCBD4AF82B321E1"
+    },
+    {
+      "path": "lib/optional-keys/index.ts",
+      "bytes": 192,
+      "sha256": "9E60F8158435B0F56FA191B6173EBE404C4B1CEF05F379AFED6E56E3ECC62F2A"
+    },
+    {
+      "path": "lib/pick-keys-by-value.ts",
+      "bytes": 120,
+      "sha256": "E8AF854EA82E00044EA9147508B01B69944B1D4EC78067B7FF290E88686B6A44"
+    },
+    {
+      "path": "lib/pick-keys/index.ts",
+      "bytes": 148,
+      "sha256": "F1184BA1A09D7640804A1C49BBD506AB6A624BBFDE2161E5460BD43A73810A40"
+    },
+    {
+      "path": "lib/pick-properties/index.ts",
+      "bytes": 145,
+      "sha256": "BB6E61409908215C9A8234B06C81A41C8823DAE93F35F6FC80EDC8E0F70296C9"
+    },
+    {
+      "path": "lib/predicate-function/index.ts",
+      "bytes": 69,
+      "sha256": "94648A06DAF94D09618DFE7B84CD4027C0D5217FC56BB087482D7976651B37D4"
+    },
+    {
+      "path": "lib/predicate-type/index.ts",
+      "bytes": 237,
+      "sha256": "CBC3F404D1629EB28EA057D7716E6FA9DCB59E9C11BED057B663BA253BABAFF9"
+    },
+    {
+      "path": "lib/primitive/index.ts",
+      "bytes": 89,
+      "sha256": "2C108DDCB007C84A56DF03C30E61B5268BBF47BB23F69A02E9854CC5F8BEBBF2"
+    },
+    {
+      "path": "lib/readonly-array-or-single/index.ts",
+      "bytes": 67,
+      "sha256": "ED0C4C2EB17DA5190ED72B807978E99649BBF333BFFD785075C80FAB9A6C50B2"
+    },
+    {
+      "path": "lib/readonly-keys/index.ts",
+      "bytes": 213,
+      "sha256": "989F8B5C9E25B188F225005526CD017FFCDA3276072B5DBB3748FDECC954E9C5"
+    },
+    {
+      "path": "lib/required-keys/index.ts",
+      "bytes": 158,
+      "sha256": "47A2ECE209EB8E5F2963205A5034DD9655C242CEDFC88749E3D5F0FCB7B99501"
+    },
+    {
+      "path": "lib/safe-dictionary/index.ts",
+      "bytes": 142,
+      "sha256": "5AEF914D47426C8827289732E10EFF6A2213298D9F45FF25DE153844EC1DA560"
+    },
+    {
+      "path": "lib/strict-exclude/index.ts",
+      "bytes": 112,
+      "sha256": "5ADDBB28B64FCD155F0070B3BA8401CFA6D6DD684FDCD13954E17D675ED20A39"
+    },
+    {
+      "path": "lib/strict-extract/index.ts",
+      "bytes": 86,
+      "sha256": "DF465ECE887224010E23A73336D5415AC7CF7E062A90F286017E0B8D8457BCB7"
+    },
+    {
+      "path": "lib/strict-omit/index.ts",
+      "bytes": 219,
+      "sha256": "EF0128A80135E789D3D47F745849BABA54D1C96E215BB1FB1F0D0049E2A8FA7E"
+    },
+    {
+      "path": "lib/tail/index.ts",
+      "bytes": 137,
+      "sha256": "5C4AD14393904DCED1CDC2F8A69C5C230FC0608EF4ADCE40F61BD0744972AD35"
+    },
+    {
+      "path": "lib/tuple/index.ts",
+      "bytes": 53,
+      "sha256": "0A30C54EFB8CE9388789E8C3B2734D7B8B04AD3AA8BBEBE0FBD5ED30EB65267B"
+    },
+    {
+      "path": "lib/union-to-intersection/index.ts",
+      "bytes": 172,
+      "sha256": "A1F0152F150E425FA505D89B28D0DF51902ED406524C9DF79D2822EE241FFC55"
+    },
+    {
+      "path": "lib/value-of/index.ts",
+      "bytes": 317,
+      "sha256": "9C6281820BBB2EE6386FC7A107324179FB7047EB9CCA10154B3F90FA47FC655E"
+    },
+    {
+      "path": "lib/writable-keys/index.ts",
+      "bytes": 209,
+      "sha256": "4AB2556EFDF598A7057D1F4AF478855D37C40276DC852773F600A5987765177E"
+    },
+    {
+      "path": "lib/writable/index.ts",
+      "bytes": 76,
+      "sha256": "443A51F10C82926C0A33509A0FDA8A820216419A79FD807FB30E6C8583C61945"
+    },
+    {
+      "path": "lib/xor/index.ts",
+      "bytes": 239,
+      "sha256": "C6C74C3CFF07A678F91504ED27DDE2CA9E610980BDAC9DA1E542306257D8627D"
+    },
+    {
+      "path": "package.json",
+      "bytes": 1523,
+      "sha256": "43C20179A70C95011FF98EB1DB71FDC3EAE3FC3CAF60881C613794E24616A2C3"
+    }
+  ]
+}

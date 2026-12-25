@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "target": "ES2016",
+    "lib": ["ES2016", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUnusedLocals": true,
+    "useDefineForClassFields": false,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "paths": {
+      "@vue/shared": ["./packages/shared/src"],
+      "@vue/shared/*": ["./packages/shared/src/*"],
+      "@vue/reactivity": ["./packages/reactivity/src"],
+      "@vue/runtime-core": ["./packages/runtime-core/src"],
+      "@vue/compiler-core": ["./packages/compiler-core/src"]
+    },
+    "rootDir": ".",
+    "outDir": "out",
+    "sourceMap": true,
+    "inlineSources": true
+  },
+  "include": [
+    "packages/global.d.ts",
+    "packages/shared/src/**/*.ts",
+    "packages/reactivity/src/**/*.ts",
+    "packages/runtime-core/src/**/*.ts",
+    "packages/compiler-core/src/**/*.ts"
+  ],
+  "exclude": ["packages/**/__tests__/**", "packages/**/*.spec.ts"]
+}
