@@ -122,10 +122,10 @@ Output fingerprints match the baseline on all workloads.
   `26.5-26.6 -> 24.6`, and `82.6 -> 72.8 MiB`.
 - `73f5ca6` vs `73bd21e` on 3800X improved harness wall by 2.7-5.0% on medium and
   1.9-5.0% on declarations across swapped directions; the huge-file harness
-  moved about ±4% even though its serial single-file path was unchanged and direct
-  phase timing was identical (`130.45` vs `130.36 ms`). The unchanged-path
-  movement is treated as run/layout noise; the 15-30% emit-phase reductions are
-  the direct evidence for keeping `73f5ca6`.
+  showed about 4% slower wall in both directions even though its serial single-file
+  path was unchanged and direct phase timing was identical (`130.45` vs `130.36 ms`).
+  That unchanged-path movement is retained as a measurement/layout caveat; the
+  15-30% emit-phase reductions are the direct evidence for keeping `73f5ca6`.
 
 ## Final Native AOT vs Go on 3800X
 
@@ -182,13 +182,13 @@ Honest position:
 - Against Rust, tscs is slightly faster than `tsc-rs default` and `tsrs`
   default/fast on declarations (by roughly 5-9%), beats `tsrs` default/fast on
   huge-file by roughly 21% and on `medium` trails `tsrs` default/fast by roughly
-  9%. `tsc-rs default` leads tscs on medium by about 10%, `tsc-rs --fast` leads
-  medium by about 18% and declarations by about 8%, and `tsc-rs` leads huge-file
-  by about 27%.
+  9%. tscs is about 10% slower than `tsc-rs default` on medium, about 23% slower
+  than `tsc-rs --fast` on medium and about 8% slower on declarations, and about
+  27% slower than `tsc-rs default` on huge-file.
 - Against single-threaded Rust modes, tscs beats `tsrs --singleThreaded` on all
   three compile workloads and beats `tsc-rs --singleThreaded` on declarations;
-  `tsc-rs --singleThreaded` still leads medium by about 4% and huge-file by
-  about 32%.
+  tscs is about 4% slower than `tsc-rs --singleThreaded` on medium and about 32%
+  slower on huge-file.
 - Compile-workload RSS is below Go and below `tsrs`, but above `tsc-rs`;
   `tsc-rs` also has the smallest binary (`11.55 MiB` vs `14.03 MiB` tscs,
   `28.10 MiB` Go, `24.37 MiB` tsrs). tscs is now firmly in Rust's default
