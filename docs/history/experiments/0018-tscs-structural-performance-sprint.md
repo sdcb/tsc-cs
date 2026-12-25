@@ -253,6 +253,11 @@ CoreCLR and Native AOT timings are never mixed.
   and declarations 43.97 -> 43.82 ms on 3800X (within noise; output gates passed),
   so it was not retained. The later `73f5ca6` batch-write reordering was kept
   because it changed the concurrency of directory creates, not the encoding API.
+- **Overlapped write-gate probe** (isolated worktree after `73f5ca6`): letting
+  workers enter a locked write gate as soon as each file was generated regressed
+  medium emit `28.64 -> 30.51 ms` and declarations emit `10.89 -> 12.68 ms`
+  (8-pair direct timing); blocking workers on the gate was slower than the clean
+  parallel-generation/sequential-write boundary, so it was not retained.
 - Earlier relation-key, active-pair-set and duplicate-relation probes from
   Experiment 0017 were not repeated; their negative results still govern that
   design space.
