@@ -215,7 +215,11 @@ CoreCLR and Native AOT timings are never mixed.
   direct phase timing put medium `emit 36.7-38.2 ms` out of `45.9-47.0 ms`
   before the write change, falling to `28.34 ms` emit / `37.83 ms` total in the
   isolated final probe. Huge-file remained `graph ~29.4 / bind ~19.7 /
-  check ~52.9 / emit ~23.2 ms` out of `~127 ms`.
+  check ~52.9 / emit ~23.2 ms` out of `~127 ms`. A fresh post-`73f5ca6`
+  `r4-medium` profile reduced `CreateFilePrivate` from 11.9% to 0.59% exclusive
+  share, leaving JavaScript emitter/parser/DeclarationEmitter work and idle
+  thread-pool waits as the remaining sampled costs; this confirms the NTFS
+  directory-contention diagnosis.
 - **JS emit options cache (Boyle)** and the **binder top-level statement index**
   (Jason the 2nd) were implemented in isolated worktrees and passed tests, but
   15-sample bidirectional A/B put their wall changes inside noise; both were
@@ -322,7 +326,7 @@ Ignored local artifacts used for this record:
 - `artifacts/harness-robustness-r4-seed-*`
 - `artifacts/benchmarks/3800x-ab-v030-r5/`, `3800x-ab-r5-v030/`, `3800x-ab-r5-vs-73bd21e/`, `3800x-ab-r5-vs-73bd21e-swapped/`, `3800x-final-r5-vs-go/`
 - `artifacts/competitors/results/competitors-final-73f5ca6-3800x/`
-- Local profile traces: `artifacts/profiles/r2-huge-file/`, `r2-huge-file-type-cache/`, `r2-huge-file-grammar/`, `r2-medium/`, `r3-medium/`
+- Local profile traces: `artifacts/profiles/r2-huge-file/`, `r2-huge-file-type-cache/`, `r2-huge-file-grammar/`, `r2-medium/`, `r3-medium/`, `r4-medium/`
 
 ## Related records
 
