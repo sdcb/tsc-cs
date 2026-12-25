@@ -6866,9 +6866,17 @@ public sealed partial class Checker
 
         for (var parameterIndex = 0; parameterIndex < runtimeMethodParameters.Count; parameterIndex++)
         {
+            var contextualParameter = contextualMethodType is not null && parameterIndex < contextualMethodType.Parameters.Count
+                ? contextualMethodType.Parameters[parameterIndex]
+                : null;
+            var parameterType = ResolveFunctionBodyParameterType(
+                runtimeMethodParameters[parameterIndex],
+                methodParameters[parameterIndex],
+                contextualParameter,
+                methodEnvironment);
             BindObjectLiteralMethodParameterPattern(
                 runtimeMethodParameters[parameterIndex].Name,
-                methodParameters[parameterIndex].Type,
+                parameterType,
                 methodScope,
                 methodFlow);
         }
