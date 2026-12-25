@@ -245,6 +245,10 @@ CoreCLR and Native AOT timings are never mixed.
   skipping simple keyword-only inline type grammar walks moved `huge-file` check
   from 48.9 to 47.2 ms in direct 8-pair timing, but total wall was unchanged
   (122.5 vs 123.4 ms) and harness A/B was within 0.4-0.7% noise; not retained.
+- **String-file write probe** (separate isolated worktree after `73bd21e`):
+  replacing `File.WriteAllText` with `File.WriteAllBytes(..., utf8.GetBytes(...))`
+  measured medium 66.76 -> 66.63 ms and declarations 43.97 -> 43.82 ms on 3800X
+  (within noise; output gates passed), so it was not retained.
 - Earlier relation-key, active-pair-set and duplicate-relation probes from
   Experiment 0017 were not repeated; their negative results still govern that
   design space.
