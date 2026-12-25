@@ -318,6 +318,7 @@ public static partial class ProjectLoader
         ApplyString(compilerOptions, "jsx", value => options.Jsx = value.ToLowerInvariant());
         ApplyNullableBoolean(compilerOptions, "strict", value => options.Strict = value);
         ApplyNullableBoolean(compilerOptions, "strictNullChecks", value => options.StrictNullChecks = value);
+        ApplyNullableBoolean(compilerOptions, "noUncheckedIndexedAccess", value => options.NoUncheckedIndexedAccess = value);
         ApplyNullableBoolean(compilerOptions, "exactOptionalPropertyTypes", value => options.ExactOptionalPropertyTypes = value);
         ApplyNullableBoolean(compilerOptions, "noUncheckedSideEffectImports", value => options.NoUncheckedSideEffectImports = value);
         ApplyNullableBoolean(compilerOptions, "isolatedModules", value => options.IsolatedModules = value);

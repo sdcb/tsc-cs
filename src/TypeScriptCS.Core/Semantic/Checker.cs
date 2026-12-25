@@ -275,6 +275,11 @@ public sealed partial class Checker
 
     private bool StrictNullChecks => Options?.EffectiveStrictNullChecks ?? false;
 
+    // Pinned typescript-go core.CompilerOptions.NoUncheckedIndexedAccess: reads that
+    // fall back to an index signature contribute undefined, while declared members keep
+    // their original type.
+    private bool NoUncheckedIndexedAccess => Options?.EffectiveNoUncheckedIndexedAccess ?? false;
+
     private bool NoImplicitReturns => Options?.NoImplicitReturns ?? false;
 
     private bool NoUnusedLocals => Options?.NoUnusedLocals ?? false;
@@ -6627,8 +6632,15 @@ public sealed partial class Checker
         if (!TryReportNullishLiteralOperand(operand))
         {
             var displayName = GetExpressionDisplayName(operand);
-            var code = hasUndefined && hasNull ? 18049 : hasUndefined ? 18048 : 18047;
-            Report(operand.Span, code, DiagnosticMessages.Format(code, displayName));
+            if (!NoUncheckedIndexedAccess)
+            {
+                var code = hasUndefined && hasNull ? 18049 : hasUndefined ? 18048 : 18047;
+                Report(operand.Span, code, DiagnosticMessages.Format(code, displayName));
+            }
+            else
+            {
+                ReportPossiblyNullishAccess(operand, operand.Span, hasUndefined, hasNull, displayName);
+            }
         }
 
         return RemoveNullish(type);
@@ -16838,7 +16850,8 @@ public sealed partial class Checker
             access.Name.Value,
             access.Name.Span,
             access.Expression.Span,
-            GetExpressionDisplayName(access.Expression));
+            GetExpressionDisplayName(access.Expression),
+            access.Expression);
         if (TryGetExpandedClassMethodOverloads(expressionType, access.Name.Value, out var classOverloads))
         {
             propertyType = classOverloads;
@@ -16913,7 +16926,9 @@ public sealed partial class Checker
         string propertyName,
         TextSpan nameSpan,
         TextSpan expressionSpan,
-        string targetDisplayName)
+        string targetDisplayName,
+        ExpressionSyntax expressionSyntax,
+        bool includeIndexSignatureUndefined = true)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type.IsAny || ContainsAnyType(type) ||
@@ -16927,8 +16942,13 @@ public sealed partial class Checker
         {
             if (StrictNullChecks)
             {
-                var code = nullish.DisplayName == "undefined" ? 18048 : 18047;
-                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
+                var isUndefined = nullish.DisplayName == "undefined";
+                ReportPossiblyNullishAccess(
+                    expressionSyntax,
+                    expressionSpan,
+                    hasUndefined: isUndefined,
+                    hasNull: !isUndefined,
+                    targetDisplayName);
             }
 
             return ErrorType.Instance;
@@ -16936,7 +16956,14 @@ public sealed partial class Checker
 
         if (type is UnionType union)
         {
-            return ResolvePropertyAccessOnUnion(union, propertyName, nameSpan, expressionSpan, targetDisplayName);
+            return ResolvePropertyAccessOnUnion(
+                union,
+                propertyName,
+                nameSpan,
+                expressionSpan,
+                targetDisplayName,
+                expressionSyntax,
+                includeIndexSignatureUndefined);
         }
 
         if (type is TypeParameterType { Constraint: not null } parameterType)
@@ -16944,13 +16971,23 @@ public sealed partial class Checker
             var constraint = TypeRelations.Materialize(parameterType.Constraint);
             if (constraint is UnionType constraintUnion)
             {
-                return ResolvePropertyAccessOnUnion(constraintUnion, propertyName, nameSpan, expressionSpan, targetDisplayName);
+                return ResolvePropertyAccessOnUnion(
+                    constraintUnion,
+                    propertyName,
+                    nameSpan,
+                    expressionSpan,
+                    targetDisplayName,
+                    expressionSyntax,
+                    includeIndexSignatureUndefined);
             }
         }
 
-        if (TryGetPropertyType(type, propertyName, out var propertyType))
+        if (TryGetPropertyType(type, propertyName, out var propertyType, out var fromIndexSignature))
         {
-            return WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(propertyType, type), type);
+            propertyType = WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(propertyType, type), type);
+            return fromIndexSignature && includeIndexSignatureUndefined
+                ? IncludeIndexSignatureUndefined(propertyType)
+                : propertyType;
         }
 
         ReportMissingProperty(nameSpan, propertyName, type);
@@ -16962,7 +16999,9 @@ public sealed partial class Checker
         string propertyName,
         TextSpan nameSpan,
         TextSpan expressionSpan,
-        string targetDisplayName)
+        string targetDisplayName,
+        ExpressionSyntax expressionSyntax,
+        bool includeIndexSignatureUndefined)
     {
         if (union.Types.Any(static member => ContainsAnyType(member)))
         {
@@ -16975,11 +17014,27 @@ public sealed partial class Checker
         {
             if (StrictNullChecks)
             {
-                var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
-                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
+                ReportPossiblyNullishAccess(
+                    expressionSyntax,
+                    expressionSpan,
+                    nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }),
+                    nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }),
+                    targetDisplayName);
             }
 
             return ErrorType.Instance;
+        }
+
+        var nullishReported = false;
+        if (NoUncheckedIndexedAccess && StrictNullChecks && nullishMembers.Length > 0)
+        {
+            ReportPossiblyNullishAccess(
+                expressionSyntax,
+                expressionSpan,
+                nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }),
+                nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }),
+                targetDisplayName);
+            nullishReported = true;
         }
 
         var effectiveUnion = nonNullishMembers.Length == union.Types.Count
@@ -16989,7 +17044,7 @@ public sealed partial class Checker
             .GetPropertyOfUnionOrIntersectionType(effectiveUnion, propertyName);
         if (resolvedProperty is not null)
         {
-            if (StrictNullChecks && nullishMembers.Length > 0)
+            if (!nullishReported && StrictNullChecks && nullishMembers.Length > 0)
             {
                 var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
                 Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
@@ -17005,24 +17060,27 @@ public sealed partial class Checker
         // union has no common non-public declaration.
         if (nonNullishMembers.Any(member => HasNonPublicPropertyDeclaration(member, propertyName)))
         {
-            Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, union.DisplayName));
+            var nonPublicOwner = nullishReported ? effectiveUnion : union;
+            Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, nonPublicOwner.DisplayName));
             return ErrorType.Instance;
         }
 
         var propertyTypes = new List<TsType>();
         var missingMembers = new List<TsType>();
+        var anyIndexFallback = false;
         foreach (var member in nonNullishMembers)
         {
-            if (!TryGetPropertyType(member, propertyName, out var memberPropertyType))
+            if (!TryGetPropertyType(member, propertyName, out var memberPropertyType, out var memberFromIndexSignature))
             {
                 missingMembers.Add(member);
                 continue;
             }
 
+            anyIndexFallback |= memberFromIndexSignature;
             propertyTypes.Add(WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(memberPropertyType, member), member));
         }
 
-        if (missingMembers.Count == 0 && StrictNullChecks && nullishMembers.Length > 0)
+        if (missingMembers.Count == 0 && !nullishReported && StrictNullChecks && nullishMembers.Length > 0)
         {
             var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
             Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
@@ -17031,14 +17089,18 @@ public sealed partial class Checker
 
         if (missingMembers.Count > 0)
         {
-            var message = DiagnosticMessages.Format(2339, propertyName, union.DisplayName);
+            var missingOwner = nullishReported ? effectiveUnion : union;
+            var message = DiagnosticMessages.Format(2339, propertyName, missingOwner.DisplayName);
             message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missingMembers[0].DisplayName);
 
             Report(nameSpan, 2339, message);
             return ErrorType.Instance;
         }
 
-        return propertyTypes.Count == 1 ? propertyTypes[0] : new UnionType(propertyTypes);
+        var resolvedType = propertyTypes.Count == 1 ? propertyTypes[0] : new UnionType(propertyTypes);
+        return anyIndexFallback && includeIndexSignatureUndefined
+            ? IncludeIndexSignatureUndefined(resolvedType)
+            : resolvedType;
     }
 
     private UnionOrIntersectionPropertyResolver CreateUnionOrIntersectionPropertyResolver() =>
@@ -17209,6 +17271,87 @@ public sealed partial class Checker
             (number != 0d || name == "0");
     }
 
+    // Provenance: pinned typescript-go internal/checker/checker.go getUnionType([propType,
+    // missingType]) under CompilerOptions.NoUncheckedIndexedAccess for index-signature reads.
+    private TsType IncludeIndexSignatureUndefined(TsType rawType)
+    {
+        if (!NoUncheckedIndexedAccess)
+        {
+            return rawType;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        if (type.IsAny ||
+            type is ErrorType or PrimitiveType { DisplayName: "unknown" or "never" or "undefined" })
+        {
+            return rawType;
+        }
+
+        if (type is UnionType union &&
+            union.Types.Any(static member => TypeRelations.Materialize(member) is PrimitiveType { DisplayName: "undefined" }))
+        {
+            return rawType;
+        }
+
+        return new UnionType([rawType, PrimitiveType.Undefined]);
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // reportObjectPossiblyNullOrUndefinedError: entity-name expressions report the full
+    // dotted name with TS18047/18048/18049, while other expressions report the object form
+    // TS2531/2532/2533. Existing non-option diagnostics keep their original formatting.
+    private void ReportPossiblyNullishAccess(
+        ExpressionSyntax? expression,
+        TextSpan fallbackSpan,
+        bool hasUndefined,
+        bool hasNull,
+        string legacyDisplayName)
+    {
+        if (!NoUncheckedIndexedAccess)
+        {
+            var legacyCode = hasUndefined ? 18048 : 18047;
+            Report(fallbackSpan, legacyCode, DiagnosticMessages.Format(legacyCode, legacyDisplayName));
+            return;
+        }
+
+        if (expression is not null &&
+            TryGetEntityNameDisplay(expression, out var entityName) &&
+            entityName.Length < 100)
+        {
+            var code = hasUndefined
+                ? hasNull ? 18049 : 18048
+                : 18047;
+            Report(fallbackSpan, code, DiagnosticMessages.Format(code, entityName));
+            return;
+        }
+
+        var objectCode = hasUndefined
+            ? hasNull ? 2533 : 2532
+            : 2531;
+        Report(fallbackSpan, objectCode, DiagnosticMessages.Format(objectCode));
+    }
+
+    private static bool TryGetEntityNameDisplay(ExpressionSyntax expression, out string display)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                display = identifier.Value;
+                return true;
+            case PropertyAccessExpressionSyntax access:
+                if (TryGetEntityNameDisplay(access.Expression, out var prefix))
+                {
+                    display = prefix + "." + access.Name.Value;
+                    return true;
+                }
+
+                break;
+        }
+
+        display = string.Empty;
+        return false;
+    }
+
     private static TsType GetResolvedPropertyReadType(UnionOrIntersectionPropertyResult resolvedProperty)
     {
         var propertyType = resolvedProperty.ResolveType();
@@ -17229,8 +17372,16 @@ public sealed partial class Checker
             property.CheckFlags.HasAny(CheckFlags.ContainsPrivate | CheckFlags.ContainsProtected);
     }
 
-    private bool TryGetPropertyType(TsType rawType, string propertyName, out TsType propertyType)
+    private bool TryGetPropertyType(TsType rawType, string propertyName, out TsType propertyType) =>
+        TryGetPropertyType(rawType, propertyName, out propertyType, out _);
+
+    private bool TryGetPropertyType(
+        TsType rawType,
+        string propertyName,
+        out TsType propertyType,
+        out bool fromIndexSignature)
     {
+        fromIndexSignature = false;
         var type = TypeRelations.Materialize(rawType);
         switch (type)
         {
@@ -17265,6 +17416,7 @@ public sealed partial class Checker
                 if (objectType.GetIndexValueType(PrimitiveType.String) is { } indexValueType)
                 {
                     propertyType = indexValueType;
+                    fromIndexSignature = true;
                     return true;
                 }
 
@@ -17370,9 +17522,9 @@ public sealed partial class Checker
                 propertyType = PrimitiveType.Any;
                 return true;
             case LiteralType literal:
-                return TryGetPropertyType(literal.BaseType, propertyName, out propertyType);
+                return TryGetPropertyType(literal.BaseType, propertyName, out propertyType, out fromIndexSignature);
             case TypeParameterType parameter when parameter.Constraint is not null:
-                return TryGetPropertyType(parameter.Constraint, propertyName, out propertyType);
+                return TryGetPropertyType(parameter.Constraint, propertyName, out propertyType, out fromIndexSignature);
             case IntersectionType intersection:
                 var resolvedIntersectionProperty = _unionOrIntersectionPropertyResolver
                     .GetPropertyOfUnionOrIntersectionType(intersection, propertyName);
@@ -17384,12 +17536,13 @@ public sealed partial class Checker
 
                 foreach (var member in intersection.Types)
                 {
-                    if (TryGetPropertyType(member, propertyName, out propertyType))
+                    if (TryGetPropertyType(member, propertyName, out propertyType, out fromIndexSignature))
                     {
                         return true;
                     }
                 }
 
+                fromIndexSignature = false;
                 propertyType = PrimitiveType.Any;
                 return false;
             case UnionType union:
@@ -17417,6 +17570,7 @@ public sealed partial class Checker
                 }
 
                 var types = new List<TsType>();
+                var anyFromIndexSignature = false;
                 foreach (var member in union.Types)
                 {
                     if (member is PrimitiveType { DisplayName: "null" or "undefined" })
@@ -17424,15 +17578,18 @@ public sealed partial class Checker
                         continue;
                     }
 
-                    if (!TryGetPropertyType(member, propertyName, out var memberType))
+                    if (!TryGetPropertyType(member, propertyName, out var memberType, out var memberFromIndexSignature))
                     {
+                        fromIndexSignature = false;
                         propertyType = PrimitiveType.Any;
                         return false;
                     }
 
+                    anyFromIndexSignature |= memberFromIndexSignature;
                     types.Add(memberType);
                 }
 
+                fromIndexSignature = anyFromIndexSignature;
                 propertyType = types.Count == 1 ? types[0] : new UnionType(types);
                 return types.Count > 0;
             case MappedType mappedType when
@@ -18430,13 +18587,24 @@ public sealed partial class Checker
             return validatedType is ErrorType ? validatedType : narrowedPathType;
         }
 
-        if (StrictNullChecks && TryGetPossiblyNullishAccessCode(expressionType, out var nullishCode))
+        if (StrictNullChecks && TryGetPossiblyNullishAccessFacts(expressionType, out var hasUndefined, out var hasNull))
         {
-            Report(
+            ReportPossiblyNullishAccess(
+                access.Expression,
                 access.Expression.Span,
-                nullishCode,
-                DiagnosticMessages.Format(nullishCode, GetExpressionDisplayName(access.Expression)));
-            return ErrorType.Instance;
+                hasUndefined,
+                hasNull,
+                GetExpressionDisplayName(access.Expression));
+            if (!NoUncheckedIndexedAccess)
+            {
+                return ErrorType.Instance;
+            }
+
+            expressionType = RemoveNullish(expressionType);
+            if (expressionType is ErrorType or PrimitiveType { IsNever: true })
+            {
+                return ErrorType.Instance;
+            }
         }
 
         if (hasFlowPath &&
@@ -18566,17 +18734,16 @@ public sealed partial class Checker
         }
     }
 
-    private static bool TryGetPossiblyNullishAccessCode(TsType rawType, out int code)
+    private static bool TryGetPossiblyNullishAccessFacts(TsType rawType, out bool hasUndefined, out bool hasNull)
     {
-        code = 0;
+        hasUndefined = false;
+        hasNull = false;
         var type = TypeRelations.Materialize(rawType);
         if (type is TypeParameterType { Constraint: not null } parameter)
         {
             type = TypeRelations.Materialize(parameter.Constraint);
         }
 
-        var hasUndefined = false;
-        var hasNull = false;
         var members = type is UnionType union ? union.Types : [type];
         foreach (var member in members)
         {
@@ -18591,31 +18758,61 @@ public sealed partial class Checker
             }
         }
 
-        if (hasUndefined)
-        {
-            code = 18048;
-            return true;
-        }
-
-        if (hasNull)
-        {
-            code = 18047;
-            return true;
-        }
-
-        return false;
+        return hasUndefined || hasNull;
     }
 
-    private static TsType ResolveElementAccessType(TsType rawExpressionType, TsType indexType)
+    private static bool TryGetPossiblyNullishAccessCode(TsType rawType, out int code)
     {
+        if (!TryGetPossiblyNullishAccessFacts(rawType, out var hasUndefined, out _))
+        {
+            code = 0;
+            return false;
+        }
+
+        code = hasUndefined ? 18048 : 18047;
+        return true;
+    }
+
+    private TsType ResolveElementAccessType(TsType rawExpressionType, TsType indexType) =>
+        ResolveElementAccessTypeCore(rawExpressionType, indexType, resolveExplicitArrayLikeKeys: false, out _);
+
+    private TsType ResolveElementAccessTypeForExpression(
+        TsType rawExpressionType,
+        TsType indexType,
+        out bool usedIndexSignatureFallback) =>
+        ResolveElementAccessTypeCore(rawExpressionType, indexType, resolveExplicitArrayLikeKeys: true, out usedIndexSignatureFallback);
+
+    private TsType ResolveElementAccessTypeCore(
+        TsType rawExpressionType,
+        TsType indexType,
+        bool resolveExplicitArrayLikeKeys,
+        out bool usedIndexSignatureFallback)
+    {
+        usedIndexSignatureFallback = false;
         var expressionType = TypeRelations.Materialize(rawExpressionType);
         if (expressionType is UnionType union)
         {
-            var members = union.Types
-                .Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" })
-                .Select(member => ResolveElementAccessType(member, indexType))
-                .ToArray();
-            return members.Length == 0 ? PrimitiveType.Any : members.Length == 1 ? members[0] : new UnionType(members);
+            var members = new List<TsType>();
+            var allIndexFallback = true;
+            var memberCount = 0;
+            foreach (var member in union.Types)
+            {
+                if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+                {
+                    continue;
+                }
+
+                memberCount++;
+                members.Add(ResolveElementAccessTypeCore(
+                    member,
+                    indexType,
+                    resolveExplicitArrayLikeKeys,
+                    out var memberIndexFallback));
+                allIndexFallback &= memberIndexFallback;
+            }
+
+            usedIndexSignatureFallback = memberCount > 0 && allIndexFallback;
+            return members.Count == 0 ? PrimitiveType.Any : members.Count == 1 ? members[0] : new UnionType(members);
         }
 
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
@@ -18642,26 +18839,44 @@ public sealed partial class Checker
 
         if (expressionType is TypeParameterType { Constraint: not null } parameter)
         {
-            var constraintResult = ResolveElementAccessType(parameter.Constraint, indexType);
+            var constraintResult = ResolveElementAccessTypeCore(
+                parameter.Constraint,
+                indexType,
+                resolveExplicitArrayLikeKeys,
+                out var constraintFallback);
             if (constraintResult is PrimitiveType { DisplayName: "unknown" } &&
                 TypeRelations.Materialize(indexType) is PrimitiveType { DisplayName: "number" })
             {
                 // A constrained generic indexed by number preserves the relationship
                 // between the source parameter and targets such as `A[number]`.
+                usedIndexSignatureFallback = false;
                 return new IndexedAccessType(parameter, PrimitiveType.Number);
             }
 
+            usedIndexSignatureFallback = constraintFallback;
             return constraintResult;
         }
 
-        return expressionType switch
+        switch (expressionType)
         {
-            ObjectType objectType => ResolveObjectElementAccess(objectType, indexType),
-            ArrayType array => array.ElementType,
-            TupleType tuple => ResolveTupleIndexAccess(tuple, indexType),
-            PrimitiveType { DisplayName: "string" } => PrimitiveType.String,
-            _ => PrimitiveType.Any,
-        };
+            case ObjectType objectType:
+                return ResolveObjectElementAccessWithFallback(objectType, indexType, out usedIndexSignatureFallback);
+            case IntersectionType intersection:
+                return ResolveIntersectionElementAccess(
+                    intersection,
+                    indexType,
+                    resolveExplicitArrayLikeKeys,
+                    out usedIndexSignatureFallback);
+            case ArrayType array:
+                return ResolveArrayElementAccess(array, indexType, resolveExplicitArrayLikeKeys, out usedIndexSignatureFallback);
+            case TupleType tuple:
+                return ResolveTupleElementAccess(tuple, indexType, resolveExplicitArrayLikeKeys, out usedIndexSignatureFallback);
+            case PrimitiveType { DisplayName: "string" }:
+                return ResolveStringElementAccess(indexType, resolveExplicitArrayLikeKeys, out usedIndexSignatureFallback);
+            default:
+                usedIndexSignatureFallback = false;
+                return PrimitiveType.Any;
+        }
     }
 
     private static bool IsGenericIndexTypeForElementAccess(TsType rawIndexType, int depth = 0)
@@ -18770,10 +18985,15 @@ public sealed partial class Checker
     {
         var baseType = TypeRelations.Materialize(rawBaseType);
         var indexType = TypeRelations.Materialize(rawIndexType);
-        var elementType = ResolveElementAccessType(rawBaseType, rawIndexType);
+        var elementType = ResolveElementAccessTypeForExpression(rawBaseType, rawIndexType, out var usedIndexSignatureFallback);
         if (elementType is ErrorType)
         {
             return elementType;
+        }
+
+        if (!isAssignmentTarget && usedIndexSignatureFallback)
+        {
+            elementType = IncludeIndexSignatureUndefined(elementType);
         }
 
         var isGenericMappedAccess = baseType is MappedType mapped &&
@@ -18803,12 +19023,16 @@ public sealed partial class Checker
         return elementType;
     }
 
-    private static TsType ResolveObjectElementAccess(ObjectType objectType, TsType indexType)
+    private static TsType ResolveObjectElementAccessWithFallback(
+        ObjectType objectType,
+        TsType indexType,
+        out bool usedIndexSignatureFallback)
     {
         // Provenance: pinned typescript-go internal/checker/checker.go
         // getIndexedAccessTypeOrUndefined / getConstraintOfIndexType resolves an indexed access
         // with a generic key through the key type parameter's constraint (for example
         // `K extends keyof Props` yields `Props[K]` = the union of matching property types).
+        usedIndexSignatureFallback = false;
         var materializedIndex = TypeRelations.Materialize(indexType);
         if (materializedIndex is TypeParameterType { ActualConstraint: { } indexConstraint } indexParameter &&
             !ReferenceEquals(indexConstraint, indexParameter))
@@ -18818,21 +19042,30 @@ public sealed partial class Checker
                 !ReferenceEquals(resolvedConstraint, indexParameter) &&
                 !TypeOperations.ContainsUnresolved(resolvedConstraint))
             {
-                var constrainedResult = ResolveObjectElementAccess(objectType, resolvedConstraint);
+                var constrainedResult = ResolveObjectElementAccessWithFallback(
+                    objectType,
+                    resolvedConstraint,
+                    out usedIndexSignatureFallback);
                 if (constrainedResult is not PrimitiveType { DisplayName: "unknown" })
                 {
                     return constrainedResult;
                 }
+
+                usedIndexSignatureFallback = false;
             }
 
             return new IndexedAccessType(objectType, indexParameter);
         }
 
-        return ResolveObjectIndexAccess(objectType, indexType);
+        return ResolveObjectIndexAccessWithFallback(objectType, indexType, out usedIndexSignatureFallback);
     }
 
-    private static TsType ResolveObjectIndexAccess(ObjectType objectType, TsType indexType)
+    private static TsType ResolveObjectIndexAccessWithFallback(
+        ObjectType objectType,
+        TsType indexType,
+        out bool usedIndexSignatureFallback)
     {
+        usedIndexSignatureFallback = false;
         indexType = TypeRelations.Materialize(indexType);
         if (indexType is UnionType indexUnion)
         {
@@ -18841,11 +19074,14 @@ public sealed partial class Checker
             // constituents (T[A] | T[B]). An invalid constituent still resolves to any,
             // matching the existing non-union fallback.
             var resolvedMembers = new List<TsType>(indexUnion.Types.Count);
+            var anyFallback = false;
             foreach (var member in indexUnion.Types)
             {
-                resolvedMembers.Add(ResolveObjectIndexAccess(objectType, member));
+                resolvedMembers.Add(ResolveObjectIndexAccessWithFallback(objectType, member, out var memberFallback));
+                anyFallback |= memberFallback;
             }
 
+            usedIndexSignatureFallback = anyFallback;
             return resolvedMembers.Count == 0
                 ? PrimitiveType.Any
                 : CreateCollapsedUnion(resolvedMembers);
@@ -18861,11 +19097,21 @@ public sealed partial class Checker
 
             if (TryGetExactIndexSignatureValueType(objectType, indexType, out var exactLiteralIndexType))
             {
+                usedIndexSignatureFallback = true;
                 return exactLiteralIndexType;
+            }
+
+            if (indexType is LiteralType { BaseType.DisplayName: "string" } &&
+                IsNumericLiteralPropertyName(keyName) &&
+                TryGetExactIndexSignatureValueType(objectType, PrimitiveType.Number, out var numericLiteralIndexType))
+            {
+                usedIndexSignatureFallback = true;
+                return numericLiteralIndexType;
             }
 
             if (indexType is LiteralType literal && objectType.GetIndexValueType(literal.BaseType) is { } literalIndexType)
             {
+                usedIndexSignatureFallback = true;
                 return literalIndexType;
             }
         }
@@ -18873,16 +19119,24 @@ public sealed partial class Checker
         if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitiveIndex &&
             TryGetExactIndexSignatureValueType(objectType, primitiveIndex, out var exactPrimitiveIndexType))
         {
+            usedIndexSignatureFallback = true;
             return exactPrimitiveIndexType;
         }
 
         if (indexType is PrimitiveType { DisplayName: "string" or "number" or "symbol" } primitiveFallback &&
             objectType.GetIndexValueType(primitiveFallback) is { } primitiveIndexType)
         {
+            usedIndexSignatureFallback = true;
             return primitiveIndexType;
         }
 
-        return objectType.IndexValueType ?? PrimitiveType.Any;
+        if (objectType.IndexValueType is { } indexValueType)
+        {
+            usedIndexSignatureFallback = true;
+            return indexValueType;
+        }
+
+        return PrimitiveType.Any;
     }
 
     private static bool TryGetExactIndexSignatureValueType(
@@ -18970,6 +19224,206 @@ public sealed partial class Checker
             : elementTypes.Count == 1
                 ? elementTypes[0]
                 : new UnionType(elementTypes);
+    }
+
+    private TsType ResolveArrayElementAccess(
+        ArrayType array,
+        TsType indexType,
+        bool resolveExplicitArrayLikeKeys,
+        out bool usedIndexSignatureFallback)
+    {
+        usedIndexSignatureFallback = false;
+        if (!resolveExplicitArrayLikeKeys)
+        {
+            return array.ElementType;
+        }
+
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (TypeOperations.TryGetLiteralKey(materializedIndex, out var keyName) &&
+            !IsNumericLiteralPropertyName(keyName) &&
+            TryGetPropertyType(array, keyName, out var propertyType))
+        {
+            return propertyType;
+        }
+
+        if (IsNumericIndexType(materializedIndex))
+        {
+            usedIndexSignatureFallback = true;
+        }
+
+        return array.ElementType;
+    }
+
+    private TsType ResolveTupleElementAccess(
+        TupleType tuple,
+        TsType indexType,
+        bool resolveExplicitArrayLikeKeys,
+        out bool usedIndexSignatureFallback)
+    {
+        usedIndexSignatureFallback = false;
+        if (!resolveExplicitArrayLikeKeys)
+        {
+            return ResolveTupleIndexAccess(tuple, indexType);
+        }
+
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (TypeOperations.TryGetLiteralKey(materializedIndex, out var keyName))
+        {
+            if (keyName == "length")
+            {
+                return PrimitiveType.Number;
+            }
+
+            if (int.TryParse(
+                    keyName,
+                    System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var position) &&
+                position >= 0)
+            {
+                if (position < tuple.ElementTypes.Count)
+                {
+                    var elementType = tuple.ElementTypes[position];
+                    if (tuple.IsRestElement(position) &&
+                        TryGetIterableElementType(elementType, out var projectedRestElement))
+                    {
+                        usedIndexSignatureFallback = position == tuple.ElementTypes.Count - 1;
+                        return projectedRestElement;
+                    }
+
+                    if (position == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray)
+                    {
+                        usedIndexSignatureFallback = true;
+                        return restArray.ElementType;
+                    }
+
+                    return elementType;
+                }
+
+                if (TryGetTupleRestElementType(tuple, out var restElementType))
+                {
+                    usedIndexSignatureFallback = true;
+                    return restElementType;
+                }
+
+                return PrimitiveType.Undefined;
+            }
+
+            if (!IsNumericLiteralPropertyName(keyName) &&
+                TryGetPropertyType(tuple, keyName, out var propertyType))
+            {
+                return propertyType;
+            }
+        }
+
+        if (IsNumericIndexType(materializedIndex))
+        {
+            usedIndexSignatureFallback = true;
+        }
+
+        return ResolveTupleIndexAccess(tuple, indexType);
+    }
+
+    private TsType ResolveIntersectionElementAccess(
+        IntersectionType intersection,
+        TsType indexType,
+        bool resolveExplicitArrayLikeKeys,
+        out bool usedIndexSignatureFallback)
+    {
+        usedIndexSignatureFallback = false;
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (TypeOperations.TryGetLiteralKey(materializedIndex, out var keyName) &&
+            TryGetPropertyType(intersection, keyName, out var propertyType, out var fromIndexSignature))
+        {
+            usedIndexSignatureFallback = fromIndexSignature;
+            return propertyType;
+        }
+
+        foreach (var member in intersection.Types)
+        {
+            var resolved = ResolveElementAccessTypeCore(
+                member,
+                indexType,
+                resolveExplicitArrayLikeKeys,
+                out var memberFallback);
+            if (memberFallback || resolved is not PrimitiveType { IsAny: true })
+            {
+                usedIndexSignatureFallback = memberFallback;
+                return resolved;
+            }
+        }
+
+        return PrimitiveType.Any;
+    }
+
+    private TsType ResolveStringElementAccess(
+        TsType indexType,
+        bool resolveExplicitArrayLikeKeys,
+        out bool usedIndexSignatureFallback)
+    {
+        usedIndexSignatureFallback = false;
+        if (!resolveExplicitArrayLikeKeys)
+        {
+            return PrimitiveType.String;
+        }
+
+        var materializedIndex = TypeRelations.Materialize(indexType);
+        if (TypeOperations.TryGetLiteralKey(materializedIndex, out var keyName) &&
+            !IsNumericLiteralPropertyName(keyName) &&
+            TryGetStringPropertyType(keyName, out var propertyType))
+        {
+            return propertyType;
+        }
+
+        if (IsNumericIndexType(materializedIndex))
+        {
+            usedIndexSignatureFallback = true;
+        }
+
+        return PrimitiveType.String;
+    }
+
+    private static bool TryGetTupleRestElementType(TupleType tuple, out TsType restElementType)
+    {
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            if (!tuple.IsRestElement(i))
+            {
+                continue;
+            }
+
+            var elementType = tuple.ElementTypes[i];
+            if (TryGetIterableElementType(elementType, out var projectedRestElement))
+            {
+                restElementType = projectedRestElement;
+                return true;
+            }
+
+            restElementType = elementType is ArrayType array ? array.ElementType : elementType;
+            return true;
+        }
+
+        restElementType = PrimitiveType.Undefined;
+        return false;
+    }
+
+    private static bool IsNumericIndexType(TsType rawIndexType, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawIndexType);
+        return type switch
+        {
+            PrimitiveType { DisplayName: "number" } => true,
+            LiteralType { BaseType.DisplayName: "number" } => true,
+            LiteralType when TypeOperations.TryGetLiteralKey(type, out var key) => IsNumericLiteralPropertyName(key),
+            UnionType union => union.Types.Any(member => IsNumericIndexType(member, depth + 1)),
+            TypeParameterType { Constraint: not null } parameter => IsNumericIndexType(parameter.Constraint, depth + 1),
+            _ => false,
+        };
     }
 
     private TsType CheckNew(NewExpressionSyntax expression, TsType? contextualType = null)
@@ -19375,7 +19829,10 @@ public sealed partial class Checker
 
             if (UnwrapParentheses(assignment.Left) is PropertyAccessExpressionSyntax compoundAccess)
             {
-                var compoundTarget = ResolveAssignmentTarget(compoundAccess, recordRead: true);
+                var compoundTarget = ResolveAssignmentTarget(
+                    compoundAccess,
+                    recordRead: true,
+                    includeIndexSignatureUndefined: true);
                 var compoundLeftType = compoundTarget.Type;
                 if (compoundTarget.IsReadonlyProperty)
                 {
@@ -19549,7 +20006,8 @@ public sealed partial class Checker
 
     private (TsType? Type, ValueSymbol? Symbol, FlowPath? Path, bool IsReadonlyProperty, TextSpan ReadonlyNameSpan, string? ReadonlyName) ResolveAssignmentTarget(
         ExpressionSyntax expression,
-        bool recordRead = false)
+        bool recordRead = false,
+        bool includeIndexSignatureUndefined = false)
     {
         while (expression is ParenthesizedExpressionSyntax parenthesized)
         {
@@ -19601,7 +20059,9 @@ public sealed partial class Checker
                     access.Name.Value,
                     access.Name.Span,
                     access.Expression.Span,
-                    GetExpressionDisplayName(access.Expression));
+                    GetExpressionDisplayName(access.Expression),
+                    access.Expression,
+                    includeIndexSignatureUndefined);
             }
 
             if (recordRead)

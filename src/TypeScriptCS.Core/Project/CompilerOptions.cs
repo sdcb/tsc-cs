@@ -57,6 +57,10 @@ public sealed class CompilerOptions
 
     public bool? StrictNullChecks { get; set; }
 
+    // Mirrors core.CompilerOptions.NoUncheckedIndexedAccess (Tristate): omitted stays
+    // disabled, and an explicit false overrides an inherited true value.
+    public bool? NoUncheckedIndexedAccess { get; set; }
+
     public bool? ExactOptionalPropertyTypes { get; set; }
 
     public bool? NoUncheckedSideEffectImports { get; set; }
@@ -200,6 +204,8 @@ public sealed class CompilerOptions
     public bool EffectiveStrict => Strict != false;
 
     public bool EffectiveStrictNullChecks => StrictNullChecks ?? EffectiveStrict;
+
+    public bool EffectiveNoUncheckedIndexedAccess => NoUncheckedIndexedAccess == true;
 
     public bool EffectiveExactOptionalPropertyTypes => ExactOptionalPropertyTypes == true;
 
