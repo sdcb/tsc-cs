@@ -7683,7 +7683,14 @@ public sealed class TypeResolver
 
         if (LocalTypeLookup?.Invoke(name) is { } localType)
         {
-            return ResolveTypeSymbol(localType, arguments, reference.Span, typeArguments, environment, reference);
+            return ResolveTypeSymbol(
+                localType,
+                arguments,
+                reference.Span,
+                typeArguments,
+                environment,
+                reference,
+                useCurrentEnvironmentForNonGenericAlias: true);
         }
 
         if (name is "Array" or "ReadonlyArray")
@@ -7751,7 +7758,8 @@ public sealed class TypeResolver
         TextSpan referenceSpan,
         IReadOnlyList<TypeSyntax>? typeArgumentSyntaxes = null,
         IReadOnlyDictionary<string, TsType>? environment = null,
-        SyntaxNode? constraintCheckNode = null)
+        SyntaxNode? constraintCheckNode = null,
+        bool useCurrentEnvironmentForNonGenericAlias = false)
     {
         var unwrapped = UnwrapImportedType(symbol, referenceSpan);
         if (unwrapped is null)
@@ -7794,6 +7802,13 @@ public sealed class TypeResolver
 
         if (symbol is TypeAliasSymbol alias)
         {
+            if (useCurrentEnvironmentForNonGenericAlias &&
+                alias.Declaration.TypeParameters.Count == 0 &&
+                environment is { Count: > 0 })
+            {
+                return alias.InstantiateInEnvironment(environment);
+            }
+
             if (alias.IsResolving &&
                 !TypeAliasSymbol.HasDeferredBoundarySince(alias) &&
                 IsDirectAliasResolutionCycle(alias))

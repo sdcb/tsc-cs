@@ -748,6 +748,32 @@ public sealed class TypeAliasSymbol : TypeSymbol
         }
     }
 
+    /// <summary>
+    /// Resolves a block-local, non-generic alias against the type environment of
+    /// its use site. Unlike top-level aliases, local aliases declared inside a
+    /// generic function or class capture the enclosing type parameters.
+    /// </summary>
+    internal TsType InstantiateInEnvironment(IReadOnlyDictionary<string, TsType> environment)
+    {
+        if (Links.IsResolving)
+        {
+            return new TypeAliasReference(this, []);
+        }
+
+        Links.IsResolving = true;
+        var stack = t_resolutionStack ??= [];
+        stack.Add(new ResolutionFrame(this, t_deferredBoundaryDepth));
+        try
+        {
+            return _resolver.ResolveTypeAlias(_declaration, environment);
+        }
+        finally
+        {
+            stack.RemoveAt(stack.Count - 1);
+            Links.IsResolving = false;
+        }
+    }
+
     public TsType Instantiate(IReadOnlyDictionary<string, TsType>? environment)
     {
         if (environment is null || environment.Count == 0)
