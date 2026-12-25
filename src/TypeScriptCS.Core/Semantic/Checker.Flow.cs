@@ -3316,13 +3316,159 @@ public sealed partial class Checker
         };
     }
 
-    private void ApplySwitchCaseNarrowing(FlowState state, ExpressionSyntax discriminant, TsType caseValue, bool equal)
+    private void ApplySwitchCaseNarrowing(
+        FlowState state,
+        ExpressionSyntax discriminant,
+        TsType caseValue,
+        bool equal,
+        ExpressionSyntax? caseExpression = null)
     {
+        var enumMemberSymbol = caseExpression is null
+            ? null
+            : TryResolveEnumSymbolForSwitchCase(caseExpression);
         ApplyNarrowingToPath(
             state,
             discriminant,
-            (type, keep) => NarrowTypeForEquality(type, caseValue, keep, loose: false),
-            equal);
+            (type, keep) => NarrowTypeForEquality(type, caseValue, keep, loose: false, enumMemberSymbol),
+            equal,
+            enumMemberSymbol);
+    }
+
+    private EnumSymbol? TryResolveEnumSymbolForSwitchCase(ExpressionSyntax expression)
+    {
+        var segments = new List<string>();
+        if (!TryCollectSwitchCaseReferenceSegments(expression, segments) || segments.Count < 2)
+        {
+            return null;
+        }
+
+        segments.Reverse();
+        var containerLength = segments.Count - 1;
+        if (containerLength == 1)
+        {
+            if (TryLookupValueIncludingGlobals(segments[0], out var directValue) &&
+                ResolveEnumSymbolFromValue(directValue) is { } directEnum)
+            {
+                return directEnum;
+            }
+
+            if (TryLookupTypeIncludingGlobals(segments[0], out var directType) &&
+                TryResolveEnumSymbolFromTypeSymbol(directType) is { } directTypeEnum)
+            {
+                return directTypeEnum;
+            }
+
+            return null;
+        }
+
+        if (_linkContext is not null &&
+            TryLookupValueIncludingGlobals(segments[0], out var rootValue))
+        {
+            if (!rootValue.IsTypeResolved)
+            {
+                ResolveValueSymbolType(rootValue, topLevel: false);
+            }
+
+            var currentBinder = GetModuleNamespaceBinder(rootValue);
+            for (var i = 1; currentBinder is not null && i < containerLength; i++)
+            {
+                var lookup = _linkContext.LookupExport(currentBinder, segments[i]);
+                if (lookup.Status != ExportLookupStatus.Found ||
+                    lookup.Binding is not { Owner: { } owner, ValueSymbol: { } valueSymbol })
+                {
+                    break;
+                }
+
+                if (i == containerLength - 1)
+                {
+                    if (owner.Module.Checker.ResolveEnumSymbolFromValue(valueSymbol) is { } namespaceEnum)
+                    {
+                        return namespaceEnum;
+                    }
+
+                    break;
+                }
+
+                owner.Module.Checker.ResolveValueSymbolType(valueSymbol, topLevel: false);
+                currentBinder = GetModuleNamespaceBinder(valueSymbol);
+            }
+        }
+
+        var namespaceScope = _resolver.FindGlobalNamespaceScope(segments.Take(containerLength - 1).ToArray());
+        if (namespaceScope is null)
+        {
+            return null;
+        }
+
+        var enumName = segments[containerLength - 1];
+        if (namespaceScope.ExportedTypes.TryGetValue(enumName, out var exportedType) &&
+            TryResolveEnumSymbolFromTypeSymbol(exportedType) is { } typeEnum)
+        {
+            return typeEnum;
+        }
+
+        return namespaceScope.ExportedValues.TryGetValue(enumName, out var exportedValue)
+            ? ResolveEnumSymbolFromValue(exportedValue)
+            : null;
+    }
+
+    private bool TryCollectSwitchCaseReferenceSegments(ExpressionSyntax expression, List<string> segments)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                segments.Add(identifier.Value);
+                return true;
+            case PropertyAccessExpressionSyntax { IsOptional: false } access when access.Name.Value.Length > 0:
+                segments.Add(access.Name.Value);
+                return TryCollectSwitchCaseReferenceSegments(access.Expression, segments);
+            case ElementAccessExpressionSyntax { IsOptional: false } element when
+                TryEvalPropertyKey(element.ArgumentExpression, out var propertyName):
+                segments.Add(propertyName);
+                return TryCollectSwitchCaseReferenceSegments(element.Expression, segments);
+            default:
+                return false;
+        }
+    }
+
+    private EnumSymbol? TryResolveEnumSymbolFromTypeSymbol(TypeSymbol? typeSymbol)
+    {
+        var visited = new HashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
+        var current = typeSymbol;
+        while (current is not null && visited.Add(current))
+        {
+            if (current is EnumSymbol enumSymbol)
+            {
+                return enumSymbol;
+            }
+
+            if (current is ImportedTypeSymbol imported)
+            {
+                var lookup = imported.LookupTarget();
+                if (lookup.Status == ExportLookupStatus.Found && lookup.Binding is { } binding)
+                {
+                    if (binding.TypeSymbol is { } targetType)
+                    {
+                        current = targetType;
+                        continue;
+                    }
+
+                    if (binding.ValueSymbol is { } targetValue)
+                    {
+                        return ResolveEnumSymbolFromValue(targetValue);
+                    }
+                }
+            }
+
+            break;
+        }
+
+        return null;
     }
 
     private bool TryEvalComparisonValue(ExpressionSyntax expression, out TsType value)
@@ -3616,21 +3762,26 @@ public sealed partial class Checker
         FlowState state,
         ExpressionSyntax expression,
         Func<TsType, bool, TsType> narrow,
-        bool truthy)
+        bool truthy,
+        EnumSymbol? enumMemberSymbol = null)
     {
         if (TryGetStructuralFlowPath(expression, out var path) && path is { Root: not null } targetPath)
         {
-            NarrowFlowPath(state, targetPath, type => narrow(type, truthy));
+            NarrowFlowPath(state, targetPath, type => narrow(type, truthy), enumMemberSymbol);
             return;
         }
 
         if (TryGetDiscriminantTarget(expression, out var discriminantPath))
         {
-            NarrowByDiscriminant(state, discriminantPath, type => narrow(type, truthy));
+            NarrowByDiscriminant(state, discriminantPath, type => narrow(type, truthy), enumMemberSymbol);
         }
     }
 
-    private void NarrowFlowPath(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
+    private void NarrowFlowPath(
+        FlowState state,
+        FlowPath path,
+        Func<TsType, TsType> narrow,
+        EnumSymbol? enumMemberSymbol = null)
     {
         if (path.Property is null)
         {
@@ -3689,7 +3840,11 @@ public sealed partial class Checker
                     }
 
                     var currentMissingType = hasPreviousPathType
-                        ? IntersectNarrowedPathTypes(PrimitiveType.Undefined, previousPathType!, previousPathMembers)
+                        ? IntersectNarrowedPathTypes(
+                            PrimitiveType.Undefined,
+                            previousPathType!,
+                            previousPathMembers,
+                            enumMemberSymbol)
                         : PrimitiveType.Undefined;
                     var missingNarrowed = narrow(currentMissingType);
                     if (!missingNarrowed.IsNever)
@@ -3707,7 +3862,11 @@ public sealed partial class Checker
                 // property type to that accumulated narrowing instead of recomputing from the
                 // untouched declared property type, which would resurrect excluded values.
                 var currentPropertyType = hasPreviousPathType
-                    ? IntersectNarrowedPathTypes(propertyType, previousPathType!, previousPathMembers)
+                    ? IntersectNarrowedPathTypes(
+                        propertyType,
+                        previousPathType!,
+                        previousPathMembers,
+                        enumMemberSymbol)
                     : propertyType;
                 var narrowedProperty = narrow(currentPropertyType);
                 if (!narrowedProperty.IsNever)
@@ -3816,12 +3975,13 @@ public sealed partial class Checker
     private TsType IntersectNarrowedPathTypes(
         TsType rawSourceType,
         TsType rawFilterType,
-        TsType[]? precomputedFilterMembers = null)
+        TsType[]? precomputedFilterMembers = null,
+        EnumSymbol? enumMemberSymbol = null)
     {
         var sourceMembers = FlattenUnionMembers(rawSourceType).ToArray();
         var filterMembers = precomputedFilterMembers ?? FlattenUnionMembers(rawFilterType).ToArray();
         if (sourceMembers.Length + filterMembers.Length >= 32 &&
-            TryIntersectLiteralMembers(sourceMembers, filterMembers) is { } literalKept)
+            TryIntersectLiteralMembers(sourceMembers, filterMembers, enumMemberSymbol) is { } literalKept)
         {
             return CreateNarrowedUnion(literalKept);
         }
@@ -3849,7 +4009,8 @@ public sealed partial class Checker
 
     private List<TsType>? TryIntersectLiteralMembers(
         TsType[] sourceMembers,
-        TsType[] filterMembers)
+        TsType[] filterMembers,
+        EnumSymbol? enumMemberSymbol = null)
     {
         var sourceKeys = new HashSet<(string BaseType, string Value)>();
         HashSet<double>? sourcePlainNumbers = null;
@@ -3871,7 +4032,7 @@ public sealed partial class Checker
             {
                 (sourcePlainNumbers ??= []).Add(plainNumber);
             }
-            else if (TryResolveEnumMemberNumericValue(literal.Value, out var enumNumber))
+            else if (TryResolveEnumMemberNumericValue(literal.Value, enumMemberSymbol, out var enumNumber))
             {
                 (sourceEnumNumbers ??= []).Add(enumNumber);
             }
@@ -3908,7 +4069,7 @@ public sealed partial class Checker
             }
 
             if (sourcePlainNumbers is not null &&
-                TryResolveEnumMemberNumericValue(literal.Value, out var filterEnumNumber) &&
+                TryResolveEnumMemberNumericValue(literal.Value, enumMemberSymbol, out var filterEnumNumber) &&
                 sourcePlainNumbers.Contains(filterEnumNumber))
             {
                 kept.Add(member);
@@ -3925,9 +4086,13 @@ public sealed partial class Checker
         _ => UnionType.CreateFromResolvedTypes(members.ToArray()),
     };
 
-    private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
+    private void NarrowByDiscriminant(
+        FlowState state,
+        FlowPath path,
+        Func<TsType, TsType> narrow,
+        EnumSymbol? enumMemberSymbol = null)
     {
-        NarrowFlowPath(state, path, narrow);
+        NarrowFlowPath(state, path, narrow, enumMemberSymbol);
     }
 
     private DestructuredBindingGroup? CreateDestructuredBindingGroup(TsType rawType)
@@ -6060,7 +6225,12 @@ public sealed partial class Checker
         _ => false,
     };
 
-    private TsType NarrowTypeForEquality(TsType type, TsType literal, bool equal, bool loose)
+    private TsType NarrowTypeForEquality(
+        TsType type,
+        TsType literal,
+        bool equal,
+        bool loose,
+        EnumSymbol? enumMemberSymbol = null)
     {
         type = TypeRelations.Materialize(type);
         literal = TypeRelations.Materialize(literal);
@@ -6103,7 +6273,7 @@ public sealed partial class Checker
             var kept = new List<TsType>();
             foreach (var member in union.Types)
             {
-                var narrowedMember = NarrowTypeForEquality(member, literal, equal, loose);
+                var narrowedMember = NarrowTypeForEquality(member, literal, equal, loose, enumMemberSymbol);
                 if (!narrowedMember.IsNever)
                 {
                     kept.Add(narrowedMember);
@@ -6125,7 +6295,12 @@ public sealed partial class Checker
 
         if (type is TypeParameterType { Constraint: not null } constrainedParameter)
         {
-            var narrowedConstraint = NarrowTypeForEquality(constrainedParameter.Constraint, literal, equal, loose);
+            var narrowedConstraint = NarrowTypeForEquality(
+                constrainedParameter.Constraint,
+                literal,
+                equal,
+                loose,
+                enumMemberSymbol);
             return narrowedConstraint.IsNever
                 ? narrowedConstraint
                 : constrainedParameter.Narrow(narrowedConstraint);
@@ -6150,7 +6325,7 @@ public sealed partial class Checker
         if (type is EnumType enumType)
         {
             var numericValues = new List<double>();
-            if (!TryCollectNumericLiteralValues(literal, enumType, numericValues))
+            if (!TryCollectNumericLiteralValues(literal, enumType, numericValues, enumMemberSymbol))
             {
                 return type;
             }
@@ -6188,11 +6363,11 @@ public sealed partial class Checker
             }
 
             var matches = literal is LiteralType other &&
-                LiteralTypesMatchForNarrowing(typeLiteral, other);
+                LiteralTypesMatchForNarrowing(typeLiteral, other, enumMemberSymbol);
             return matches == equal ? type : PrimitiveType.Never;
         }
 
-        var comparable = IsComparableForNarrowing(type, literal);
+        var comparable = IsComparableForNarrowing(type, literal, enumMemberSymbol);
         if (!comparable)
         {
             return equal ? PrimitiveType.Never : type;
@@ -6201,7 +6376,11 @@ public sealed partial class Checker
         return type;
     }
 
-    private bool TryCollectNumericLiteralValues(TsType rawType, EnumType enumType, List<double> values)
+    private bool TryCollectNumericLiteralValues(
+        TsType rawType,
+        EnumType enumType,
+        List<double> values,
+        EnumSymbol? enumMemberSymbol = null)
     {
         var type = TypeRelations.Materialize(rawType);
         switch (type)
@@ -6218,7 +6397,7 @@ public sealed partial class Checker
                     return true;
                 }
 
-                if (TryResolveEnumMemberNumericValue(literal.Value, enumType, out var memberValue))
+                if (TryResolveEnumMemberNumericValue(literal.Value, enumType, out var memberValue, enumMemberSymbol))
                 {
                     values.Add(memberValue);
                     return true;
@@ -6229,7 +6408,7 @@ public sealed partial class Checker
                 var found = false;
                 foreach (var member in union.Types)
                 {
-                    if (TryCollectNumericLiteralValues(member, enumType, values))
+                    if (TryCollectNumericLiteralValues(member, enumType, values, enumMemberSymbol))
                     {
                         found = true;
                     }
@@ -6241,24 +6420,19 @@ public sealed partial class Checker
         }
     }
 
-    private bool TryResolveEnumMemberNumericValue(string qualifiedName, EnumType enumType, out double value)
+    private bool TryResolveEnumMemberNumericValue(
+        string qualifiedName,
+        EnumType enumType,
+        out double value,
+        EnumSymbol? enumMemberSymbol = null)
     {
         // Value-position enum members are represented as nominal numeric literals such as
         // "Token.Open". Resolve the ordinal value so switch-clause subtraction can prove an
         // exhaustive numeric/const-enum switch has no residual unmatched path.
-        var separator = qualifiedName.LastIndexOf('.');
-        if (separator <= 0 || separator == qualifiedName.Length - 1)
+        if (!TrySplitEnumMemberReference(qualifiedName, out var enumName, out var memberName))
         {
             value = 0;
             return false;
-        }
-
-        var enumName = qualifiedName[..separator];
-        var memberName = qualifiedName[(separator + 1)..];
-        var namespaceSeparator = enumName.LastIndexOf('.');
-        if (namespaceSeparator >= 0)
-        {
-            enumName = enumName[(namespaceSeparator + 1)..];
         }
 
         if (!string.Equals(enumName, enumType.Name, StringComparison.Ordinal))
@@ -6267,27 +6441,57 @@ public sealed partial class Checker
             return false;
         }
 
+        if (enumMemberSymbol is not null &&
+            string.Equals(enumMemberSymbol.Name, enumName, StringComparison.Ordinal))
+        {
+            return TryGetEnumMemberNumericValue(enumMemberSymbol, memberName, out value);
+        }
+
         return TryResolveEnumMemberNumericValueByName(enumName, memberName, out value);
     }
 
-    private bool TryResolveEnumMemberNumericValue(string qualifiedName, out double value)
+    private bool TryResolveEnumMemberNumericValue(
+        string qualifiedName,
+        EnumSymbol? enumMemberSymbol,
+        out double value)
     {
-        var separator = qualifiedName.LastIndexOf('.');
-        if (separator <= 0 || separator == qualifiedName.Length - 1)
+        if (!TrySplitEnumMemberReference(qualifiedName, out var enumName, out var memberName))
         {
             value = 0;
             return false;
         }
 
-        var enumName = qualifiedName[..separator];
-        var memberName = qualifiedName[(separator + 1)..];
+        if (enumMemberSymbol is not null &&
+            string.Equals(enumMemberSymbol.Name, enumName, StringComparison.Ordinal))
+        {
+            return TryGetEnumMemberNumericValue(enumMemberSymbol, memberName, out value);
+        }
+
+        return TryResolveEnumMemberNumericValueByName(enumName, memberName, out value);
+    }
+
+    private static bool TrySplitEnumMemberReference(
+        string qualifiedName,
+        out string enumName,
+        out string memberName)
+    {
+        var separator = qualifiedName.LastIndexOf('.');
+        if (separator <= 0 || separator == qualifiedName.Length - 1)
+        {
+            enumName = string.Empty;
+            memberName = string.Empty;
+            return false;
+        }
+
+        enumName = qualifiedName[..separator];
+        memberName = qualifiedName[(separator + 1)..];
         var namespaceSeparator = enumName.LastIndexOf('.');
         if (namespaceSeparator >= 0)
         {
             enumName = enumName[(namespaceSeparator + 1)..];
         }
 
-        return TryResolveEnumMemberNumericValueByName(enumName, memberName, out value);
+        return true;
     }
 
     private bool TryResolveEnumMemberNumericValueByName(string enumName, string memberName, out double value)
@@ -6295,7 +6499,8 @@ public sealed partial class Checker
         EnumSymbol? symbol = null;
         foreach (var scope in _localTypeScopes)
         {
-            if (scope.TryGetValue(enumName, out var localType) && localType is EnumSymbol localEnum)
+            if (scope.TryGetValue(enumName, out var localType) &&
+                TryResolveEnumSymbolFromTypeSymbol(localType) is { } localEnum)
             {
                 symbol = localEnum;
                 break;
@@ -6303,10 +6508,15 @@ public sealed partial class Checker
         }
 
         if (symbol is null &&
-            _types.TryGetValue(enumName, out var topLevelType) &&
-            topLevelType is EnumSymbol topLevelEnum)
+            TryLookupTypeIncludingGlobals(enumName, out var topLevelType))
         {
-            symbol = topLevelEnum;
+            symbol = TryResolveEnumSymbolFromTypeSymbol(topLevelType);
+        }
+
+        if (symbol is null &&
+            TryLookupValueIncludingGlobals(enumName, out var topLevelValue))
+        {
+            symbol = ResolveEnumSymbolFromValue(topLevelValue);
         }
 
         if (symbol is null)
@@ -6315,6 +6525,11 @@ public sealed partial class Checker
             return false;
         }
 
+        return TryGetEnumMemberNumericValue(symbol, memberName, out value);
+    }
+
+    private bool TryGetEnumMemberNumericValue(EnumSymbol symbol, string memberName, out double value)
+    {
         if (!_flowEnumNumericValueCache.TryGetValue(symbol, out var numericValues))
         {
             var declarations = symbol.AllDeclarations;
@@ -6359,7 +6574,10 @@ public sealed partial class Checker
         return false;
     }
 
-    private bool LiteralTypesMatchForNarrowing(LiteralType left, LiteralType right)
+    private bool LiteralTypesMatchForNarrowing(
+        LiteralType left,
+        LiteralType right,
+        EnumSymbol? enumMemberSymbol = null)
     {
         if (left.BaseType.DisplayName != right.BaseType.DisplayName)
         {
@@ -6388,13 +6606,13 @@ public sealed partial class Checker
 
         if (leftIsPlainNumber)
         {
-            return TryResolveEnumMemberNumericValue(right.Value, out var rightEnumNumber) &&
+            return TryResolveEnumMemberNumericValue(right.Value, enumMemberSymbol, out var rightEnumNumber) &&
                 Math.Abs(leftNumber - rightEnumNumber) < double.Epsilon;
         }
 
         if (rightIsPlainNumber)
         {
-            return TryResolveEnumMemberNumericValue(left.Value, out var leftEnumNumber) &&
+            return TryResolveEnumMemberNumericValue(left.Value, enumMemberSymbol, out var leftEnumNumber) &&
                 Math.Abs(leftEnumNumber - rightNumber) < double.Epsilon;
         }
 
@@ -6412,29 +6630,33 @@ public sealed partial class Checker
     private static bool IsNullishType(TsType type) =>
         TypeRelations.Materialize(type) is PrimitiveType { DisplayName: "null" or "undefined" };
 
-    private bool IsComparableForNarrowing(TsType type, TsType literal)
+    private bool IsComparableForNarrowing(
+        TsType type,
+        TsType literal,
+        EnumSymbol? enumMemberSymbol = null)
     {
         type = TypeRelations.Materialize(type);
         literal = TypeRelations.Materialize(literal);
         if (type is EnumType enumType && literal is LiteralType { BaseType.DisplayName: "number" } numberLiteral)
         {
-            return double.TryParse(numberLiteral.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var value) &&
+            return (TryParseNumericLiteralValue(numberLiteral.Value, out var value) ||
+                    TryResolveEnumMemberNumericValue(numberLiteral.Value, enumType, out value, enumMemberSymbol)) &&
                 enumType.ContainsNumber(value);
         }
 
         if (type is UnionType union)
         {
-            return union.Types.Any(member => IsComparableForNarrowing(member, literal));
+            return union.Types.Any(member => IsComparableForNarrowing(member, literal, enumMemberSymbol));
         }
 
         if (literal is UnionType literalUnion)
         {
-            return literalUnion.Types.Any(member => IsComparableForNarrowing(type, member));
+            return literalUnion.Types.Any(member => IsComparableForNarrowing(type, member, enumMemberSymbol));
         }
 
         if (type is LiteralType leftLiteral && literal is LiteralType rightLiteral)
         {
-            return LiteralTypesMatchForNarrowing(leftLiteral, rightLiteral);
+            return LiteralTypesMatchForNarrowing(leftLiteral, rightLiteral, enumMemberSymbol);
         }
 
         if (literal is LiteralType literalType && type is PrimitiveType primitive)

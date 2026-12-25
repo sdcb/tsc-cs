@@ -84,8 +84,18 @@ public sealed partial class Checker
                     var caseValue = TryEvalComparisonValue(caseClause.Expression, out var literalCaseValue)
                         ? literalCaseValue
                         : checkedCaseType;
-                    ApplySwitchCaseNarrowing(clauseEntry, statement.Expression, caseValue, equal: true);
-                    ApplySwitchCaseNarrowing(noMatchState, statement.Expression, caseValue, equal: false);
+                    ApplySwitchCaseNarrowing(
+                        clauseEntry,
+                        statement.Expression,
+                        caseValue,
+                        equal: true,
+                        caseClause.Expression);
+                    ApplySwitchCaseNarrowing(
+                        noMatchState,
+                        statement.Expression,
+                        caseValue,
+                        equal: false,
+                        caseClause.Expression);
                 }
                 else
                 {
