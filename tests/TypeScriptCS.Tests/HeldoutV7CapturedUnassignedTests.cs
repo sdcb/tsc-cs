@@ -36,6 +36,14 @@ public sealed class HeldoutV7CapturedUnassignedTests
             }
             const laterValue = () => 1;
             """,
+        ["CapturedTopLevelVariableAssignedAfterFunctionDeclaration"] = """
+            export {};
+            let cond: boolean;
+            function f() {
+                while (cond) {}
+            }
+            cond = true;
+            """,
     };
 
     public static TheoryData<string> AllowedCaseNames => new(AllowedCases.Keys);

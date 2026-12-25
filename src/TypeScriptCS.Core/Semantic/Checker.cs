@@ -6064,12 +6064,24 @@ public sealed partial class Checker
             return true;
         }
 
+        var isTopLevelVariable = _values.TryGetValue(symbol.Name, out var topLevel) &&
+            ReferenceEquals(topLevel, symbol);
+        if (isTopLevelVariable &&
+            _functionNestingDepth > 0 &&
+            GetFlowAssignmentSites(symbol).Count > 0)
+        {
+            // Captured module/script variables are initialized at an arbitrary call site.
+            // A variable with any assignment anywhere can be read by the nested function;
+            // only a captured top-level binding with no assignment at all remains TS2454.
+            return true;
+        }
+
         if (_topLevelInitializerFlowDepth > 0)
         {
             return false;
         }
 
-        if (!_values.TryGetValue(symbol.Name, out var topLevel) || !ReferenceEquals(topLevel, symbol))
+        if (!isTopLevelVariable)
         {
             return false;
         }

@@ -6134,7 +6134,7 @@ public sealed partial class Checker
         type = TypeRelations.Materialize(type);
         if (type is not UnionType union)
         {
-            return MapTypePredicateConstituent(type, candidate);
+            return MapNonUnionTypePredicateCandidate(type, candidate);
         }
 
         var mapped = new List<TsType>();
@@ -6154,14 +6154,54 @@ public sealed partial class Checker
     {
         member = TypeRelations.Materialize(member);
         candidate = TypeRelations.Materialize(candidate);
-        if (IsPredicateSubtypeOf(member, candidate))
+        return IsPredicateSubtypeOf(member, candidate) ? member : PrimitiveType.Never;
+    }
+
+    private static TsType MapNonUnionTypePredicateCandidate(TsType type, TsType candidate)
+    {
+        if (IsPredicateSubtypeOf(type, candidate))
         {
-            return member;
+            return type;
         }
 
-        return IsPredicateSubtypeOf(candidate, member)
-            ? candidate
-            : PrimitiveType.Never;
+        if (!TypeRelations.IsAssignableTo(candidate, type))
+        {
+            return PrimitiveType.Never;
+        }
+
+        // A non-union source keeps its declared members when the predicate target is only
+        // assignable because those source members are optional (for example Function is
+        // assignable to an all-optional ComponentOptions interface). Use the intersection
+        // when the target omits declared source properties so their accesses remain valid.
+        if (HasSourcePropertyMissingFromCandidate(type, candidate))
+        {
+            return IntersectFlowTypes(type, candidate);
+        }
+
+        return candidate;
+    }
+
+    private static bool HasSourcePropertyMissingFromCandidate(
+        TsType rawType,
+        TsType candidate,
+        int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ObjectType sourceObject => sourceObject.Properties.Any(property =>
+                !HasPredicateProperty(candidate, property.Name)),
+            IntersectionType intersection => intersection.Types.Any(member =>
+                HasSourcePropertyMissingFromCandidate(member, candidate, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } =>
+                HasSourcePropertyMissingFromCandidate(constraint, candidate, depth + 1),
+            _ => false,
+        };
     }
 
     // The pinned flow checker uses the subtype relation (not plain assignability) when picking
@@ -6212,7 +6252,10 @@ public sealed partial class Checker
     private static bool RequiresPredicateSourceProperties(TsType source) =>
         source switch
         {
-            ObjectType { IsArrayDerived: true } or ArrayType or TupleType or FunctionType or ConstructorType => false,
+            ObjectType { IsArrayDerived: true } or
+            ObjectType { CallSignatures.Count: > 0 } or
+            ObjectType { ConstructSignatures.Count: > 0 } or
+            ArrayType or TupleType or FunctionType or ConstructorType => false,
             _ => true,
         };
 

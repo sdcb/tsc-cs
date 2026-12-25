@@ -13617,6 +13617,15 @@ public sealed class TypeResolver
 
             if (binding.ValueSymbol is not null)
             {
+                // A value-only import does not occupy the type namespace. If a global
+                // type with the same name exists (for example the DOM `Text` interface
+                // shadowed by a local `const Text` import), type lookup falls through to
+                // that global instead of diagnosing the import as a value used as a type.
+                if (_libraries is not null && _libraries.TryGetType(imported.Name, out var globalType))
+                {
+                    return globalType;
+                }
+
                 _diagnostics.ReportError(_source, referenceSpan, 2749, DiagnosticMessages.Format(2749, imported.Name));
             }
 
