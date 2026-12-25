@@ -1863,6 +1863,9 @@ public sealed partial class Checker
         CheckClassHeritageExpressions(declaration.HeritageClauses);
         CheckClassExtendsConstructorTypes(declaration);
         CheckClassExtendsPrivateMemberCompatibility(declaration);
+        CheckClassMemberOverrides(declaration, classSymbol);
+        CheckInstanceSuperClassFieldAccesses(declaration);
+        CheckClassHeritageCircularTypeQueryArguments(declaration);
         CheckClassMemberComputedPropertyNames(declaration.Members);
         CheckClassMemberImplicitAny(declaration, inAmbientContext);
         CheckClassDecorators(declaration.Decorators);
@@ -2895,16 +2898,18 @@ public sealed partial class Checker
             return;
         }
 
-        var constructorParameters = new HashSet<string>(StringComparer.Ordinal);
+        var constructorLocals = new HashSet<string>(StringComparer.Ordinal);
         foreach (var constructor in declaration.Members.OfType<ConstructorDeclarationSyntax>())
         {
             foreach (var parameter in constructor.Parameters)
             {
-                CollectBindingNames(parameter.Name, constructorParameters);
+                CollectBindingNames(parameter.Name, constructorLocals);
             }
+
+            CollectConstructorLocalNames(constructor, constructorLocals);
         }
 
-        if (constructorParameters.Count == 0)
+        if (constructorLocals.Count == 0)
         {
             return;
         }
@@ -2920,11 +2925,144 @@ public sealed partial class Checker
             var propertyName = Unquote(property.Name.Value);
             foreach (var identifier in EnumerateInitializerIdentifiers(property.Initializer))
             {
-                if (constructorParameters.Contains(identifier.Value))
+                if (constructorLocals.Contains(identifier.Value))
                 {
                     Report(identifier.Span, 2301, DiagnosticMessages.Format(2301, propertyName, identifier.Value));
                 }
             }
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/binder/nameresolver.go resolves a
+    // property initializer against the constructor's locals container. That container
+    // contains parameters, direct body-level lexical declarations, and `var` declarations
+    // hoisted through nested control-flow blocks, but not locals inside nested functions,
+    // classes, arrows, catch clauses, or nested lexical block scopes.
+    private static void CollectConstructorLocalNames(
+        ConstructorDeclarationSyntax constructor,
+        HashSet<string> names)
+    {
+        if (constructor.Body is null)
+        {
+            return;
+        }
+
+        foreach (var statement in constructor.Body.Statements)
+        {
+            CollectConstructorDirectStatementLocals(statement, names);
+        }
+    }
+
+    private static void CollectConstructorDirectStatementLocals(
+        StatementSyntax statement,
+        HashSet<string> names)
+    {
+        switch (statement)
+        {
+            case VariableStatementSyntax variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    CollectBindingNames(declaration.Name, names);
+                }
+
+                break;
+            case FunctionDeclarationSyntax function:
+                names.Add(function.Name.Value);
+                break;
+            case ClassDeclarationSyntax { Name: { } className }:
+                names.Add(className.Value);
+                break;
+            default:
+                CollectHoistedVarNames(statement, names);
+                break;
+        }
+    }
+
+    private static void CollectHoistedVarNames(StatementSyntax? statement, HashSet<string> names)
+    {
+        if (statement is null)
+        {
+            return;
+        }
+
+        switch (statement)
+        {
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    CollectHoistedVarNames(child, names);
+                }
+
+                break;
+            case VariableStatementSyntax { DeclarationList.DeclarationKind: SyntaxKind.VarKeyword } variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    CollectBindingNames(declaration.Name, names);
+                }
+
+                break;
+            case IfStatementSyntax ifStatement:
+                CollectHoistedVarNames(ifStatement.ThenStatement, names);
+                CollectHoistedVarNames(ifStatement.ElseStatement, names);
+                break;
+            case WhileStatementSyntax whileStatement:
+                CollectHoistedVarNames(whileStatement.Statement, names);
+                break;
+            case ForStatementSyntax forStatement:
+                CollectHoistedVarDeclarationList(forStatement.InitializerDeclaration, names);
+                CollectHoistedVarNames(forStatement.Statement, names);
+                break;
+            case ForInStatementSyntax forInStatement:
+                CollectHoistedVarDeclarationList(forInStatement.InitializerDeclaration, names);
+                CollectHoistedVarNames(forInStatement.Statement, names);
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                CollectHoistedVarDeclarationList(forOfStatement.InitializerDeclaration, names);
+                CollectHoistedVarNames(forOfStatement.Statement, names);
+                break;
+            case DoStatementSyntax doStatement:
+                CollectHoistedVarNames(doStatement.Statement, names);
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                CollectHoistedVarNames(labeledStatement.Statement, names);
+                break;
+            case WithStatementSyntax withStatement:
+                CollectHoistedVarNames(withStatement.Statement, names);
+                break;
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        CollectHoistedVarNames(child, names);
+                    }
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                CollectHoistedVarNames(tryStatement.TryBlock, names);
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    CollectHoistedVarNames(catchClause.Block, names);
+                }
+
+                CollectHoistedVarNames(tryStatement.FinallyBlock, names);
+                break;
+        }
+    }
+
+    private static void CollectHoistedVarDeclarationList(
+        VariableDeclarationListSyntax? declarationList,
+        HashSet<string> names)
+    {
+        if (declarationList is not { DeclarationKind: SyntaxKind.VarKeyword })
+        {
+            return;
+        }
+
+        foreach (var declaration in declarationList.Declarations)
+        {
+            CollectBindingNames(declaration.Name, names);
         }
     }
 

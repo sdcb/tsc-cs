@@ -8,6 +8,13 @@ public sealed partial class Checker
 {
     private readonly HashSet<ClassDeclarationSyntax> _rewrittenClassScopeMissingMemberDeclarations =
         new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _checkedClassMemberOverrideDeclarations =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _checkedInstanceSuperFieldDeclarations =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassDeclarationSyntax> _checkedHeritageCircularTypeQueryDeclarations =
+        new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private Dictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>>? _classHeritageTypeQueryDependencies;
 
     // Provenance: pinned typescript-go internal/checker/checker.go
     // onFailedToResolveSymbol / checkAndReportErrorForMissingPrefix. A bare identifier
@@ -1120,6 +1127,1155 @@ public sealed partial class Checker
         }
 
         return message;
+    }
+
+    private enum ClassInstanceMemberKind
+    {
+        None,
+        PropertyField,
+        PrivatePropertyField,
+        ParameterProperty,
+        Accessor,
+        Method,
+        Ignored,
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkKindsOfPropertyMemberOverrides. A concrete instance property on a base class
+    // cannot be overridden by an accessor (getter/setter or auto-accessor). Private and
+    // abstract properties, accessors, and methods either do not participate or already
+    // have their own dedicated diagnostics.
+    private void CheckClassMemberOverrides(ClassDeclarationSyntax declaration, ClassSymbol? classSymbol)
+    {
+        if (!_checkedClassMemberOverrideDeclarations.Add(declaration) ||
+            declaration.Members.Count == 0 ||
+            !TryGetDirectBaseClassDeclaration(declaration, out var baseDeclaration, out var baseSymbol) ||
+            baseDeclaration is null)
+        {
+            return;
+        }
+
+        var derivedName = FormatClassDisplayName(declaration);
+        var baseName = baseDeclaration.Name?.Value ?? "default";
+        if (baseSymbol is not null &&
+            _classHeritageDeclarations is not null &&
+            _classHeritageDeclarations.TryGetValue(declaration, out var heritageInfo))
+        {
+            foreach (var baseInfo in heritageInfo.Bases)
+            {
+                if (ReferenceEquals(
+                        baseInfo.TargetClass ?? baseInfo.TargetClassSymbol?.Declaration,
+                        baseDeclaration))
+                {
+                    baseName = FormatBaseDisplayName(baseSymbol, baseInfo.Heritage, declaration);
+                    break;
+                }
+            }
+        }
+
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var member in declaration.Members)
+        {
+            if (IsStaticClassElement(member) ||
+                GetClassElementName(member) is not { } name ||
+                name.StartsWith('#'))
+            {
+                continue;
+            }
+
+            if (!seenNames.Add(name) || IsPrivateModifierMember(member))
+            {
+                continue;
+            }
+
+            var derivedKind = member switch
+            {
+                PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Accessor) != 0 =>
+                    ClassInstanceMemberKind.Accessor,
+                PropertyDeclarationSyntax => ClassInstanceMemberKind.PropertyField,
+                GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax => ClassInstanceMemberKind.Accessor,
+                MethodDeclarationSyntax => ClassInstanceMemberKind.Method,
+                _ => ClassInstanceMemberKind.None,
+            };
+            if (derivedKind != ClassInstanceMemberKind.Accessor)
+            {
+                continue;
+            }
+
+            if (!TryLookupInheritedClassInstanceMember(baseDeclaration, name, out var baseKind, out _) ||
+                baseKind is not (ClassInstanceMemberKind.PropertyField or ClassInstanceMemberKind.ParameterProperty))
+            {
+                continue;
+            }
+
+            if (GetClassElementNameSpan(member) is not { } nameSpan)
+            {
+                continue;
+            }
+
+            Report(nameSpan, 2611, DiagnosticMessages.Format(2611, name, baseName, derivedName));
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // checkPropertyAccessibilityAtLocation's isSuper prelude: instance class fields
+    // (non-static, non-accessor PropertyDeclaration) cannot be read through `super`.
+    // This check runs before private/protected accessibility rules and applies to all
+    // such fields regardless of visibility.
+    private void CheckInstanceSuperClassFieldAccesses(ClassDeclarationSyntax declaration)
+    {
+        if (!_checkedInstanceSuperFieldDeclarations.Add(declaration) ||
+            declaration.Members.Count == 0 ||
+            !TryGetDirectBaseClassDeclaration(declaration, out var baseDeclaration, out _) ||
+            baseDeclaration is null)
+        {
+            return;
+        }
+
+        var accesses = new List<PropertyAccessExpressionSyntax>();
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case MethodDeclarationSyntax { Body: { } methodBody } method when
+                    (method.Modifiers & SyntaxModifiers.Static) == 0:
+                    CollectInstanceSuperPropertyAccesses(methodBody, accesses);
+                    break;
+                case GetAccessorDeclarationSyntax { Body: { } getterBody } getter when
+                    (getter.Modifiers & SyntaxModifiers.Static) == 0:
+                    CollectInstanceSuperPropertyAccesses(getterBody, accesses);
+                    break;
+                case SetAccessorDeclarationSyntax { Body: { } setterBody } setter when
+                    (setter.Modifiers & SyntaxModifiers.Static) == 0:
+                    CollectInstanceSuperPropertyAccesses(setterBody, accesses);
+                    break;
+                case ConstructorDeclarationSyntax { Body: { } constructorBody }:
+                    CollectInstanceSuperPropertyAccesses(constructorBody, accesses);
+                    break;
+                case PropertyDeclarationSyntax { Initializer: { } initializer } property when
+                    (property.Modifiers & SyntaxModifiers.Static) == 0:
+                    CollectInstanceSuperPropertyAccesses(initializer, accesses);
+                    break;
+            }
+        }
+
+        foreach (var access in accesses)
+        {
+            if (access.IsOptional)
+            {
+                continue;
+            }
+
+            var memberName = access.Name.Value;
+            if (!TryLookupInheritedClassInstanceMember(
+                    baseDeclaration,
+                    memberName,
+                    out var kind,
+                    out _) ||
+                kind is not (ClassInstanceMemberKind.PropertyField or ClassInstanceMemberKind.PrivatePropertyField))
+            {
+                continue;
+            }
+
+            Report(access.Name.Span, 2855, DiagnosticMessages.Format(2855, memberName));
+        }
+    }
+
+    private bool TryGetDirectBaseClassDeclaration(
+        ClassDeclarationSyntax declaration,
+        out ClassDeclarationSyntax? baseDeclaration,
+        out ClassSymbol? baseSymbol)
+    {
+        baseDeclaration = null;
+        baseSymbol = null;
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is null ||
+            !_classHeritageDeclarations.TryGetValue(declaration, out var info))
+        {
+            return false;
+        }
+
+        foreach (var baseInfo in info.Bases)
+        {
+            baseSymbol = baseInfo.TargetClassSymbol;
+            baseDeclaration = baseInfo.TargetClass ?? baseSymbol?.Declaration;
+            if (baseDeclaration is not null || baseSymbol is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryLookupInheritedClassInstanceMember(
+        ClassDeclarationSyntax startDeclaration,
+        string name,
+        out ClassInstanceMemberKind kind,
+        out ClassDeclarationSyntax? owner)
+    {
+        var visited = new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        ClassDeclarationSyntax? current = startDeclaration;
+        while (current is not null && visited.Add(current))
+        {
+            var ownKind = LookupOwnClassInstanceMember(current, name);
+            if (ownKind != ClassInstanceMemberKind.None)
+            {
+                kind = ownKind;
+                owner = current;
+                return true;
+            }
+
+            if (!TryGetDirectBaseClassDeclaration(current, out var next, out _))
+            {
+                break;
+            }
+
+            current = next;
+        }
+
+        kind = ClassInstanceMemberKind.None;
+        owner = null;
+        return false;
+    }
+
+    private static ClassInstanceMemberKind LookupOwnClassInstanceMember(
+        ClassDeclarationSyntax declaration,
+        string name)
+    {
+        foreach (var member in declaration.Members)
+        {
+            if (IsStaticClassElement(member))
+            {
+                continue;
+            }
+
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property when GetNormalizedMemberName(property.Name) == name:
+                    if ((property.Modifiers & SyntaxModifiers.Abstract) != 0)
+                    {
+                        return ClassInstanceMemberKind.Ignored;
+                    }
+
+                    return (property.Modifiers & SyntaxModifiers.Accessor) != 0
+                        ? ClassInstanceMemberKind.Accessor
+                        : (property.Modifiers & SyntaxModifiers.Private) != 0
+                            ? ClassInstanceMemberKind.PrivatePropertyField
+                            : ClassInstanceMemberKind.PropertyField;
+                case GetAccessorDeclarationSyntax getter when GetNormalizedMemberName(getter.Name) == name:
+                    return (getter.Modifiers & SyntaxModifiers.Private) != 0
+                        ? ClassInstanceMemberKind.Ignored
+                        : ClassInstanceMemberKind.Accessor;
+                case SetAccessorDeclarationSyntax setter when GetNormalizedMemberName(setter.Name) == name:
+                    return (setter.Modifiers & SyntaxModifiers.Private) != 0
+                        ? ClassInstanceMemberKind.Ignored
+                        : ClassInstanceMemberKind.Accessor;
+                case MethodDeclarationSyntax method when GetNormalizedMemberName(method.Name) == name:
+                    return (method.Modifiers & SyntaxModifiers.Private) != 0
+                        ? ClassInstanceMemberKind.Ignored
+                        : ClassInstanceMemberKind.Method;
+                case ConstructorDeclarationSyntax constructor:
+                    foreach (var parameter in constructor.Parameters)
+                    {
+                        if (parameter.Name is not IdentifierNameSyntax parameterName ||
+                            parameterName.Value != name ||
+                            (parameter.Modifiers &
+                             (SyntaxModifiers.Public |
+                              SyntaxModifiers.Private |
+                              SyntaxModifiers.Protected |
+                              SyntaxModifiers.Readonly)) == 0)
+                        {
+                            continue;
+                        }
+
+                        return (parameter.Modifiers & SyntaxModifiers.Private) != 0
+                            ? ClassInstanceMemberKind.Ignored
+                            : ClassInstanceMemberKind.ParameterProperty;
+                    }
+
+                    break;
+            }
+        }
+
+        return ClassInstanceMemberKind.None;
+    }
+
+    private static string? GetClassElementName(ClassElementSyntax member)
+    {
+        var name = member switch
+        {
+            PropertyDeclarationSyntax property => property.Name,
+            MethodDeclarationSyntax method => method.Name,
+            GetAccessorDeclarationSyntax getter => getter.Name,
+            SetAccessorDeclarationSyntax setter => setter.Name,
+            _ => null,
+        };
+        return name is null ? null : GetNormalizedMemberName(name);
+    }
+
+    private static string? GetNormalizedMemberName(NameSyntax name) =>
+        TryGetDuplicateMemberName(name, out var normalized) ? normalized : null;
+
+    private static TextSpan? GetClassElementNameSpan(ClassElementSyntax member) => member switch
+    {
+        PropertyDeclarationSyntax property => property.Name.Span,
+        MethodDeclarationSyntax method => method.Name.Span,
+        GetAccessorDeclarationSyntax getter => getter.Name.Span,
+        SetAccessorDeclarationSyntax setter => setter.Name.Span,
+        _ => null,
+    };
+
+    private static void CollectInstanceSuperPropertyAccesses(
+        SyntaxNode? node,
+        List<PropertyAccessExpressionSyntax> accesses)
+    {
+        if (node is null)
+        {
+            return;
+        }
+
+        switch (node)
+        {
+            case PropertyAccessExpressionSyntax propertyAccess:
+                if (!propertyAccess.IsOptional && propertyAccess.Expression is SuperExpressionSyntax)
+                {
+                    accesses.Add(propertyAccess);
+                    return;
+                }
+
+                CollectInstanceSuperPropertyAccesses(propertyAccess.Expression, accesses);
+                return;
+            case ArrowFunctionSyntax arrow:
+                foreach (var parameter in arrow.Parameters)
+                {
+                    CollectInstanceSuperPropertyAccesses(parameter.Initializer, accesses);
+                }
+
+                CollectInstanceSuperPropertyAccesses(arrow.Body, accesses);
+                return;
+            case FunctionDeclarationSyntax or FunctionExpressionSyntax or ClassDeclarationSyntax or ClassExpressionSyntax:
+                return;
+            case BlockSyntax block:
+                CollectInstanceSuperPropertyAccesses(block.Statements, accesses);
+                return;
+            case VariableStatementSyntax variableStatement:
+                CollectInstanceSuperPropertyAccesses(variableStatement.DeclarationList, accesses);
+                return;
+            case VariableDeclarationListSyntax declarationList:
+                CollectInstanceSuperPropertyAccesses(declarationList.Declarations, accesses);
+                return;
+            case VariableDeclarationSyntax declaration:
+                CollectInstanceSuperPropertyAccesses(declaration.Name, accesses);
+                CollectInstanceSuperPropertyAccesses(declaration.Initializer, accesses);
+                return;
+            case BindingElementSyntax bindingElement:
+                CollectInstanceSuperPropertyAccesses(bindingElement.PropertyName, accesses);
+                CollectInstanceSuperPropertyAccesses(bindingElement.Name, accesses);
+                CollectInstanceSuperPropertyAccesses(bindingElement.Initializer, accesses);
+                return;
+            case ObjectBindingPatternSyntax objectBindingPattern:
+                CollectInstanceSuperPropertyAccesses(objectBindingPattern.Elements, accesses);
+                return;
+            case ArrayBindingPatternSyntax arrayBindingPattern:
+                CollectInstanceSuperPropertyAccesses(arrayBindingPattern.Elements, accesses);
+                return;
+            case ComputedPropertyNameSyntax computedPropertyName:
+                CollectInstanceSuperPropertyAccesses(computedPropertyName.Expression, accesses);
+                return;
+            case ExpressionStatementSyntax expressionStatement:
+                CollectInstanceSuperPropertyAccesses(expressionStatement.Expression, accesses);
+                return;
+            case ReturnStatementSyntax returnStatement:
+                CollectInstanceSuperPropertyAccesses(returnStatement.Expression, accesses);
+                return;
+            case ThrowStatementSyntax throwStatement:
+                CollectInstanceSuperPropertyAccesses(throwStatement.Expression, accesses);
+                return;
+            case IfStatementSyntax ifStatement:
+                CollectInstanceSuperPropertyAccesses(ifStatement.Condition, accesses);
+                CollectInstanceSuperPropertyAccesses(ifStatement.ThenStatement, accesses);
+                CollectInstanceSuperPropertyAccesses(ifStatement.ElseStatement, accesses);
+                return;
+            case WhileStatementSyntax whileStatement:
+                CollectInstanceSuperPropertyAccesses(whileStatement.Condition, accesses);
+                CollectInstanceSuperPropertyAccesses(whileStatement.Statement, accesses);
+                return;
+            case ForStatementSyntax forStatement:
+                CollectInstanceSuperPropertyAccesses(forStatement.InitializerDeclaration, accesses);
+                CollectInstanceSuperPropertyAccesses(forStatement.InitializerExpression, accesses);
+                CollectInstanceSuperPropertyAccesses(forStatement.Condition, accesses);
+                CollectInstanceSuperPropertyAccesses(forStatement.Incrementor, accesses);
+                CollectInstanceSuperPropertyAccesses(forStatement.Statement, accesses);
+                return;
+            case ForInStatementSyntax forInStatement:
+                CollectInstanceSuperPropertyAccesses(forInStatement.InitializerDeclaration, accesses);
+                CollectInstanceSuperPropertyAccesses(forInStatement.InitializerExpression, accesses);
+                CollectInstanceSuperPropertyAccesses(forInStatement.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(forInStatement.Statement, accesses);
+                return;
+            case ForOfStatementSyntax forOfStatement:
+                CollectInstanceSuperPropertyAccesses(forOfStatement.InitializerDeclaration, accesses);
+                CollectInstanceSuperPropertyAccesses(forOfStatement.InitializerExpression, accesses);
+                CollectInstanceSuperPropertyAccesses(forOfStatement.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(forOfStatement.Statement, accesses);
+                return;
+            case DoStatementSyntax doStatement:
+                CollectInstanceSuperPropertyAccesses(doStatement.Statement, accesses);
+                CollectInstanceSuperPropertyAccesses(doStatement.Condition, accesses);
+                return;
+            case LabeledStatementSyntax labeledStatement:
+                CollectInstanceSuperPropertyAccesses(labeledStatement.Statement, accesses);
+                return;
+            case WithStatementSyntax withStatement:
+                CollectInstanceSuperPropertyAccesses(withStatement.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(withStatement.Statement, accesses);
+                return;
+            case SwitchStatementSyntax switchStatement:
+                CollectInstanceSuperPropertyAccesses(switchStatement.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(switchStatement.CaseBlock, accesses);
+                return;
+            case CaseBlockSyntax caseBlock:
+                CollectInstanceSuperPropertyAccesses(caseBlock.Clauses, accesses);
+                return;
+            case CaseClauseSyntax caseClause:
+                CollectInstanceSuperPropertyAccesses(caseClause.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(caseClause.Statements, accesses);
+                return;
+            case DefaultClauseSyntax defaultClause:
+                CollectInstanceSuperPropertyAccesses(defaultClause.Statements, accesses);
+                return;
+            case TryStatementSyntax tryStatement:
+                CollectInstanceSuperPropertyAccesses(tryStatement.TryBlock, accesses);
+                CollectInstanceSuperPropertyAccesses(tryStatement.CatchClause, accesses);
+                CollectInstanceSuperPropertyAccesses(tryStatement.FinallyBlock, accesses);
+                return;
+            case CatchClauseSyntax catchClause:
+                CollectInstanceSuperPropertyAccesses(catchClause.VariableDeclaration, accesses);
+                CollectInstanceSuperPropertyAccesses(catchClause.Block, accesses);
+                return;
+            case CallExpressionSyntax callExpression:
+                CollectInstanceSuperPropertyAccesses(callExpression.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(callExpression.Arguments, accesses);
+                return;
+            case NewExpressionSyntax newExpression:
+                CollectInstanceSuperPropertyAccesses(newExpression.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(newExpression.Arguments, accesses);
+                return;
+            case ElementAccessExpressionSyntax elementAccess:
+                CollectInstanceSuperPropertyAccesses(elementAccess.Expression, accesses);
+                CollectInstanceSuperPropertyAccesses(elementAccess.ArgumentExpression, accesses);
+                return;
+            case BinaryExpressionSyntax binaryExpression:
+                CollectInstanceSuperPropertyAccesses(binaryExpression.Left, accesses);
+                CollectInstanceSuperPropertyAccesses(binaryExpression.Right, accesses);
+                return;
+            case AssignmentExpressionSyntax assignmentExpression:
+                CollectInstanceSuperPropertyAccesses(assignmentExpression.Left, accesses);
+                CollectInstanceSuperPropertyAccesses(assignmentExpression.Right, accesses);
+                return;
+            case ConditionalExpressionSyntax conditionalExpression:
+                CollectInstanceSuperPropertyAccesses(conditionalExpression.Condition, accesses);
+                CollectInstanceSuperPropertyAccesses(conditionalExpression.WhenTrue, accesses);
+                CollectInstanceSuperPropertyAccesses(conditionalExpression.WhenFalse, accesses);
+                return;
+            case ParenthesizedExpressionSyntax parenthesizedExpression:
+                CollectInstanceSuperPropertyAccesses(parenthesizedExpression.Expression, accesses);
+                return;
+            case PrefixUnaryExpressionSyntax prefixUnary:
+                CollectInstanceSuperPropertyAccesses(prefixUnary.Operand, accesses);
+                return;
+            case PostfixUnaryExpressionSyntax postfixUnary:
+                CollectInstanceSuperPropertyAccesses(postfixUnary.Operand, accesses);
+                return;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                CollectInstanceSuperPropertyAccesses(arrayLiteral.Elements, accesses);
+                return;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            CollectInstanceSuperPropertyAccesses(assignment.Name, accesses);
+                            CollectInstanceSuperPropertyAccesses(assignment.Initializer, accesses);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            CollectInstanceSuperPropertyAccesses(shorthand.Initializer, accesses);
+                            break;
+                        case SpreadAssignmentSyntax spreadAssignment:
+                            CollectInstanceSuperPropertyAccesses(spreadAssignment.Expression, accesses);
+                            break;
+                    }
+                }
+
+                return;
+            case SpreadElementSyntax spreadElement:
+                CollectInstanceSuperPropertyAccesses(spreadElement.Expression, accesses);
+                return;
+            case AsExpressionSyntax asExpression:
+                CollectInstanceSuperPropertyAccesses(asExpression.Expression, accesses);
+                return;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                CollectInstanceSuperPropertyAccesses(typeAssertion.Expression, accesses);
+                return;
+            case NonNullExpressionSyntax nonNullExpression:
+                CollectInstanceSuperPropertyAccesses(nonNullExpression.Expression, accesses);
+                return;
+            case InstantiationExpressionSyntax instantiationExpression:
+                CollectInstanceSuperPropertyAccesses(instantiationExpression.Expression, accesses);
+                return;
+            case TemplateExpressionSyntax templateExpression:
+                foreach (var span in templateExpression.Spans)
+                {
+                    CollectInstanceSuperPropertyAccesses(span.Expression, accesses);
+                }
+
+                return;
+            case TaggedTemplateExpressionSyntax taggedTemplate:
+                CollectInstanceSuperPropertyAccesses(taggedTemplate.Tag, accesses);
+                CollectInstanceSuperPropertyAccesses(taggedTemplate.Template, accesses);
+                return;
+            case YieldExpressionSyntax yieldExpression:
+                CollectInstanceSuperPropertyAccesses(yieldExpression.Expression, accesses);
+                return;
+            case JsxElementSyntax jsxElement:
+                CollectInstanceSuperPropertyAccesses(jsxElement.OpeningElement, accesses);
+                CollectInstanceSuperPropertyAccesses(jsxElement.Children, accesses);
+                CollectInstanceSuperPropertyAccesses(jsxElement.ClosingElement, accesses);
+                return;
+            case JsxFragmentSyntax jsxFragment:
+                CollectInstanceSuperPropertyAccesses(jsxFragment.Children, accesses);
+                return;
+            case JsxOpeningElementSyntax jsxOpeningElement:
+                CollectInstanceSuperPropertyAccesses(jsxOpeningElement.TagName, accesses);
+                CollectInstanceSuperPropertyAccesses(jsxOpeningElement.Attributes, accesses);
+                return;
+            case JsxSelfClosingElementSyntax jsxSelfClosingElement:
+                CollectInstanceSuperPropertyAccesses(jsxSelfClosingElement.TagName, accesses);
+                CollectInstanceSuperPropertyAccesses(jsxSelfClosingElement.Attributes, accesses);
+                return;
+            case JsxClosingElementSyntax jsxClosingElement:
+                CollectInstanceSuperPropertyAccesses(jsxClosingElement.TagName, accesses);
+                return;
+            case JsxAttributesSyntax jsxAttributes:
+                CollectInstanceSuperPropertyAccesses(jsxAttributes.Properties, accesses);
+                return;
+            case JsxAttributeSyntax jsxAttribute:
+                CollectInstanceSuperPropertyAccesses(jsxAttribute.Initializer, accesses);
+                return;
+            case JsxSpreadAttributeSyntax jsxSpreadAttribute:
+                CollectInstanceSuperPropertyAccesses(jsxSpreadAttribute.Expression, accesses);
+                return;
+            case JsxExpressionSyntax jsxExpression:
+                CollectInstanceSuperPropertyAccesses(jsxExpression.Expression, accesses);
+                return;
+        }
+    }
+
+    private static void CollectInstanceSuperPropertyAccesses(
+        IEnumerable<SyntaxNode>? nodes,
+        List<PropertyAccessExpressionSyntax> accesses)
+    {
+        if (nodes is null)
+        {
+            return;
+        }
+
+        foreach (var child in nodes)
+        {
+            CollectInstanceSuperPropertyAccesses(child, accesses);
+        }
+    }
+
+    // Provenance: issue #60202 / internal/checker/checker.go getBaseConstructorTypeOfClass
+    // and getDefaultConstructSignatures. When a heritage expression calls a mixin with a
+    // class argument whose static type is still being resolved through a `typeof` heritage
+    // type query back to the class being checked, the temporary structured type has no
+    // construct signatures yet. Re-resolving it eagerly would hide the TS2345 that the
+    // pinned checker reports for the cycle.
+    private void CheckClassHeritageCircularTypeQueryArguments(ClassDeclarationSyntax declaration)
+    {
+        if (!_checkedHeritageCircularTypeQueryDeclarations.Add(declaration))
+        {
+            return;
+        }
+
+        var calls = new List<CallExpressionSyntax>();
+        foreach (var clause in declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                CollectHeritageCallExpressions(heritage.Expression, calls);
+            }
+        }
+
+        if (calls.Count == 0)
+        {
+            return;
+        }
+
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is null ||
+            !_classHeritageDeclarations.TryGetValue(declaration, out var declarationInfo))
+        {
+            return;
+        }
+
+        var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
+            ? recordedPath
+            : declarationInfo.NamespacePath;
+        var environment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var dependencies = GetClassHeritageTypeQueryDependencies();
+        foreach (var call in calls)
+        {
+            if (!TryResolveHeritageCallSignature(
+                    call,
+                    namespacePath,
+                    out var parameters,
+                    out var typeParameters))
+            {
+                continue;
+            }
+
+            for (var argumentIndex = 0; argumentIndex < call.Arguments.Count; argumentIndex++)
+            {
+                var argument = call.Arguments[argumentIndex];
+                if (argument is SpreadElementSyntax ||
+                    UnwrapHeritageParentheses(argument) is not IdentifierExpressionSyntax argumentIdentifier ||
+                    !TryResolveSourceClassDeclaration(argumentIdentifier.Value, namespacePath, out var referencedClass) ||
+                    referencedClass is null ||
+                    ReferenceEquals(referencedClass, declaration) ||
+                    !DependsOnThroughTypeQuery(referencedClass, declaration, dependencies))
+                {
+                    continue;
+                }
+
+                if (!TryGetConstructorConstraintForArgument(
+                        parameters,
+                        typeParameters,
+                        argumentIndex,
+                        call,
+                        environment,
+                        out var targetConstructor))
+                {
+                    continue;
+                }
+
+                var referencedName = referencedClass.Name?.Value ?? "default";
+                var incompleteSource = new ObjectType($"typeof {referencedName}", () => []);
+                if (TypeRelations.TryCheckAssignable(incompleteSource, targetConstructor, out var failure))
+                {
+                    continue;
+                }
+
+                if (_diagnostics.Diagnostics.Any(diagnostic =>
+                        diagnostic.Span == argument.Span && diagnostic.Code == 2345))
+                {
+                    continue;
+                }
+
+                var message = DiagnosticMessages.Format(
+                    2345,
+                    incompleteSource.DisplayName,
+                    FormatConstructorTypeDisplayName(targetConstructor));
+                if (failure.Chain.Count > 0)
+                {
+                    message += "\n" + string.Join("\n", failure.Chain);
+                }
+
+                Report(argument.Span, 2345, message);
+            }
+        }
+    }
+
+    private static void CollectHeritageCallExpressions(
+        ExpressionSyntax expression,
+        List<CallExpressionSyntax> calls)
+    {
+        switch (expression)
+        {
+            case CallExpressionSyntax call:
+                calls.Add(call);
+                CollectHeritageCallExpressions(call.Expression, calls);
+                foreach (var argument in call.Arguments)
+                {
+                    CollectHeritageCallExpressions(argument, calls);
+                }
+
+                break;
+            case ParenthesizedExpressionSyntax parenthesized:
+                CollectHeritageCallExpressions(parenthesized.Expression, calls);
+                break;
+            case ConditionalExpressionSyntax conditional:
+                CollectHeritageCallExpressions(conditional.Condition, calls);
+                CollectHeritageCallExpressions(conditional.WhenTrue, calls);
+                CollectHeritageCallExpressions(conditional.WhenFalse, calls);
+                break;
+            case BinaryExpressionSyntax binary:
+                CollectHeritageCallExpressions(binary.Left, calls);
+                CollectHeritageCallExpressions(binary.Right, calls);
+                break;
+            case AssignmentExpressionSyntax assignment:
+                CollectHeritageCallExpressions(assignment.Left, calls);
+                CollectHeritageCallExpressions(assignment.Right, calls);
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                CollectHeritageCallExpressions(prefix.Operand, calls);
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                CollectHeritageCallExpressions(postfix.Operand, calls);
+                break;
+            case AsExpressionSyntax asExpression:
+                CollectHeritageCallExpressions(asExpression.Expression, calls);
+                break;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                CollectHeritageCallExpressions(typeAssertion.Expression, calls);
+                break;
+            case NonNullExpressionSyntax nonNull:
+                CollectHeritageCallExpressions(nonNull.Expression, calls);
+                break;
+            case InstantiationExpressionSyntax instantiation:
+                CollectHeritageCallExpressions(instantiation.Expression, calls);
+                break;
+            case ArrayLiteralExpressionSyntax array:
+                foreach (var element in array.Elements)
+                {
+                    CollectHeritageCallExpressions(element, calls);
+                }
+
+                break;
+            case SpreadElementSyntax spread:
+                CollectHeritageCallExpressions(spread.Expression, calls);
+                break;
+        }
+    }
+
+    private static ExpressionSyntax UnwrapHeritageParentheses(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        return expression;
+    }
+
+    private bool TryResolveHeritageCallSignature(
+        CallExpressionSyntax call,
+        IReadOnlyList<string> namespacePath,
+        out IReadOnlyList<ParameterType> parameters,
+        out IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        parameters = [];
+        typeParameters = [];
+        if (UnwrapHeritageParentheses(call.Expression) is not IdentifierExpressionSyntax calleeIdentifier ||
+            !TryLookupHeritageValue(calleeIdentifier.Value, namespacePath, out var calleeValue))
+        {
+            return false;
+        }
+
+        if (!calleeValue.IsTypeResolved)
+        {
+            ResolveValueSymbolType(calleeValue, topLevel: false);
+        }
+
+        switch (TypeRelations.Materialize(calleeValue.Type))
+        {
+            case FunctionType function:
+                parameters = function.Parameters;
+                typeParameters = function.TypeParameters;
+                return true;
+            case ObjectType { CallSignatures.Count: 1 } callable:
+                parameters = callable.CallSignatures[0].Parameters;
+                typeParameters = callable.CallSignatures[0].TypeParameters;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private bool TryLookupHeritageValue(
+        string name,
+        IReadOnlyList<string> namespacePath,
+        out ValueSymbol value)
+    {
+        for (var length = namespacePath.Count; length > 0; length--)
+        {
+            var scope = _resolver.FindNamespaceScope(namespacePath.Take(length).ToArray());
+            if (scope is not null && scope.Values.TryGetValue(name, out value!))
+            {
+                return true;
+            }
+        }
+
+        return _values.TryGetValue(name, out value!) ||
+               TryLookupValueIncludingGlobals(name, out value!);
+    }
+
+    private bool TryResolveSourceClassDeclaration(
+        string name,
+        IReadOnlyList<string> namespacePath,
+        out ClassDeclarationSyntax? declaration)
+    {
+        declaration = null;
+        for (var length = namespacePath.Count; length > 0 && declaration is null; length--)
+        {
+            var scope = _resolver.FindNamespaceScope(namespacePath.Take(length).ToArray());
+            if (scope is null)
+            {
+                continue;
+            }
+
+            if (scope.Types.TryGetValue(name, out var scopedType) && scopedType is ClassSymbol scopedClass)
+            {
+                declaration = scopedClass.Declaration;
+                break;
+            }
+
+            if (scope.Values.TryGetValue(name, out var scopedValue))
+            {
+                declaration = GetClassDeclaration(scopedValue);
+            }
+        }
+
+        if (declaration is null &&
+            _types.TryGetValue(name, out var typeSymbol) &&
+            typeSymbol is ClassSymbol classSymbol)
+        {
+            declaration = classSymbol.Declaration;
+        }
+
+        if (declaration is null &&
+            _values.TryGetValue(name, out var valueSymbol))
+        {
+            declaration = GetClassDeclaration(valueSymbol);
+        }
+
+        return declaration is not null && ReferenceEquals(declaration.Source, _sourceFile.Source);
+    }
+
+    private bool TryGetConstructorConstraintForArgument(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyList<TypeParameterType> typeParameters,
+        int argumentIndex,
+        CallExpressionSyntax call,
+        IReadOnlyDictionary<string, TsType> environment,
+        out ConstructorType targetConstructor)
+    {
+        targetConstructor = null!;
+        var parameter = argumentIndex < parameters.Count
+            ? parameters[argumentIndex]
+            : parameters.Count > 0 && parameters[^1].IsRest
+                ? parameters[^1]
+                : null;
+        if (parameter is null)
+        {
+            return false;
+        }
+
+        var parameterType = parameter.Type;
+        if (parameter.IsRest && TypeRelations.Materialize(parameterType) is ArrayType arrayType)
+        {
+            parameterType = arrayType.ElementType;
+        }
+
+        if (TypeRelations.Materialize(parameterType) is TypeParameterType parameterReference)
+        {
+            var constraint = parameterReference.ActualConstraint ?? parameterReference.Constraint;
+            if (constraint is null)
+            {
+                return false;
+            }
+
+            if (call.TypeArguments.Count > 0 && typeParameters.Count > 0)
+            {
+                var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+                for (var i = 0; i < typeParameters.Count && i < call.TypeArguments.Count; i++)
+                {
+                    mapping[typeParameters[i].Identity] = _resolver.ResolveType(call.TypeArguments[i], environment);
+                }
+
+                constraint = TypeRelations.Substitute(constraint, mapping);
+            }
+
+            parameterType = constraint;
+        }
+
+        if (TypeRelations.Materialize(parameterType) is not ConstructorType constructor)
+        {
+            return false;
+        }
+
+        targetConstructor = constructor;
+        return true;
+    }
+
+    private static string FormatConstructorTypeDisplayName(ConstructorType constructor)
+    {
+        var typeParameterPrefix = constructor.TypeParameters.Count == 0
+            ? string.Empty
+            : $"<{string.Join(", ", constructor.TypeParameters.Select(static parameter => parameter.Name))}> ";
+        var parameters = string.Join(
+            ", ",
+            constructor.Parameters.Select(static parameter =>
+                $"{(parameter.IsRest ? "..." : string.Empty)}{parameter.Name}" +
+                $"{(parameter.IsOptional && !parameter.IsRest ? "?" : string.Empty)}: {parameter.Type.DisplayName}"));
+        return $"new {typeParameterPrefix}({parameters}) => {constructor.InstanceType.DisplayName}";
+    }
+
+    private Dictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>> GetClassHeritageTypeQueryDependencies()
+    {
+        if (_classHeritageTypeQueryDependencies is not null)
+        {
+            return _classHeritageTypeQueryDependencies;
+        }
+
+        var dependencies = new Dictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>>(
+            SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        PrepareClassHeritageDeclarations();
+        if (_classHeritageDeclarations is not null)
+        {
+            foreach (var pair in _classHeritageDeclarations)
+            {
+                var targets = new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+                foreach (var clause in pair.Key.HeritageClauses)
+                {
+                    if (clause.Token != SyntaxKind.ExtendsKeyword)
+                    {
+                        continue;
+                    }
+
+                    foreach (var heritage in clause.Types)
+                    {
+                        foreach (var typeArgument in heritage.TypeArguments)
+                        {
+                            CollectTypeQueryClassReferences(
+                                typeArgument,
+                                pair.Value.NamespacePath,
+                                targets);
+                        }
+                    }
+                }
+
+                if (targets.Count > 0)
+                {
+                    dependencies[pair.Key] = targets;
+                }
+            }
+        }
+
+        _classHeritageTypeQueryDependencies = dependencies;
+        return dependencies;
+    }
+
+    private void CollectTypeQueryClassReferences(
+        TypeSyntax type,
+        IReadOnlyList<string> namespacePath,
+        HashSet<ClassDeclarationSyntax> targets)
+    {
+        switch (type)
+        {
+            case TypeQuerySyntax query:
+                if (query.ExpressionName is IdentifierNameSyntax queryName &&
+                    TryResolveSourceClassDeclaration(queryName.Value, namespacePath, out var referencedClass) &&
+                    referencedClass is not null)
+                {
+                    targets.Add(referencedClass);
+                }
+
+                foreach (var typeArgument in query.TypeArguments)
+                {
+                    CollectTypeQueryClassReferences(typeArgument, namespacePath, targets);
+                }
+
+                break;
+            case TypeReferenceSyntax reference:
+                foreach (var typeArgument in reference.TypeArguments)
+                {
+                    CollectTypeQueryClassReferences(typeArgument, namespacePath, targets);
+                }
+
+                break;
+            case ArrayTypeSyntax array:
+                CollectTypeQueryClassReferences(array.ElementType, namespacePath, targets);
+                break;
+            case TupleTypeSyntax tuple:
+                foreach (var element in tuple.Elements)
+                {
+                    CollectTypeQueryClassReferences(element, namespacePath, targets);
+                }
+
+                break;
+            case UnionTypeSyntax union:
+                foreach (var member in union.Types)
+                {
+                    CollectTypeQueryClassReferences(member, namespacePath, targets);
+                }
+
+                break;
+            case IntersectionTypeSyntax intersection:
+                foreach (var member in intersection.Types)
+                {
+                    CollectTypeQueryClassReferences(member, namespacePath, targets);
+                }
+
+                break;
+            case ParenthesizedTypeSyntax parenthesized:
+                CollectTypeQueryClassReferences(parenthesized.Type, namespacePath, targets);
+                break;
+            case ConditionalTypeSyntax conditional:
+                CollectTypeQueryClassReferences(conditional.CheckType, namespacePath, targets);
+                CollectTypeQueryClassReferences(conditional.ExtendsType, namespacePath, targets);
+                CollectTypeQueryClassReferences(conditional.TrueType, namespacePath, targets);
+                CollectTypeQueryClassReferences(conditional.FalseType, namespacePath, targets);
+                break;
+            case InferTypeSyntax { Constraint: { } constraint }:
+                CollectTypeQueryClassReferences(constraint, namespacePath, targets);
+                break;
+            case MappedTypeSyntax mapped:
+                CollectTypeQueryClassReferences(mapped.Constraint, namespacePath, targets);
+                if (mapped.NameType is not null)
+                {
+                    CollectTypeQueryClassReferences(mapped.NameType, namespacePath, targets);
+                }
+
+                if (mapped.Type is not null)
+                {
+                    CollectTypeQueryClassReferences(mapped.Type, namespacePath, targets);
+                }
+
+                break;
+            case IndexedAccessTypeSyntax indexed:
+                CollectTypeQueryClassReferences(indexed.ObjectType, namespacePath, targets);
+                CollectTypeQueryClassReferences(indexed.IndexType, namespacePath, targets);
+                break;
+            case KeyOfTypeSyntax keyOf:
+                CollectTypeQueryClassReferences(keyOf.Type, namespacePath, targets);
+                break;
+            case TypeOperatorSyntax typeOperator:
+                CollectTypeQueryClassReferences(typeOperator.Type, namespacePath, targets);
+                break;
+            case FunctionTypeSyntax function:
+                foreach (var parameter in function.Parameters)
+                {
+                    if (parameter.Type is not null)
+                    {
+                        CollectTypeQueryClassReferences(parameter.Type, namespacePath, targets);
+                    }
+                }
+
+                if (function.ReturnType is not null)
+                {
+                    CollectTypeQueryClassReferences(function.ReturnType, namespacePath, targets);
+                }
+
+                break;
+            case RestTypeSyntax rest:
+                CollectTypeQueryClassReferences(rest.Type, namespacePath, targets);
+                break;
+            case OptionalTypeSyntax optional:
+                CollectTypeQueryClassReferences(optional.Type, namespacePath, targets);
+                break;
+            case NamedTupleMemberSyntax named:
+                CollectTypeQueryClassReferences(named.Type, namespacePath, targets);
+                break;
+            case ObjectTypeSyntax objectType:
+                foreach (var member in objectType.Members)
+                {
+                    switch (member)
+                    {
+                        case PropertySignatureSyntax { Type: { } propertyType }:
+                            CollectTypeQueryClassReferences(propertyType, namespacePath, targets);
+                            break;
+                        case MethodSignatureSyntax method:
+                            foreach (var parameter in method.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectTypeQueryClassReferences(parameter.Type, namespacePath, targets);
+                                }
+                            }
+
+                            if (method.ReturnType is not null)
+                            {
+                                CollectTypeQueryClassReferences(method.ReturnType, namespacePath, targets);
+                            }
+
+                            break;
+                        case CallSignatureSyntax call:
+                            foreach (var parameter in call.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectTypeQueryClassReferences(parameter.Type, namespacePath, targets);
+                                }
+                            }
+
+                            if (call.ReturnType is not null)
+                            {
+                                CollectTypeQueryClassReferences(call.ReturnType, namespacePath, targets);
+                            }
+
+                            break;
+                        case ConstructSignatureSyntax construct:
+                            foreach (var parameter in construct.Parameters)
+                            {
+                                if (parameter.Type is not null)
+                                {
+                                    CollectTypeQueryClassReferences(parameter.Type, namespacePath, targets);
+                                }
+                            }
+
+                            if (construct.ReturnType is not null)
+                            {
+                                CollectTypeQueryClassReferences(construct.ReturnType, namespacePath, targets);
+                            }
+
+                            break;
+                        case IndexSignatureSyntax index:
+                            CollectTypeQueryClassReferences(index.KeyType, namespacePath, targets);
+                            CollectTypeQueryClassReferences(index.ValueType, namespacePath, targets);
+                            break;
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static bool DependsOnThroughTypeQuery(
+        ClassDeclarationSyntax start,
+        ClassDeclarationSyntax target,
+        IReadOnlyDictionary<ClassDeclarationSyntax, HashSet<ClassDeclarationSyntax>> dependencies)
+    {
+        var visited = new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        var stack = new Stack<ClassDeclarationSyntax>();
+        stack.Push(start);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            if (!dependencies.TryGetValue(current, out var next)) continue;
+            foreach (var candidate in next)
+            {
+                if (ReferenceEquals(candidate, target))
+                {
+                    return true;
+                }
+
+                if (visited.Add(candidate))
+                {
+                    stack.Push(candidate);
+                }
+            }
+        }
+
+        return false;
     }
 
     // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
