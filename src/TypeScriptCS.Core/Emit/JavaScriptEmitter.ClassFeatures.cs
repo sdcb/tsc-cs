@@ -1835,6 +1835,7 @@ public sealed partial class JavaScriptEmitter
         _writer.Write("constructor(");
         _writer.WriteLine(") {");
         _writer.Indent();
+        EmitDetachedLeadingClassComments(classNode);
         EmitScopeTempDeclarations(classNode);
         EmitHoistedParameterPrologues(classNode);
         if (isDerived)

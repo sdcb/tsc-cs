@@ -770,6 +770,108 @@ public sealed partial class JavaScriptEmitter
         }
     }
 
+    // When instance field initializers synthesize a constructor, TypeScript
+    // prints a detached comment group from the top of the class body before
+    // the constructor's super call and field initializers. Adjacent comments
+    // belong to erased members and are dropped with them.
+    private void EmitDetachedLeadingClassComments(SyntaxNode classNode)
+    {
+        if (!_sourceMayHaveComments)
+        {
+            return;
+        }
+
+        IReadOnlyList<ClassElementSyntax>? members = classNode switch
+        {
+            ClassDeclarationSyntax declaration => declaration.Members,
+            ClassExpressionSyntax expression => expression.Members,
+            _ => null,
+        };
+        if (members is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var source = classNode.Source;
+        var bytes = source.Bytes;
+        var firstMemberStart = Math.Clamp(members[0].Span.Start, 0, bytes.Length);
+        var openBrace = FindLastByteOutsideComments(
+            source,
+            classNode.Span.Start,
+            firstMemberStart,
+            (byte)'{');
+        if (openBrace < 0)
+        {
+            return;
+        }
+
+        var comments = ScanCommentsInRange(source, openBrace + 1, firstMemberStart);
+        if (comments.Count == 0)
+        {
+            return;
+        }
+
+        var group = new List<SourceComment>();
+        for (var index = 0; index < comments.Count; index++)
+        {
+            var comment = comments[index];
+            group.Add(comment);
+            var nextStart = index + 1 < comments.Count
+                ? comments[index + 1].Start
+                : firstMemberStart;
+            if (CountLineBreaks(bytes, comment.End, nextStart) < 2)
+            {
+                continue;
+            }
+
+            foreach (var item in group)
+            {
+                if (!_emittedLeadingComments.Add(item.Start))
+                {
+                    continue;
+                }
+
+                MapSourcePosition(item.Start);
+                if (item.IsLine)
+                {
+                    _writer.Write(source.ToString(item.Start, item.End - item.Start)
+                        .Replace("\r\n", "\n", StringComparison.Ordinal)
+                        .Replace('\r', '\n'));
+                }
+                else
+                {
+                    WriteMultilineBlockComment(source, item.Start, item.End);
+                }
+
+                MapSourcePosition(item.End);
+                _writer.WriteLine();
+            }
+
+            return;
+        }
+    }
+
+    private static int CountLineBreaks(ReadOnlySpan<byte> bytes, int start, int end)
+    {
+        var lineBreaks = 0;
+        for (var position = Math.Clamp(start, 0, bytes.Length);
+             position < Math.Min(end, bytes.Length);
+             position++)
+        {
+            if (bytes[position] == (byte)'\n')
+            {
+                lineBreaks++;
+            }
+            else if (bytes[position] == (byte)'\r' &&
+                     (position + 1 >= bytes.Length || bytes[position + 1] != (byte)'\n'))
+            {
+                lineBreaks++;
+            }
+        }
+
+        return lineBreaks;
+    }
+
     private static int GetHelperPriority(EmitHelperKind helper) => helper switch
     {
         EmitHelperKind.CreateBinding => 1,

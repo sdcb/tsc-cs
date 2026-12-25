@@ -3196,6 +3196,21 @@ public sealed partial class JavaScriptEmitter
                 {
                     _writer.Write('(');
                     WriteExpression(parenthesized.Expression, needsValue);
+                    var closeParen = FindLastByteOutsideComments(
+                        parenthesized.Source,
+                        parenthesized.Expression.Span.End,
+                        parenthesized.Span.End,
+                        (byte)')');
+                    if (closeParen >= 0)
+                    {
+                        EmitCommentsInRange(
+                            parenthesized.Source,
+                            parenthesized.Expression.Span.End,
+                            closeParen,
+                            pendingBlockSpace: false,
+                            preserveTrailingBlockCommentLineBreak: false);
+                    }
+
                     _writer.Write(')');
                 }
 
