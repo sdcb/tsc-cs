@@ -6805,6 +6805,15 @@ public sealed partial class Checker
             return matches == equal ? type : PrimitiveType.Never;
         }
 
+        if (equal &&
+            !loose &&
+            type is PrimitiveType primitive &&
+            literal is LiteralType matchingLiteral &&
+            string.Equals(primitive.DisplayName, matchingLiteral.BaseType.DisplayName, StringComparison.Ordinal))
+        {
+            return matchingLiteral;
+        }
+
         var comparable = IsComparableForNarrowing(type, literal, enumMemberSymbol);
         if (!comparable)
         {

@@ -6314,7 +6314,7 @@ public sealed partial class Checker
     {
         SyntaxKind.StringLiteralExpression => new LiteralType(new ExpressionSyntaxValue(JsStringCodec.Quote(literal.CookedValue)), PrimitiveType.String, isFresh: !inConstContext),
         SyntaxKind.NumericLiteralExpression => new LiteralType(new ExpressionSyntaxValue(literal.Text ?? string.Empty), PrimitiveType.Number, isFresh: !inConstContext),
-        SyntaxKind.BigIntLiteralExpression => PrimitiveType.BigInt,
+        SyntaxKind.BigIntLiteralExpression => TemplateLiteralFormatting.CreateBigIntLiteralType(literal.Text ?? string.Empty),
         SyntaxKind.TrueLiteralExpression => new LiteralType(new ExpressionSyntaxValue("true"), PrimitiveType.Boolean, isFresh: !inConstContext),
         SyntaxKind.FalseLiteralExpression => new LiteralType(new ExpressionSyntaxValue("false"), PrimitiveType.Boolean, isFresh: !inConstContext),
         SyntaxKind.NullLiteralExpression => PrimitiveType.Null,
