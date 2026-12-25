@@ -698,6 +698,20 @@ internal sealed class ModuleGraph
             ? value[1..^1]
             : value;
 
+    internal static IEnumerable<string> EnumerateReferencePathDirectives(SourceText source)
+    {
+        var directiveText = GetReferenceDirectiveText(source, out var hasPath, out _);
+        if (directiveText is null || !hasPath)
+        {
+            yield break;
+        }
+
+        foreach (Match match in ReferencePathPattern.Matches(directiveText))
+        {
+            yield return match.Groups["path"].Value;
+        }
+    }
+
     internal static IReadOnlyList<string> GetReferencedLibraries(IEnumerable<SourceModule> modules)
     {
         var libraries = new List<string>();

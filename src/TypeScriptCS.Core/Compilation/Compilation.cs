@@ -499,6 +499,21 @@ public sealed partial class Compiler
             return;
         }
 
+        var directory = Path.GetDirectoryName(normalizedPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            foreach (var pathText in ModuleGraph.EnumerateReferencePathDirectives(source))
+            {
+                var referencedPath = Path.GetFullPath(Path.Combine(
+                    directory,
+                    pathText.Replace('/', Path.DirectorySeparatorChar)));
+                if (File.Exists(referencedPath))
+                {
+                    EnsureGraphModule(context, referencedPath, resolver);
+                }
+            }
+        }
+
         foreach (var statement in syntax.Statements)
         {
             var rawSpecifier = statement switch
