@@ -5,7 +5,7 @@ people and AI agents who want to understand what happened in what order and whic
 to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
-- **Current remaining gaps:** [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **Current remaining gaps:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
 - **Latest wave record:** [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
@@ -78,10 +78,12 @@ introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs`
 | [Wave-2 checker gap map](../research/checker-gap-map.md) | 2026-12-23 | Historical snapshot | Analysis of the 70 failing wave-2 curated configurations |
 | [Extra conformance probes](../research/extra-probes.md) | 2026-12-23 | Historical snapshot | Exploratory probes beyond the pinned wave-6 manifest; frozen manifest unchanged |
 | [Remaining coverage and performance gaps](../research/remaining-gaps-20261224.md) | 2026-12-24 | Historical snapshot | Reproducible remaining gaps after wave 0016; superseded by [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) |
+| [Remaining correctness and performance gaps](../research/remaining-gaps-20261225.md) | 2026-12-25 | **Current** | Frozen-gate baseline, 25-config exploratory held-out mismatch clusters, object-literal probe gaps, and profile-guided next performance experiments |
 
 ## Recommended reading paths
 
 - **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0017`](experiments/0017-tscs-overnight-correctness-verification-and-performance.md)
+- **Next-wave backlog:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
 - **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
 - **AI agents / contributors:** read [`AGENTS.md`](../../AGENTS.md) first, then this index and the latest gap note before editing.

@@ -396,6 +396,9 @@ Artifacts from the measured run are ignored and local to the workstation:
 
 ## Remaining gaps
 
+See [the 2026-12-25 remaining-gaps handoff](../../research/remaining-gaps-20261225.md)
+for the concise next-wave backlog and exploratory mismatch clusters.
+
 - The full 12,444-case official corpus has not been exhaustively executed; held-out
   v1-v8 are bounded stratified samples with 113 visible skips for unsupported
   directives, removed options, and custom/embedded fixtures. Candidate parity on
