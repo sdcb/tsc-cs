@@ -208,6 +208,14 @@ CoreCLR and Native AOT timings are never mixed.
   profiled `CheckExpressionGrammar` inclusive weight from 21.5 to 1.7 sampled
   units and `Checker.Check` from 191.2 to 176.5; direct AOT phase timing showed
   check 70.5 -> 60.9 ms and emit 33.6 -> 30.1 ms on `huge-file`.
+- On 3800X, final direct phase timings gave medium `emit 36.7-38.2 ms` out of
+  `45.9-47.0 ms` internal total; declarations `emit 14.3-15.6 ms` out of
+  `23.4-26.4 ms`; huge-file `graph ~29.4 / bind ~19.7 / check ~52.9 / emit ~23.2 ms`
+  out of `~127 ms`. The final `medium` CoreCLR profile still puts file creation
+  (`CreateFilePrivate`, 11.9%), thread-pool waits (5.55%), `JavaScriptEmitter.Emit`
+  (6.4%), `JavaScriptEmitter.PreAnalyzeSourceFile` (2.56%), and
+  `DeclarationEmitter` (~2.9%) in the remaining hot path. This is I/O and emit
+  scheduling territory rather than another checker micro-cache.
 - **JS emit options cache (Boyle)** and the **binder top-level statement index**
   (Jason the 2nd) were implemented in isolated worktrees and passed tests, but
   15-sample bidirectional A/B put their wall changes inside noise; both were
@@ -243,6 +251,7 @@ CoreCLR and Native AOT timings are never mixed.
 | --- | --- |
 | `dotnet build TypeScriptCS.slnx -c Release -warnaserror` | 0 warnings / 0 errors |
 | `dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s` | **2,122 passed / 0 failed / 0 skipped**, 19 s |
+| Clean detached checkout build + test (`3359be0`) | **2,122 passed / 0 failed / 0 skipped**, 22 s; 0 warnings/errors |
 | Conformance runner self-checks | 30/30 passed |
 | Curated gate | **PASS** — 179 passed / 27 retained oracle-baseline / 3 skipped; candidate regressions 0, new skips 0, missing expected 0, integrity failures 0 |
 | Held-out v1-v8 | **635 configurations, 522 executed, 484 passed, 38 retained oracle-baseline, 113 visible skips, 0 candidate mismatches** |
@@ -303,7 +312,7 @@ Ignored local artifacts used for this record:
 - `artifacts/harness-robustness-r3/robustness.json`
 - `artifacts/benchmarks/3800x-ab-v030-final/`, `3800x-ab-final-v030/`, `3800x-ab-baseline-final/`, `3800x-ab-final-baseline/`, `3800x-final-vs-go/`, `3800x-final-vs-go-confirm/`
 - `artifacts/competitors/results/competitors-final-73bd21e-3800x/`
-- Local profile traces: `artifacts/profiles/r2-huge-file/`, `r2-huge-file-type-cache/`, `r2-huge-file-grammar/`, `r2-medium/`
+- Local profile traces: `artifacts/profiles/r2-huge-file/`, `r2-huge-file-type-cache/`, `r2-huge-file-grammar/`, `r2-medium/`, `r3-medium/`
 
 ## Related records
 
