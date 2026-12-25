@@ -1746,16 +1746,11 @@ public sealed partial class Checker
         var environment = instanceType is ObjectType { TypeArguments: { } instanceEnvironment }
             ? instanceEnvironment
             : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
-        var parameters = ResolveClassConstructorParameters(declaration, environment, null);
-        var constructorSignature = new ConstructorType(
-            parameters,
+        var constructSignatures = ResolveClassConstructSignatures(
+            declaration,
             instanceType,
-            symbol.Name,
-            TypeResolver.GetTypeParameters(environment, declaration.TypeParameters));
-        if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
-        {
-            ClassConstructSignatureMetadataStore.MarkAbstract(constructorSignature);
-        }
+            environment,
+            symbol.Name);
 
         IReadOnlyList<FunctionType>? callSignatures = null;
         if (symbol.IsFunction && symbol.FunctionDeclarations.Count > 0)
@@ -1771,13 +1766,58 @@ public sealed partial class Checker
             };
         }
 
+        // Flow's instanceof target lookup prefers the constructor's prototype instance
+        // type. Expose the erased prototype for overloaded class values so multiple
+        // construct signatures are not combined into a duplicate flow union, which would
+        // lose nominal class identity in the instanceof false branch.
         symbol.Type = new ObjectType(
             $"typeof {symbol.Name}",
-            () => ResolveClassStaticProperties(declaration, environment),
+            constructSignatures.Count > 1
+                ? () => ResolveClassValueProperties(declaration, instanceType, environment)
+                : () => ResolveClassStaticProperties(declaration, environment),
             environment,
-            constructSignatures: [constructorSignature],
+            constructSignatures: constructSignatures,
             callSignatures: callSignatures,
             indexSignatureResolver: () => ResolveClassStaticIndexSignatures(declaration, environment));
+    }
+
+    private IReadOnlyList<TsProperty> ResolveClassValueProperties(
+        ClassDeclarationSyntax declaration,
+        TsType instanceType,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var staticProperties = ResolveClassStaticProperties(declaration, environment);
+        if (staticProperties.Any(static property => property.Name == "prototype"))
+        {
+            return staticProperties;
+        }
+
+        var properties = new List<TsProperty>(staticProperties.Count + 1)
+        {
+            new("prototype", GetErasedClassInstanceType(declaration, instanceType, environment), IsOptional: false, IsReadonly: false),
+        };
+        properties.AddRange(staticProperties);
+        return properties;
+    }
+
+    private static TsType GetErasedClassInstanceType(
+        ClassDeclarationSyntax declaration,
+        TsType instanceType,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var typeParameters = TypeResolver.GetTypeParameters(environment, declaration.TypeParameters);
+        if (typeParameters.Count == 0)
+        {
+            return instanceType;
+        }
+
+        var substitutions = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var typeParameter in typeParameters)
+        {
+            substitutions[typeParameter.Identity] = PrimitiveType.Any;
+        }
+
+        return TypeRelations.Materialize(TypeRelations.Substitute(instanceType, substitutions));
     }
 
     private IReadOnlyList<ParameterType> ResolveClassConstructorParameters(
@@ -1853,6 +1893,245 @@ public sealed partial class Checker
         }
 
         return [];
+    }
+
+    private IReadOnlyList<ConstructorType> ResolveClassConstructSignatures(
+        ClassDeclarationSyntax declaration,
+        TsType instanceType,
+        IReadOnlyDictionary<string, TsType> environment,
+        string? name)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getSignaturesOfSymbol / getDefaultConstructSignatures. A class value exposes every
+        // syntactic constructor overload; only when no constructor is declared does it inherit
+        // the base constructor's construct signatures.
+        var parameterLists = ResolveClassConstructorParameterLists(declaration, environment, null);
+        var typeParameters = TypeResolver.GetTypeParameters(environment, declaration.TypeParameters);
+        var isAbstract = (declaration.Modifiers & SyntaxModifiers.Abstract) != 0;
+        var signatures = new ConstructorType[parameterLists.Count];
+        for (var i = 0; i < signatures.Length; i++)
+        {
+            var signature = new ConstructorType(
+                parameterLists[i],
+                instanceType,
+                name,
+                typeParameters: typeParameters,
+                isAbstract: isAbstract);
+            if (isAbstract)
+            {
+                ClassConstructSignatureMetadataStore.MarkAbstract(signature);
+            }
+
+            signatures[i] = signature;
+        }
+
+        return signatures;
+    }
+
+    private IReadOnlyList<IReadOnlyList<ParameterType>> ResolveClassConstructorParameterLists(
+        ClassDeclarationSyntax declaration,
+        IReadOnlyDictionary<string, TsType> environment,
+        HashSet<ClassDeclarationSyntax>? visited)
+    {
+        var visibleConstructors = new List<ConstructorDeclarationSyntax>();
+        var previousMemberWasConstructor = false;
+        foreach (var member in declaration.Members)
+        {
+            if (member is not ConstructorDeclarationSyntax constructor)
+            {
+                previousMemberWasConstructor = false;
+                continue;
+            }
+
+            // Provenance: pinned typescript-go getSignaturesOfSymbol. An implementation
+            // declaration immediately following overload declarations is not part of the
+            // externally visible overload set.
+            if (constructor.Body is not null && previousMemberWasConstructor)
+            {
+                previousMemberWasConstructor = true;
+                continue;
+            }
+
+            visibleConstructors.Add(constructor);
+            previousMemberWasConstructor = true;
+        }
+
+        if (visibleConstructors.Count > 0)
+        {
+            var result = new List<IReadOnlyList<ParameterType>>(visibleConstructors.Count);
+            foreach (var constructor in visibleConstructors)
+            {
+                var valueBindings = TypeResolver.CreateTypeQueryBindings();
+                var parameters = new ParameterType[constructor.Parameters.Count];
+                for (var i = 0; i < constructor.Parameters.Count; i++)
+                {
+                    parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
+                        constructor.Parameters[i],
+                        environment,
+                        valueBindings,
+                        reportUnusedRenames: constructor.Body is null);
+                }
+
+                result.Add(parameters);
+            }
+
+            return result;
+        }
+
+        visited ??= new HashSet<ClassDeclarationSyntax>(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+        if (!visited.Add(declaration))
+        {
+            return [Array.Empty<ParameterType>()];
+        }
+
+        foreach (var clause in declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                var baseArguments = heritage.TypeArguments
+                    .Select(argument => _resolver.ResolveType(argument, environment))
+                    .ToArray();
+                if (heritage.Expression is IdentifierExpressionSyntax baseName &&
+                    TryLookupValueIncludingGlobals(baseName.Value, out var baseValue))
+                {
+                    if (baseValue.DeclarationTypeSymbol is ClassSymbol baseClass)
+                    {
+                        var baseEnvironment = _resolver.CreateEnvironment(
+                            baseClass.Declaration.TypeParameters,
+                            baseArguments);
+                        return ResolveClassConstructorParameterLists(
+                            baseClass.Declaration,
+                            baseEnvironment,
+                            visited);
+                    }
+
+                    if (baseValue is ImportedValueSymbol imported && _linkContext is not null)
+                    {
+                        var resolution = _linkContext.ResolveImportedValue(imported);
+                        if (resolution.Owner is { } owner && resolution.Symbol is { } resolvedSymbol)
+                        {
+                            var ownerChecker = owner.Module.Checker;
+                            if (resolvedSymbol.DeclarationTypeSymbol is ClassSymbol importedBase)
+                            {
+                                var baseEnvironment = ownerChecker._resolver.CreateEnvironment(
+                                    importedBase.Declaration.TypeParameters,
+                                    baseArguments);
+                                return ownerChecker.ResolveClassConstructorParameterLists(
+                                    importedBase.Declaration,
+                                    baseEnvironment,
+                                    visited);
+                            }
+
+                            ownerChecker.ResolveValueSymbolType(resolvedSymbol, topLevel: false);
+                            return ResolveInheritedConstructParameterLists(
+                                resolvedSymbol.Type,
+                                baseArguments);
+                        }
+                    }
+
+                    if (!baseValue.IsTypeResolved)
+                    {
+                        ResolveValueSymbolType(baseValue, topLevel: false);
+                    }
+
+                    return ResolveInheritedConstructParameterLists(baseValue.Type, baseArguments);
+                }
+            }
+        }
+
+        return [Array.Empty<ParameterType>()];
+    }
+
+    private IReadOnlyList<IReadOnlyList<ParameterType>> ResolveInheritedConstructParameterLists(
+        TsType rawBaseType,
+        IReadOnlyList<TsType> baseArguments)
+    {
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        IReadOnlyList<ConstructorType> baseSignatures;
+        switch (baseType)
+        {
+            case ConstructorType constructor:
+                baseSignatures = [constructor];
+                break;
+            case ObjectType { ConstructSignatures.Count: > 0 } constructable:
+                baseSignatures = constructable.ConstructSignatures;
+                break;
+            case UnionType or IntersectionType when TryCollectConstructSignatures(baseType, out var collected):
+                baseSignatures = collected;
+                break;
+            default:
+                return [Array.Empty<ParameterType>()];
+        }
+
+        var result = new List<IReadOnlyList<ParameterType>>(baseSignatures.Count);
+        foreach (var signature in baseSignatures)
+        {
+            if (!TryInstantiateInheritedConstructSignature(signature, baseArguments, out var parameters))
+            {
+                continue;
+            }
+
+            result.Add(parameters);
+        }
+
+        return result.Count == 0 ? [Array.Empty<ParameterType>()] : result;
+    }
+
+    private static bool TryInstantiateInheritedConstructSignature(
+        ConstructorType signature,
+        IReadOnlyList<TsType> baseArguments,
+        out IReadOnlyList<ParameterType> parameters)
+    {
+        parameters = Array.Empty<ParameterType>();
+        if (signature.TypeParameters.Count == 0)
+        {
+            parameters = signature.Parameters;
+            return true;
+        }
+
+        var minimumTypeArguments = signature.TypeParameters.Count(static parameter => parameter.DefaultType is null);
+        if (baseArguments.Count < minimumTypeArguments || baseArguments.Count > signature.TypeParameters.Count)
+        {
+            return false;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < signature.TypeParameters.Count; i++)
+        {
+            var typeParameter = signature.TypeParameters[i];
+            TsType argument;
+            if (i < baseArguments.Count)
+            {
+                argument = baseArguments[i];
+            }
+            else
+            {
+                var fallback = typeParameter.DefaultType ?? typeParameter.Constraint;
+                argument = fallback is null
+                    ? PrimitiveType.Unknown
+                    : TypeRelations.Materialize(TypeRelations.Substitute(fallback, mapping));
+            }
+
+            mapping[typeParameter.Identity] = argument;
+        }
+
+        var substituted = new ParameterType[signature.Parameters.Count];
+        for (var i = 0; i < substituted.Length; i++)
+        {
+            var parameter = signature.Parameters[i];
+            substituted[i] = parameter with
+            {
+                Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
+            };
+        }
+
+        parameters = substituted;
+        return true;
     }
 
     private void ResolveEnumValueType(ValueSymbol symbol, EnumDeclarationSyntax declaration)
@@ -10898,7 +11177,7 @@ public sealed partial class Checker
             instanceType = TypeRelations.Materialize(TypeRelations.Substitute(instanceType, mapping));
         }
 
-        CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, calleeSpan, mismatchCode, elaborateArrayLiterals: false);
+        CheckArguments(parameters, argumentTypes, argumentExpressions, callSpan, callSpan, mismatchCode, elaborateArrayLiterals: false);
         return instanceType;
     }
 
@@ -10982,6 +11261,7 @@ public sealed partial class Checker
         IReadOnlyList<ExpressionSyntax> argumentExpressions)
     {
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         for (var i = 0; i < argumentTypes.Count; i++)
         {
             var parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
@@ -10990,9 +11270,26 @@ public sealed partial class Checker
                 return;
             }
 
-            var target = TypeRelations.Materialize(parameter.IsRest && parameter.Type is ArrayType array
-                ? array.ElementType
-                : parameter.Type);
+            TsType target = parameter.Type;
+            if (parameter.IsRest)
+            {
+                if (IsTupleRestParameter(parameter.Type))
+                {
+                    var tupleTarget = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
+                    if (tupleTarget is null)
+                    {
+                        return;
+                    }
+
+                    target = tupleTarget;
+                }
+                else if (TypeRelations.Materialize(parameter.Type) is ArrayType array)
+                {
+                    target = array.ElementType;
+                }
+            }
+
+            target = TypeRelations.Materialize(target);
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (acceptsOptionalUndefined ||
                 IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) ||
@@ -11032,6 +11329,370 @@ public sealed partial class Checker
         }
     }
 
+    private void ReportSingleOverloadFailure(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<ExpressionSyntax> argumentExpressions,
+        int mismatchCode)
+    {
+        var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
+        for (var i = 0; i < argumentTypes.Count; i++)
+        {
+            var parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
+            if (parameter is null)
+            {
+                return;
+            }
+
+            TsType target = parameter.Type;
+            if (parameter.IsRest)
+            {
+                if (IsTupleRestParameter(parameter.Type))
+                {
+                    var tupleTarget = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
+                    if (tupleTarget is null)
+                    {
+                        return;
+                    }
+
+                    target = tupleTarget;
+                }
+                else if (TypeRelations.Materialize(parameter.Type) is ArrayType array)
+                {
+                    target = array.ElementType;
+                }
+            }
+
+            target = TypeRelations.Materialize(target);
+            if (AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target) ||
+                IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) ||
+                AreKnownIdentical(argumentTypes[i], target) ||
+                IsGenericFunctionAssignableToTarget(argumentTypes[i], target) ||
+                TypeRelations.TryCheckAssignable(argumentTypes[i], target, out _))
+            {
+                continue;
+            }
+
+            ReportArgumentFailure(
+                argumentTypes[i],
+                target,
+                argumentExpressions[i].Span,
+                mismatchCode,
+                argumentExpressions[i]);
+            return;
+        }
+    }
+
+    private readonly record struct ConstructOverloadResolution(
+        ConstructorType Signature,
+        IReadOnlyDictionary<object, TsType>? Mapping,
+        IReadOnlyList<ParameterType>? MatchedParameters,
+        TsType InstanceType);
+
+    private static TsType SubstituteConstructInstance(
+        ConstructorType signature,
+        IReadOnlyDictionary<object, TsType>? mapping)
+    {
+        return mapping is null
+            ? NormalizeRestTupleFunctionType(TypeRelations.Materialize(signature.InstanceType))
+            : NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(signature.InstanceType, mapping)));
+    }
+
+    private static IReadOnlyList<ParameterType> SubstituteConstructParameters(
+        IReadOnlyList<ParameterType> parameters,
+        IReadOnlyDictionary<object, TsType>? mapping)
+    {
+        if (mapping is null)
+        {
+            return parameters;
+        }
+
+        return parameters.Select(parameter => parameter with
+        {
+            Type = parameter.IsRest
+                ? TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))
+                : NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping))),
+        }).ToArray();
+    }
+
+    private static IReadOnlyList<ConstructorType> OrderConstructSignaturesForOverloadResolution(
+        IReadOnlyList<ConstructorType> signatures)
+    {
+        if (signatures.Count <= 1)
+        {
+            return signatures;
+        }
+
+        List<ConstructorType>? specialized = null;
+        List<ConstructorType>? regular = null;
+        foreach (var signature in signatures)
+        {
+            var hasLiteralParameter = false;
+            foreach (var parameter in signature.Parameters)
+            {
+                if (TypeRelations.Materialize(parameter.Type) is LiteralType)
+                {
+                    hasLiteralParameter = true;
+                    break;
+                }
+            }
+
+            if (hasLiteralParameter)
+            {
+                (specialized ??= []).Add(signature);
+            }
+            else
+            {
+                (regular ??= []).Add(signature);
+            }
+        }
+
+        if (specialized is null || specialized.Count == 0)
+        {
+            return signatures;
+        }
+
+        return [.. specialized, .. (regular ?? [])];
+    }
+
+    private IReadOnlyDictionary<object, TsType>? InferConstructTypeArgumentsForFailure(
+        ConstructorType signature,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        TsType? contextualType)
+    {
+        if (signature.TypeParameters.Count == 0)
+        {
+            return null;
+        }
+
+        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
+        foreach (var pair in BindGenericParameters(
+            signature.TypeParameters,
+            explicitTypeArguments,
+            signature.Parameters,
+            argumentTypes,
+            inferredTypeArguments,
+            completeUnmapped: false))
+        {
+            mapping[pair.Key] = pair.Value;
+        }
+
+        if (contextualType is not null)
+        {
+            // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
+            // infers contextual instance types with InferencePriorityReturnType.
+            InferTypeArguments(
+                signature.InstanceType,
+                contextualType,
+                mapping,
+                signature.TypeParameters,
+                preserveGenericFunctionParameters: true,
+                priority: InferencePriority.ReturnType);
+        }
+
+        CompleteGenericMapping(mapping, signature.TypeParameters);
+        return mapping;
+    }
+
+    private void ReportConstructOverloadArityFailure(
+        IReadOnlyList<ConstructorType> signatures,
+        IReadOnlyList<ExpressionSyntax> argumentExpressions,
+        TextSpan callSpan,
+        int argumentCount)
+    {
+        var minCount = int.MaxValue;
+        var maxCount = int.MinValue;
+        var maxBelow = int.MinValue;
+        var minAbove = int.MaxValue;
+        var hasRestParameter = false;
+        foreach (var signature in signatures)
+        {
+            var arity = GetParameterArityRange(signature.Parameters);
+            minCount = Math.Min(minCount, arity.Minimum);
+            maxCount = Math.Max(maxCount, arity.Maximum);
+            hasRestParameter |= arity.HasRest;
+            if (arity.Minimum < argumentCount && arity.Minimum > maxBelow)
+            {
+                maxBelow = arity.Minimum;
+            }
+
+            if (argumentCount < arity.Maximum && arity.Maximum < minAbove)
+            {
+                minAbove = arity.Maximum;
+            }
+        }
+
+        if (minCount < argumentCount && argumentCount < maxCount)
+        {
+            Report(
+                callSpan,
+                2575,
+                DiagnosticMessages.Format(2575, argumentCount, maxBelow, minAbove));
+            return;
+        }
+
+        if (argumentCount < minCount && hasRestParameter)
+        {
+            Report(callSpan, 2555, DiagnosticMessages.Format(2555, minCount, argumentCount));
+            return;
+        }
+
+        var parameterRange = hasRestParameter
+            ? minCount.ToString()
+            : minCount < maxCount
+                ? $"{minCount}-{maxCount}"
+                : minCount.ToString();
+        var span = !hasRestParameter && argumentCount > maxCount && maxCount < argumentExpressions.Count
+            ? argumentExpressions[maxCount].Span
+            : callSpan;
+        Report(span, 2554, DiagnosticMessages.Format(2554, parameterRange, argumentCount));
+    }
+
+    private static int GetLongestConstructCandidateIndex(
+        IReadOnlyList<ConstructorType> signatures,
+        int argumentCount)
+    {
+        var maxParameterCount = -1;
+        var maxIndex = -1;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var arity = GetParameterArityRange(signatures[i].Parameters);
+            if (arity.HasRest || arity.Maximum >= argumentCount)
+            {
+                return i;
+            }
+
+            if (arity.Maximum > maxParameterCount)
+            {
+                maxParameterCount = arity.Maximum;
+                maxIndex = i;
+            }
+        }
+
+        return maxIndex >= 0 ? maxIndex : signatures.Count - 1;
+    }
+
+    private ConstructOverloadResolution ResolveConstructOverload(
+        IReadOnlyList<ConstructorType> signatures,
+        TextSpan callSpan,
+        TextSpan calleeSpan,
+        IReadOnlyList<ExpressionSyntax> argumentExpressions,
+        IReadOnlyList<TsType> argumentTypes,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        IReadOnlyDictionary<object, TsType>? inferredTypeArguments,
+        int mismatchCode,
+        TsType? contextualType)
+    {
+        signatures = OrderConstructSignaturesForOverloadResolution(signatures);
+        ConstructorType? lastArgumentFailure = null;
+        IReadOnlyDictionary<object, TsType>? lastArgumentMapping = null;
+        IReadOnlyList<ParameterType>? lastArgumentParameters = null;
+        var argumentFailureCount = 0;
+
+        foreach (var signature in signatures)
+        {
+            if (!HasValidArgumentCount(signature.Parameters, argumentTypes.Count))
+            {
+                continue;
+            }
+
+            if (!TryMatchSignature(
+                    signature.TypeParameters,
+                    signature.Parameters,
+                    argumentTypes,
+                    explicitTypeArguments,
+                    inferredTypeArguments,
+                    out var mapping,
+                    out var substitutedParameters,
+                    signature.InstanceType,
+                    contextualType))
+            {
+                continue;
+            }
+
+            if (ArgumentsAssignable(substitutedParameters, argumentTypes))
+            {
+                return new ConstructOverloadResolution(
+                    signature,
+                    mapping,
+                    substitutedParameters,
+                    SubstituteConstructInstance(signature, mapping));
+            }
+
+            argumentFailureCount++;
+            lastArgumentFailure = signature;
+            lastArgumentMapping = mapping;
+            lastArgumentParameters = substitutedParameters;
+        }
+
+        if (lastArgumentFailure is not null && lastArgumentParameters is not null)
+        {
+            if (argumentFailureCount == 1)
+            {
+                ReportSingleOverloadFailure(
+                    lastArgumentParameters,
+                    argumentTypes,
+                    argumentExpressions,
+                    mismatchCode);
+            }
+            else
+            {
+                ReportLastOverloadFailure(
+                    lastArgumentParameters,
+                    argumentTypes,
+                    argumentExpressions);
+            }
+
+            return new ConstructOverloadResolution(
+                lastArgumentFailure,
+                lastArgumentMapping,
+                MatchedParameters: null,
+                SubstituteConstructInstance(lastArgumentFailure, lastArgumentMapping));
+        }
+
+        var validArityCandidate = signatures.LastOrDefault(signature =>
+            HasValidArgumentCount(signature.Parameters, argumentTypes.Count));
+        if (validArityCandidate is not null)
+        {
+            var mapping = InferConstructTypeArgumentsForFailure(
+                validArityCandidate,
+                argumentTypes,
+                explicitTypeArguments,
+                inferredTypeArguments,
+                contextualType);
+            CheckArguments(
+                SubstituteConstructParameters(validArityCandidate.Parameters, mapping),
+                argumentTypes,
+                argumentExpressions,
+                callSpan,
+                calleeSpan,
+                mismatchCode,
+                elaborateArrayLiterals: false);
+            return new ConstructOverloadResolution(
+                validArityCandidate,
+                mapping,
+                MatchedParameters: null,
+                SubstituteConstructInstance(validArityCandidate, mapping));
+        }
+
+        ReportConstructOverloadArityFailure(signatures, argumentExpressions, callSpan, argumentTypes.Count);
+        var failureSignature = signatures[GetLongestConstructCandidateIndex(signatures, argumentTypes.Count)];
+        var failureMapping = InferConstructTypeArgumentsForFailure(
+            failureSignature,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments,
+            contextualType);
+        return new ConstructOverloadResolution(
+            failureSignature,
+            failureMapping,
+            MatchedParameters: null,
+            SubstituteConstructInstance(failureSignature, failureMapping));
+    }
+
     private TsType InvokeConstructOverloads(
         IReadOnlyList<ConstructorType> signatures,
         TextSpan callSpan,
@@ -11043,29 +11704,8 @@ public sealed partial class Checker
         int mismatchCode,
         TsType? contextualType = null)
     {
-        foreach (var signature in signatures)
-        {
-            var matched = TryMatchSignature(
-                signature.TypeParameters,
-                signature.Parameters,
-                argumentTypes,
-                explicitTypeArguments,
-                inferredTypeArguments,
-                out var mapping,
-                out var substitutedParameters,
-                signature.InstanceType,
-                contextualType);
-            if (matched &&
-                ArgumentsAssignable(substitutedParameters, argumentTypes))
-            {
-                return mapping is null
-                    ? NormalizeRestTupleFunctionType(TypeRelations.Materialize(signature.InstanceType))
-                    : NormalizeRestTupleFunctionType(TypeRelations.Materialize(TypeRelations.Substitute(signature.InstanceType, mapping)));
-            }
-        }
-
-        return InvokeConstructor(
-            signatures[^1],
+        return ResolveConstructOverload(
+            signatures,
             callSpan,
             calleeSpan,
             argumentExpressions,
@@ -11073,7 +11713,7 @@ public sealed partial class Checker
             explicitTypeArguments,
             inferredTypeArguments,
             mismatchCode,
-            contextualType);
+            contextualType).InstanceType;
     }
 
     private bool TryMatchSignature(
@@ -11364,6 +12004,7 @@ public sealed partial class Checker
     private bool ArgumentsAssignable(IReadOnlyList<ParameterType> parameters, IReadOnlyList<TsType> argumentTypes)
     {
         var hasRest = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
         for (var i = 0; i < argumentTypes.Count; i++)
         {
             var parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
@@ -11372,7 +12013,26 @@ public sealed partial class Checker
                 return false;
             }
 
-            var target = parameter.IsRest && parameter.Type is ArrayType array ? array.ElementType : parameter.Type;
+            TsType target = parameter.Type;
+            if (parameter.IsRest)
+            {
+                if (IsTupleRestParameter(parameter.Type))
+                {
+                    var tupleTarget = TryGetRestTupleElementType(parameter.Type, i - restParameterIndex);
+                    if (tupleTarget is null)
+                    {
+                        return false;
+                    }
+
+                    target = tupleTarget;
+                }
+                else if (TypeRelations.Materialize(parameter.Type) is ArrayType array)
+                {
+                    target = array.ElementType;
+                }
+            }
+
+            target = TypeRelations.Materialize(target);
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
             if (!acceptsOptionalUndefined &&
                 !IsAssignableToConsideringUnconstrainedTypeParameter(argumentTypes[i], target) &&
@@ -16159,12 +16819,14 @@ public sealed partial class Checker
         if (index < tuple.ElementTypes.Count)
         {
             elementType = tuple.ElementTypes[index];
-            if (index == tuple.ElementTypes.Count - 1 && elementType is ArrayType restArray)
+            if (tuple.IsRestElement(index) && TypeRelations.Materialize(elementType) is ArrayType restArray)
             {
                 elementType = restArray.ElementType;
             }
         }
-        else if (tuple.ElementTypes.Count > 0 && tuple.ElementTypes[^1] is ArrayType trailingRest)
+        else if (tuple.ElementTypes.Count > 0 &&
+                 tuple.IsRestElement(tuple.ElementTypes.Count - 1) &&
+                 TypeRelations.Materialize(tuple.ElementTypes[^1]) is ArrayType trailingRest)
         {
             elementType = trailingRest.ElementType;
         }
@@ -16200,11 +16862,66 @@ public sealed partial class Checker
         return minimum;
     }
 
+    private readonly record struct ParameterArityRange(int Minimum, int Maximum, bool HasRest);
+
+    private static ParameterArityRange GetParameterArityRange(IReadOnlyList<ParameterType> parameters)
+    {
+        if (parameters.Count == 0)
+        {
+            return new ParameterArityRange(0, 0, HasRest: false);
+        }
+
+        var last = parameters[^1];
+        if (!last.IsRest)
+        {
+            return new ParameterArityRange(GetMinimumArgumentCount(parameters), parameters.Count, HasRest: false);
+        }
+
+        var restType = TypeRelations.Materialize(last.Type);
+        if (restType is TypeParameterType { Constraint: { } constraint })
+        {
+            restType = TypeRelations.Materialize(constraint);
+        }
+
+        if (restType is not TupleType tuple)
+        {
+            return new ParameterArityRange(GetMinimumArgumentCount(parameters), int.MaxValue, HasRest: true);
+        }
+
+        var prefixCount = parameters.Count - 1;
+        var prefix = parameters.Take(prefixCount).ToArray();
+        var minimum = GetMinimumArgumentCount(prefix);
+        var tupleRequiredCount = 0;
+        var unbounded = false;
+        for (var i = 0; i < tuple.ElementTypes.Count; i++)
+        {
+            var isRestElement = tuple.IsRestElement(i);
+            var isUnboundedRest = isRestElement && TypeRelations.Materialize(tuple.ElementTypes[i]) is ArrayType;
+            if (isUnboundedRest)
+            {
+                unbounded = true;
+            }
+
+            if (isRestElement)
+            {
+                continue;
+            }
+
+            if (!tuple.IsOptionalElement(i))
+            {
+                tupleRequiredCount = i + 1;
+            }
+        }
+
+        minimum = Math.Max(minimum, prefixCount + tupleRequiredCount);
+        var maximum = unbounded ? int.MaxValue : prefixCount + tuple.ElementTypes.Count;
+        return new ParameterArityRange(minimum, maximum, unbounded);
+    }
+
     private static bool HasValidArgumentCount(IReadOnlyList<ParameterType> parameters, int argumentCount)
     {
-        var required = GetMinimumArgumentCount(parameters);
-        var hasRest = parameters.LastOrDefault()?.IsRest == true;
-        return argumentCount >= required && (hasRest || argumentCount <= parameters.Count);
+        var arity = GetParameterArityRange(parameters);
+        return argumentCount >= arity.Minimum && argumentCount <= arity.Maximum;
     }
 
     private static bool ParameterTypeIncludesVoid(TsType rawType)
@@ -16229,10 +16946,13 @@ public sealed partial class Checker
         bool elaborateArrayLiterals = true)
     {
         var hadError = false;
-        var required = GetMinimumArgumentCount(parameters);
-        var hasRest = parameters.LastOrDefault()?.IsRest == true;
-        var restParameterIndex = hasRest ? parameters.Count - 1 : -1;
-        if (argumentTypes.Count < required || !hasRest && argumentTypes.Count > parameters.Count)
+        var arity = GetParameterArityRange(parameters);
+        var required = arity.Minimum;
+        var maximum = arity.Maximum;
+        var hasRest = arity.HasRest;
+        var hasRestParameter = parameters.LastOrDefault()?.IsRest == true;
+        var restParameterIndex = hasRestParameter ? parameters.Count - 1 : -1;
+        if (argumentTypes.Count < required || argumentTypes.Count > maximum)
         {
             hadError = true;
             if (argumentTypes.Count < required && hasRest)
@@ -16241,11 +16961,11 @@ public sealed partial class Checker
             }
             else
             {
-                var parameterRange = required < parameters.Count
-                    ? $"{required}-{parameters.Count}"
-                    : (hasRest ? required : parameters.Count).ToString();
-                var span = !hasRest && argumentTypes.Count > parameters.Count && parameters.Count < argumentExpressions.Count
-                    ? argumentExpressions[parameters.Count].Span
+                var parameterRange = required < maximum
+                    ? $"{required}-{maximum}"
+                    : (hasRest ? required : maximum).ToString();
+                var span = !hasRest && argumentTypes.Count > maximum && maximum < argumentExpressions.Count
+                    ? argumentExpressions[maximum].Span
                     : calleeSpan;
                 Report(span, 2554, DiagnosticMessages.Format(2554, parameterRange, argumentTypes.Count));
             }
@@ -16253,7 +16973,7 @@ public sealed partial class Checker
 
         for (var i = 0; i < argumentTypes.Count; i++)
         {
-            ParameterType? parameter = i < parameters.Count ? parameters[i] : hasRest ? parameters[^1] : null;
+            ParameterType? parameter = i < parameters.Count ? parameters[i] : hasRestParameter ? parameters[^1] : null;
             if (parameter is null)
             {
                 break;
@@ -17375,15 +18095,18 @@ public sealed partial class Checker
             return ResolveValueUse(globalMember, access.Name.Value, access.Name.Span, applyFlow: false);
         }
 
-        if (expressionType is ModuleNamespaceType namespaceType)
-        {
-            return CheckNamespacePropertyAccess(namespaceType, access);
-        }
-
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null && flowPath.Property is not null;
         if (hasFlowPath && _flow.Paths.TryGetValue(flowPath, out var narrowedPathType))
         {
-            return narrowedPathType;
+            return NarrowUnionByDescendantFlowPaths(narrowedPathType, flowPath);
+        }
+
+        if (expressionType is ModuleNamespaceType namespaceType)
+        {
+            var namespacePropertyType = CheckNamespacePropertyAccess(namespaceType, access);
+            return hasFlowPath
+                ? NarrowUnionByDescendantFlowPaths(namespacePropertyType, flowPath)
+                : namespacePropertyType;
         }
 
         if (_functionExpandoProperties.Count != 0 &&
@@ -19988,66 +20711,48 @@ public sealed partial class Checker
                 return ReportAbstractNewExpression(expression);
             }
 
-            var classEnvironment = _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
-            var parameters = ResolveClassConstructorParameters(declaration, classEnvironment, null);
-            var typeParameters = TypeResolver.GetTypeParameters(classEnvironment, declaration.TypeParameters);
-            var constructorSignature = new ConstructorType(
-                parameters,
+            using var instantiationSpan = _resolver.PushInstantiationSpan(expression.Span);
+            return ResolveClassNewExpression(
+                declaration,
                 classSymbol.Type,
                 classSymbol.Name,
-                typeParameters: typeParameters);
-            var argumentTypes = hasContextualCallbackArgument ||
-                typeParameters.Count == 0 &&
-                expression.Arguments.Any(static argument => UnwrapParentheses(argument) is ObjectLiteralExpressionSyntax)
-                ? CheckArgumentsWithContext(
-                    constructorSignature,
-                    expression.Arguments,
-                    explicitTypeArguments,
-                    contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
-                    isNew: true).ArgumentTypes
-                : expression.Arguments.Select(CheckExpression).ToArray();
-            IReadOnlyDictionary<object, TsType>? mapping = null;
-            if (typeParameters.Count > 0)
+                classSymbol,
+                expression,
+                explicitTypeArguments,
+                contextualType,
+                hasContextualCallbackArgument,
+                hasContextualLiteralArgument);
+        }
+
+        if (UnwrapParentheses(expression.Expression) is ClassExpressionSyntax classExpression)
+        {
+            var checkedClassExpression = CheckExpression(expression.Expression);
+            if ((classExpression.Modifiers & SyntaxModifiers.Abstract) != 0)
             {
-                var bound = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
-                foreach (var pair in BindGenericParameters(
-                    typeParameters,
-                    explicitTypeArguments,
-                    parameters,
-                    argumentTypes,
-                    completeUnmapped: false))
-                {
-                    bound[pair.Key] = pair.Value;
-                }
-
-                if (contextualType is not null)
-                {
-                    // Provenance: upstream inferTypeArguments (internal/checker/checker.go)
-                    // infers contextual instance types with InferencePriorityReturnType.
-                    InferTypeArguments(
-                        classSymbol.Type,
-                        contextualType,
-                        bound,
-                        typeParameters,
-                        preserveGenericFunctionParameters: true,
-                        priority: InferencePriority.ReturnType);
-                }
-
-                CompleteGenericMapping(bound, typeParameters);
-                mapping = bound;
-                using var instantiationSpan = _resolver.PushInstantiationSpan(expression.Span);
-                parameters = parameters.Select(parameter => parameter with
-                {
-                    Type = TypeRelations.Materialize(TypeRelations.Substitute(parameter.Type, mapping)),
-                }).ToArray();
+                return ReportAbstractNewExpression(expression);
             }
 
-            CheckArguments(parameters, argumentTypes, expression.Arguments, expression.Span, expression.Expression.Span, 2345, elaborateArrayLiterals: false);
-            var instantiatedArguments = typeParameters.Count == 0
-                ? Array.Empty<TsType>()
-                : typeParameters.Select(typeParameter =>
-                    mapping is not null && mapping.TryGetValue(typeParameter.Identity, out var mapped) ? mapped : PrimitiveType.Any).ToArray();
-            return classSymbol.Instantiate(instantiatedArguments);
+            var instanceType = checkedClassExpression is ConstructorType checkedConstructor
+                ? checkedConstructor.InstanceType
+                : checkedClassExpression;
+            var declaration = new ClassDeclarationSyntax(
+                classExpression.Source,
+                classExpression.Span,
+                classExpression.Modifiers,
+                classExpression.Name,
+                classExpression.TypeParameters,
+                classExpression.HeritageClauses,
+                classExpression.Members);
+            return ResolveClassNewExpression(
+                declaration,
+                instanceType,
+                classExpression.Name?.Value ?? "anonymous",
+                classSymbol: null,
+                expression,
+                explicitTypeArguments,
+                contextualType,
+                hasContextualCallbackArgument,
+                hasContextualLiteralArgument);
         }
 
         var checkedCallee = TypeRelations.Materialize(CheckExpression(expression.Expression));
@@ -20184,6 +20889,92 @@ public sealed partial class Checker
         }
 
         return callee is ObjectType namedObject ? new ObjectType(namedObject.Name) : new ObjectType(null);
+    }
+
+    private TsType ResolveClassNewExpression(
+        ClassDeclarationSyntax declaration,
+        TsType instanceType,
+        string? name,
+        ClassSymbol? classSymbol,
+        NewExpressionSyntax expression,
+        IReadOnlyList<TsType> explicitTypeArguments,
+        TsType? contextualType,
+        bool hasContextualCallbackArgument,
+        bool hasContextualLiteralArgument)
+    {
+        var environment = instanceType is ObjectType { TypeArguments: { } instanceEnvironment }
+            ? instanceEnvironment
+            : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
+        var signatures = OrderConstructSignaturesForOverloadResolution(
+            ResolveClassConstructSignatures(declaration, instanceType, environment, name));
+        var typeParameters = TypeResolver.GetTypeParameters(environment, declaration.TypeParameters);
+        TsType contextualCallee = signatures.Count == 1
+            ? signatures[0]
+            : new ObjectType($"typeof {name}", constructSignatures: signatures);
+        var argumentTypes = hasContextualCallbackArgument ||
+            typeParameters.Count == 0 &&
+            expression.Arguments.Any(static argument => UnwrapParentheses(argument) is ObjectLiteralExpressionSyntax)
+            ? CheckArgumentsWithContext(
+                contextualCallee,
+                expression.Arguments,
+                explicitTypeArguments,
+                contextualReturnType: hasContextualLiteralArgument ? null : contextualType,
+                isNew: true).ArgumentTypes
+            : expression.Arguments.Select(CheckExpression).ToArray();
+
+        var resolution = ResolveConstructOverload(
+            signatures,
+            expression.Span,
+            expression.Expression.Span,
+            expression.Arguments,
+            argumentTypes,
+            explicitTypeArguments,
+            inferredTypeArguments: null,
+            2345,
+            contextualType);
+        if (resolution.MatchedParameters is { } matchedParameters)
+        {
+            CheckArguments(
+                matchedParameters,
+                argumentTypes,
+                expression.Arguments,
+                expression.Span,
+                expression.Expression.Span,
+                2345,
+                elaborateArrayLiterals: false);
+        }
+
+        if (classSymbol is null)
+        {
+            return resolution.InstanceType;
+        }
+
+        return InstantiateConstructedClass(classSymbol, declaration, resolution.Signature, resolution.Mapping);
+    }
+
+    private static TsType InstantiateConstructedClass(
+        ClassSymbol classSymbol,
+        ClassDeclarationSyntax declaration,
+        ConstructorType signature,
+        IReadOnlyDictionary<object, TsType>? mapping)
+    {
+        var argumentCount = declaration.TypeParameters.Count;
+        if (argumentCount == 0)
+        {
+            return classSymbol.Instantiate([]);
+        }
+
+        var arguments = new TsType[argumentCount];
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            arguments[i] = mapping is not null &&
+                i < signature.TypeParameters.Count &&
+                mapping.TryGetValue(signature.TypeParameters[i].Identity, out var mapped)
+                ? mapped
+                : PrimitiveType.Unknown;
+        }
+
+        return classSymbol.Instantiate(arguments);
     }
 
     private TsType ReportAbstractNewExpression(NewExpressionSyntax expression)

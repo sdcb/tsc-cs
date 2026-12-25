@@ -4596,6 +4596,30 @@ public sealed partial class Checker
 
                 exists = false;
                 return PrimitiveType.Undefined;
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getFlowTypeOfReference/isMatchingReference narrow dotted names rooted at
+            // imported or ambient namespaces; resolve each namespace segment through its
+            // export binding so property paths across namespace chains share that behavior.
+            case ModuleNamespaceType namespaceType:
+                if (!namespaceType.IsCjsModuleExports &&
+                    propertyName == "default" &&
+                    ShouldTreatDefaultNamespacePropertyAsCjsExports(namespaceType))
+                {
+                    exists = true;
+                    return new ModuleNamespaceType(
+                        namespaceType.Target,
+                        namespaceType.IsTypeOnlyImport,
+                        isCjsModuleExports: true);
+                }
+
+                if (TryGetNamespaceMemberType(namespaceType, propertyName, out var namespaceMemberType))
+                {
+                    exists = true;
+                    return namespaceMemberType;
+                }
+
+                exists = false;
+                return PrimitiveType.Undefined;
             case TypeParameterType { Constraint: not null } parameter:
                 return GetPropertyTypeForNarrowing(parameter.Constraint, propertyName, out exists);
             case ArrayType array when propertyName == "length":
@@ -4788,6 +4812,19 @@ public sealed partial class Checker
 
         if (type is PrimitiveType { DisplayName: "null" or "undefined" })
         {
+            exists = false;
+            return PrimitiveType.Undefined;
+        }
+
+        // Namespace element accesses resolve literal keys through the same export lookup
+        // used by dotted flow paths (pinned typescript-go getAccessedPropertyName).
+        if (type is ModuleNamespaceType namespaceType)
+        {
+            if (TypeOperations.TryGetLiteralKey(indexType, out var propertyName))
+            {
+                return GetPropertyTypeForNarrowing(namespaceType, propertyName, out exists);
+            }
+
             exists = false;
             return PrimitiveType.Undefined;
         }

@@ -2478,17 +2478,11 @@ public sealed partial class Checker
         var constructSignatures = valueType?.ConstructSignatures ?? [];
         if (constructSignatures.Count == 0 && classSymbol is not null)
         {
-            var staticConstructor = new ConstructorType(
-                ResolveClassConstructorParameters(declaration, effectiveEnvironment, null),
+            constructSignatures = ResolveClassConstructSignatures(
+                declaration,
                 classSymbol.Type,
-                classSymbol.Name,
-                TypeResolver.GetTypeParameters(effectiveEnvironment, declaration.TypeParameters));
-            if ((declaration.Modifiers & SyntaxModifiers.Abstract) != 0)
-            {
-                ClassConstructSignatureMetadataStore.MarkAbstract(staticConstructor);
-            }
-
-            constructSignatures = [staticConstructor];
+                effectiveEnvironment,
+                classSymbol.Name);
         }
 
         var displayName = classSymbol?.Name ?? declaration.Name?.Value ?? "anonymous";
