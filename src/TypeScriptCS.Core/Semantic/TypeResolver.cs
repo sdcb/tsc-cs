@@ -12206,9 +12206,11 @@ public sealed class TypeResolver
         // Uniform generic families (for example Array.from) remain overload sets. Preserve
         // declaration order for non-void mixed families when their constrained generic
         // parameters or multi-argument accumulator parameters (for example Array.reduce)
-        // distinguish the generic overload from a broad fallback. Void families retain
-        // their established last-signature fallback because DOM event-listener heritage
-        // depends on that public signature.
+        // distinguish the generic overload from a broad fallback. A fixed generic overload
+        // followed by a non-generic rest catch-all (for example Object.assign) also remains
+        // an overload set so inference keeps the fixed signatures alongside the catch-all.
+        // Void families retain their established last-signature fallback because DOM
+        // event-listener heritage depends on that public signature.
         if (all.All(static signature => signature.TypeParameters.Count > 0))
         {
             return true;
@@ -12216,14 +12218,6 @@ public sealed class TypeResolver
 
         if (all.Any(static signature => signature.TypeParameters.Count > 0))
         {
-            var genericSignatures = all
-                .Where(static signature => signature.TypeParameters.Count > 0)
-                .ToArray();
-            if (all.Any(static signature => signature.Parameters.Any(static parameter => parameter.IsRest)))
-            {
-                return false;
-            }
-
             // Void generic/string method families (notably DOM event listener overloads)
             // are overridden throughout interface hierarchies whose non-generic fallback
             // carries the stable public signature. Keep their established last-signature
@@ -12429,16 +12423,7 @@ public sealed class TypeResolver
             return ResolveValueTypeForInference(localValue);
         }
 
-        ValueSymbol? value = null;
-        var foundValue = PreferLibraryTypes && _libraries is not null && _libraries.TryGetValue(name, out value);
-        if (!foundValue && !_values.TryGetValue(name, out value) && !(_libraries is not null && _libraries.TryGetValue(name, out value)))
-        {
-            value = null;
-        }
-
-        value ??= ProgramGlobalValueLookup?.Invoke(name);
-
-        if (value is not null)
+        if (LookupTypeQueryValue(name) is { } value)
         {
             EnsureClassStaticMemberCache(value);
             var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
@@ -12677,20 +12662,39 @@ public sealed class TypeResolver
             return true;
         }
 
-        if (_values.TryGetValue(name, out var value))
+        if (LookupTypeQueryValue(name) is { } value)
         {
+            EnsureClassStaticMemberCache(value);
             type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
-            return true;
-        }
-
-        if (ProgramGlobalValueLookup?.Invoke(name) is { } globalValue)
-        {
-            type = _resolveValueType is not null ? _resolveValueType(globalValue) : globalValue.Type;
             return true;
         }
 
         type = ErrorType.Instance;
         return false;
+    }
+
+    private ValueSymbol? LookupTypeQueryValue(string name)
+    {
+        // Callers already checked type-query bindings and lexical locals, so those shadow the
+        // values below. Module declarations shadow bundled globals for ordinary source, while
+        // library declarations prefer the merged library view before program-global augments.
+        ValueSymbol? value;
+        if (PreferLibraryTypes && _libraries is not null && _libraries.TryGetValue(name, out value))
+        {
+            return value;
+        }
+
+        if (_values.TryGetValue(name, out value))
+        {
+            return value;
+        }
+
+        if (_libraries is not null && _libraries.TryGetValue(name, out value))
+        {
+            return value;
+        }
+
+        return ProgramGlobalValueLookup?.Invoke(name);
     }
 
     private TsType ResolveValueTypeForInference(ValueSymbol symbol)
