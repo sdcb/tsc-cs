@@ -3717,7 +3717,7 @@ public sealed partial class Checker
                 {
                     state.Paths[path] = narrowedPaths.Count == 1
                         ? narrowedPaths[0]
-                        : new UnionType(narrowedPaths);
+                        : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray());
                 }
 
                 return;
@@ -3727,7 +3727,7 @@ public sealed partial class Checker
             {
                 0 => PrimitiveType.Never,
                 1 => kept[0],
-                _ => new UnionType(kept),
+                _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
             };
             SetFlowType(state, path.Root, result);
             // A property-driven union narrowing that removes undefined also proves the root
@@ -3746,7 +3746,7 @@ public sealed partial class Checker
             {
                 state.Paths[path] = narrowedPaths.Count == 1
                     ? narrowedPaths[0]
-                    : new UnionType(narrowedPaths);
+                    : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray());
             }
             else
             {
@@ -3810,27 +3810,89 @@ public sealed partial class Checker
     private TsType IntersectNarrowedPathTypes(TsType rawSourceType, TsType rawFilterType)
     {
         var sourceMembers = FlattenUnionMembers(rawSourceType).ToArray();
-        var kept = new List<TsType>();
-        foreach (var filterMember in FlattenUnionMembers(rawFilterType))
+        var filterMembers = FlattenUnionMembers(rawFilterType).ToArray();
+        if (sourceMembers.Length + filterMembers.Length >= 32 &&
+            TryIntersectLiteralMembers(sourceMembers, filterMembers) is { } literalKept)
+        {
+            return CreateNarrowedUnion(literalKept);
+        }
+
+        var kept = new List<TsType>(filterMembers.Length);
+        foreach (var filterMember in filterMembers)
         {
             if (filterMember.IsNever)
             {
                 continue;
             }
 
-            if (sourceMembers.Any(sourceMember => FlowTypesOverlap(filterMember, sourceMember)))
+            for (var i = 0; i < sourceMembers.Length; i++)
             {
-                kept.Add(filterMember);
+                if (FlowTypesOverlap(filterMember, sourceMembers[i]))
+                {
+                    kept.Add(filterMember);
+                    break;
+                }
             }
         }
 
-        return kept.Count switch
-        {
-            0 => PrimitiveType.Never,
-            1 => kept[0],
-            _ => new UnionType(kept),
-        };
+        return CreateNarrowedUnion(kept);
     }
+
+    private List<TsType>? TryIntersectLiteralMembers(
+        TsType[] sourceMembers,
+        TsType[] filterMembers)
+    {
+        var sourceKeys = new HashSet<(string BaseType, string Value)>();
+        foreach (var member in sourceMembers)
+        {
+            if (member is not LiteralType literal)
+            {
+                return null;
+            }
+
+            sourceKeys.Add((literal.BaseType.DisplayName, literal.Value));
+        }
+
+        var kept = new List<TsType>(filterMembers.Length);
+        foreach (var member in filterMembers)
+        {
+            if (member is not LiteralType literal)
+            {
+                return null;
+            }
+
+            if (sourceKeys.Contains((literal.BaseType.DisplayName, literal.Value)))
+            {
+                kept.Add(member);
+                continue;
+            }
+
+            if (literal.BaseType.DisplayName == "number")
+            {
+                foreach (var sourceMember in sourceMembers)
+                {
+                    if (sourceMember is LiteralType
+                        {
+                            BaseType.DisplayName: "number",
+                        } sourceLiteral &&
+                        LiteralTypesMatchForNarrowing(sourceLiteral, literal))
+                    {
+                        kept.Add(member);
+                        break;
+                    }
+                }
+            }
+        }
+
+        return kept;
+    }
+
+    private static TsType CreateNarrowedUnion(List<TsType> members) => members.Count switch
+    {
+        0 => PrimitiveType.Never,
+        1 => members[0],
+        _ => UnionType.CreateFromResolvedTypes(members.ToArray()),
+    };
 
     private void NarrowByDiscriminant(FlowState state, FlowPath path, Func<TsType, TsType> narrow)
     {
@@ -5638,21 +5700,30 @@ public sealed partial class Checker
 
     private static IEnumerable<TsType> FlattenUnionMembers(TsType rawType, int depth = 0)
     {
-        var type = TypeRelations.Materialize(rawType);
-        if (type is UnionType union && depth < 32)
+        var visited = new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<(TsType Type, int Depth)>();
+        pending.Push((rawType, depth));
+        while (pending.Count > 0)
         {
-            foreach (var member in union.Types)
+            var (candidate, currentDepth) = pending.Pop();
+            var type = TypeRelations.Materialize(candidate);
+            if (type is UnionType union && currentDepth < 32)
             {
-                foreach (var flattened in FlattenUnionMembers(member, depth + 1))
+                if (!visited.Add(union))
                 {
-                    yield return flattened;
+                    continue;
                 }
+
+                for (var i = union.Types.Count - 1; i >= 0; i--)
+                {
+                    pending.Push((union.Types[i], currentDepth + 1));
+                }
+
+                continue;
             }
 
-            yield break;
+            yield return type;
         }
-
-        yield return type;
     }
 
     private bool TryEvalPropertyKey(ExpressionSyntax expression, out string name)
@@ -5971,7 +6042,11 @@ public sealed partial class Checker
                 }
             }
 
-            return kept.Count == 0 ? PrimitiveType.Never : kept.Count == 1 ? kept[0] : new UnionType(kept);
+            return kept.Count == 0
+                ? PrimitiveType.Never
+                : kept.Count == 1
+                    ? kept[0]
+                    : UnionType.CreateFromResolvedTypes(kept.ToArray());
         }
 
         if (type is PrimitiveType { DisplayName: "symbol" } &&
