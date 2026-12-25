@@ -17,6 +17,11 @@ public abstract class TsType
     // 0 = unknown, 1 = no unresolved types, 2 = contains unresolved types.
     internal sbyte ContainsUnresolvedCache { get; set; }
 
+    // 0 = unknown, 1 = no free/unresolved type parameter, 2 = contains one. This is kept
+    // separate from ContainsUnresolvedCache because TypeOperations.ContainsUnresolved binds
+    // generic parameters declared by function signatures while this query does not.
+    internal sbyte ContainsUnresolvedTypeParameterCache { get; set; }
+
     // 0 = unknown, 1 = no conditional types, 2 = contains conditional types.
     internal sbyte ContainsConditionalTypeCache { get; set; }
 
@@ -1284,6 +1289,8 @@ public sealed class ObjectType : TsType
 
     public string? Name { get; }
 
+    internal bool HasDynamicPropertyLookup => _propertyLookup is not null;
+
     public string? AliasDisplayName { get; internal set; }
 
     public IReadOnlyDictionary<string, TsType>? TypeArguments => _typeArguments;
@@ -2360,7 +2367,7 @@ public static class TypeRelations
         }
     }
 
-    private sealed class TypeIdentityComparer : IEqualityComparer<TsType>
+    internal sealed class TypeIdentityComparer : IEqualityComparer<TsType>
     {
         public static readonly TypeIdentityComparer Instance = new();
 
@@ -2572,7 +2579,36 @@ public static class TypeRelations
     internal static bool IsCallableStrictSubtypeOf(TsType rawSource, TsType rawTarget) =>
         TryGetStrictCallableSignature(rawSource, out var source) &&
         TryGetStrictCallableSignature(rawTarget, out var target) &&
-        IsFunctionStrictSubtypeOf(source, target, 0);
+        IsFunctionStrictSubtypeOf(source, target, 0, new StrictSubtypeContext());
+
+    private sealed class StrictSubtypeContext
+    {
+        public Dictionary<StrictSubtypeKey, bool> Memo { get; } = new();
+    }
+
+    private readonly struct StrictSubtypeKey(
+        TsType source,
+        TsType target,
+        int depth) : IEquatable<StrictSubtypeKey>
+    {
+        private readonly TsType _source = source;
+        private readonly TsType _target = target;
+        private readonly int _depth = depth;
+
+        public bool Equals(StrictSubtypeKey other) =>
+            _depth == other._depth &&
+            ReferenceEquals(_source, other._source) &&
+            ReferenceEquals(_target, other._target);
+
+        public override bool Equals(object? obj) => obj is StrictSubtypeKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = _source.EnsureIdentityHashCode();
+            hash = unchecked(hash * 397) ^ _target.EnsureIdentityHashCode();
+            return unchecked(hash * 31) ^ _depth;
+        }
+    }
 
     private static bool TryGetStrictCallableSignature(TsType rawType, out FunctionType signature)
     {
@@ -2598,7 +2634,11 @@ public static class TypeRelations
         }
     }
 
-    private static bool IsFunctionStrictSubtypeOf(FunctionType source, FunctionType target, int depth)
+    private static bool IsFunctionStrictSubtypeOf(
+        FunctionType source,
+        FunctionType target,
+        int depth,
+        StrictSubtypeContext context)
     {
         if (ReferenceEquals(source, target))
         {
@@ -2625,7 +2665,7 @@ public static class TypeRelations
         {
             var sourceParameter = source.Parameters[i].Type;
             var targetParameter = target.Parameters[i].Type;
-            if (!IsStrictSubtypeCore(targetParameter, sourceParameter, depth + 1))
+            if (!IsStrictSubtypeCore(targetParameter, sourceParameter, depth + 1, context))
             {
                 return false;
             }
@@ -2633,7 +2673,7 @@ public static class TypeRelations
             // Provenance: pinned typescript-go internal/checker/relater.go
             // compareSignaturesRelated strict-arity rule for optional/required positions.
             if (i >= sourceMinimum && i < targetMinimum &&
-                IsStrictSubtypeCore(sourceParameter, targetParameter, depth + 1))
+                IsStrictSubtypeCore(sourceParameter, targetParameter, depth + 1, context))
             {
                 return false;
             }
@@ -2645,10 +2685,36 @@ public static class TypeRelations
         }
 
         return !source.ReturnType.IsAny &&
-            IsStrictSubtypeCore(source.ReturnType, target.ReturnType, depth + 1);
+            IsStrictSubtypeCore(source.ReturnType, target.ReturnType, depth + 1, context);
     }
 
-    private static bool IsStrictSubtypeCore(TsType rawSource, TsType rawTarget, int depth)
+    private static bool IsStrictSubtypeCore(
+        TsType rawSource,
+        TsType rawTarget,
+        int depth,
+        StrictSubtypeContext context)
+    {
+        if (ReferenceEquals(rawSource, rawTarget))
+        {
+            return true;
+        }
+
+        var key = new StrictSubtypeKey(rawSource, rawTarget, depth);
+        if (context.Memo.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+
+        var result = IsStrictSubtypeCoreCore(rawSource, rawTarget, depth, context);
+        context.Memo[key] = result;
+        return result;
+    }
+
+    private static bool IsStrictSubtypeCoreCore(
+        TsType rawSource,
+        TsType rawTarget,
+        int depth,
+        StrictSubtypeContext context)
     {
         if (depth > 16)
         {
@@ -2691,12 +2757,12 @@ public static class TypeRelations
 
         if (source is UnionType sourceUnion)
         {
-            return sourceUnion.Types.All(member => IsStrictSubtypeCore(member, target, depth + 1));
+            return sourceUnion.Types.All(member => IsStrictSubtypeCore(member, target, depth + 1, context));
         }
 
         if (target is UnionType targetUnion)
         {
-            return targetUnion.Types.Any(member => IsStrictSubtypeCore(source, member, depth + 1));
+            return targetUnion.Types.Any(member => IsStrictSubtypeCore(source, member, depth + 1, context));
         }
 
         if (source is IntersectionType)
@@ -2707,7 +2773,7 @@ public static class TypeRelations
         if (target is IntersectionType targetIntersection)
         {
             return targetIntersection.Types.All(member =>
-                IsStrictSubtypeCore(source, member, depth + 1));
+                IsStrictSubtypeCore(source, member, depth + 1, context));
         }
 
         if (source is PrimitiveType sourcePrimitive && target is PrimitiveType targetPrimitive)
@@ -2738,16 +2804,28 @@ public static class TypeRelations
         {
             return TryGetStrictCallableSignature(source, out var sourceSignature) &&
                 TryGetStrictCallableSignature(target, out var targetSignature) &&
-                IsFunctionStrictSubtypeOf(sourceSignature, targetSignature, depth + 1);
+                IsFunctionStrictSubtypeOf(sourceSignature, targetSignature, depth + 1, context);
         }
 
-        if (TypeOperations.ContainsUnresolved(source) ||
-            TypeOperations.ContainsUnresolved(target))
+        if ((source is ObjectType or FunctionType or ConstructorType) !=
+            (target is ObjectType or FunctionType or ConstructorType))
         {
             return false;
         }
 
-        return AreIdentical(source, target);
+        if (source is not (ObjectType or FunctionType or ConstructorType) &&
+            source.GetType() != target.GetType())
+        {
+            return false;
+        }
+
+        if (!AreIdentical(source, target))
+        {
+            return false;
+        }
+
+        return !TypeOperations.ContainsUnresolved(source) &&
+            !TypeOperations.ContainsUnresolved(target);
     }
 
     private static TsType MaterializeIfDeferred(TsType type) =>
@@ -7155,16 +7233,17 @@ public static class TypeRelations
             mapping[typeParameter.Identity] = PrimitiveType.Any;
         }
 
+        var substituter = new TypeSubstituter(mapping);
         var parameters = new ParameterType[signature.Parameters.Count];
         for (var i = 0; i < parameters.Length; i++)
         {
             var parameter = signature.Parameters[i];
-            parameters[i] = parameter with { Type = Substitute(parameter.Type, mapping) };
+            parameters[i] = parameter with { Type = substituter.Apply(parameter.Type) };
         }
 
-        var returnType = Substitute(signature.ReturnType, mapping);
+        var returnType = substituter.Apply(signature.ReturnType);
         var typePredicate = signature.TypePredicate is { } predicate
-            ? predicate with { AssertedType = Substitute(predicate.AssertedType, mapping) }
+            ? predicate with { AssertedType = substituter.Apply(predicate.AssertedType) }
             : null;
         return new FunctionType(
             parameters,
@@ -7207,14 +7286,15 @@ public static class TypeRelations
             mapping[typeParameter.Identity] = PrimitiveType.Any;
         }
 
+        var substituter = new TypeSubstituter(mapping);
         var parameters = new ParameterType[signature.Parameters.Count];
         for (var i = 0; i < parameters.Length; i++)
         {
             var parameter = signature.Parameters[i];
-            parameters[i] = parameter with { Type = Substitute(parameter.Type, mapping) };
+            parameters[i] = parameter with { Type = substituter.Apply(parameter.Type) };
         }
 
-        var instanceType = Substitute(signature.InstanceType, mapping);
+        var instanceType = substituter.Apply(signature.InstanceType);
         return new ConstructorType(parameters, instanceType, signature.Name, [], signature.IsAbstract);
     }
 
@@ -7232,6 +7312,32 @@ public static class TypeRelations
         failure = null;
         if (targetSignatures.Count == 0)
         {
+            return true;
+        }
+
+        // Provenance: pinned internal/checker/relater.go signaturesRelatedTo. Instantiations of
+        // the same anonymous/reference type compare corresponding signatures pairwise and erase
+        // type parameters, avoiding the quadratic overload matrix for generic interfaces such as
+        // Hono's HandlerInterface.
+        if (sourceSignatures.Count == targetSignatures.Count &&
+            SameRelationInstantiation(sourceDisplay, targetDisplay))
+        {
+            for (var i = 0; i < targetSignatures.Count; i++)
+            {
+                var sourceSignature = EraseCallSignatureGenericsCore(sourceSignatures[i]);
+                var targetSignature = EraseCallSignatureGenericsCore(targetSignatures[i]);
+                if (!IsFunctionAssignableTo(
+                        sourceSignature,
+                        targetSignature,
+                        active,
+                        out var signatureFailure,
+                        bivariantParameters: sourceSignature.BivariantParameters || targetSignature.BivariantParameters))
+                {
+                    failure = signatureFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                    return false;
+                }
+            }
+
             return true;
         }
 
@@ -7299,6 +7405,27 @@ public static class TypeRelations
             return true;
         }
 
+        if (sourceSignatures.Count == targetSignatures.Count &&
+            SameRelationInstantiation(sourceDisplay, targetDisplay))
+        {
+            for (var i = 0; i < targetSignatures.Count; i++)
+            {
+                var sourceSignature = EraseConstructSignatureGenericsCore(sourceSignatures[i]);
+                var targetSignature = EraseConstructSignatureGenericsCore(targetSignatures[i]);
+                if (!IsConstructorAssignableTo(
+                        sourceSignature,
+                        targetSignature,
+                        active,
+                        out var signatureFailure))
+                {
+                    failure = signatureFailure ?? Mismatch(sourceDisplay, targetDisplay);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         var displayTargetSignatures = targetSignatures;
         if (sourceSignatures.Count != 1 || targetSignatures.Count != 1)
         {
@@ -7340,6 +7467,23 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    private static bool SameRelationInstantiation(TsType sourceDisplay, TsType targetDisplay)
+    {
+        if (sourceDisplay is not ObjectType source || targetDisplay is not ObjectType target)
+        {
+            return false;
+        }
+
+        if (source.GenericSymbol is { } sourceGenericSymbol &&
+            ReferenceEquals(sourceGenericSymbol, target.GenericSymbol))
+        {
+            return true;
+        }
+
+        return source.InstantiationIdentity?.Symbol is { } sourceSymbol &&
+            ReferenceEquals(sourceSymbol, target.InstantiationIdentity?.Symbol);
     }
 
     private static string FormatNoMatchCallSignature(FunctionType signature)
@@ -8286,6 +8430,24 @@ public static class TypeRelations
         out RelationFailure? failure)
     {
         failure = null;
+        if (IsFunctionAssignableTo(
+                new FunctionType(
+                    source.Parameters,
+                    source.InstanceType,
+                    source.Name,
+                    typeParameters: source.TypeParameters),
+                new FunctionType(
+                    target.Parameters,
+                    target.InstanceType,
+                    target.Name,
+                    typeParameters: target.TypeParameters),
+                active,
+                out _,
+                bivariantParameters: false))
+        {
+            return true;
+        }
+
         var sourceDisplay = FormatConstructorSignatureDisplay(source);
         var targetDisplay = FormatConstructorSignatureDisplay(target);
         var sourceParameters = source.Parameters;
@@ -8465,13 +8627,14 @@ public static class TypeRelations
         // related bivariantly (contravariant failure falls back to the covariant direction) and
         // nested callbacks use SignatureCheckModeBivariantCallback.
         var strictVariance = !callbackParameterMode && !bivariantParameters && StrictFunctionTypes;
-        var mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
         var hasSourceParameters = source.TypeParameters.Count > 0;
+        Dictionary<object, TsType>? mapping = null;
         var sameMethodDeclaration = hasSourceParameters &&
             source.TypeParameters.Count == target.TypeParameters.Count &&
             SameTypeParameterDeclaration(source.TypeParameters, target.TypeParameters);
         if (hasSourceParameters)
         {
+            mapping = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
             // Relate a generic source signature by instantiating its type parameters in the
             // context of the target signature (TypeScript's instantiateSignatureInContextOf).
             // Mapping type parameters by spelling/position fails for renamed or reordered
@@ -8552,7 +8715,7 @@ public static class TypeRelations
             }
         }
 
-        var substitutedSource = hasSourceParameters ? SubstituteFunction(source, mapping, eraseTypeParameters: true) : source;
+        var substitutedSource = hasSourceParameters ? SubstituteFunction(source, mapping!, eraseTypeParameters: true) : source;
         if (hasSourceParameters)
         {
             // Contextual typing may reuse a target parameter type instance directly. Avoid
@@ -10460,19 +10623,20 @@ public static class TypeRelations
 
     private static FunctionType SubstituteFunction(FunctionType function, IReadOnlyDictionary<object, TsType> mapping, bool eraseTypeParameters)
     {
+        var substituter = new TypeSubstituter(mapping);
         var parameters = function.Parameters
-            .Select(parameter => parameter with { Type = Substitute(parameter.Type, mapping) })
+            .Select(parameter => parameter with { Type = substituter.Apply(parameter.Type) })
             .ToArray();
-        var returnType = Substitute(function.ReturnType, mapping);
+        var returnType = substituter.Apply(function.ReturnType);
         var typeParameters = eraseTypeParameters
             ? []
             : function.TypeParameters
                 .Select(parameter =>
                 {
-                    var constraint = parameter.Constraint is null ? null : Substitute(parameter.Constraint, mapping);
-                    var actualConstraint = parameter.ActualConstraint is null ? null : Substitute(parameter.ActualConstraint, mapping);
-                    var declaredConstraint = parameter.DeclaredConstraint is null ? null : Substitute(parameter.DeclaredConstraint, mapping);
-                    var defaultType = parameter.DefaultType is null ? null : Substitute(parameter.DefaultType, mapping);
+                    var constraint = parameter.Constraint is null ? null : substituter.Apply(parameter.Constraint);
+                    var actualConstraint = parameter.ActualConstraint is null ? null : substituter.Apply(parameter.ActualConstraint);
+                    var declaredConstraint = parameter.DeclaredConstraint is null ? null : substituter.Apply(parameter.DeclaredConstraint);
+                    var defaultType = parameter.DefaultType is null ? null : substituter.Apply(parameter.DefaultType);
                     return ReferenceEquals(constraint, parameter.Constraint) &&
                            ReferenceEquals(actualConstraint, parameter.ActualConstraint) &&
                            ReferenceEquals(declaredConstraint, parameter.DeclaredConstraint) &&
@@ -10489,7 +10653,7 @@ public static class TypeRelations
             typeParameters: typeParameters,
             typePredicate: function.TypePredicate is null
                 ? null
-                : function.TypePredicate with { AssertedType = Substitute(function.TypePredicate.AssertedType, mapping) },
+                : function.TypePredicate with { AssertedType = substituter.Apply(function.TypePredicate.AssertedType) },
             aliasDisplayName: function.AliasDisplayName);
     }
 

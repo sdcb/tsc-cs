@@ -5035,7 +5035,39 @@ public sealed partial class Checker
 
     private static bool ContainsUnresolvedTypeParameter(TsType rawType)
     {
-        return ContainsUnresolvedTypeParameter(rawType, identities: null);
+        var type = TypeRelations.Materialize(rawType);
+        var cached = type.ContainsUnresolvedTypeParameterCache;
+        if (cached != 0)
+        {
+            return cached == 2;
+        }
+
+        var search = new ContainsUnresolvedTypeParameterSearch();
+        var result = ContainsUnresolvedTypeParameterCached(
+            rawType,
+            search,
+            depth: 0,
+            out var cachePositive);
+        if (!result)
+        {
+            if (!search.CannotCache)
+            {
+                var visited = search.VisitedOrder;
+                for (var i = 0; i < visited.Count; i++)
+                {
+                    visited[i].ContainsUnresolvedTypeParameterCache = 1;
+                }
+            }
+
+            return false;
+        }
+
+        if (cachePositive)
+        {
+            type.ContainsUnresolvedTypeParameterCache = 2;
+        }
+
+        return true;
     }
 
     private static bool ContainsAnyType(TsType rawType, int depth = 0)
@@ -5053,6 +5085,284 @@ public sealed partial class Checker
     private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities)
     {
         return ContainsUnresolvedTypeParameter(rawType, identities, new HashSet<TsType>(ReferenceEqualityComparer.Instance));
+    }
+
+    private sealed class ContainsUnresolvedTypeParameterSearch
+    {
+        public HashSet<TsType> Visited { get; } = new(TypeRelations.TypeIdentityComparer.Instance);
+
+        public List<TsType> VisitedOrder { get; } = [];
+
+        // Provisional/dynamic object members, unresolved deferred types, and the recursion
+        // bound make the result context-sensitive or time-sensitive, so only complete
+        // non-provisional traversals may populate the cross-query cache.
+        public bool CannotCache { get; set; }
+    }
+
+    private static bool ContainsUnresolvedTypeParameterCached(
+        TsType rawType,
+        ContainsUnresolvedTypeParameterSearch search,
+        int depth,
+        out bool cachePositive)
+    {
+        cachePositive = false;
+        if (depth > 96)
+        {
+            search.CannotCache = true;
+            return true;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        var cached = type.ContainsUnresolvedTypeParameterCache;
+        if (cached != 0)
+        {
+            cachePositive = cached == 2;
+            return cachePositive;
+        }
+
+        if (!search.Visited.Add(type))
+        {
+            return false;
+        }
+
+        search.VisitedOrder.Add(type);
+        switch (type)
+        {
+            case TypeParameterType:
+                type.ContainsUnresolvedTypeParameterCache = 2;
+                cachePositive = true;
+                return true;
+            case DeferredType:
+                // Materialization may succeed at a different recursion/step budget later.
+                search.CannotCache = true;
+                return true;
+            case ArrayType array:
+                return FinishContainsUnresolvedTypeParameter(
+                    type,
+                    ContainsUnresolvedTypeParameterCached(array.ElementType, search, depth + 1, out var arrayCachePositive),
+                    arrayCachePositive,
+                    out cachePositive);
+            case TupleType tuple:
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(tuple.ElementTypes[i], search, depth + 1, out var elementCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(type, true, elementCachePositive, out cachePositive);
+                    }
+                }
+
+                return false;
+            case UnionType union:
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(union.Types[i], search, depth + 1, out var memberCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(type, true, memberCachePositive, out cachePositive);
+                    }
+                }
+
+                return false;
+            case IntersectionType intersection:
+                for (var i = 0; i < intersection.Types.Count; i++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(intersection.Types[i], search, depth + 1, out var memberCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(type, true, memberCachePositive, out cachePositive);
+                    }
+                }
+
+                return false;
+            case FunctionType function:
+                if (ContainsUnresolvedTypeParameterCached(function.ReturnType, search, depth + 1, out var returnCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(type, true, returnCachePositive, out cachePositive);
+                }
+
+                for (var i = 0; i < function.Parameters.Count; i++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(function.Parameters[i].Type, search, depth + 1, out var parameterCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(type, true, parameterCachePositive, out cachePositive);
+                    }
+                }
+
+                return false;
+            case ConstructorType constructor:
+                if (ContainsUnresolvedTypeParameterCached(constructor.InstanceType, search, depth + 1, out var instanceCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(type, true, instanceCachePositive, out cachePositive);
+                }
+
+                for (var i = 0; i < constructor.Parameters.Count; i++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(constructor.Parameters[i].Type, search, depth + 1, out var parameterCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(type, true, parameterCachePositive, out cachePositive);
+                    }
+                }
+
+                return false;
+            case ObjectType obj:
+                return FinishContainsUnresolvedTypeParameter(
+                    type,
+                    ContainsUnresolvedTypeParameterInObjectCached(obj, search, depth + 1, out var objectCachePositive),
+                    objectCachePositive,
+                    out cachePositive);
+            default:
+                return false;
+        }
+    }
+
+    private static bool FinishContainsUnresolvedTypeParameter(
+        TsType type,
+        bool result,
+        bool childCachePositive,
+        out bool cachePositive)
+    {
+        cachePositive = result && childCachePositive;
+        if (cachePositive)
+        {
+            type.ContainsUnresolvedTypeParameterCache = 2;
+        }
+
+        return result;
+    }
+
+    private static bool ContainsUnresolvedTypeParameterInObjectCached(
+        ObjectType obj,
+        ContainsUnresolvedTypeParameterSearch search,
+        int depth,
+        out bool cachePositive)
+    {
+        cachePositive = false;
+        if (obj.GenericArguments is { Count: > 0 } genericArguments)
+        {
+            for (var i = 0; i < genericArguments.Count; i++)
+            {
+                if (ContainsUnresolvedTypeParameterCached(genericArguments[i], search, depth, out var argumentCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, argumentCachePositive, out cachePositive);
+                }
+            }
+        }
+
+        if (obj.TypeArguments is { Count: > 0 } typeArguments)
+        {
+            foreach (var argument in typeArguments.Values)
+            {
+                if (ContainsUnresolvedTypeParameterCached(argument, search, depth, out var argumentCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, argumentCachePositive, out cachePositive);
+                }
+            }
+        }
+
+        if (obj.ArrayElementType is { } arrayElement &&
+            ContainsUnresolvedTypeParameterCached(arrayElement, search, depth, out var arrayCachePositive))
+        {
+            return FinishContainsUnresolvedTypeParameter(obj, true, arrayCachePositive, out cachePositive);
+        }
+
+        if (obj.HasDynamicPropertyLookup)
+        {
+            search.CannotCache = true;
+        }
+
+        var properties = obj.Properties;
+        if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance))
+        {
+            search.CannotCache = true;
+        }
+        else
+        {
+            for (var i = 0; i < properties.Count; i++)
+            {
+                if (ContainsUnresolvedTypeParameterCached(properties[i].Type, search, depth, out var propertyCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, propertyCachePositive, out cachePositive);
+                }
+            }
+        }
+
+        var indexSignatures = obj.IndexSignatures;
+        if (ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+        {
+            search.CannotCache = true;
+        }
+        else
+        {
+            for (var i = 0; i < indexSignatures.Count; i++)
+            {
+                if (ContainsUnresolvedTypeParameterCached(indexSignatures[i].ValueType, search, depth, out var indexCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, indexCachePositive, out cachePositive);
+                }
+            }
+        }
+
+        if (obj.IndexValueType is { } indexValue &&
+            ContainsUnresolvedTypeParameterCached(indexValue, search, depth, out var indexValueCachePositive))
+        {
+            return FinishContainsUnresolvedTypeParameter(obj, true, indexValueCachePositive, out cachePositive);
+        }
+
+        var callSignatures = obj.CallSignatures;
+        if (ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance))
+        {
+            search.CannotCache = true;
+        }
+        else
+        {
+            for (var i = 0; i < callSignatures.Count; i++)
+            {
+                var callSignature = callSignatures[i];
+                if (ContainsUnresolvedTypeParameterCached(callSignature.ReturnType, search, depth, out var callCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                }
+
+                for (var j = 0; j < callSignature.Parameters.Count; j++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(callSignature.Parameters[j].Type, search, depth, out callCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                    }
+                }
+
+                if (callSignature.TypePredicate is { } predicate &&
+                    ContainsUnresolvedTypeParameterCached(predicate.AssertedType, search, depth, out callCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, callCachePositive, out cachePositive);
+                }
+            }
+        }
+
+        var constructSignatures = obj.ConstructSignatures;
+        if (ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance))
+        {
+            search.CannotCache = true;
+        }
+        else
+        {
+            for (var i = 0; i < constructSignatures.Count; i++)
+            {
+                var constructSignature = constructSignatures[i];
+                if (ContainsUnresolvedTypeParameterCached(constructSignature.InstanceType, search, depth, out var constructCachePositive))
+                {
+                    return FinishContainsUnresolvedTypeParameter(obj, true, constructCachePositive, out cachePositive);
+                }
+
+                for (var j = 0; j < constructSignature.Parameters.Count; j++)
+                {
+                    if (ContainsUnresolvedTypeParameterCached(constructSignature.Parameters[j].Type, search, depth, out constructCachePositive))
+                    {
+                        return FinishContainsUnresolvedTypeParameter(obj, true, constructCachePositive, out cachePositive);
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool ContainsUnresolvedTypeParameter(TsType rawType, HashSet<object>? identities, HashSet<TsType> active, int depth = 0)
