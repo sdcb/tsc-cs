@@ -1668,7 +1668,12 @@ public sealed partial class JavaScriptEmitter
                     break;
                 case ConstructorDeclarationSyntax constructorDeclaration when constructorDeclaration.Body is not null:
                     EnterNode(constructorDeclaration);
-                    WriteConstructorWithPlan(constructorDeclaration, instanceInitializers, isDerived, plan);
+                    WriteConstructorWithPlan(
+                        constructorDeclaration,
+                        instanceInitializers,
+                        isDerived,
+                        plan,
+                        ShouldHoistInitializersToConstructor(members, constructorDeclaration.Parameters));
                     break;
                 case MethodDeclarationSyntax method when method.Body is not null:
                     WriteMethodDeclaration(method);
@@ -1825,6 +1830,92 @@ public sealed partial class JavaScriptEmitter
         return initializers;
     }
 
+    // Mirrors classFieldsTransformer.getClassFacts / WillHoistInitializersToConstructor in the
+    // pinned oracle. Parameter-property assignments take the class-fields source-map shape only
+    // when the class actually hoists initializers into its constructor.
+    private bool ShouldHoistInitializersToConstructor(
+        IReadOnlyList<ClassElementSyntax> members,
+        IReadOnlyList<ParameterSyntax> constructorParameters)
+    {
+        var targetAtLeast2022 = IsTargetAtLeast(2022);
+        var useDefine = _effectiveUseDefineForClassFields;
+        var shouldTransformUsingSet = !useDefine;
+        var shouldTransformUsingDefine = useDefine && !targetAtLeast2022;
+        var shouldTransformPrivateElements = !targetAtLeast2022;
+        var shouldTransformAutoAccessors = !_isTargetEsNext;
+
+        var containsPublicInstanceFields = constructorParameters.Any(static parameter =>
+            (parameter.Modifiers & (SyntaxModifiers.Public | SyntaxModifiers.Private | SyntaxModifiers.Protected | SyntaxModifiers.Readonly)) != 0 &&
+            parameter.Name is IdentifierNameSyntax);
+        var containsInitializedPublicInstanceFields = false;
+        var containsInstancePrivateElements = false;
+        var containsInstanceAutoAccessors = false;
+
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property:
+                    if ((property.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) != 0)
+                    {
+                        break;
+                    }
+
+                    if ((property.Modifiers & SyntaxModifiers.Accessor) != 0)
+                    {
+                        containsInstanceAutoAccessors = true;
+                        if (IsPrivateProperty(property))
+                        {
+                            containsInstancePrivateElements = true;
+                        }
+                    }
+                    else if (IsPrivateProperty(property))
+                    {
+                        containsInstancePrivateElements = true;
+                    }
+                    else
+                    {
+                        containsPublicInstanceFields = true;
+                        if (property.Initializer is not null)
+                        {
+                            containsInitializedPublicInstanceFields = true;
+                        }
+                    }
+
+                    break;
+                case MethodDeclarationSyntax method:
+                    if ((method.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                        IsPrivateName(method.Name))
+                    {
+                        containsInstancePrivateElements = true;
+                    }
+
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    if ((getter.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                        IsPrivateName(getter.Name))
+                    {
+                        containsInstancePrivateElements = true;
+                    }
+
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    if ((setter.Modifiers & (SyntaxModifiers.Static | SyntaxModifiers.Declare | SyntaxModifiers.Abstract)) == 0 &&
+                        IsPrivateName(setter.Name))
+                    {
+                        containsInstancePrivateElements = true;
+                    }
+
+                    break;
+            }
+        }
+
+        return (shouldTransformUsingDefine && containsPublicInstanceFields) ||
+               (shouldTransformUsingSet && containsInitializedPublicInstanceFields) ||
+               (shouldTransformPrivateElements && containsInstancePrivateElements) ||
+               (shouldTransformPrivateElements && containsInstanceAutoAccessors && shouldTransformAutoAccessors);
+    }
+
     private void WriteSyntheticConstructorWithPlan(
         IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> initializers,
         bool isDerived,
@@ -1871,7 +1962,8 @@ public sealed partial class JavaScriptEmitter
         ConstructorDeclarationSyntax constructor,
         IReadOnlyList<(PropertyDeclarationSyntax Field, bool IsPrivate)> instanceInitializers,
         bool isDerived,
-        ClassFieldPlan? plan)
+        ClassFieldPlan? plan,
+        bool hoistInitializers)
     {
         var body = constructor.Body!;
         var hasParameterProperties = constructor.Parameters.Any(static parameter =>
@@ -1969,14 +2061,30 @@ public sealed partial class JavaScriptEmitter
                 continue;
             }
 
-            MapSourcePosition(SourceMapRanges.GetStart(parameter.Name));
-            _writer.Write("this.");
-            _writer.WriteUtf8(parameter.Name.Source.Slice(parameter.Name.Span));
-            MapSourcePosition(SourceMapRanges.GetEnd(parameter.Name));
-            _writer.Write(" = ");
-            WriteIdentifier(parameter.Name);
-            _writer.Write(';');
-            MapSourcePosition(SourceMapRanges.GetEnd(parameter));
+            if (hoistInitializers)
+            {
+                // Mirrors the class-fields transformer: parameter properties become hoisted property
+                // assignments whose statement and member-access ranges both contribute mappings.
+                MapSourcePosition(SourceMapRanges.GetStart(parameter.Name));
+                _writer.Write("this.");
+                _writer.WriteUtf8(parameter.Name.Source.Slice(parameter.Name.Span));
+                MapSourcePosition(SourceMapRanges.GetEnd(parameter.Name));
+                _writer.Write(" = ");
+                WriteIdentifier(parameter.Name);
+                _writer.Write(';');
+                MapSourcePosition(SourceMapRanges.GetEnd(parameter));
+            }
+            else
+            {
+                // Mirrors the runtime-syntax transformer: the synthesized property name is marked
+                // EFNoSourceMap so only the local-name reference maps.
+                _writer.Write("this.");
+                _writer.WriteUtf8(parameter.Name.Source.Slice(parameter.Name.Span));
+                _writer.Write(" = ");
+                WriteIdentifier(parameter.Name);
+                _writer.Write(';');
+            }
+
             _writer.WriteLine();
         }
 

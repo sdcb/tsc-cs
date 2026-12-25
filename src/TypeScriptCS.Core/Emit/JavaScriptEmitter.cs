@@ -780,12 +780,10 @@ public sealed partial class JavaScriptEmitter
                     continue;
                 }
 
-                GetGeneratedCode(lines[declarationLine], out var declarationCodeEnd);
                 var nameColumn = declarationKind.Length + 1;
                 MapDeferredSourcePositionAt(declarationLine, 0, SourceMapRanges.GetStart(variable.DeclarationList));
                 MapDeferredSourcePositionAt(declarationLine, nameColumn, SourceMapRanges.GetStart(identifier));
                 MapDeferredSourcePositionAt(declarationLine, nameColumn + name.Length, SourceMapRanges.GetEnd(identifier));
-                MapDeferredSourcePositionAt(declarationLine, declarationCodeEnd, SourceMapRanges.GetEnd(variable));
                 consumed.Add(declarationLine);
 
                 var exportLine = FindGeneratedLine(
@@ -794,6 +792,20 @@ public sealed partial class JavaScriptEmitter
                     end,
                     consumed,
                     code => code.StartsWith("exports." + name + " = " + name + ";", StringComparison.Ordinal));
+                // Each lowered declaration keeps the original declaration-list and variable-statement
+                // ranges in the oracle printer. Multiline arrow/function/class initializers therefore
+                // place both trailing mappings on the declaration's final line, not on its first line.
+                var declarationEndLine = exportLine > declarationLine ? exportLine - 1 : declarationLine;
+                GetGeneratedCode(lines[declarationEndLine], out var declarationCodeEnd);
+                if (declarationCodeEnd > 0 && lines[declarationEndLine][declarationCodeEnd - 1] == ';')
+                {
+                    MapDeferredSourcePositionAt(
+                        declarationEndLine,
+                        declarationCodeEnd - 1,
+                        SourceMapRanges.GetEnd(variable.DeclarationList));
+                }
+
+                MapDeferredSourcePositionAt(declarationEndLine, declarationCodeEnd, SourceMapRanges.GetEnd(variable));
                 if (exportLine >= 0)
                 {
                     GetGeneratedCode(lines[exportLine], out var exportCodeEnd);

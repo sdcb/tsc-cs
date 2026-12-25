@@ -848,7 +848,12 @@ public sealed partial class JavaScriptEmitter
 
                     break;
                 case ConstructorDeclarationSyntax constructorDeclaration when constructorDeclaration.Body is not null:
-                    WriteConstructorWithPlan(constructorDeclaration, [], isDerived, plan);
+                    WriteConstructorWithPlan(
+                        constructorDeclaration,
+                        [],
+                        isDerived,
+                        plan,
+                        ShouldHoistInitializersToConstructor(members, constructorDeclaration.Parameters));
                     break;
                 case MethodDeclarationSyntax method when method.Body is not null:
                     WriteStandardPreservedMethod(method);
