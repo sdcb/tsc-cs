@@ -228,6 +228,11 @@ CoreCLR and Native AOT timings are never mixed.
   real-project/robustness gates. Godel also tried `File.WriteAllTextAsync` and a
   dedicated writer-thread queue; both were reverted after measuring no gain or a
   ~3.7 ms medium regression.
+- **Parallelism cap 16 probe** (separate isolated worktree after `73bd21e`):
+  capping graph/checker/emit parallelism at 16 on the 32-thread 3800X was within
+  paired noise (medium ~1.8% faster in one direction, +0.4% declarations; the
+  swapped run reversed medium and an unchanged single-file `huge-file` row moved
+  by 8.5%, showing host drift). No cap was retained.
 - Earlier relation-key, active-pair-set and duplicate-relation probes from
   Experiment 0017 were not repeated; their negative results still govern that
   design space.
@@ -246,8 +251,8 @@ CoreCLR and Native AOT timings are never mixed.
 | Unfrozen exploratory v9 re-sample | **66 passed / 25 failed / 14 skipped**; 25 candidate mismatches, not more than the `e19b8cf` baseline |
 
 No frozen oracle, manifest, expected output, baseline, release document, asset,
-package metadata, workflow, or existing tag was modified. The only new source
-history entries are the compiler/test changes in commits `4178f2c`, `ec61ab4`,
+package metadata, workflow, or existing tag was modified. The workspace changes
+added by this wave are the compiler/test changes in commits `4178f2c`, `ec61ab4`,
 `e3a6ad4`, and `73bd21e`, plus this historical record and its index entry.
 
 ## Remaining gaps and next steps
