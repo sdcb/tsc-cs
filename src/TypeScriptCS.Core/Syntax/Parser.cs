@@ -107,9 +107,12 @@ public sealed class Parser
                     break;
                 }
                 statements.Add(statement);
-                var (containsModuleSyntax, containsExport) = GetTopLevelModuleFlags(statement);
-                isExternalModule |= containsModuleSyntax;
-                hasAnyExport |= containsExport;
+                if (!isExternalModule || !hasAnyExport)
+                {
+                    var (containsModuleSyntax, containsExport) = GetTopLevelModuleFlags(statement);
+                    isExternalModule |= containsModuleSyntax;
+                    hasAnyExport |= containsExport;
+                }
                 if (_current.Start == startPosition && !At(SyntaxKind.EndOfFileToken))
                 {
                     NextToken();
@@ -4453,10 +4456,39 @@ public sealed class Parser
     {
         // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
         // internal/parser/parser.go scanTypeMemberStart.
-        if (At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) ||
+        if (At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) ||
             At(SyntaxKind.GetKeyword) || At(SyntaxKind.SetKeyword))
         {
             return true;
+        }
+
+        if (!IsModifierKind(_current.Kind))
+        {
+            if (!IsLiteralPropertyName(_current.Kind))
+            {
+                return false;
+            }
+
+            // A member name followed immediately by an unambiguous continuation does not need
+            // speculative scanning. The real member parse consumes that continuation token once;
+            // spaced/commented forms fall through to the buffered lookahead below.
+            var end = _current.End;
+            var bytes = _source.Bytes;
+            if ((uint)end >= (uint)bytes.Length)
+            {
+                return true;
+            }
+
+            if (bytes[end] is (byte)':' or (byte)'(' or (byte)',' or (byte)';' or (byte)'}' or (byte)'\r' or (byte)'\n')
+            {
+                return true;
+            }
+
+            var next = PeekToken(1);
+            return next.Kind is SyntaxKind.OpenParenToken or SyntaxKind.LessThanToken or
+                    SyntaxKind.QuestionToken or SyntaxKind.ColonToken or SyntaxKind.CommaToken or
+                    SyntaxKind.SemicolonToken or SyntaxKind.CloseBraceToken or SyntaxKind.EndOfFileToken ||
+                next.PrecedingLineBreak;
         }
 
         var state = CaptureState();
@@ -7097,20 +7129,39 @@ public sealed class Parser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private TextSpan SpanFrom(int start) => new(start, Math.Max(0, _lastEnd - start));
 
-    private static (bool IsExternalModule, bool HasExport) GetTopLevelModuleFlags(SyntaxNode node) => node switch
+    private static (bool IsExternalModule, bool HasExport) GetTopLevelModuleFlags(SyntaxNode node)
     {
-        ImportDeclarationSyntax => (true, false),
-        ImportEqualsDeclarationSyntax declaration => (true, (declaration.Modifiers & SyntaxModifiers.Export) != 0),
-        ExportDeclarationSyntax or ExportAssignmentSyntax or NamespaceExportDeclarationSyntax => (true, true),
-        InterfaceDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        TypeAliasDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        VariableStatementSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        FunctionDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        ClassDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        EnumDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        ModuleDeclarationSyntax declaration when (declaration.Modifiers & SyntaxModifiers.Export) != 0 => (true, true),
-        _ => (false, false),
-    };
+        switch (node.Kind)
+        {
+            case SyntaxKind.ImportDeclaration:
+                return (true, false);
+            case SyntaxKind.ImportEqualsDeclaration:
+                return (true, (((ImportEqualsDeclarationSyntax)node).Modifiers & SyntaxModifiers.Export) != 0);
+            case SyntaxKind.ExportDeclaration:
+            case SyntaxKind.ExportAssignment:
+            case SyntaxKind.NamespaceExportDeclaration:
+                return (true, true);
+            case SyntaxKind.InterfaceDeclaration:
+                return ExportedDeclarationFlags(((InterfaceDeclarationSyntax)node).Modifiers);
+            case SyntaxKind.TypeAliasDeclaration:
+                return ExportedDeclarationFlags(((TypeAliasDeclarationSyntax)node).Modifiers);
+            case SyntaxKind.VariableStatement:
+                return ExportedDeclarationFlags(((VariableStatementSyntax)node).Modifiers);
+            case SyntaxKind.FunctionDeclaration:
+                return ExportedDeclarationFlags(((FunctionDeclarationSyntax)node).Modifiers);
+            case SyntaxKind.ClassDeclaration:
+                return ExportedDeclarationFlags(((ClassDeclarationSyntax)node).Modifiers);
+            case SyntaxKind.EnumDeclaration:
+                return ExportedDeclarationFlags(((EnumDeclarationSyntax)node).Modifiers);
+            case SyntaxKind.ModuleDeclaration:
+                return ExportedDeclarationFlags(((ModuleDeclarationSyntax)node).Modifiers);
+            default:
+                return (false, false);
+        }
+    }
+
+    private static (bool IsExternalModule, bool HasExport) ExportedDeclarationFlags(SyntaxModifiers modifiers) =>
+        (modifiers & SyntaxModifiers.Export) != 0 ? (true, true) : (false, false);
 
     private static bool IsAssignmentOperator(SyntaxKind kind) => kind is
         SyntaxKind.EqualsToken or SyntaxKind.PlusEqualsToken or SyntaxKind.MinusEqualsToken or SyntaxKind.AsteriskEqualsToken or

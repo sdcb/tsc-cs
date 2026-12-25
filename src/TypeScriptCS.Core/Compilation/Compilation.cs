@@ -1165,8 +1165,7 @@ public sealed partial class Compiler
         var resolveJsonModule = project.Options.ResolveJsonModule != false;
         var moduleResolver = new ModuleResolver(project.Options);
         var javaScriptOptionsCache = new ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>>(StringComparer.Ordinal);
-        var outputDirectories = new ConcurrentDictionary<string, Lazy<byte>>(
-            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var outputDirectories = new OutputDirectoryCache();
         var emitSkipped = false;
         var maxDegree = Math.Min(Environment.ProcessorCount, files.Count);
         if (files.Count <= 1 || maxDegree <= 1 ||
@@ -1190,19 +1189,19 @@ public sealed partial class Compiler
             return emitSkipped;
         }
 
-        // Generate and write independent files in bounded batches. Output path uniqueness was
-        // checked above, so writes cannot race or change last-writer-wins behavior. Collected
-        // paths are committed to the result in source order.
-        var batchSize = maxDegree;
+        // Output path uniqueness was checked above, so generation and writes can run in
+        // parallel without racing or changing last-writer-wins behavior. A single parallel
+        // pass avoids batch-boundary stragglers; collected paths are committed to the result
+        // in source order.
         var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxDegree };
-        for (var batchStart = 0; batchStart < files.Count; batchStart += batchSize)
-        {
-            var batchCount = Math.Min(batchSize, files.Count - batchStart);
-            var batchPaths = new List<string>[batchCount];
-            var batchSkipped = new bool[batchCount];
-            if (batchCount == 1)
+        var batchPaths = new List<string>[files.Count];
+        var batchSkipped = new bool[files.Count];
+        Parallel.For(
+            0,
+            files.Count,
+            parallelOptions,
+            fileIndex =>
             {
-                var fileIndex = batchStart;
                 var result = GenerateFileEmit(
                     project,
                     files[fileIndex],
@@ -1212,40 +1211,16 @@ public sealed partial class Compiler
                     moduleResolver,
                     javaScriptOptionsCache,
                     outputDirectories);
-                batchPaths[0] = new List<string>(result.Artifacts.Count);
-                WriteFileEmit(result, batchPaths[0], utf8);
-                batchSkipped[0] = result.Skipped;
-            }
-            else
-            {
-                Parallel.For(
-                    0,
-                    batchCount,
-                    parallelOptions,
-                    offset =>
-                    {
-                        var fileIndex = batchStart + offset;
-                        var result = GenerateFileEmit(
-                            project,
-                            files[fileIndex],
-                            relativePaths[fileIndex],
-                            projectFileIndex,
-                            resolveJsonModule,
-                            moduleResolver,
-                            javaScriptOptionsCache,
-                            outputDirectories);
-                        var paths = new List<string>(result.Artifacts.Count);
-                        WriteFileEmit(result, paths, utf8);
-                        batchPaths[offset] = paths;
-                        batchSkipped[offset] = result.Skipped;
-                    });
-            }
+                var paths = new List<string>(result.Artifacts.Count);
+                WriteFileEmit(result, paths, utf8);
+                batchPaths[fileIndex] = paths;
+                batchSkipped[fileIndex] = result.Skipped;
+            });
 
-            for (var offset = 0; offset < batchCount; offset++)
-            {
-                emitted.AddRange(batchPaths[offset]);
-                emitSkipped |= batchSkipped[offset];
-            }
+        for (var fileIndex = 0; fileIndex < files.Count; fileIndex++)
+        {
+            emitted.AddRange(batchPaths[fileIndex]);
+            emitSkipped |= batchSkipped[fileIndex];
         }
 
         return emitSkipped;
@@ -1254,6 +1229,27 @@ public sealed partial class Compiler
     private sealed record EmitArtifact(string Path, string? Text, byte[]? Bytes);
 
     private sealed record FileEmitResult(List<EmitArtifact> Artifacts, bool Skipped);
+
+    private sealed class OutputDirectoryCache
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<string> _directories = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        public void Ensure(string directory)
+        {
+            lock (_gate)
+            {
+                if (_directories.Contains(directory))
+                {
+                    return;
+                }
+
+                Directory.CreateDirectory(directory);
+                _directories.Add(directory);
+            }
+        }
+    }
 
     private static bool HasUniqueOutputPaths(
         CompilerProject project,
@@ -1335,7 +1331,7 @@ public sealed partial class Compiler
         bool resolveJsonModule,
         ModuleResolver moduleResolver,
         ConcurrentDictionary<string, Lazy<JavaScriptEmitOptions>> javaScriptOptionsCache,
-        ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
+        OutputDirectoryCache outputDirectories)
     {
         var artifacts = new List<EmitArtifact>(2);
         if (file.IsDeclarationFile)
@@ -1488,15 +1484,9 @@ public sealed partial class Compiler
         return new FileEmitResult(artifacts, Skipped: false);
     }
 
-    private static void EnsureOutputDirectory(string directory, ConcurrentDictionary<string, Lazy<byte>> outputDirectories)
+    private static void EnsureOutputDirectory(string directory, OutputDirectoryCache outputDirectories)
     {
-        _ = outputDirectories.GetOrAdd(
-            directory,
-            static path => new Lazy<byte>(() =>
-            {
-                Directory.CreateDirectory(path);
-                return 0;
-            })).Value;
+        outputDirectories.Ensure(directory);
     }
 
     private static void WriteFileEmit(FileEmitResult result, List<string> emitted, UTF8Encoding utf8)

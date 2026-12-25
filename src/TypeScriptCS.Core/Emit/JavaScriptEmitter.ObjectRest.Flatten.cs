@@ -81,6 +81,11 @@ public sealed partial class JavaScriptEmitter
     {
         _objectRestTransformActive = !IsTargetAtLeast(2018);
         _objectRestFileScope = null;
+        if (!_objectRestTransformActive)
+        {
+            return features;
+        }
+
         _objectRestScopeStackStorage?.Clear();
         _objectRestScopesByBlockStorage?.Clear();
         _objectRestScopesByArrowStorage?.Clear();
@@ -98,11 +103,6 @@ public sealed partial class JavaScriptEmitter
         _objectRestHoistedTempsByArrowStorage?.Clear();
         _objectRestFileHoistedTempNamesStorage?.Clear();
         _objectRestFileAssignmentsPlanned = false;
-
-        if (!_objectRestTransformActive)
-        {
-            return features;
-        }
 
         _objectRestFileScope = new ObjectRestTempScope();
         var scanner = new ObjectRestSyntaxScanner(this);

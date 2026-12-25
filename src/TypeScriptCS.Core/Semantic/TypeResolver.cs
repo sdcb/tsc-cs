@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -2719,6 +2720,7 @@ internal sealed class SyntaxIdentityComparer<T> : IEqualityComparer<T>
 
 public sealed class TypeResolver
 {
+    private const int MaxCachedSimpleObjectTypes = 256;
     internal static readonly object ThisTypeIdentity = new();
     internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
 
@@ -2757,6 +2759,8 @@ public sealed class TypeResolver
     private readonly List<TypeQueryBinding> _unusedRenamedBindingCandidates = [];
     private readonly Dictionary<TypeSymbol, IReadOnlyList<TypeParameterType>> _declaredTypeParametersCache =
         new(ReferenceEqualityComparer.Instance);
+    private SourceText? _simpleObjectTypeCacheSource;
+    private Dictionary<long, CachedSimpleObjectType>? _simpleObjectTypeCache;
     private readonly HashSet<SyntaxNode> _checkedTypeArgumentReferences =
         new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly HashSet<MappedTypeSyntax> _checkedMappedTypeKeyConstraints =
@@ -2791,6 +2795,16 @@ public sealed class TypeResolver
     private readonly record struct BranchDiagnosticAliasInstantiation(
         TypeAliasSymbol Alias,
         string ArgumentsKey);
+
+    private readonly record struct CachedSimpleObjectProperty(
+        string Name,
+        TsType Type,
+        bool IsOptional,
+        bool IsReadonly);
+
+    private readonly record struct CachedSimpleObjectType(
+        TextSpan Span,
+        CachedSimpleObjectProperty[] Properties);
 
     internal bool PreferLibraryTypes =>
         _libraries is not null && _source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal);
@@ -9736,6 +9750,38 @@ public sealed class TypeResolver
 
     private TsType ResolveObjectType(ObjectTypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
     {
+        if (TryGetSimpleObjectTypeCacheKey(type, out var cacheKey))
+        {
+            if (!ReferenceEquals(_simpleObjectTypeCacheSource, type.Source))
+            {
+                _simpleObjectTypeCacheSource = type.Source;
+                _simpleObjectTypeCache = new Dictionary<long, CachedSimpleObjectType>();
+            }
+
+            if (_simpleObjectTypeCache!.TryGetValue(cacheKey, out var cached) &&
+                SpanContentEquals(type.Source, cached.Span, type.Span))
+            {
+                return CreateSimpleObjectType(type, cached.Properties);
+            }
+
+            var cachedMembers = ResolveMembers(type.Members, environment);
+            CheckDuplicateObjectTypeMembers(type);
+            var cachedResult = new ObjectType(
+                null,
+                () => cachedMembers.Properties,
+                constructSignatures: cachedMembers.ConstructSignatures,
+                callSignatures: cachedMembers.CallSignatures,
+                indexSignatures: cachedMembers.IndexSignatures);
+            if (_simpleObjectTypeCache.Count < MaxCachedSimpleObjectTypes)
+            {
+                _simpleObjectTypeCache[cacheKey] = new CachedSimpleObjectType(
+                    type.Span,
+                    CreateSimpleObjectPropertyTemplates(cachedMembers.Properties));
+            }
+
+            return cachedResult;
+        }
+
         var members = ResolveMembers(type.Members, environment);
         CheckDuplicateObjectTypeMembers(type);
         var stringIndex = members.IndexSignatures.FirstOrDefault(static signature => signature.KeyType.DisplayName == "string")?.ValueType;
@@ -9746,6 +9792,110 @@ public sealed class TypeResolver
             constructSignatures: members.ConstructSignatures,
             callSignatures: members.CallSignatures,
             indexSignatures: members.IndexSignatures);
+    }
+
+    private static bool TryGetSimpleObjectTypeCacheKey(ObjectTypeSyntax type, out long key)
+    {
+        key = 0;
+        var members = type.Members;
+        if (members.Count == 0 || members.Count > 16)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < members.Count; i++)
+        {
+            if (members[i] is not PropertySignatureSyntax
+                {
+                    Name: IdentifierNameSyntax name,
+                    Type: KeywordTypeSyntax,
+                } property ||
+                (property.Modifiers & ~SyntaxModifiers.Readonly) != SyntaxModifiers.None)
+            {
+                return false;
+            }
+
+            var nameBytes = name.Source.Slice(name.Span);
+            if (nameBytes.Length == 0 || nameBytes.IndexOf((byte)'\\') >= 0)
+            {
+                return false;
+            }
+
+            for (var previous = 0; previous < i; previous++)
+            {
+                var previousName = ((PropertySignatureSyntax)members[previous]).Name;
+                if (SpanContentEquals(previousName.Source, previousName.Span, name.Span))
+                {
+                    return false;
+                }
+            }
+        }
+
+        var bytes = type.Source.Slice(type.Span);
+        var hash = 14695981039346656037UL;
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            hash ^= bytes[i];
+            hash *= 1099511628211UL;
+        }
+
+        key = unchecked((long)hash ^ ((long)bytes.Length << 32));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SpanContentEquals(SourceText source, TextSpan left, TextSpan right)
+    {
+        if (left.Length != right.Length)
+        {
+            return false;
+        }
+
+        return source.Slice(left).SequenceEqual(source.Slice(right));
+    }
+
+    private static CachedSimpleObjectProperty[] CreateSimpleObjectPropertyTemplates(IReadOnlyList<TsProperty> properties)
+    {
+        var templates = new CachedSimpleObjectProperty[properties.Count];
+        for (var i = 0; i < properties.Count; i++)
+        {
+            var property = properties[i];
+            templates[i] = new CachedSimpleObjectProperty(
+                property.Name,
+                property.Type,
+                property.IsOptional,
+                property.IsReadonly);
+        }
+
+        return templates;
+    }
+
+    private static ObjectType CreateSimpleObjectType(
+        ObjectTypeSyntax type,
+        IReadOnlyList<CachedSimpleObjectProperty> templates)
+    {
+        var properties = new TsProperty[templates.Count];
+        for (var i = 0; i < templates.Count; i++)
+        {
+            var property = (PropertySignatureSyntax)type.Members[i];
+            var template = templates[i];
+            properties[i] = new TsProperty(
+                template.Name,
+                template.Type,
+                template.IsOptional,
+                template.IsReadonly,
+                template.Name,
+                property.Name.Span,
+                property.Type?.Span,
+                Declaration: property);
+        }
+
+        return new ObjectType(
+            null,
+            () => properties,
+            constructSignatures: [],
+            callSignatures: [],
+            indexSignatures: []);
     }
 
     // Provenance: pinned typescript-go resolves object/function type members and mapped

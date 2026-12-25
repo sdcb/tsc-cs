@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using TypeScriptCS.Emit.SourceMap;
 using TypeScriptCS.Syntax;
@@ -17,6 +18,8 @@ public sealed partial class JavaScriptEmitter
     private SourceMapBuilder? _sourceMap;
     private SourceFileSyntax? _sourceFile;
     private bool _sourceMayHaveComments;
+    private bool _hasEnumSyntax;
+    private bool _hasPreparedSource;
     private int _sourceIndex;
     private HashSet<int>? _emittedLeadingCommentsStorage;
     private HashSet<string>? _emittedNamespaceDeclarationsStorage;
@@ -60,7 +63,11 @@ public sealed partial class JavaScriptEmitter
     {
         _writer.EnsureCapacity(Math.Max(1024, sourceFile.Source.Length));
         PreAnalyzeSourceFile(sourceFile);
-        PrepareEnumDeclarationFeatures(sourceFile.Statements);
+        if (_hasEnumSyntax)
+        {
+            PrepareEnumDeclarationFeatures(sourceFile.Statements);
+        }
+
         PrepareObjectRestAssignmentsForSourceFile(sourceFile);
         _emittedEsmModuleIndicator = false;
         var startIndex = 0;
@@ -2981,7 +2988,33 @@ public sealed partial class JavaScriptEmitter
 
     private void WriteExpression(ExpressionSyntax expression, bool needsValue = true)
     {
-        TryWritePureAnnotationBefore(expression);
+        if (expression is IdentifierExpressionSyntax or LiteralExpressionSyntax &&
+            _sourceMap is null &&
+            !_sourceMayHaveComments &&
+            _legacy2020ExpressionPlansStorage is null &&
+            _cjsPlan is null &&
+            _namespaceScopesStorage is null &&
+            _currentClassPlan is null &&
+            _asyncArgumentsCaptureName is null)
+        {
+            if (expression is LiteralExpressionSyntax literal)
+            {
+                _writer.WriteUtf8(literal.Source.Slice(literal.Span));
+            }
+            else
+            {
+                var identifier = (IdentifierExpressionSyntax)expression;
+                _writer.WriteUtf8(identifier.Source.Slice(identifier.Span));
+            }
+
+            return;
+        }
+
+        if (_sourceMayHaveComments)
+        {
+            TryWritePureAnnotationBefore(expression);
+        }
+
         Legacy2020Ir? legacy2020Plan = null;
         var hasLegacy2020Plan = _legacy2020ExpressionPlansStorage is { } legacyPlans &&
             legacyPlans.TryGetValue(expression, out legacy2020Plan);
@@ -2989,7 +3022,7 @@ public sealed partial class JavaScriptEmitter
             expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.QuestionQuestionToken } &&
             legacy2020Plan is not null &&
             Legacy2020PlanStartsWithAssignment(legacy2020Plan);
-        if (!suppressLegacyStartMapping)
+        if (!suppressLegacyStartMapping && _sourceMap is not null)
         {
             EnterNode(expression);
         }
@@ -2997,7 +3030,11 @@ public sealed partial class JavaScriptEmitter
         if (hasLegacy2020Plan)
         {
             WriteLegacy2020Ir(legacy2020Plan!, needsValue);
-            ExitNode(expression);
+            if (_sourceMap is not null)
+            {
+                ExitNode(expression);
+            }
+
             return;
         }
 
@@ -3701,7 +3738,10 @@ public sealed partial class JavaScriptEmitter
                 break;
         }
 
-        ExitNode(expression);
+        if (_sourceMap is not null)
+        {
+            ExitNode(expression);
+        }
     }
 
     private bool TryWritePureAnnotationBefore(ExpressionSyntax expression)
@@ -3860,13 +3900,18 @@ public sealed partial class JavaScriptEmitter
         }
 
         var hasMethodMembers = false;
-        for (var i = 0; i < literal.Properties.Count; i++)
+        var allPropertyAssignments = true;
+        var properties = literal.Properties;
+        for (var i = 0; i < properties.Count; i++)
         {
-            if (literal.Properties[i] is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
+            var property = properties[i];
+            if (property is MethodDeclarationSyntax or GetAccessorDeclarationSyntax or SetAccessorDeclarationSyntax)
             {
                 hasMethodMembers = true;
                 break;
             }
+
+            allPropertyAssignments &= property is PropertyAssignmentSyntax;
         }
 
         if (hasMethodMembers)
@@ -3884,6 +3929,38 @@ public sealed partial class JavaScriptEmitter
 
         _writer.Write("{ ");
         var trailingComma = HasTrailingCommaAfterItem(literal, literal.Properties[^1]);
+        if (_sourceMap is null && !_sourceMayHaveComments && allPropertyAssignments)
+        {
+            for (var i = 0; i < properties.Count; i++)
+            {
+                if (i > 0)
+                {
+                    _writer.Write(", ");
+                }
+
+                var property = (PropertyAssignmentSyntax)properties[i];
+                if (property.Name is ComputedPropertyNameSyntax)
+                {
+                    WritePropertyName(property.Name);
+                }
+                else
+                {
+                    WriteIdentifier(property.Name);
+                }
+
+                _writer.Write(": ");
+                WriteExpression(property.Initializer);
+            }
+
+            if (trailingComma)
+            {
+                _writer.Write(',');
+            }
+
+            _writer.Write(" }");
+            return;
+        }
+
         for (var i = 0; i < literal.Properties.Count; i++)
         {
             if (i > 0)
@@ -3940,7 +4017,13 @@ public sealed partial class JavaScriptEmitter
         var bytes = source.Bytes;
         var lower = Math.Clamp(start, 0, bytes.Length);
         var upper = Math.Clamp(end, lower, bytes.Length);
-        for (var position = lower; position < upper; position++)
+        var relative = bytes.Slice(lower, upper - lower).IndexOfAny(SourceLineBreakBytes);
+        if (relative < 0)
+        {
+            return false;
+        }
+
+        for (var position = lower + relative; position < upper; position++)
         {
             var value = bytes[position];
             if (value == (byte)'\n')
@@ -3969,6 +4052,9 @@ public sealed partial class JavaScriptEmitter
 
         return false;
     }
+
+    private static readonly byte[] SourceLineBreakByteArray = [(byte)'\r', (byte)'\n', 0xE2];
+    private static readonly SearchValues<byte> SourceLineBreakBytes = SearchValues.Create(SourceLineBreakByteArray);
 
     private void WriteMultilineObjectLiteral(ObjectLiteralExpressionSyntax literal)
     {

@@ -63,6 +63,16 @@ public sealed partial class Checker
             return;
         }
 
+        if (_sourceFile.Source.Bytes.IndexOf("class"u8) < 0)
+        {
+            _classHeritageDeclarations = new Dictionary<ClassDeclarationSyntax, ClassHeritageDeclarationInfo>(
+                SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+            _classHeritageDeclarationOrder = [];
+            _cyclicClassHeritageDeclarations = new HashSet<ClassDeclarationSyntax>(
+                SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+            return;
+        }
+
         var collected = new List<ClassHeritageDeclarationInfo>();
         CollectClassHeritageDeclarations(_sourceFile.Statements, [], inAmbientContext: false, collected);
 

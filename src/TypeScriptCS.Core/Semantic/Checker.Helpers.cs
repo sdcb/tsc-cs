@@ -6075,7 +6075,7 @@ public sealed partial class Checker
             var targetIndex = -1;
             for (var i = 0; i < propertyCount; i++)
             {
-                if (context.Properties[i].Name == identifier.Value)
+                if (IdentifierNameEquals(identifier, context.Properties[i].Name))
                 {
                     targetIndex = i;
                     break;
@@ -6093,6 +6093,32 @@ public sealed partial class Checker
         }
 
         return seen == (propertyCount == 64 ? ulong.MaxValue : (1UL << propertyCount) - 1);
+    }
+
+    private static bool IdentifierNameEquals(IdentifierNameSyntax identifier, string expected)
+    {
+        var span = identifier.Span;
+        if (span.Length != expected.Length)
+        {
+            return false;
+        }
+
+        var bytes = identifier.Source.Slice(span);
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            var value = bytes[i];
+            if (value == (byte)'\\' || value >= 0x80)
+            {
+                return string.Equals(identifier.Value, expected, StringComparison.Ordinal);
+            }
+
+            if (value != expected[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsCertifiedLiteralValue(ExpressionSyntax expression, TsType rawType, int depth)
@@ -6121,9 +6147,25 @@ public sealed partial class Checker
                 Kind: SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression,
             },
             ArrayType array when expression is ArrayLiteralExpressionSyntax literal =>
-                literal.Elements.All(element => IsCertifiedLiteralValue(element, array.ElementType, depth + 1)),
+                AreCertifiedLiteralValues(literal.Elements, array.ElementType, depth + 1),
             _ => false,
         };
+    }
+
+    private static bool AreCertifiedLiteralValues(
+        IReadOnlyList<ExpressionSyntax> elements,
+        TsType elementType,
+        int depth)
+    {
+        for (var i = 0; i < elements.Count; i++)
+        {
+            if (!IsCertifiedLiteralValue(elements[i], elementType, depth))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool TryCollectPureObjectSpreadProperties(TsType rawType, out List<TsProperty> properties)

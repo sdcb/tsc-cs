@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Unicode;
 
@@ -110,28 +111,17 @@ public sealed class CodeWriter
         }
 
         var maxCharacters = Encoding.UTF8.GetMaxCharCount(utf8.Length);
-        char[]? rented = null;
-        Span<char> characters = maxCharacters <= 256
-            ? stackalloc char[maxCharacters]
-            : (rented = ArrayPool<char>.Shared.Rent(maxCharacters));
-        try
+        var decodeStart = _length;
+        EnsureCapacityCore(decodeStart + maxCharacters);
+        var characters = _buffer.AsSpan(decodeStart, maxCharacters);
+        int count;
+        if (Utf8.ToUtf16(utf8, characters, out _, out count) != OperationStatus.Done)
         {
-            int count;
-            if (Utf8.ToUtf16(utf8, characters, out _, out count) != OperationStatus.Done)
-            {
-                count = Encoding.UTF8.GetChars(utf8, characters);
-            }
+            count = Encoding.UTF8.GetChars(utf8, characters);
+        }
 
-            AppendCore(characters[..count]);
-            Advance(characters[..count]);
-        }
-        finally
-        {
-            if (rented is not null)
-            {
-                ArrayPool<char>.Shared.Return(rented);
-            }
-        }
+        _length = decodeStart + count;
+        Advance(_buffer.AsSpan(decodeStart, count));
     }
 
     public void Write(char value)
@@ -207,6 +197,7 @@ public sealed class CodeWriter
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EnsureCapacityCore(int required)
     {
         var buffer = _buffer;
@@ -215,6 +206,12 @@ public sealed class CodeWriter
             return;
         }
 
+        GrowBuffer(buffer, required);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void GrowBuffer(char[]? buffer, int required)
+    {
         var capacity = buffer is null
             ? Math.Max(required, MinimumBufferCapacity)
             : Math.Max(required, buffer.Length <= int.MaxValue / 2 ? buffer.Length * 2 : int.MaxValue);

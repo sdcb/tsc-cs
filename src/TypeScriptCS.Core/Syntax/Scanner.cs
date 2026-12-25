@@ -110,6 +110,35 @@ public sealed class Scanner
         0x0000000565666564UL,
     ];
 
+    // Remaining bytes after the first four (already matched by KeywordKeys), packed
+    // little-endian. This avoids materializing keyword text and indexing strings on the
+    // scanner hot path.
+    private static ReadOnlySpan<ulong> KeywordSuffixes =>
+    [
+        0x000000000000006BUL, 0x0000000000000000UL, 0x0000000000000068UL, 0x0000000000000073UL,
+        0x0000000000000074UL, 0x0000000065756E69UL, 0x0000000072656767UL, 0x0000000000746C75UL,
+        0x0000000000006574UL, 0x0000000000000000UL, 0x0000000000000000UL, 0x0000000000000000UL,
+        0x0000000000007472UL, 0x000000000073646EUL, 0x0000000000000065UL, 0x0000000000796C6CUL,
+        0x0000000000000000UL, 0x000000006E6F6974UL, 0x0000000000000000UL, 0x0000000000007472UL,
+        0x0000000000000000UL, 0x0000666F65636E61UL, 0x0000000000000000UL, 0x0000000000000000UL,
+        0x0000000000006E72UL, 0x0000000000000072UL, 0x0000000000006863UL, 0x0000000000000000UL,
+        0x0000000000000077UL, 0x0000000000000000UL, 0x0000000000000000UL, 0x000000000000666FUL,
+        0x0000000000000000UL, 0x0000000000000000UL, 0x0000000000000065UL, 0x0000000000000000UL,
+        0x000073746E656D65UL, 0x0000006563616672UL, 0x0000000000000000UL, 0x0000000000656761UL,
+        0x0000000000657461UL, 0x0000006465746365UL, 0x0000000000006369UL, 0x0000000000006369UL,
+        0x0000000000000064UL, 0x0000000074636172UL, 0x00000000726F7373UL, 0x0000000000000000UL,
+        0x0000000000737472UL, 0x0000000000007472UL, 0x0000000000000000UL, 0x0000000000000063UL,
+        0x0000000000000074UL, 0x00000000006E6165UL, 0x00726F7463757274UL, 0x0000000000657261UL,
+        0x0000000000000000UL, 0x0000006574616964UL, 0x0000000000000072UL, 0x0000006369736E69UL,
+        0x0000000000000000UL, 0x0000000000000066UL, 0x000000000000656CUL, 0x0000006563617073UL,
+        0x0000000000000072UL, 0x0000000000000000UL, 0x00000000796C6E6FUL, 0x0000000000657269UL,
+        0x0000000000007265UL, 0x0000000000007463UL, 0x0000007365696673UL, 0x0000000000000000UL,
+        0x000000000000676EUL, 0x0000000000006C6FUL, 0x0000000000000000UL, 0x00000064656E6966UL,
+        0x0000000000006575UL, 0x00000000006E776FUL, 0x0000000000000067UL, 0x0000000000000000UL,
+        0x0000000000006C61UL, 0x000000000000746EUL, 0x0000000065646972UL, 0x0000000000000000UL,
+        0x0000000000000072UL,
+    ];
+
     private readonly SourceText _source;
     private readonly DiagnosticBag _diagnostics;
     private readonly byte[] _bytes;
@@ -150,10 +179,50 @@ public sealed class Scanner
         if ((uint)fullStart < (uint)length)
         {
             var firstByte = bytes[fullStart];
-            if (fullStart == 0 || firstByte >= 0x80 || firstByte == '/' ||
-                (AsciiCharacterTable[firstByte] & (AsciiWhitespace | AsciiLineBreak)) != 0)
+            if (fullStart == 0 || firstByte >= 0x80 || firstByte == '/')
             {
                 precedingLineBreak = SkipTrivia();
+            }
+            else
+            {
+                var table = AsciiCharacterTable;
+                var characterClass = table[firstByte];
+                if ((characterClass & (AsciiWhitespace | AsciiLineBreak)) != 0)
+                {
+                    // Spaces and line breaks dominate trivia. Consume their ASCII runs inline and
+                    // leave comments, shebangs, BOMs, and Unicode spaces on the full SkipTrivia path.
+                    var position = fullStart;
+                    while (true)
+                    {
+                        if ((characterClass & AsciiWhitespace) != 0)
+                        {
+                            position++;
+                        }
+                        else if ((characterClass & AsciiLineBreak) != 0)
+                        {
+                            precedingLineBreak = true;
+                            position += firstByte == '\r' && position + 1 < length && bytes[position + 1] == '\n' ? 2 : 1;
+                        }
+                        else
+                        {
+                            break;
+                        }
+
+                        if (position >= length)
+                        {
+                            break;
+                        }
+
+                        firstByte = bytes[position];
+                        characterClass = table[firstByte];
+                    }
+
+                    _position = position;
+                    if ((uint)position < (uint)length && (firstByte >= 0x80 || firstByte == '/'))
+                    {
+                        precedingLineBreak |= SkipTrivia();
+                    }
+                }
             }
         }
 
@@ -990,7 +1059,7 @@ public sealed class Scanner
         if (slot != 0 && KeywordKeys[slot - 1] == key)
         {
             var keyword = (SyntaxKind)((int)SyntaxFacts.FirstKeyword + slot - 1);
-            if (MatchesKeyword(start, keyword))
+            if (length <= 4 || MatchesKeyword(start, length, slot))
             {
                 return keyword;
             }
@@ -1040,6 +1109,25 @@ public sealed class Scanner
         // Mirrors internal/scanner/scanner.go scanNumber/scanNumberFragment/
         // scanHexDigits/scanBinaryOrOctalDigits from the pinned typescript-go scanner.
         var start = _position;
+        var bytes = _bytes;
+        var length = bytes.Length;
+        var firstByte = bytes[start];
+        if (firstByte is >= (byte)'1' and <= (byte)'9')
+        {
+            var position = start + 1;
+            while (position < length && IsAsciiDigit(bytes[position]))
+            {
+                position++;
+            }
+
+            if (position == length ||
+                bytes[position] < 0x80 && bytes[position] != '.' && !IsAsciiIdentifierStart(bytes[position]))
+            {
+                _position = position;
+                return SyntaxKind.NumericLiteral;
+            }
+        }
+
         if (Current == '0' && !AtEnd)
         {
             var radix = Peek(1) switch
@@ -1738,21 +1826,26 @@ public sealed class Scanner
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool MatchesKeyword(int start, SyntaxKind kind)
+    private bool MatchesKeyword(int start, int length, int slot)
     {
-        var text = kind.GetText();
-        if (_position - start != text.Length)
+        var remaining = length - 4;
+        var expected = KeywordSuffixes[slot - 1];
+        var position = start + 4;
+        var bytes = _bytes;
+        if (bytes.Length - position >= 8)
         {
-            return false;
+            var actual = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(position, 8));
+            return (actual & ((1UL << (remaining * 8)) - 1)) == expected;
         }
 
-        // The length and first four bytes already matched the keyword hash key.
-        for (var i = 4; i < text.Length; i++)
+        for (var index = 0; index < remaining; index++)
         {
-            if (_bytes[start + i] != (byte)text[i])
+            if (bytes[position + index] != (byte)expected)
             {
                 return false;
             }
+
+            expected >>= 8;
         }
 
         return true;

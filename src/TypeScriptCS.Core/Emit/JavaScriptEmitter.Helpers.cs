@@ -42,7 +42,8 @@ public sealed partial class JavaScriptEmitter
         bool HasLogicalAssignmentSyntax,
         bool HasNamespaceDeclaration,
         bool NeedsReservedIdentifiers,
-        bool HasCommentSyntax);
+        bool HasCommentSyntax,
+        bool HasEnumSyntax);
 
     private static readonly List<EmitHelperKind> EmptyRequestedHelpers = [];
     private List<EmitHelperKind>? _requestedHelpersStorage;
@@ -330,31 +331,37 @@ public sealed partial class JavaScriptEmitter
 
     private void PreAnalyzeSourceFile(SourceFileSyntax sourceFile)
     {
-        _requestedHelpersStorage?.Clear();
+        var resetState = _hasPreparedSource;
+        _hasPreparedSource = true;
+        if (resetState)
+        {
+            _requestedHelpersStorage?.Clear();
+            _emittedLeadingCommentsStorage?.Clear();
+            _emittedNamespaceDeclarationsStorage?.Clear();
+        }
+
         _requestedHelperMask = 0;
         _usesExternalHelpers = false;
         _externalHelpersModuleName = null;
         _esmHelperReferences = null;
         _valueImportUsageNames = null;
         _reservedLiteralValues = null;
-        _emittedLeadingCommentsStorage?.Clear();
-        _emittedNamespaceDeclarationsStorage?.Clear();
-        _sourceMayHaveComments = false;
         _sourceFile = sourceFile;
 
         var features = ScanPreAnalyzeFeatures(sourceFile);
         _sourceMayHaveComments = features.HasCommentSyntax;
+        _hasEnumSyntax = features.HasEnumSyntax;
         features = PrepareObjectRestFeatures(sourceFile, features);
         if (features.HasNamespaceDeclaration)
         {
             PrepareNamespaceFeatures(sourceFile);
         }
-        else
+        else if (resetState)
         {
             ResetNamespaceFeatures();
         }
 
-        PrepareClassFeatures(sourceFile, features);
+        PrepareClassFeatures(sourceFile, features, resetState);
         if (features.HasDecoratorSyntax)
         {
             PrepareDecoratorFeatures(sourceFile);
@@ -377,7 +384,7 @@ public sealed partial class JavaScriptEmitter
         {
             PrepareUsingFeatures(sourceFile);
         }
-        else
+        else if (resetState)
         {
             ResetUsingFeatures();
         }
@@ -400,11 +407,11 @@ public sealed partial class JavaScriptEmitter
 
         PrepareOptionalChainNullish(sourceFile, features);
 
-        if (features.HasLogicalAssignmentSyntax && !IsTargetAtLeast(2021))
+        if (!IsTargetAtLeast(2021) && features.HasLogicalAssignmentSyntax)
         {
             PrepareLogicalAssignments(sourceFile);
         }
-        else
+        else if (!IsTargetAtLeast(2021) && resetState)
         {
             ResetLogicalAssignmentFeatures();
         }
@@ -414,105 +421,34 @@ public sealed partial class JavaScriptEmitter
 
     private PreAnalyzeFeatures ScanPreAnalyzeFeatures(SourceFileSyntax sourceFile)
     {
-        // This is deliberately a byte-level prefilter. False positives merely run the
-        // existing feature analysis; every relevant token requires one of these literal
-        // markers, so a skipped analysis cannot miss valid ES syntax.
+        // These are deliberately byte-level prefilters. False positives merely run the
+        // existing feature analysis; valid keywords and punctuators use raw ASCII bytes,
+        // so skipping a scan cannot miss the corresponding syntax.
         var bytes = sourceFile.Source.Bytes;
-        var hasClass = false;
+        var hasClass = ContainsAsciiWord(bytes, "class"u8);
         var hasDecorator = false;
         var hasJsx = false;
-        var hasUsing = false;
-        var hasAsync = false;
-        var hasImport = false;
+        var hasUsing = !_isTargetEsNext && ContainsAsciiWord(bytes, "using"u8);
+        var hasAsync = ShouldDownlevelAsyncFunctions && ContainsAsciiWord(bytes, "async"u8);
+        var hasImport = _isCommonJs && ContainsAsciiWord(bytes, "import"u8);
         var hasOptionalChain = false;
         var hasNullishCoalescing = false;
         var hasLogicalAssignment = false;
-        var mayHaveNamespace = false;
+        var mayHaveNamespace = ContainsAsciiWord(bytes, "namespace"u8) || ContainsAsciiWord(bytes, "module"u8);
         var hasCommentSyntax = false;
+        var hasEnum = ContainsAsciiWord(bytes, "enum"u8);
 
         var index = 0;
         while (index < bytes.Length)
         {
-            var relative = bytes[index..].IndexOfAny(PreAnalyzeTriggerBytes);
+            var relative = bytes[index..].IndexOfAny(PreAnalyzeSymbolTriggerBytes);
             if (relative < 0)
             {
                 break;
             }
 
             index += relative;
-            var value = bytes[index];
-            if (IsAsciiIdentifierPart(value))
-            {
-                // A trigger letter only starts a word when the previous byte is not an
-                // ASCII identifier part. Skip the whole word in both cases, matching a
-                // scalar source scan without touching every byte in between.
-                if (index > 0 && IsAsciiIdentifierPart(bytes[index - 1]))
-                {
-                    index++;
-                    while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
-                    {
-                        index++;
-                    }
-
-                    continue;
-                }
-
-                switch (value)
-                {
-                    case (byte)'c':
-                        if (StartsWithAscii(bytes, index, "class"u8))
-                        {
-                            hasClass = true;
-                        }
-
-                        break;
-                    case (byte)'u':
-                        if (StartsWithAscii(bytes, index, "using"u8))
-                        {
-                            hasUsing = true;
-                        }
-
-                        break;
-                    case (byte)'a':
-                        if (StartsWithAscii(bytes, index, "async"u8))
-                        {
-                            hasAsync = true;
-                        }
-
-                        break;
-                    case (byte)'i':
-                        if (StartsWithAscii(bytes, index, "import"u8))
-                        {
-                            hasImport = true;
-                        }
-
-                        break;
-                    case (byte)'n':
-                        if (StartsWithAscii(bytes, index, "namespace"u8))
-                        {
-                            mayHaveNamespace = true;
-                        }
-
-                        break;
-                    case (byte)'m':
-                        if (StartsWithAscii(bytes, index, "module"u8))
-                        {
-                            mayHaveNamespace = true;
-                        }
-
-                        break;
-                }
-
-                index++;
-                while (index < bytes.Length && IsAsciiIdentifierPart(bytes[index]))
-                {
-                    index++;
-                }
-
-                continue;
-            }
-
-            switch (value)
+            switch (bytes[index])
             {
                 case (byte)'@':
                     hasDecorator = true;
@@ -592,15 +528,38 @@ public sealed partial class JavaScriptEmitter
             hasLogicalAssignment,
             hasNamespace,
             needsReservedIdentifiers,
-            hasCommentSyntax);
+            hasCommentSyntax,
+            hasEnum);
     }
 
-    private static readonly SearchValues<byte> PreAnalyzeTriggerBytes =
-        SearchValues.Create("@<?&|/cuainm"u8);
+    private static readonly SearchValues<byte> PreAnalyzeSymbolTriggerBytes =
+        SearchValues.Create("@<?&|/"u8);
 
-    private static bool StartsWithAscii(ReadOnlySpan<byte> bytes, int start, ReadOnlySpan<byte> text) =>
-        bytes.Length - start >= text.Length &&
-        bytes.Slice(start, text.Length).SequenceEqual(text);
+    private static bool ContainsAsciiWord(ReadOnlySpan<byte> bytes, ReadOnlySpan<byte> word)
+    {
+        var searchStart = 0;
+        var lastStart = bytes.Length - word.Length;
+        while (searchStart <= lastStart)
+        {
+            var relative = bytes[searchStart..].IndexOf(word);
+            if (relative < 0)
+            {
+                return false;
+            }
+
+            var index = searchStart + relative;
+            var after = index + word.Length;
+            if ((index == 0 || !IsAsciiIdentifierPart(bytes[index - 1])) &&
+                (after == bytes.Length || !IsAsciiIdentifierPart(bytes[after])))
+            {
+                return true;
+            }
+
+            searchStart = index + 1;
+        }
+
+        return false;
+    }
 
     private static bool IsAsciiIdentifierPart(byte value) =>
         value is >= (byte)'a' and <= (byte)'z' or

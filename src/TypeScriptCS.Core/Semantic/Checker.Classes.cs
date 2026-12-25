@@ -57,6 +57,11 @@ public sealed partial class Checker
 
     private void CheckForInOfTypeAnnotationGrammar(IReadOnlyList<StatementSyntax> statements)
     {
+        if (_sourceFile.Source.Bytes.IndexOf("for"u8) < 0)
+        {
+            return;
+        }
+
         foreach (var statement in statements)
         {
             switch (statement)
@@ -160,7 +165,7 @@ public sealed partial class Checker
 
     private void CheckInterfaceImplicitAnyDeclarations(IReadOnlyList<StatementSyntax> statements)
     {
-        if (!Strict)
+        if (!Strict || _sourceFile.Source.Bytes.IndexOf("interface"u8) < 0)
         {
             return;
         }
@@ -6663,6 +6668,11 @@ public sealed partial class Checker
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<string> namespacePath)
     {
+        if (IsTriviallyGrammarCheckedExpression(root, 0))
+        {
+            return;
+        }
+
         var stack = new Stack<(ExpressionSyntax Expression, IReadOnlyDictionary<string, TsType> Environment)>();
         stack.Push((root, environment));
         while (stack.Count > 0)
@@ -6862,6 +6872,81 @@ public sealed partial class Checker
                     stack.Push((qualifiedName.Left, currentEnvironment));
                     break;
             }
+        }
+    }
+
+    private static bool IsTriviallyGrammarCheckedExpression(ExpressionSyntax expression, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax or LiteralExpressionSyntax or ThisExpressionSyntax or SuperExpressionSyntax or
+                MetaPropertySyntax or RegularExpressionLiteralSyntax or OmittedExpressionSyntax or JsxTextSyntax or
+                JsxOpeningFragmentSyntax or JsxClosingFragmentSyntax:
+                return true;
+            case ParenthesizedExpressionSyntax parenthesized:
+                return IsTriviallyGrammarCheckedExpression(parenthesized.Expression, depth + 1);
+            case PrefixUnaryExpressionSyntax prefix:
+                return IsTriviallyGrammarCheckedExpression(prefix.Operand, depth + 1);
+            case PostfixUnaryExpressionSyntax postfix:
+                return IsTriviallyGrammarCheckedExpression(postfix.Operand, depth + 1);
+            case NonNullExpressionSyntax nonNull:
+                return IsTriviallyGrammarCheckedExpression(nonNull.Expression, depth + 1);
+            case SpreadElementSyntax spread:
+                return IsTriviallyGrammarCheckedExpression(spread.Expression, depth + 1);
+            case ArrayLiteralExpressionSyntax array:
+                for (var i = 0; i < array.Elements.Count; i++)
+                {
+                    if (!IsTriviallyGrammarCheckedExpression(array.Elements[i], depth + 1))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                for (var i = 0; i < objectLiteral.Properties.Count; i++)
+                {
+                    switch (objectLiteral.Properties[i])
+                    {
+                        case PropertyAssignmentSyntax
+                        {
+                            Name: IdentifierNameSyntax or LiteralNameSyntax,
+                        } propertyAssignment:
+                            if (!IsTriviallyGrammarCheckedExpression(propertyAssignment.Initializer, depth + 1))
+                            {
+                                return false;
+                            }
+
+                            break;
+                        case ShorthandPropertyAssignmentSyntax { Initializer: { } shorthandInitializer }:
+                            if (!IsTriviallyGrammarCheckedExpression(shorthandInitializer, depth + 1))
+                            {
+                                return false;
+                            }
+
+                            break;
+                        case ShorthandPropertyAssignmentSyntax:
+                            break;
+                        case SpreadAssignmentSyntax spreadAssignment:
+                            if (!IsTriviallyGrammarCheckedExpression(spreadAssignment.Expression, depth + 1))
+                            {
+                                return false;
+                            }
+
+                            break;
+                        default:
+                            return false;
+                    }
+                }
+
+                return true;
+            default:
+                return false;
         }
     }
 

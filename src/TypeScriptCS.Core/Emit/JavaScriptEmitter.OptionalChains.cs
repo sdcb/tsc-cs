@@ -197,11 +197,12 @@ public sealed partial class JavaScriptEmitter
 
     private void PrepareOptionalChainNullish(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
     {
-        ResetOptionalChainNullishFeatures();
         if (IsTargetAtLeast(2020))
         {
             return;
         }
+
+        ResetOptionalChainNullishFeatures();
 
         if (features.HasOptionalChainSyntax)
         {

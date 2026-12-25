@@ -104,11 +104,15 @@ public sealed partial class JavaScriptEmitter
     private int _nextTempIndex;
     private (IReadOnlyList<ClassElementSyntax> Members, ClassFieldPlan Plan, IdentifierNameSyntax? Name)? _deferredClassPostStatements;
 
-    private void PrepareClassFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features)
+    private void PrepareClassFeatures(SourceFileSyntax sourceFile, PreAnalyzeFeatures features, bool resetState)
     {
-        _classPlansStorage?.Clear();
-        _hoistedTempDeclarationsStorage?.Clear();
-        _reservedIdentifiersStorage?.Clear();
+        if (resetState)
+        {
+            _classPlansStorage?.Clear();
+            _hoistedTempDeclarationsStorage?.Clear();
+            _reservedIdentifiersStorage?.Clear();
+        }
+
         _nextTempIndex = 0;
         _deferredClassPostStatements = null;
         _needsAwaiterHelper = false;
