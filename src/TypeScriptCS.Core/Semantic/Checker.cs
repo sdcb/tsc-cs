@@ -4305,9 +4305,17 @@ public sealed partial class Checker
             return;
         }
 
-        if (whenTrue && TryGetStructuralFlowPath(condition, out var path) && path.Root is not null)
+        if (TryGetStructuralFlowPath(condition, out var path) && path.Root is not null)
         {
-            NarrowFlowPath(state, path, type => NarrowCheckerTruthyType(type, truthy: true));
+            if (whenTrue)
+            {
+                NarrowFlowPath(state, path, type => NarrowCheckerTruthyType(type, truthy: true));
+            }
+
+            ApplyUnionPropertyPathNarrowing(
+                state,
+                path,
+                type => NarrowCheckerTruthyType(type, truthy: whenTrue));
         }
     }
 
@@ -4340,6 +4348,10 @@ public sealed partial class Checker
             leftPath.Root is not null)
         {
             NarrowFlowPath(state, leftPath, type => NarrowCheckerEqualityType(type, rightValue, equal, loose));
+            ApplyUnionPropertyPathNarrowing(
+                state,
+                leftPath,
+                type => NarrowCheckerEqualityType(type, rightValue, equal, loose));
         }
 
         if (IsCheckerBooleanLiteral(leftValue) &&
@@ -4347,7 +4359,188 @@ public sealed partial class Checker
             rightPath.Root is not null)
         {
             NarrowFlowPath(state, rightPath, type => NarrowCheckerEqualityType(type, leftValue, equal, loose));
+            ApplyUnionPropertyPathNarrowing(
+                state,
+                rightPath,
+                type => NarrowCheckerEqualityType(type, leftValue, equal, loose));
         }
+
+        if (leftIsValue && !rightIsValue &&
+            TryGetStructuralFlowPath(binary.Right, out var rightValuePath) &&
+            rightValuePath.Root is not null)
+        {
+            ApplyUnionPropertyPathNarrowing(
+                state,
+                rightValuePath,
+                type => NarrowTypeForEquality(type, leftValue, equal, loose));
+        }
+
+        if (rightIsValue && !leftIsValue &&
+            TryGetStructuralFlowPath(binary.Left, out var leftValuePath) &&
+            leftValuePath.Root is not null)
+        {
+            ApplyUnionPropertyPathNarrowing(
+                state,
+                leftValuePath,
+                type => NarrowTypeForEquality(type, rightValue, equal, loose));
+        }
+    }
+
+    private void ApplyUnionPropertyPathNarrowing(
+        FlowState state,
+        FlowPath path,
+        Func<TsType, TsType> narrow)
+    {
+        if (path.Property is null || state.Paths.ContainsKey(path))
+        {
+            return;
+        }
+
+        var rootType = state.Narrowed.TryGetValue(path.Root, out var narrowedRoot)
+            ? narrowedRoot
+            : path.Root.Type;
+        if (rootType is null)
+        {
+            return;
+        }
+
+        var effectiveRootType = TypeRelations.Materialize(rootType);
+        if (effectiveRootType is TypeParameterType { Constraint: not null } parameterRoot)
+        {
+            effectiveRootType = TypeRelations.Materialize(parameterRoot.Constraint);
+        }
+
+        if (!IsNonNullishUnionType(effectiveRootType))
+        {
+            return;
+        }
+
+        foreach (var constituent in FlattenUnionMembers(effectiveRootType))
+        {
+            _ = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var constituentHasProperty);
+            if (!constituentHasProperty)
+            {
+                return;
+            }
+        }
+
+        var propertyPathType = GetPropertyPathTypeForNarrowing(effectiveRootType, path.Property, out var exists);
+        if (!exists)
+        {
+            return;
+        }
+
+        var narrowedPathType = narrow(propertyPathType);
+        if (FlowTypesMatch(narrowedPathType, propertyPathType))
+        {
+            return;
+        }
+
+        state.Paths[path] = narrowedPathType;
+    }
+
+    private static bool IsNonNullishUnionType(TsType rawType)
+    {
+        if (TypeRelations.Materialize(rawType) is not UnionType union)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < union.Types.Count; i++)
+        {
+            if (TypeRelations.Materialize(union.Types[i]) is PrimitiveType { DisplayName: "null" or "undefined" or "void" })
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private TsType NarrowPropertyReadByActiveConditions(FlowPath targetPath, TsType rawType)
+    {
+        var type = rawType;
+        for (var i = 0; i < _flow.Conditions.Count; i++)
+        {
+            var origin = _flow.Conditions[i];
+            type = ApplyConditionOriginToPropertyPath(origin.Condition, origin.WhenTrue, targetPath, type);
+        }
+
+        return type;
+    }
+
+    private TsType ApplyConditionOriginToPropertyPath(
+        ExpressionSyntax condition,
+        bool whenTrue,
+        FlowPath targetPath,
+        TsType rawType)
+    {
+        condition = UnwrapParentheses(condition);
+        if (condition is PrefixUnaryExpressionSyntax { OperatorToken: SyntaxKind.ExclamationToken } negated)
+        {
+            return ApplyConditionOriginToPropertyPath(negated.Operand, !whenTrue, targetPath, rawType);
+        }
+
+        if (condition is BinaryExpressionSyntax binary)
+        {
+            if (binary.OperatorToken == SyntaxKind.AmpersandAmpersandToken)
+            {
+                if (!whenTrue)
+                {
+                    return rawType;
+                }
+
+                var afterLeft = ApplyConditionOriginToPropertyPath(binary.Left, true, targetPath, rawType);
+                return ApplyConditionOriginToPropertyPath(binary.Right, true, targetPath, afterLeft);
+            }
+
+            if (binary.OperatorToken == SyntaxKind.BarBarToken)
+            {
+                if (whenTrue)
+                {
+                    return rawType;
+                }
+
+                var afterLeft = ApplyConditionOriginToPropertyPath(binary.Left, false, targetPath, rawType);
+                return ApplyConditionOriginToPropertyPath(binary.Right, false, targetPath, afterLeft);
+            }
+
+            if (binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or
+                SyntaxKind.ExclamationEqualsEqualsToken or
+                SyntaxKind.EqualsEqualsToken or
+                SyntaxKind.ExclamationEqualsToken)
+            {
+                var isEquality = binary.OperatorToken is SyntaxKind.EqualsEqualsEqualsToken or SyntaxKind.EqualsEqualsToken;
+                var equal = whenTrue == isEquality;
+                var loose = binary.OperatorToken is SyntaxKind.EqualsEqualsToken or SyntaxKind.ExclamationEqualsToken;
+                var leftIsValue = TryEvalComparisonValue(binary.Left, out var leftValue);
+                var rightIsValue = TryEvalComparisonValue(binary.Right, out var rightValue);
+                if (leftIsValue && !rightIsValue &&
+                    TryGetStructuralFlowPath(binary.Right, out var rightPath) &&
+                    rightPath == targetPath)
+                {
+                    return NarrowTypeForEquality(rawType, leftValue, equal, loose);
+                }
+
+                if (rightIsValue && !leftIsValue &&
+                    TryGetStructuralFlowPath(binary.Left, out var leftPath) &&
+                    leftPath == targetPath)
+                {
+                    return NarrowTypeForEquality(rawType, rightValue, equal, loose);
+                }
+
+                return rawType;
+            }
+
+            return rawType;
+        }
+
+        if (TryGetStructuralFlowPath(condition, out var conditionPath) && conditionPath == targetPath)
+        {
+            return NarrowCheckerTruthyType(rawType, whenTrue);
+        }
+
+        return rawType;
     }
 
     private static bool IsCheckerBooleanLiteral(TsType type) =>
@@ -5773,7 +5966,7 @@ public sealed partial class Checker
     {
         // Provenance: pinned typescript-go checkNonNullType returns errorType when removing
         // nullish constituents leaves nullish/never, preventing property-access cascades.
-        var nonNullType = RemoveNullish(CheckNonNullAssertion(nonNull, contextualType));
+        var nonNullType = RemoveNullishIncludingVoid(CheckNonNullAssertion(nonNull, contextualType));
         return nonNullType is PrimitiveType { IsNever: true }
             ? ErrorType.Instance
             : nonNullType;
@@ -6129,18 +6322,208 @@ public sealed partial class Checker
 
     private TsType CheckArrayLiteral(ArrayLiteralExpressionSyntax literal, bool inConstContext = false)
     {
-        var elementTypes = literal.Elements
-            .Select(element => inConstContext
-                ? CheckExpression(element, contextualType: null, inConstContext: true)
-                : WidenType(CheckExpression(element)))
-            .ToArray();
+        var elementTypes = new TsType[literal.Elements.Count];
+        var freshObjectLiterals = new (bool IsFreshObjectLiteral, bool ContributesProperties)[literal.Elements.Count];
+        for (var i = 0; i < literal.Elements.Count; i++)
+        {
+            var element = literal.Elements[i];
+            if (inConstContext)
+            {
+                elementTypes[i] = CheckExpression(element, contextualType: null, inConstContext: true);
+                continue;
+            }
+
+            freshObjectLiterals[i] = ClassifyFreshObjectLiteralArrayElement(element);
+            elementTypes[i] = WidenType(CheckExpression(element));
+        }
+
         if (inConstContext)
         {
             return new TupleType(elementTypes, isReadonly: true);
         }
 
+        elementTypes = NormalizeFreshObjectLiteralArrayElements(elementTypes, freshObjectLiterals);
         TsType elementType = elementTypes.Length == 0 ? PrimitiveType.Any : new UnionType(elementTypes);
         return new ArrayType(elementType);
+    }
+
+    private static (bool IsFreshObjectLiteral, bool ContributesProperties) ClassifyFreshObjectLiteralArrayElement(
+        ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case ObjectLiteralExpressionSyntax literal:
+                return (
+                    true,
+                    !literal.Properties.Any(static property => property is SpreadAssignmentSyntax));
+            case ConditionalExpressionSyntax conditional:
+                var whenTrue = ClassifyFreshObjectLiteralArrayElement(conditional.WhenTrue);
+                var whenFalse = ClassifyFreshObjectLiteralArrayElement(conditional.WhenFalse);
+                return (
+                    whenTrue.IsFreshObjectLiteral && whenFalse.IsFreshObjectLiteral,
+                    whenTrue.ContributesProperties && whenFalse.ContributesProperties);
+            default:
+                return (false, false);
+        }
+    }
+
+    private static TsType[] NormalizeFreshObjectLiteralArrayElements(
+        TsType[] elementTypes,
+        (bool IsFreshObjectLiteral, bool ContributesProperties)[] classifications)
+    {
+        var hasFreshObjectLiteral = false;
+        for (var i = 0; i < classifications.Length; i++)
+        {
+            hasFreshObjectLiteral |= classifications[i].IsFreshObjectLiteral;
+        }
+
+        if (!hasFreshObjectLiteral)
+        {
+            return elementTypes;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // getWidenedTypeOfObjectLiteral / getPropertiesOfContext: when fresh object literal
+        // elements are combined, sibling non-spread object literals contribute missing
+        // properties as optional undefined members on each fresh object literal type. Named
+        // interfaces, classes, and values inferred from variable declarations keep their shape.
+        var contributorProperties = new List<TsProperty>();
+        var contributorNames = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < elementTypes.Length; i++)
+        {
+            if (!classifications[i].ContributesProperties)
+            {
+                continue;
+            }
+
+            foreach (var objectType in EnumerateFreshObjectLiteralTypes(elementTypes[i]))
+            {
+                foreach (var property in objectType.Properties)
+                {
+                    if (contributorNames.Add(property.Name))
+                    {
+                        contributorProperties.Add(property);
+                    }
+                }
+            }
+        }
+
+        if (contributorProperties.Count == 0)
+        {
+            return elementTypes;
+        }
+
+        var normalized = new TsType[elementTypes.Length];
+        var changed = false;
+        for (var i = 0; i < elementTypes.Length; i++)
+        {
+            normalized[i] = classifications[i].IsFreshObjectLiteral
+                ? AddMissingFreshObjectLiteralProperties(elementTypes[i], contributorProperties)
+                : elementTypes[i];
+            changed |= !ReferenceEquals(normalized[i], elementTypes[i]);
+        }
+
+        return changed ? normalized : elementTypes;
+    }
+
+    private static IEnumerable<ObjectType> EnumerateFreshObjectLiteralTypes(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is ObjectType { IsFreshLiteral: true } objectType)
+        {
+            yield return objectType;
+            yield break;
+        }
+
+        if (type is UnionType union)
+        {
+            for (var i = 0; i < union.Types.Count; i++)
+            {
+                foreach (var member in EnumerateFreshObjectLiteralTypes(union.Types[i]))
+                {
+                    yield return member;
+                }
+            }
+        }
+    }
+
+    private static TsType AddMissingFreshObjectLiteralProperties(
+        TsType rawType,
+        IReadOnlyList<TsProperty> contributorProperties)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var members = new TsType[union.Types.Count];
+            var changed = false;
+            for (var i = 0; i < union.Types.Count; i++)
+            {
+                members[i] = AddMissingFreshObjectLiteralProperties(union.Types[i], contributorProperties);
+                changed |= !ReferenceEquals(members[i], union.Types[i]);
+            }
+
+            if (!changed)
+            {
+                return union;
+            }
+
+            var rebuilt = UnionType.CreateFromResolvedTypes(members);
+            rebuilt.AliasDisplayName = union.AliasDisplayName;
+            return rebuilt;
+        }
+
+        if (type is not ObjectType { IsFreshLiteral: true } objectType)
+        {
+            return type;
+        }
+
+        var properties = objectType.Properties;
+        List<TsProperty>? augmented = null;
+        for (var i = 0; i < contributorProperties.Count; i++)
+        {
+            var contributor = contributorProperties[i];
+            if (objectType.GetProperty(contributor.Name) is not null)
+            {
+                continue;
+            }
+
+            augmented ??= new List<TsProperty>(properties.Count + contributorProperties.Count);
+            if (augmented.Count == 0)
+            {
+                augmented.AddRange(properties);
+            }
+
+            augmented.Add(new TsProperty(
+                contributor.Name,
+                PrimitiveType.Undefined,
+                IsOptional: true,
+                IsReadonly: contributor.IsReadonly));
+        }
+
+        if (augmented is null)
+        {
+            return objectType;
+        }
+
+        return new ObjectType(
+            objectType.Name,
+            () => augmented,
+            typeArguments: objectType.TypeArguments,
+            indexValueType: objectType.IndexValueType,
+            constructSignatures: objectType.ConstructSignatures,
+            callSignatures: objectType.CallSignatures,
+            arrayElementType: objectType.ArrayElementType,
+            isArrayDerived: objectType.IsArrayDerived,
+            aliasDisplayName: objectType.AliasDisplayName,
+            indexSignatures: objectType.IndexSignatures)
+        {
+            IsFreshLiteral = objectType.IsFreshLiteral,
+        };
     }
 
     private TsType CheckPrefixUnary(PrefixUnaryExpressionSyntax expression, TsType? contextualType = null)
@@ -7825,7 +8208,7 @@ public sealed partial class Checker
         var left = contextualType is null
             ? CheckExpression(expression.Left)
             : CheckExpressionWithContextPropagated(expression.Left, contextualType).Type;
-        var nonNullishLeft = RemoveNullish(left);
+        var nonNullishLeft = RemoveNullishIncludingVoid(left);
         var afterLeft = _flow.Clone();
         _flow = NarrowToNullish(afterLeft, expression.Left);
         var rightContext = contextualType ?? (!nonNullishLeft.IsAny && nonNullishLeft is not ErrorType
@@ -7837,7 +8220,46 @@ public sealed partial class Checker
         var afterRight = _flow.Clone();
         var nonNullishState = NarrowToNonNullish(afterLeft, expression.Left);
         _flow = MergeStates([nonNullishState, afterRight]) ?? new FlowState { IsUnreachable = true };
-        return left.IsAny ? PrimitiveType.Any : CreateCollapsedUnion([nonNullishLeft, right]);
+        return CombineNullishCoalesceTypes(nonNullishLeft, right);
+    }
+
+    private static TsType CombineNullishCoalesceTypes(TsType nonNullishLeft, TsType right)
+    {
+        // Provenance: pinned typescript-go internal/checker/checker.go
+        // checkBinaryLikeExpression QuestionQuestionToken: getUnionTypeEx([GetNonNullableType(left),
+        // right], UnionReductionSubtype). Keep the supertype when either side is assignable to the
+        // other so fresh object literals and literals don't survive beside a declared type.
+        if (nonNullishLeft.IsAny || right.IsAny)
+        {
+            return PrimitiveType.Any;
+        }
+
+        if (nonNullishLeft is ErrorType || right is ErrorType)
+        {
+            return CreateCollapsedUnion([nonNullishLeft, right]);
+        }
+
+        if (nonNullishLeft.IsNever)
+        {
+            return right;
+        }
+
+        if (right.IsNever)
+        {
+            return nonNullishLeft;
+        }
+
+        if (IsSameInstantiationOrAssignable(right, nonNullishLeft))
+        {
+            return nonNullishLeft;
+        }
+
+        if (IsSameInstantiationOrAssignable(nonNullishLeft, right))
+        {
+            return right;
+        }
+
+        return CreateCollapsedUnion([nonNullishLeft, right]);
     }
 
     private TsType CheckConditionalExpression(ConditionalExpressionSyntax conditional, TsType? contextualType = null)
@@ -18221,9 +18643,16 @@ public sealed partial class Checker
             _expandedPropertyOverloads[access] = expandedOverloads;
         }
 
-        return hasFlowPath
-            ? NarrowUnionByDescendantFlowPaths(propertyType, flowPath)
-            : propertyType;
+        if (hasFlowPath)
+        {
+            propertyType = NarrowUnionByDescendantFlowPaths(propertyType, flowPath);
+            if (IsNonNullishUnionType(expressionType) && _flow.Conditions.Count > 0)
+            {
+                propertyType = NarrowPropertyReadByActiveConditions(flowPath, propertyType);
+            }
+        }
+
+        return propertyType;
     }
 
     private TsType NarrowUnionByDescendantFlowPaths(TsType rawType, FlowPath path)
@@ -24228,13 +24657,21 @@ public sealed partial class Checker
         type is LiteralType { BaseType.DisplayName: "string" } ||
         type is ArrayType or TupleType;
 
-    private static TsType RemoveNullish(TsType type)
+    private static TsType RemoveNullish(TsType type) => RemoveNullishCore(type, includeVoid: false);
+
+    // Provenance: pinned typescript-go GetNonNullableType applies TypeFactsNEUndefinedOrNull,
+    // which filters void constituents along with null and undefined (TypeFactsVoidFacts has the
+    // EQ nullable facts but lacks NEUndefinedOrNull). Keep the general nullish helper unchanged
+    // so property-access/flow diagnostics continue to treat void as its own type.
+    private static TsType RemoveNullishIncludingVoid(TsType type) => RemoveNullishCore(type, includeVoid: true);
+
+    private static TsType RemoveNullishCore(TsType type, bool includeVoid)
     {
         type = TypeRelations.Materialize(type);
         if (type is UnionType union)
         {
             var kept = union.Types
-                .Select(RemoveNullish)
+                .Select(member => RemoveNullishCore(member, includeVoid))
                 .Where(static item => item is not PrimitiveType { IsNever: true })
                 .ToArray();
             return kept.Length switch
@@ -24245,14 +24682,15 @@ public sealed partial class Checker
             };
         }
 
-        if (type is PrimitiveType { DisplayName: "null" or "undefined" })
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" } ||
+            includeVoid && type is PrimitiveType { DisplayName: "void" })
         {
             return PrimitiveType.Never;
         }
 
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
-            var narrowed = RemoveNullish(parameter.Constraint);
+            var narrowed = RemoveNullishCore(parameter.Constraint, includeVoid);
             return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
         }
 
