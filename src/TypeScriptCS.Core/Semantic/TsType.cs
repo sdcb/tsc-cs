@@ -1249,7 +1249,28 @@ public sealed record IndexSignatureType(
     TsType KeyType,
     TsType ValueType,
     bool IsReadonly = false,
-    string ParameterName = "x");
+    string ParameterName = "x")
+{
+    // Provenance: pinned TypeScript 5848bc5157b22ff7f4e3369f4645a514a433b15f,
+    // src/compiler/checker.ts getIndexInfosOfIndexSymbol uses forEachType on the
+    // index parameter type. Flatten union constituents into separate index signatures
+    // while preserving the original value, readonly flag, and parameter name.
+    internal void AddExpandedIndexSignatures(List<IndexSignatureType> target, int depth = 0)
+    {
+        var keyType = TypeRelations.Materialize(KeyType);
+        if (depth < 16 && keyType is UnionType { Types.Count: > 0 } union)
+        {
+            foreach (var member in union.Types)
+            {
+                (this with { KeyType = member }).AddExpandedIndexSignatures(target, depth + 1);
+            }
+
+            return;
+        }
+
+        target.Add(depth == 0 ? this : this with { KeyType = keyType });
+    }
+}
 
 public sealed class ObjectType : TsType
 {
@@ -1371,12 +1392,21 @@ public sealed class ObjectType : TsType
 
             if (_explicitIndexSignatures is not null)
             {
-                return _indexSignatures = _explicitIndexSignatures;
+                return _indexSignatures = NormalizeIndexSignatures(_explicitIndexSignatures);
             }
 
             if (_indexSignatureResolver is not null)
             {
-                return GetOrCache(ref _indexSignatures, _indexSignatureResolver);
+                var resolved = GetOrCache(ref _indexSignatures, _indexSignatureResolver);
+                if (ReferenceEquals(resolved, ProvisionalTypeList<IndexSignatureType>.Instance))
+                {
+                    return resolved;
+                }
+
+                var normalized = NormalizeIndexSignatures(resolved);
+                return ReferenceEquals(normalized, resolved)
+                    ? resolved
+                    : _indexSignatures = normalized;
             }
 
             if (MappedIntersectionSource is null && IndexValueType is { } indexValueType)
@@ -1386,6 +1416,40 @@ public sealed class ObjectType : TsType
 
             return _indexSignatures = [];
         }
+    }
+
+    private static IReadOnlyList<IndexSignatureType> NormalizeIndexSignatures(
+        IReadOnlyList<IndexSignatureType> signatures)
+    {
+        if (signatures.Count == 0 ||
+            ReferenceEquals(signatures, ProvisionalTypeList<IndexSignatureType>.Instance))
+        {
+            return signatures;
+        }
+
+        List<IndexSignatureType>? normalized = null;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            var materializedKeyType = TypeRelations.Materialize(signature.KeyType);
+            if (normalized is null)
+            {
+                if (materializedKeyType is not UnionType { Types.Count: > 0 })
+                {
+                    continue;
+                }
+
+                normalized = new List<IndexSignatureType>(signatures.Count + 1);
+                for (var previous = 0; previous < i; previous++)
+                {
+                    normalized.Add(signatures[previous]);
+                }
+            }
+
+            signature.AddExpandedIndexSignatures(normalized);
+        }
+
+        return normalized ?? signatures;
     }
 
     public TsType? GetIndexValueType(TsType keyType)
@@ -1404,6 +1468,26 @@ public sealed class ObjectType : TsType
         }
 
         return MappedIntersectionSource is null ? IndexValueType : null;
+    }
+
+    internal bool HasIndexSignatureFor(TsType keyType)
+    {
+        var materializedKeyType = TypeRelations.Materialize(keyType);
+        if (materializedKeyType is UnionType union)
+        {
+            return union.Types.Count > 0 &&
+                union.Types.All(member => HasIndexSignatureFor(member));
+        }
+
+        foreach (var signature in IndexSignatures)
+        {
+            if (MatchesIndexKey(materializedKeyType, signature.KeyType))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal Func<TsType, TsType?>? IndexValueResolver { get; init; }
@@ -1434,16 +1518,23 @@ public sealed class ObjectType : TsType
 
     private static bool MatchesIndexKey(TsType keyType, TsType indexKeyType)
     {
-        var key = keyType switch
+        var key = TypeRelations.Materialize(keyType) switch
         {
             LiteralType { BaseType.DisplayName: "string" } => "string",
             LiteralType { BaseType.DisplayName: "number" } => "number",
             LiteralType { BaseType.DisplayName: "boolean" } => "boolean",
+            LiteralType { BaseType.DisplayName: "symbol" } => "symbol",
             PrimitiveType primitive => primitive.DisplayName,
             _ => null,
         };
 
-        var index = indexKeyType switch
+        var materializedIndexKeyType = TypeRelations.Materialize(indexKeyType);
+        if (materializedIndexKeyType is UnionType union)
+        {
+            return union.Types.Any(member => MatchesIndexKey(keyType, member));
+        }
+
+        var index = materializedIndexKeyType switch
         {
             PrimitiveType primitive => primitive.DisplayName,
             _ => null,

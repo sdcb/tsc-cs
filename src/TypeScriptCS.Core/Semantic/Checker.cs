@@ -20430,7 +20430,12 @@ public sealed partial class Checker
         {
             // Provenance: checkElementAccessExpression always runs checkIndexedAccessIndexType on
             // the access expression; a narrowed flow path must not suppress generic index errors.
-            var validatedType = CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+            var validatedType = CheckElementAccessType(
+                expressionType,
+                indexType,
+                access.Span,
+                isAssignmentTarget: false,
+                indexSpan: access.ArgumentExpression.Span);
             return validatedType is ErrorType ? validatedType : narrowedPathType;
         }
 
@@ -20460,7 +20465,12 @@ public sealed partial class Checker
             return tupleElementType;
         }
 
-        var resolvedType = CheckElementAccessType(expressionType, indexType, access.Span, isAssignmentTarget: false);
+        var resolvedType = CheckElementAccessType(
+            expressionType,
+            indexType,
+            access.Span,
+            isAssignmentTarget: false,
+            indexSpan: access.ArgumentExpression.Span);
         return hasFlowPath && flowPath.Property is not null
             ? NarrowUnionByDescendantFlowPaths(resolvedType, flowPath)
             : resolvedType;
@@ -20831,7 +20841,8 @@ public sealed partial class Checker
         TsType rawBaseType,
         TsType rawIndexType,
         TextSpan span,
-        bool isAssignmentTarget)
+        bool isAssignmentTarget,
+        TextSpan? indexSpan = null)
     {
         var baseType = TypeRelations.Materialize(rawBaseType);
         var indexType = TypeRelations.Materialize(rawIndexType);
@@ -20854,6 +20865,19 @@ public sealed partial class Checker
         if (!IsGenericIndexTypeForElementAccess(rawIndexType) ||
             (!isGenericMappedAccess && !isGenericParameterAccess))
         {
+            if (indexSpan is { } incompatibleSpan &&
+                !IsGenericIndexTypeForElementAccess(rawIndexType) &&
+                TryGetIncompatibleStringIndexKeyType(baseType, indexType, out var incompatibleIndexType))
+            {
+                // Provenance: pinned typescript-go internal/checker/checker.go
+                // getPropertyTypeForIndexType reports TS2538 when a symbol-like key
+                // reaches only a string index signature fallback.
+                Report(
+                    incompatibleSpan,
+                    2538,
+                    DiagnosticMessages.Format(2538, incompatibleIndexType.DisplayName));
+            }
+
             return elementType;
         }
 
@@ -20871,6 +20895,59 @@ public sealed partial class Checker
         }
 
         return elementType;
+    }
+
+    private static bool TryGetIncompatibleStringIndexKeyType(
+        TsType rawBaseType,
+        TsType rawIndexType,
+        out TsType incompatibleIndexType)
+    {
+        incompatibleIndexType = TypeRelations.Materialize(rawIndexType);
+        if (!ContainsSymbolIndexKey(incompatibleIndexType))
+        {
+            return false;
+        }
+
+        var baseType = TypeRelations.Materialize(rawBaseType);
+        if (baseType is TypeParameterType { Constraint: { } constraint })
+        {
+            baseType = TypeRelations.Materialize(constraint);
+        }
+
+        if (baseType is UnionType baseUnion)
+        {
+            foreach (var member in baseUnion.Types)
+            {
+                if (member is not PrimitiveType { DisplayName: "null" or "undefined" } &&
+                    TryGetIncompatibleStringIndexKeyType(member, rawIndexType, out _))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return baseType is ObjectType objectType &&
+            objectType.GetIndexValueType(PrimitiveType.String) is not null &&
+            !objectType.HasIndexSignatureFor(incompatibleIndexType);
+    }
+
+    private static bool ContainsSymbolIndexKey(TsType rawType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return TypeRelations.Materialize(rawType) switch
+        {
+            PrimitiveType { DisplayName: "symbol" } => true,
+            LiteralType { BaseType.DisplayName: "symbol" } => true,
+            UnionType union => union.Types.Any(member => ContainsSymbolIndexKey(member, depth + 1)),
+            TypeParameterType { Constraint: { } constraint } => ContainsSymbolIndexKey(constraint, depth + 1),
+            _ => false,
+        };
     }
 
     private static TsType ResolveObjectElementAccessWithFallback(
@@ -22006,7 +22083,12 @@ public sealed partial class Checker
                 ? CheckExpressionWithEvolvingArrayOperationTarget(element.Expression, evolvingSymbol)
                 : CheckExpression(element.Expression);
             var indexType = CheckExpression(element.ArgumentExpression);
-            var targetType = CheckElementAccessType(baseType, indexType, element.Span, isAssignmentTarget: true);
+            var targetType = CheckElementAccessType(
+                baseType,
+                indexType,
+                element.Span,
+                isAssignmentTarget: true,
+                indexSpan: element.ArgumentExpression.Span);
             if (recordRead)
             {
                 RecordPrivateElementAccessReads(baseType, indexType);

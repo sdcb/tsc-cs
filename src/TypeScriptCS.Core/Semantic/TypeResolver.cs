@@ -5581,11 +5581,12 @@ public sealed class TypeResolver
                         ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, classIndexKeyType);
                         if ((indexSignature.Modifiers & SyntaxModifiers.Static) == 0)
                         {
-                            (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
+                            new IndexSignatureType(
                                 classIndexKeyType,
                                 classIndexValueType,
                                 (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
-                                indexSignature.ParameterName.Value));
+                                indexSignature.ParameterName.Value)
+                                .AddExpandedIndexSignatures(indexSignatures ??= new List<IndexSignatureType>());
                         }
 
                         break;
@@ -5707,11 +5708,12 @@ public sealed class TypeResolver
             var keyType = ResolveType(indexSignature.KeyType, environment);
             var valueType = ResolveType(indexSignature.ValueType, environment);
             ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, keyType);
-            signatures.Add(new IndexSignatureType(
+            new IndexSignatureType(
                 keyType,
                 valueType,
                 (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
-                indexSignature.ParameterName.Value));
+                indexSignature.ParameterName.Value)
+                .AddExpandedIndexSignatures(signatures);
         }
 
         // ObjectType.GetIndexValueType uses first-match lookup; put an explicit numeric
@@ -12110,11 +12112,12 @@ public sealed class TypeResolver
                 case IndexSignatureSyntax indexSignature:
                     var indexKeyType = ResolveType(indexSignature.KeyType, environment);
                     ValidateIndexSignature(indexSignature, indexSignature.ParameterName, indexSignature.ValueType, indexKeyType);
-                    (indexSignatures ??= new List<IndexSignatureType>()).Add(new IndexSignatureType(
+                    new IndexSignatureType(
                         indexKeyType,
                         ResolveType(indexSignature.ValueType, environment),
                         (indexSignature.Modifiers & SyntaxModifiers.Readonly) != 0,
-                        indexSignature.ParameterName.Value));
+                        indexSignature.ParameterName.Value)
+                        .AddExpandedIndexSignatures(indexSignatures ??= new List<IndexSignatureType>());
                     break;
                 case CallSignatureSyntax callSignature:
                     IReadOnlyDictionary<string, TsType> callEnvironment;
