@@ -104,7 +104,7 @@ public sealed partial class Checker
 
         public Dictionary<ValueSymbol, TsType> Narrowed { get; } = new(ReferenceEqualityComparer.Instance);
 
-        public Dictionary<FlowPath, TsType> Paths { get; } = new();
+        public FlowPathMap Paths { get; } = new();
 
         public HashSet<FlowPath> UnionFilteredPaths { get; } = [];
 
@@ -145,15 +145,7 @@ public sealed partial class Checker
                 clone.Narrowed[pair.Key] = pair.Value;
             }
 
-            foreach (var pair in Paths)
-            {
-                if (pair.Key.Property == OptionalFlowPathProperty)
-                {
-                    continue;
-                }
-
-                clone.Paths[pair.Key] = pair.Value;
-            }
+            clone.Paths.CopyFrom(Paths, static path => path.Property != OptionalFlowPathProperty);
 
             foreach (var path in UnionFilteredPaths)
             {
@@ -171,6 +163,105 @@ public sealed partial class Checker
     }
 
     private readonly record struct FlowPath(ValueSymbol Root, string? Property);
+
+    // Tracks whether a property path's current flow type came from an assignment
+    // (a mutation of the path) rather than from narrowing produced by a condition.
+    // Assignment writes reach this map through the indexer; condition narrowing
+    // writes go through SetNarrowed so they remain eligible for accumulated
+    // discriminant narrowing.
+    private sealed class FlowPathMap : IEnumerable<KeyValuePair<FlowPath, TsType>>
+    {
+        private readonly Dictionary<FlowPath, TsType> _entries = new();
+        private readonly HashSet<FlowPath> _assignedPaths = [];
+
+        public int Count => _entries.Count;
+
+        public Dictionary<FlowPath, TsType>.KeyCollection Keys => _entries.Keys;
+
+        public Dictionary<FlowPath, TsType>.ValueCollection Values => _entries.Values;
+
+        public TsType this[FlowPath path]
+        {
+            get => _entries[path];
+            set
+            {
+                _entries[path] = value;
+                _assignedPaths.Add(path);
+            }
+        }
+
+        public void SetNarrowed(FlowPath path, TsType type)
+        {
+            _entries[path] = type;
+            _assignedPaths.Remove(path);
+        }
+
+        public void SetWithOrigin(FlowPath path, TsType type, bool assigned)
+        {
+            _entries[path] = type;
+            if (assigned)
+            {
+                _assignedPaths.Add(path);
+            }
+            else
+            {
+                _assignedPaths.Remove(path);
+            }
+        }
+
+        public bool IsAssigned(FlowPath path) => _assignedPaths.Contains(path);
+
+        public void MarkAssigned(FlowPath path)
+        {
+            if (_entries.ContainsKey(path))
+            {
+                _assignedPaths.Add(path);
+            }
+        }
+
+        public bool TryGetValue(FlowPath path, out TsType type) => _entries.TryGetValue(path, out type!);
+
+        public bool ContainsKey(FlowPath path) => _entries.ContainsKey(path);
+
+        public bool Remove(FlowPath path)
+        {
+            _assignedPaths.Remove(path);
+            return _entries.Remove(path);
+        }
+
+        public void Clear()
+        {
+            _entries.Clear();
+            _assignedPaths.Clear();
+        }
+
+        public void CopyFrom(FlowPathMap source, Func<FlowPath, bool>? include = null)
+        {
+            _entries.Clear();
+            _assignedPaths.Clear();
+            foreach (var pair in source._entries)
+            {
+                if (include is not null && !include(pair.Key))
+                {
+                    continue;
+                }
+
+                _entries[pair.Key] = pair.Value;
+                if (source._assignedPaths.Contains(pair.Key))
+                {
+                    _assignedPaths.Add(pair.Key);
+                }
+            }
+        }
+
+        public Dictionary<FlowPath, TsType>.Enumerator GetEnumerator() => _entries.GetEnumerator();
+
+        IEnumerator<KeyValuePair<FlowPath, TsType>> IEnumerable<KeyValuePair<FlowPath, TsType>>.GetEnumerator() =>
+            _entries.GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() =>
+            _entries.GetEnumerator();
+    }
 
     private sealed record FlowAssignmentSite(
         TextSpan Span,
@@ -735,7 +826,7 @@ public sealed partial class Checker
         {
             if (pair.Key.Root.IsConst && pair.Key.Property != OptionalFlowPathProperty)
             {
-                target.Paths[pair.Key] = pair.Value;
+                target.Paths.SetWithOrigin(pair.Key, pair.Value, _flow.Paths.IsAssigned(pair.Key));
             }
         }
 
@@ -1342,6 +1433,11 @@ public sealed partial class Checker
             var leftPathType = merged.Paths[path];
             if (leftPathType is ReducedIntersectionNeverType && ReferenceEquals(leftPathType, rightPathType))
             {
+                if (other.Paths.IsAssigned(path))
+                {
+                    merged.Paths.MarkAssigned(path);
+                }
+
                 continue;
             }
 
@@ -1349,6 +1445,11 @@ public sealed partial class Checker
             rightPathType = CanonicalizeReducedNever(rightPathType);
             if (FlowTypesMatch(leftPathType, rightPathType))
             {
+                if (other.Paths.IsAssigned(path))
+                {
+                    merged.Paths.MarkAssigned(path);
+                }
+
                 continue;
             }
 
@@ -1363,7 +1464,10 @@ public sealed partial class Checker
             }
             else
             {
-                merged.Paths[path] = combinedPathType;
+                merged.Paths.SetWithOrigin(
+                    path,
+                    combinedPathType,
+                    merged.Paths.IsAssigned(path) || other.Paths.IsAssigned(path));
             }
         }
     }
@@ -2087,11 +2191,7 @@ public sealed partial class Checker
             target.Narrowed[pair.Key] = pair.Value;
         }
 
-        target.Paths.Clear();
-        foreach (var pair in first.Paths)
-        {
-            target.Paths[pair.Key] = pair.Value;
-        }
+        target.Paths.CopyFrom(first.Paths);
 
         target.Conditions.Clear();
         target.Conditions.AddRange(first.Conditions);
@@ -2201,11 +2301,7 @@ public sealed partial class Checker
             target.Narrowed[pair.Key] = pair.Value;
         }
 
-        target.Paths.Clear();
-        foreach (var pair in accumulated.Paths)
-        {
-            target.Paths[pair.Key] = pair.Value;
-        }
+        target.Paths.CopyFrom(accumulated.Paths);
 
         if (target.IsUnreachable)
         {
@@ -3792,9 +3888,10 @@ public sealed partial class Checker
         bool truthy,
         EnumSymbol? enumMemberSymbol = null)
     {
-        if (TryGetStructuralFlowPath(expression, out var path) && path is { Root: not null } targetPath)
+        if (TryGetStructuralFlowPath(expression, out var path, out var rootNonNullAsserted) &&
+            path is { Root: not null } targetPath)
         {
-            NarrowFlowPath(state, targetPath, type => narrow(type, truthy), enumMemberSymbol);
+            NarrowFlowPath(state, targetPath, type => narrow(type, truthy), enumMemberSymbol, rootNonNullAsserted);
             return;
         }
 
@@ -3808,9 +3905,11 @@ public sealed partial class Checker
         FlowState state,
         FlowPath path,
         Func<TsType, TsType> narrow,
-        EnumSymbol? enumMemberSymbol = null)
+        EnumSymbol? enumMemberSymbol = null,
+        bool rootNonNullAsserted = false)
     {
-        if (path.Property is null)
+        var propertyPath = path.Property;
+        if (propertyPath is null)
         {
             var current = GetFlowType(state, path.Root);
             if (StrictNullChecks &&
@@ -3849,24 +3948,66 @@ public sealed partial class Checker
             effectiveRootType = TypeRelations.Materialize(parameterRoot.Constraint);
         }
 
-        if (effectiveRootType is UnionType rootUnion)
+        // A non-null assertion on the receiver of a discriminant access (for example
+        // `if (value!.kind === Kind.A)`) removes nullish constituents while determining the
+        // discriminant and narrowing property reads through `value!`. The original nullish
+        // constituents remain on the root so an unasserted `value.branch` read still reports
+        // a possible-nullish error, matching the oracle.
+        var discriminantRootType = effectiveRootType;
+        TsType[]? preservedNullish = null;
+        if (rootNonNullAsserted &&
+            effectiveRootType is UnionType rawRootUnion)
         {
-            var leafPropertyName = GetLeafFlowPropertyName(path.Property);
+            var nonNullRoot = RemoveNullish(rawRootUnion);
+            if (!nonNullRoot.IsNever)
+            {
+                discriminantRootType = nonNullRoot;
+                var nullishMembers = new List<TsType>();
+                foreach (var member in FlattenUnionMembers(rawRootUnion))
+                {
+                    if (member is PrimitiveType { DisplayName: "null" or "undefined" })
+                    {
+                        nullishMembers.Add(member);
+                    }
+                }
+
+                if (nullishMembers.Count > 0)
+                {
+                    preservedNullish = nullishMembers.ToArray();
+                }
+            }
+        }
+
+        if (discriminantRootType is UnionType rootUnion)
+        {
+            var leafPropertyName = GetLeafFlowPropertyName(propertyPath);
             var isDiscriminantProperty =
-                IsDiscriminantKeyProperty(effectiveRootType, leafPropertyName) ||
-                IsTupleOrArrayLengthProperty(effectiveRootType, leafPropertyName);
+                IsDiscriminantKeyProperty(discriminantRootType, leafPropertyName) ||
+                IsTupleOrArrayLengthProperty(discriminantRootType, leafPropertyName);
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
-            var hasPreviousPathType = state.Paths.TryGetValue(path, out var previousPathType);
+            // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByDiscriminant.
+            // Earlier condition narrowings of the same property path (for example a preceding
+            // `!== undefined` guard followed by switch-case exclusions) have already removed
+            // values from the current path type. Restrict each constituent's raw property type
+            // to that accumulated narrowing instead of recomputing from the untouched declared
+            // property type, which would resurrect excluded values. Assignments to a discriminant
+            // property (for example `obj.kind = { x: 1 }`) only replace the property value; the
+            // oracle's narrowTypeByDiscriminant filters the root union from the declared
+            // constituent property types, so assigned path types must not be intersected into
+            // that filter.
+            var hasPreviousPathType =
+                state.Paths.TryGetValue(path, out var previousPathType) &&
+                (!isDiscriminantProperty || !state.Paths.IsAssigned(path));
             var previousPathMembers = hasPreviousPathType
                 ? FlattenUnionMembers(previousPathType!).ToArray()
                 : null;
             foreach (var constituent in FlattenUnionMembers(rootUnion))
             {
-                var propertyType = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var hasProperty);
+                var propertyType = GetPropertyPathTypeForNarrowing(constituent, propertyPath, out var hasProperty);
                 if (!hasProperty)
                 {
-                    if (path.Property.Contains(FlowPathSeparator))
+                    if (propertyPath.Contains(FlowPathSeparator))
                     {
                         return;
                     }
@@ -3888,11 +4029,6 @@ public sealed partial class Checker
                     continue;
                 }
 
-                // Earlier narrowings of the same property path (for example a preceding
-                // `!== undefined` guard followed by switch-case exclusions) have already
-                // removed values from the current path type. Restrict each constituent's raw
-                // property type to that accumulated narrowing instead of recomputing from the
-                // untouched declared property type, which would resurrect excluded values.
                 var currentPropertyType = hasPreviousPathType
                     ? IntersectNarrowedPathTypes(
                         propertyType,
@@ -3912,9 +4048,11 @@ public sealed partial class Checker
             {
                 if (kept.Count == rootUnion.Types.Count && narrowedPaths.Count > 0)
                 {
-                    state.Paths[path] = narrowedPaths.Count == 1
-                        ? narrowedPaths[0]
-                        : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray());
+                    state.Paths.SetNarrowed(
+                        path,
+                        narrowedPaths.Count == 1
+                            ? narrowedPaths[0]
+                            : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray()));
                 }
 
                 return;
@@ -3926,6 +4064,14 @@ public sealed partial class Checker
                 1 => kept[0],
                 _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
             };
+            if (preservedNullish is not null)
+            {
+                var resultMembers = new TsType[kept.Count + preservedNullish.Length];
+                kept.CopyTo(resultMembers, 0);
+                preservedNullish.CopyTo(resultMembers, kept.Count);
+                result = CreateNarrowedUnion(new List<TsType>(resultMembers));
+            }
+
             SetFlowType(state, path.Root, result);
             // A property-driven union narrowing that removes undefined also proves the root
             // binding is initialized along this branch (matching flow narrowing in
@@ -3941,13 +4087,15 @@ public sealed partial class Checker
 
             if (narrowedPaths.Count > 0)
             {
-                state.Paths[path] = narrowedPaths.Count == 1
-                    ? narrowedPaths[0]
-                    : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray());
+                state.Paths.SetNarrowed(
+                    path,
+                    narrowedPaths.Count == 1
+                        ? narrowedPaths[0]
+                        : UnionType.CreateFromResolvedTypes(narrowedPaths.ToArray()));
             }
             else
             {
-                state.Paths[path] = PrimitiveType.Never;
+                state.Paths.SetNarrowed(path, PrimitiveType.Never);
             }
 
             state.UnionFilteredPaths.Add(path);
@@ -3968,7 +4116,7 @@ public sealed partial class Checker
         }
         else
         {
-            currentPathType = GetPropertyPathTypeForNarrowing(effectiveRootType, path.Property, out exists);
+            currentPathType = GetPropertyPathTypeForNarrowing(effectiveRootType, propertyPath, out exists);
         }
         if (!exists && rootType is not UnionType)
         {
@@ -3989,12 +4137,12 @@ public sealed partial class Checker
             // impossible exclusion of that same discriminant exhausts the root itself.
             // Keep this provenance separate from ordinary property guards: those narrow
             // reads of the property to `never` without poisoning sibling access or writes.
-            state.Paths[path] = nextPathType;
+            state.Paths.SetNarrowed(path, nextPathType);
             SetFlowType(state, path.Root, PrimitiveType.Never);
             return;
         }
 
-        state.Paths[path] = nextPathType;
+        state.Paths.SetNarrowed(path, nextPathType);
     }
 
     private void PropagateNarrowedThisProperties(FlowState state, ValueSymbol root, TsType narrowedType)
@@ -4020,7 +4168,7 @@ public sealed partial class Checker
             var propertyType = GetPropertyTypeForNarrowing(narrowedType, propertyName, out var exists);
             if (exists)
             {
-                state.Paths[path] = propertyType;
+                state.Paths.SetNarrowed(path, propertyType);
             }
         }
     }
@@ -4552,6 +4700,44 @@ public sealed partial class Checker
         }
 
         var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var nextTypes = new List<TsType>();
+            var allReadonly = true;
+            var hasExisting = false;
+            foreach (var member in FlattenUnionMembers(union))
+            {
+                if (!TryAdvanceAliasPropertyType(
+                        member,
+                        propertyName,
+                        out var memberType,
+                        out var memberReadonly,
+                        out var memberExists))
+                {
+                    continue;
+                }
+
+                if (!memberExists)
+                {
+                    continue;
+                }
+
+                hasExisting = true;
+                allReadonly &= memberReadonly;
+                nextTypes.Add(memberType);
+            }
+
+            if (hasExisting)
+            {
+                nextType = nextTypes.Count == 1
+                    ? nextTypes[0]
+                    : UnionType.CreateFromResolvedTypes(nextTypes.ToArray());
+                isReadonly = allReadonly;
+                exists = true;
+                return true;
+            }
+        }
+
         if (type is TupleType tuple &&
             int.TryParse(propertyName, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var tupleIndex) &&
             tupleIndex >= 0 &&
@@ -6906,9 +7092,21 @@ public sealed partial class Checker
 
     private bool TryGetFlowPath(ExpressionSyntax expression, out FlowPath path)
     {
-        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        while (true)
         {
-            expression = parenthesized.Expression;
+            if (expression is ParenthesizedExpressionSyntax parenthesized)
+            {
+                expression = parenthesized.Expression;
+                continue;
+            }
+
+            if (expression is NonNullExpressionSyntax nonNull)
+            {
+                expression = nonNull.Expression;
+                continue;
+            }
+
+            break;
         }
 
         if (TryGetOptionalAccessFlowPath(expression, out path))
@@ -6921,17 +7119,40 @@ public sealed partial class Checker
 
     private bool TryGetStructuralFlowPath(ExpressionSyntax expression, out FlowPath path)
     {
+        return TryGetStructuralFlowPath(expression, out path, out _);
+    }
+
+    private bool TryGetStructuralFlowPath(
+        ExpressionSyntax expression,
+        out FlowPath path,
+        out bool rootNonNullAsserted)
+    {
         var properties = new List<string>();
+        rootNonNullAsserted = false;
         while (true)
         {
-            while (expression is ParenthesizedExpressionSyntax parenthesized)
+            while (true)
             {
-                expression = parenthesized.Expression;
+                if (expression is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    expression = parenthesized.Expression;
+                    continue;
+                }
+
+                if (expression is NonNullExpressionSyntax nonNull)
+                {
+                    expression = nonNull.Expression;
+                    rootNonNullAsserted = true;
+                    continue;
+                }
+
+                break;
             }
 
             if (expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.CommaToken } comma)
             {
                 expression = comma.Right;
+                rootNonNullAsserted = false;
                 continue;
             }
 
@@ -6984,6 +7205,7 @@ public sealed partial class Checker
 
                 properties.Add(EncodeFlowPathProperty(access.Name.Value));
                 expression = access.Expression;
+                rootNonNullAsserted = false;
                 continue;
             }
 
@@ -7010,10 +7232,12 @@ public sealed partial class Checker
                 }
 
                 expression = element.Expression;
+                rootNonNullAsserted = false;
                 continue;
             }
 
             path = default;
+            rootNonNullAsserted = false;
             return false;
         }
     }
@@ -7026,6 +7250,15 @@ public sealed partial class Checker
         {
             path = default;
             return false;
+        }
+
+        if (TryGetStructuralFlowPath(expression, out var narrowedPath) &&
+            narrowedPath.Root is not null &&
+            narrowedPath.Property is not null &&
+            _flow.Paths.ContainsKey(narrowedPath))
+        {
+            path = narrowedPath;
+            return true;
         }
 
         TsType? memberType;
@@ -7054,7 +7287,7 @@ public sealed partial class Checker
         // a nullish union. Publish the short-circuited result under a private path so the
         // normal lookup path continues to be used for every non-optional access.
         path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
-        _flow.Paths[path] = memberType!;
+        _flow.Paths.SetNarrowed(path, memberType!);
         return true;
     }
 
