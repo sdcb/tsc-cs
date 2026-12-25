@@ -7328,7 +7328,14 @@ public sealed class Parser
             case SyntaxKind.ImportDeclaration:
                 return (true, false);
             case SyntaxKind.ImportEqualsDeclaration:
-                return (true, (((ImportEqualsDeclarationSyntax)node).Modifiers & SyntaxModifiers.Export) != 0);
+            {
+                // Mirrors internal/ast/parseoptions.go isAnExternalModuleIndicatorNode:
+                // an import-equals declaration only marks the file as an external module
+                // when it has an export modifier or an ExternalModuleReference.
+                var importEquals = (ImportEqualsDeclarationSyntax)node;
+                var hasExport = (importEquals.Modifiers & SyntaxModifiers.Export) != 0;
+                return (hasExport || importEquals.ModuleReference is ExternalModuleReferenceSyntax, hasExport);
+            }
             case SyntaxKind.ExportDeclaration:
             case SyntaxKind.ExportAssignment:
             case SyntaxKind.NamespaceExportDeclaration:
