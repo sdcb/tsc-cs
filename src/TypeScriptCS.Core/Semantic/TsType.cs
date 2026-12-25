@@ -493,6 +493,11 @@ public sealed class UnionType : TsType
             target is TypeParameterType targetParameter &&
             ReferenceEquals(sourceParameter.Identity, targetParameter.Identity))
         {
+            if (sourceParameter.IsNonNullAsserted != targetParameter.IsNonNullAsserted)
+            {
+                return false;
+            }
+
             // Prefer the original parameter representation over a cloned truthiness-narrowed
             // representative. Otherwise the same generic T can appear twice with different
             // display names (for example `T | Record<string, any>`).
@@ -2041,7 +2046,8 @@ public sealed class TypeParameterType(
     bool displayConstraint = false,
     TsType? declaredConstraint = null,
     TsType? defaultType = null,
-    TsType? displayedDeclaredConstraint = null) : TsType
+    TsType? displayedDeclaredConstraint = null,
+    bool nonNullAsserted = false) : TsType
 {
     public string Name { get; } = name;
 
@@ -2057,13 +2063,24 @@ public sealed class TypeParameterType(
 
     public TsType? DefaultType { get; } = defaultType;
 
-    public override string DisplayName => DisplayConstraint && Constraint is not null ? Constraint.DisplayName : Name;
+    /// <summary>
+    /// Marks a type parameter whose value passed through a non-null assertion. The annotation must
+    /// survive substitution: mapping <c>T</c> to <c>string | null</c> produces <c>string</c>,
+    /// matching the checker's NonNullable&lt;T&gt; result rather than leaking the nullable mapping.
+    /// </summary>
+    public bool IsNonNullAsserted { get; } = nonNullAsserted;
+
+    public override string DisplayName => IsNonNullAsserted
+        ? $"NonNullable<{Name}>"
+        : DisplayConstraint && Constraint is not null
+            ? Constraint.DisplayName
+            : Name;
 
     public TypeParameterType WithDeclaredConstraint(TsType? constraint) =>
-        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint);
+        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, nonNullAsserted: IsNonNullAsserted);
 
     public TypeParameterType WithDefaultMetadata(TsType? constraint, TsType? defaultType) =>
-        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType);
+        new(Name, constraint, Identity, displayConstraint: false, declaredConstraint: constraint, defaultType: defaultType, nonNullAsserted: IsNonNullAsserted);
 
     public TypeParameterType WithConstraintMetadata(TsType? constraint, TsType? actualConstraint, TsType? defaultType) =>
         new(
@@ -2073,14 +2090,15 @@ public sealed class TypeParameterType(
             displayConstraint: false,
             declaredConstraint: actualConstraint,
             defaultType: defaultType,
-            displayedDeclaredConstraint: actualConstraint);
+            displayedDeclaredConstraint: actualConstraint,
+            nonNullAsserted: IsNonNullAsserted);
 
     public TypeParameterType WithConstraintParts(TsType? constraint, TsType? actualConstraint, TsType? defaultType, TsType? declaredConstraint = null) =>
-        new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint);
+        new(Name, constraint, Identity, DisplayConstraint, actualConstraint, defaultType, declaredConstraint, IsNonNullAsserted);
 
     public TypeParameterType WithInferenceDefault() =>
         DefaultType is { } defaultType
-            ? new(Name, defaultType, Identity, displayConstraint: false, declaredConstraint: ActualConstraint, defaultType: defaultType, displayedDeclaredConstraint: DeclaredConstraint)
+            ? new(Name, defaultType, Identity, displayConstraint: false, declaredConstraint: ActualConstraint, defaultType: defaultType, displayedDeclaredConstraint: DeclaredConstraint, nonNullAsserted: IsNonNullAsserted)
             : this;
 
     public TypeParameterType WithConstraint(TsType? constraint) =>
@@ -2091,12 +2109,18 @@ public sealed class TypeParameterType(
             DisplayConstraint && constraint is not null,
             constraint,
             DefaultType,
-            DisplayConstraint ? DeclaredConstraint : constraint);
+            DisplayConstraint ? DeclaredConstraint : constraint,
+            IsNonNullAsserted);
 
     public TypeParameterType Narrow(TsType constraint) =>
         ReferenceEquals(Constraint, constraint)
             ? this
-            : new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint);
+            : new(Name, constraint, Identity, displayConstraint: true, declaredConstraint: constraint, defaultType: DefaultType, displayedDeclaredConstraint: DeclaredConstraint, nonNullAsserted: IsNonNullAsserted);
+
+    public TypeParameterType WithNonNullAssertion() =>
+        IsNonNullAsserted
+            ? this
+            : new(Name, Constraint, Identity, DisplayConstraint, ActualConstraint, DefaultType, DeclaredConstraint, nonNullAsserted: true);
 }
 
 /// <summary>
@@ -10039,7 +10063,8 @@ public static class TypeRelations
                 (PrimitiveType l, PrimitiveType r) => l.DisplayName == r.DisplayName,
                 (LiteralType l, LiteralType r) => l.Value == r.Value && ReferenceEquals(l.BaseType, r.BaseType),
                 (EnumType l, EnumType r) => ReferenceEquals(l, r),
-                (TypeParameterType l, TypeParameterType r) => ReferenceEquals(l.Identity, r.Identity),
+                (TypeParameterType l, TypeParameterType r) =>
+                    ReferenceEquals(l.Identity, r.Identity) && l.IsNonNullAsserted == r.IsNonNullAsserted,
                 (InferTypePlaceholder l, InferTypePlaceholder r) => ReferenceEquals(l.Identity, r.Identity),
                 (ArrayType l, ArrayType r) => l.IsReadonly == r.IsReadonly &&
                     AreStructurallyEquivalent(l.ElementType, r.ElementType, active, depth + 1, ref steps),
@@ -11784,7 +11809,9 @@ public static class TypeRelations
                 case TypeParameterType parameter:
                     if (mapping.TryGetValue(parameter.Identity, out var replacement))
                     {
-                        return replacement;
+                        return parameter.IsNonNullAsserted
+                            ? RemoveNullishForNonNullAssertion(replacement)
+                            : replacement;
                     }
 
                     return ApplyTypeParameter(parameter);
@@ -11959,6 +11986,50 @@ public static class TypeRelations
             }
 
             return parameter.WithConstraintParts(constraint, actualConstraint, defaultType, declaredConstraint);
+        }
+
+        private static TsType RemoveNullishForNonNullAssertion(TsType rawType)
+        {
+            var type = TypeRelations.Materialize(rawType);
+            if (type is UnionType union)
+            {
+                var kept = new List<TsType>(union.Types.Count);
+                foreach (var member in union.Types)
+                {
+                    var narrowed = RemoveNullishForNonNullAssertion(member);
+                    if (!narrowed.IsNever)
+                    {
+                        kept.Add(narrowed);
+                    }
+                }
+
+                return kept.Count switch
+                {
+                    0 => PrimitiveType.Never,
+                    1 => kept[0],
+                    _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
+                };
+            }
+
+            if (type is PrimitiveType { DisplayName: "null" or "undefined" or "void" })
+            {
+                return PrimitiveType.Never;
+            }
+
+            if (type is TypeParameterType parameter)
+            {
+                if (parameter.Constraint is null)
+                {
+                    return parameter.WithNonNullAssertion();
+                }
+
+                var constraint = RemoveNullishForNonNullAssertion(parameter.Constraint);
+                return constraint.IsNever
+                    ? PrimitiveType.Never
+                    : parameter.Narrow(constraint).WithNonNullAssertion();
+            }
+
+            return type;
         }
 
         private static void UpdateAliasDisplayName(TsType type, TypeInstantiationIdentity instantiationIdentity)
@@ -12748,7 +12819,8 @@ public static class TypeRelations
                 return right is TupleType rightTuple && TuplesIdentical(leftTuple, rightTuple, context, depth + 1);
             case TypeParameterType leftParameter:
                 return right is TypeParameterType rightParameter &&
-                    ReferenceEquals(leftParameter.Identity, rightParameter.Identity);
+                    ReferenceEquals(leftParameter.Identity, rightParameter.Identity) &&
+                    leftParameter.IsNonNullAsserted == rightParameter.IsNonNullAsserted;
             case EnumType leftEnum:
                 return right is EnumType rightEnum && EnumsIdentical(leftEnum, rightEnum);
             case OpaqueType leftOpaque:
@@ -13253,7 +13325,8 @@ public static class TypeRelations
         return (left, right) switch
         {
             (TypeParameterType leftParameter, TypeParameterType rightParameter) =>
-                ReferenceEquals(leftParameter.Identity, rightParameter.Identity),
+                ReferenceEquals(leftParameter.Identity, rightParameter.Identity) &&
+                leftParameter.IsNonNullAsserted == rightParameter.IsNonNullAsserted,
             (InferTypePlaceholder leftInfer, InferTypePlaceholder rightInfer) =>
                 ReferenceEquals(leftInfer.Identity, rightInfer.Identity),
             (PrimitiveType leftPrimitive, PrimitiveType rightPrimitive) =>

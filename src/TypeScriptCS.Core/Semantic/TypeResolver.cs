@@ -5960,8 +5960,8 @@ public sealed class TypeResolver
                     InferSimpleReturnExpressionType(conditional.WhenTrue, environment),
                     InferSimpleReturnExpressionType(conditional.WhenFalse, environment));
             case NonNullExpressionSyntax nonNull:
-                var nonNullType = TypeRelations.Materialize(InferSimpleReturnExpressionType(nonNull.Expression, environment));
-                return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
+                return RemoveSimpleNullishForNonNullAssertion(
+                    InferSimpleReturnExpressionType(nonNull.Expression, environment));
             case AsExpressionSyntax assertion:
                 if (assertion.Type.Text.Trim() == "const")
                 {
@@ -6974,6 +6974,50 @@ public sealed class TypeResolver
         if (type is PrimitiveType { DisplayName: "null" or "undefined" })
         {
             return PrimitiveType.Never;
+        }
+
+        return type;
+    }
+
+    private static TsType RemoveSimpleNullishForNonNullAssertion(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        if (type is UnionType union)
+        {
+            var kept = new List<TsType>(union.Types.Count);
+            foreach (var member in union.Types)
+            {
+                var narrowed = RemoveSimpleNullishForNonNullAssertion(member);
+                if (!narrowed.IsNever)
+                {
+                    kept.Add(narrowed);
+                }
+            }
+
+            return kept.Count switch
+            {
+                0 => PrimitiveType.Never,
+                1 => kept[0],
+                _ => UnionType.CreateFromResolvedTypes(kept.ToArray()),
+            };
+        }
+
+        if (type is PrimitiveType { DisplayName: "null" or "undefined" or "void" })
+        {
+            return PrimitiveType.Never;
+        }
+
+        if (type is TypeParameterType parameter)
+        {
+            if (parameter.Constraint is null)
+            {
+                return parameter.WithNonNullAssertion();
+            }
+
+            var constraint = RemoveSimpleNullishForNonNullAssertion(parameter.Constraint);
+            return constraint.IsNever
+                ? PrimitiveType.Never
+                : parameter.Narrow(constraint).WithNonNullAssertion();
         }
 
         return type;
@@ -14223,8 +14267,8 @@ public sealed class TypeResolver
 
                 return PrimitiveType.Any;
             case NonNullExpressionSyntax nonNull:
-                var nonNullType = TypeRelations.Materialize(EvaluateStandaloneComputedPropertyExpression(nonNull.Expression, environment));
-                return nonNullType is PrimitiveType { DisplayName: "null" or "undefined" } ? PrimitiveType.Any : nonNullType;
+                return RemoveSimpleNullishForNonNullAssertion(
+                    EvaluateStandaloneComputedPropertyExpression(nonNull.Expression, environment));
             case AsExpressionSyntax assertion:
                 return assertion.Type.Text.Trim() == "const"
                     ? EvaluateStandaloneComputedPropertyExpression(assertion.Expression, environment)

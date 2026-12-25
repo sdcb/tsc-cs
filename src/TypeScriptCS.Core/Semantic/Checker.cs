@@ -24769,7 +24769,14 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowed = RemoveNullishCore(parameter.Constraint, includeVoid);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
+            return narrowed is PrimitiveType { IsNever: true }
+                ? PrimitiveType.Never
+                : parameter.Narrow(narrowed).WithNonNullAssertion();
+        }
+
+        if (type is TypeParameterType unconstrained)
+        {
+            return unconstrained.WithNonNullAssertion();
         }
 
         return type;
