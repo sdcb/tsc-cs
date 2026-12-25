@@ -6,7 +6,7 @@ to read next.
 
 - **Current state:** [`README.md`](../../README.md) and [`STATE.md`](../../STATE.md)
 - **Current remaining gaps:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
-- **Latest wave record:** [`Experiment 0018`](experiments/0018-tscs-structural-performance-sprint.md)
+- **Latest wave record:** [`Experiment 0019`](experiments/0019-tscs-correctness-wave.md)
 - **Contributor / agent rules:** [`AGENTS.md`](../../AGENTS.md)
 
 Hourly checkpoint reports were delivered as session messages and are not committed as
@@ -24,6 +24,7 @@ are Asia/Shanghai.
 | 4 | 2026-12-24 afternoon–20:17 | v0.1.0 post-release correctness and performance wave | [Experiment 0015](experiments/0015-official-heldout-v6-and-performance-wave.md); [Experiment 0016](experiments/0016-v010-postrelease-correctness-wave.md); [Remaining gaps](../research/remaining-gaps-20261224.md) | Held-out v1–v6 reached 336/336 executed candidate-clean; 11 real projects pass check; 520 emitted files byte-identical; Native AOT `medium` 1.129× and `declarations` 1.104× Go |
 | 5 | 2026-12-24 evening → 12-25 09:00 | tscs 11-hour correctness, verification, and Rust/Go parity wave | [Experiment 0017](experiments/0017-tscs-overnight-correctness-verification-and-performance.md); [Overnight log 2026-12-25](logs/20261225-nightly-tscs-goal.md) | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16/16 real projects check PASS; 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
 | 6 | 2026-12-25 | Structural performance sprint and quiet-host four-tool comparison | [Experiment 0018](experiments/0018-tscs-structural-performance-sprint.md) | 2,122 tests; all frozen gates unchanged and passing; final `v0.3.0`→`73f5ca6` wall improved ~33% medium, ~39–41% declarations, ~41–42% huge-file on 3800X; final tscs beats Go default on all four gated workloads and reaches Rust default territory on medium/declarations |
+| 7 | 2026-12-25 | Correctness-first expansion against pinned oracle, held-out, robustness, VSCode and real-project batches | [Experiment 0019](experiments/0019-tscs-correctness-wave.md); [Experiment 0020](experiments/0020-tscs-incremental-watch-lsp.md); [Wave log](logs/20261225-correctness-goal.md) | 2,413 tests; curated 179/27/3 PASS with 0 candidate regressions; held-out v1–v8 484/38/113 with 0 candidate mismatches; robustness 432/432; VSCode subset 5/5 exact; r6 Vue 33 extras and Hono 90 s timeout remain exploratory |
 
 The public `v0.1.0` release itself (repository rename/open-source preparation, README,
 CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) is documented
@@ -57,7 +58,9 @@ the `tscs` naming and package IDs unchanged.
 | 0015 | [Experiment 0015: held-out v6 and performance parity wave](experiments/0015-official-heldout-v6-and-performance-wave.md) | 2026-12-24 | Historical snapshot | New held-out v6; 1,564 tests; AOT `medium` 1.129× / `declarations` 1.104× / `huge-file` 0.596× Go; CoreCLR slower |
 | 0016 | [Experiment 0016: v0.1.0 post-release correctness wave and performance probes](experiments/0016-v010-postrelease-correctness-wave.md) | 2026-12-24 | Historical snapshot | 1,583 tests; held-out v1–v6 336/336 executed candidate-clean; 11 real projects check PASS; floating-ui emit 97/97 but 65 extra check diagnostics; AOT `version` 0.951×, `medium` 1.129×, `declarations` 1.104×, `huge-file` 0.644× Go |
 | 0017 | [Experiment 0017: tscs 11-hour correctness, verification and performance wave](experiments/0017-tscs-overnight-correctness-verification-and-performance.md) | 2026-12-24/25 | Historical snapshot | 2,096 tests; held-out v1–v8 522/522 executed candidate-clean; 16 real projects check PASS and 1,242 emitted files byte-identical; robustness 432/432 across 16 seeds; AOT `version` 0.952×, `medium` 1.203×, `declarations` 1.156×, `huge-file` 0.634× Go; exploratory re-sample exposed 25/91 candidate mismatches |
-| 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | **Latest** | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
+| 0018 | [Experiment 0018: tscs structural performance sprint](experiments/0018-tscs-structural-performance-sprint.md) | 2026-12-25 | Historical | 2,122 tests; frozen gates unchanged and passing; quiet 3800X A/B `0.669× / 0.610× / 0.577×` vs `v0.3.0` (medium/declarations/huge-file); final vs Go `0.936× / 0.749× / 0.643× / 0.344×`; four-tool run PASS, 252 samples |
+| 0019 | [Experiment 0019: tscs correctness-first wave](experiments/0019-tscs-correctness-wave.md) | 2026-12-25 | **Latest** | 63 commits after `v0.3.1`; 2,413 tests; curated 179/27/3 PASS; held-out v1–v8 0 candidate mismatches; robustness 432/432; VSCode subset 5/5; core real-project checks green; r6 Vue/Hono residual recorded |
+| 0020 | [Experiment 0020: incremental, watch, and LSP bootstrap design](experiments/0020-tscs-incremental-watch-lsp.md) | 2026-12-25 | Design only | Syntax-tree reuse boundary, invalidation model, LSP diagnostics loop, differential validation, and kill criteria; no incremental/LSP code merged |
 
 ## Wave logs
 
@@ -67,6 +70,7 @@ the `tscs` naming and package IDs unchanged.
 | [Six-hour continuation — 2026-12-23](logs/20261223-six-hour-continuation.md) | 2026-12-23 | Continuation after provider gateway recovery; source maps, modules, JSX and semantic work |
 | [tscs 11-hour overnight wave — 2026-12-24/25](logs/20261225-nightly-tscs-goal.md) | 2026-12-24/25 | Frozen v7/v8 and real-project r5 coverage, harness upgrades, real-project correctness closure, subagent record, final verification and four-tool performance position |
 | [Structural performance sprint — 2026-12-25](logs/20261225-performance-sprint.md) | 2026-12-25 | Profile-guided sprint, subagent dispositions, 3800X quiet-host benchmark migration, sequential emit-write follow-up, final gates and evidence index |
+| [Correctness-first goal — 2026-12-25](logs/20261225-correctness-goal.md) | 2026-12-25 | Hourly checkpoints, subagent ledger, real-project/VSCode coverage, rejected probes, final frozen gates and residual gaps |
 
 ## Architecture and decisions
 
@@ -90,7 +94,7 @@ the `tscs` naming and package IDs unchanged.
 
 ## Recommended reading paths
 
-- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0018`](experiments/0018-tscs-structural-performance-sprint.md)
+- **Quick overview:** [`README.md`](../../README.md) → [`STATE.md`](../../STATE.md) → [`Experiment 0019`](experiments/0019-tscs-correctness-wave.md)
 - **Next-wave backlog:** [`remaining-gaps-20261225.md`](../research/remaining-gaps-20261225.md)
 - **How the project evolved:** follow the timeline table from order 1 to 5, then read experiments in numeric order.
 - **Methodology and verification model:** [`phase-one.md`](../architecture/phase-one.md) → [`benchmark-design.md`](../research/benchmark-design.md) → [`conformance-runner.md`](../research/conformance-runner.md) → [`conformance-regression-gate.md`](../research/conformance-regression-gate.md)
