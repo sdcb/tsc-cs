@@ -153,7 +153,27 @@ public sealed class ArrayType(TsType elementType, bool isReadonly = false) : TsT
 
     public override bool IsObjectLike => true;
 
-    public override string DisplayName => IsReadonly ? $"readonly {ElementType.DisplayName}[]" : $"{ElementType.DisplayName}[]";
+    public override string DisplayName
+    {
+        get
+        {
+            var needsParentheses = ElementType switch
+            {
+                UnionType { AliasDisplayName: null } union => union.Types.Count > 1,
+                IntersectionType { AliasDisplayName: null } intersection => intersection.Types.Count > 1,
+                FunctionType { AliasDisplayName: null } => true,
+                ConstructorType => true,
+                _ => false,
+            };
+            var elementDisplay = ElementType.DisplayName;
+            if (needsParentheses)
+            {
+                elementDisplay = $"({elementDisplay})";
+            }
+
+            return IsReadonly ? $"readonly {elementDisplay}[]" : $"{elementDisplay}[]";
+        }
+    }
 }
 
 public sealed class TupleType(
@@ -482,7 +502,8 @@ public sealed class UnionType : TsType
     {
         ArrayType { IsReadonly: false } or TupleType { IsReadonly: false } => true,
         FunctionType => true,
-        ObjectType callable => callable.CallSignatures.Count > 0,
+        ObjectType objectType => objectType.CallSignatures.Count > 0 ||
+            objectType.Name is not null && !objectType.IsFreshLiteral,
         TypeParameterType => true,
         _ => false,
     };
@@ -518,6 +539,12 @@ public sealed class UnionType : TsType
         if (source is FunctionType or ObjectType { CallSignatures.Count: > 0 })
         {
             return TypeRelations.IsCallableStrictSubtypeOf(source, target);
+        }
+
+        if (source is ObjectType { IsFreshLiteral: false } sourceObject &&
+            target is ObjectType { IsFreshLiteral: true, CallSignatures.Count: 0 } targetObject)
+        {
+            return TypeRelations.IsAssignableTo(sourceObject, targetObject);
         }
 
         if (source is DeferredType)
@@ -633,7 +660,7 @@ public sealed class UnionType : TsType
 
     private static bool IsMutableCollectionSubtypeOf(TsType source, TsType target)
     {
-        if (source is ArrayType sourceArray && target is ArrayType { IsReadonly: true } targetArray)
+        if (source is ArrayType sourceArray && target is ArrayType targetArray)
         {
             return IsElementSubtype(sourceArray.ElementType, targetArray.ElementType);
         }
@@ -3423,7 +3450,8 @@ public static class TypeRelations
 
         if ((sourceFlags & TypeFlags.Union) != 0 && source is UnionType sourceUnion)
         {
-            RelationFailure? lastFailure = null;
+            RelationFailure? firstFailure = null;
+            uint firstFailureRank = uint.MaxValue;
             foreach (var type in sourceUnion.Types)
             {
                 // Provenance: pinned typescript-go internal/checker/relater.go
@@ -3438,11 +3466,19 @@ public static class TypeRelations
 
                 if (!IsAssignableTo(type, target, active, out var itemFailure))
                 {
-                    lastFailure = itemFailure ?? Mismatch(type, target);
+                    // Pinned typescript-go orders union constituents by intrinsic TypeFlags
+                    // (undefined/null before primitives, type parameters before objects), so
+                    // the first flagged constituent supplies the nested relation error.
+                    var rank = (uint)TypeFlagsClassifier.GetFlags(type);
+                    if (firstFailure is null || rank < firstFailureRank)
+                    {
+                        firstFailure = itemFailure ?? Mismatch(type, target);
+                        firstFailureRank = rank;
+                    }
                 }
             }
 
-            if (lastFailure is null)
+            if (firstFailure is null)
             {
                 return true;
             }
@@ -3450,7 +3486,7 @@ public static class TypeRelations
             var unionMismatch = Mismatch(source, target);
             failure = new RelationFailure(
                 unionMismatch.Message,
-                new[] { "  " + lastFailure.Message }.Concat(lastFailure.Chain.Select(static line => "  " + line)).ToArray(),
+                new[] { "  " + firstFailure.Message }.Concat(firstFailure.Chain.Select(static line => "  " + line)).ToArray(),
                 unionMismatch.PreferredCode);
             return false;
         }
@@ -3481,11 +3517,41 @@ public static class TypeRelations
                 return true;
             }
 
+            RelationFailure? bestSpecializedFailure = null;
+            TsType? bestSpecializedTarget = null;
+            RelationFailure? bestNestedFailure = null;
+            var bestNestedScore = -1;
             foreach (var type in targetUnion.Types)
             {
-                if (IsAssignableTo(source, type, active, out _))
+                if (IsAssignableTo(source, type, active, out var targetMemberFailure))
                 {
                     return true;
+                }
+
+                if (targetMemberFailure is { Chain.Count: > 0 } &&
+                    source is FunctionType &&
+                    (type is FunctionType || type is ObjectType { CallSignatures.Count: > 0 }))
+                {
+                    var score = targetMemberFailure.Chain.Count;
+                    if (score > bestNestedScore)
+                    {
+                        bestNestedScore = score;
+                        bestNestedFailure = targetMemberFailure;
+                    }
+                }
+
+                if (targetMemberFailure is not null)
+                {
+                    var plainFailure = Mismatch(source, type);
+                    if (targetMemberFailure.Chain.Count > 0 ||
+                        !string.Equals(targetMemberFailure.Message, plainFailure.Message, StringComparison.Ordinal))
+                    {
+                        // Keep the most recent informative constituent mismatch. For example,
+                        // `T | T[]` elaborates against `T[]` when a record is not assignable to
+                        // either member, while primitive unions keep the concise union message.
+                        bestSpecializedFailure = targetMemberFailure;
+                        bestSpecializedTarget = type;
+                    }
                 }
             }
 
@@ -3511,7 +3577,35 @@ public static class TypeRelations
                 return false;
             }
 
-            failure = Mismatch(source, target);
+            var unionMismatch = Mismatch(source, target);
+            if (bestNestedFailure is not null)
+            {
+                failure = new RelationFailure(
+                    unionMismatch.Message,
+                    new[] { "  " + bestNestedFailure.Message }
+                        .Concat(bestNestedFailure.Chain.Select(static line => "  " + line))
+                        .ToArray(),
+                    unionMismatch.PreferredCode);
+                return false;
+            }
+
+            if (bestSpecializedFailure is not null && bestSpecializedTarget is ArrayType)
+            {
+                var chain = new List<string>();
+                if (!string.Equals(bestSpecializedFailure.Message, unionMismatch.Message, StringComparison.Ordinal))
+                {
+                    chain.Add("  " + bestSpecializedFailure.Message);
+                }
+
+                chain.AddRange(bestSpecializedFailure.Chain.Select(static line => "  " + line));
+                if (chain.Count > 0)
+                {
+                    failure = new RelationFailure(unionMismatch.Message, chain.ToArray(), unionMismatch.PreferredCode);
+                    return false;
+                }
+            }
+
+            failure = unionMismatch;
             return false;
         }
 
@@ -4344,7 +4438,7 @@ public static class TypeRelations
                 if (!arrayTarget.IsReadonly && sourceObject.ConstructSignatures.Count == 0 && sourceObject.CallSignatures.Count == 0)
                 {
                     failure = RelationFailure.Simple(
-                        $"Type '{source.DisplayName}' is missing the following properties from type '{arrayTarget.DisplayName}': length, pop, push, concat, and 25 more.",
+                        $"Type '{source.DisplayName}' is missing the following properties from type '{arrayTarget.DisplayName}': length, pop, push, concat, and 26 more.",
                         2740);
                     return false;
                 }
@@ -7433,14 +7527,7 @@ public static class TypeRelations
             }
         }
 
-        // Preserve lone construct signatures on generic instantiations through the existing
-        // generic-instantiation path; enforcing that pair here exposes contextual-return
-        // inference in generic alias arguments. Multi-signature construct relations still run.
-        var checkConstructSignatures = enforceLoneConstructSignature
-            ? target.ConstructSignatures.Count > 0
-            : target.ConstructSignatures.Count > 1 ||
-              target.ConstructSignatures.Count == 1 &&
-              (source.ConstructSignatures.Count != 1 || target.GenericSymbol is null);
+        var checkConstructSignatures = target.ConstructSignatures.Count > 0;
         if (checkConstructSignatures)
         {
             var sourceConstructSignatures = BindConstructSignaturesForRelation(source.ConstructSignatures, source, bindSourceThis);
@@ -8971,6 +9058,39 @@ public static class TypeRelations
             return false;
         }
 
+        if (source is UnionType sourceUnion && target is UnionType targetUnion)
+        {
+            if (sourceUnion.Types.Count != targetUnion.Types.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < sourceUnion.Types.Count; i++)
+            {
+                if (!TryCollectVarianceOccurrences(
+                        sourceUnion.Types[i],
+                        targetUnion.Types[i],
+                        sourceArgument,
+                        targetArgument,
+                        currentGenericSymbol,
+                        argumentIndex,
+                        polarity,
+                        depth + 1,
+                        ref allowed,
+                        ref hasOccurrence))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (source is UnionType || target is UnionType)
+        {
+            return false;
+        }
+
         if (source is FunctionType sourceFunction && target is FunctionType targetFunction)
         {
             if (sourceFunction.TypeParameters.Count != 0 ||
@@ -8999,10 +9119,6 @@ public static class TypeRelations
                     : polarity == VariancePolarity.Negative
                         ? VariancePolarity.Positive
                         : VariancePolarity.Bivariant;
-                if (polarity == VariancePolarity.Bivariant)
-                {
-                    return false;
-                }
             }
 
             for (var i = 0; i < sourceFunction.Parameters.Count; i++)
@@ -9099,31 +9215,72 @@ public static class TypeRelations
 
         if (source is ObjectType sourceObject && target is ObjectType targetObject)
         {
-            if (ReferenceEquals(sourceObject.GenericSymbol, currentGenericSymbol) &&
-                ReferenceEquals(targetObject.GenericSymbol, currentGenericSymbol) &&
-                sourceObject.GenericArguments is { } sourceGenericArguments &&
-                targetObject.GenericArguments is { } targetGenericArguments &&
-                argumentIndex < sourceGenericArguments.Count &&
-                argumentIndex < targetGenericArguments.Count &&
-                MatchesVarianceArgument(sourceGenericArguments[argumentIndex], sourceArgument) &&
-                MatchesVarianceArgument(targetGenericArguments[argumentIndex], targetArgument))
+            if (sourceObject.GenericSymbol is { } sourceGenericSymbol &&
+                targetObject.GenericSymbol is { } targetGenericSymbol &&
+                ReferenceEquals(sourceGenericSymbol, targetGenericSymbol))
             {
-                hasOccurrence = true;
-                allowed &= polarity switch
+                if (ReferenceEquals(sourceGenericSymbol, currentGenericSymbol))
                 {
-                    VariancePolarity.Positive => InferredVariance.Covariant,
-                    VariancePolarity.Negative => InferredVariance.Contravariant,
-                    VariancePolarity.Bivariant => InferredVariance.Bivariant,
-                    _ => InferredVariance.Unknown,
-                };
+                    if (sourceObject.GenericArguments is { } recursiveSourceArguments &&
+                        targetObject.GenericArguments is { } recursiveTargetArguments &&
+                        argumentIndex < recursiveSourceArguments.Count &&
+                        argumentIndex < recursiveTargetArguments.Count &&
+                        MatchesVarianceArgument(recursiveSourceArguments[argumentIndex], sourceArgument) &&
+                        MatchesVarianceArgument(recursiveTargetArguments[argumentIndex], targetArgument))
+                    {
+                        hasOccurrence = true;
+                        allowed &= polarity switch
+                        {
+                            VariancePolarity.Positive => InferredVariance.Covariant,
+                            VariancePolarity.Negative => InferredVariance.Contravariant,
+                            VariancePolarity.Bivariant => InferredVariance.Bivariant,
+                            _ => InferredVariance.Unknown,
+                        };
+                    }
+
+                    return true;
+                }
+
+                var sourceNestedArguments = sourceObject.GenericArguments ??
+                    sourceObject.TypeArguments?.Values.ToArray();
+                var targetNestedArguments = targetObject.GenericArguments ??
+                    targetObject.TypeArguments?.Values.ToArray();
+                if (sourceNestedArguments is null || targetNestedArguments is null ||
+                    sourceNestedArguments.Count != targetNestedArguments.Count)
+                {
+                    return false;
+                }
+
+                for (var i = 0; i < sourceNestedArguments.Count; i++)
+                {
+                    if (!TryCollectVarianceOccurrences(
+                            sourceNestedArguments[i],
+                            targetNestedArguments[i],
+                            sourceArgument,
+                            targetArgument,
+                            currentGenericSymbol,
+                            argumentIndex,
+                            polarity,
+                            depth + 1,
+                            ref allowed,
+                            ref hasOccurrence))
+                    {
+                        return false;
+                    }
+                }
+
                 return true;
             }
 
-            return false;
+            // Both sides are object types from unrelated generic symbols (for example a
+            // tuple's value element reached while measuring the key parameter). Treat
+            // such subtrees as neutral rather than aborting variance inference.
+            return true;
         }
 
         if (source is ObjectType || target is ObjectType)
         {
+            // One side is a non-object type and cannot carry the measured variance.
             return false;
         }
 

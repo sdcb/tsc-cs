@@ -2680,6 +2680,52 @@ public sealed partial class Checker
             tuple.RestElements is null ? null : tuple.RestElements.Skip(restOffset).ToArray());
     }
 
+    // Provenance: pinned typescript-go internal/checker/relater.go getRestTypeAtPosition and
+    // internal/checker/checker.go getContextuallyTypedParameterType. A contextually typed rest
+    // parameter receives the tuple of the contextual signature's remaining parameters (with
+    // required/optional markers), or its effective rest array when the contextual signature is
+    // already variadic.
+    private static ParameterType CreateContextualRestParameter(
+        FunctionType signature,
+        int position,
+        string name)
+    {
+        var parameterCount = GetSignatureParameterCount(signature);
+        var minArgumentCount = GetSignatureMinArgumentCount(signature);
+        if (HasEffectiveRestParameter(signature) && position >= parameterCount - 1)
+        {
+            if (position == parameterCount - 1)
+            {
+                return new ParameterType(name, signature.Parameters[^1].Type, isOptional: false, isRest: true);
+            }
+
+            var restElementType = TryGetSignatureParameterTypeAtPosition(signature, position) ?? PrimitiveType.Any;
+            return new ParameterType(name, new ArrayType(restElementType), isOptional: false, isRest: true);
+        }
+
+        var length = parameterCount - position;
+        if (length <= 0)
+        {
+            return new ParameterType(name, new TupleType([]), isOptional: false, isRest: true);
+        }
+
+        var elementTypes = new TsType[length];
+        var optionalElements = new bool[length];
+        var hasOptional = false;
+        for (var i = 0; i < length; i++)
+        {
+            elementTypes[i] = TryGetSignatureParameterTypeAtPosition(signature, position + i) ?? PrimitiveType.Any;
+            optionalElements[i] = position + i >= minArgumentCount;
+            hasOptional |= optionalElements[i];
+        }
+
+        return new ParameterType(
+            name,
+            new TupleType(elementTypes, optionalElements: hasOptional ? optionalElements : null),
+            isOptional: false,
+            isRest: true);
+    }
+
     // Provenance: ported from internal/checker/checker.go at the pinned typescript-go
     // commit 89d5d5b2849a0db0957065889ca58536fa6d2e4a. Object-literal methods historically
     // only consulted the single-signature FindContextualSignature path; overloaded callable

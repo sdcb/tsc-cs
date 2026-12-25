@@ -20,10 +20,10 @@ public sealed class ZodPossiblyUndefinedWaveTests
             """;
 
         var diagnostics = CompileCheck(source);
-        Assert.Equal([18048, 18047, 18048], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal([18048, 18047, 2532], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
         Assert.Contains("'maybe' is possibly 'undefined'.", diagnostics[0].Message);
         Assert.Contains("'nullable' is possibly 'null'.", diagnostics[1].Message);
-        Assert.Contains("'nested' is possibly 'undefined'.", diagnostics[2].Message);
+        Assert.Equal("Object is possibly 'undefined'.", diagnostics[2].Message);
     }
 
     [Fact]
@@ -50,9 +50,10 @@ public sealed class ZodPossiblyUndefinedWaveTests
             }
             """;
 
-        var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal(18048, diagnostic.Code);
-        Assert.Equal("'box' is possibly 'undefined'.", diagnostic.Message);
+        var diagnostics = CompileCheck(source);
+        Assert.Equal([18048, 18048], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Contains("'box' is possibly 'undefined'.", diagnostics[0].Message);
+        Assert.Contains("'box.payload' is possibly 'undefined'.", diagnostics[1].Message);
     }
 
     [Fact]

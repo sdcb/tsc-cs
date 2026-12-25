@@ -3720,6 +3720,12 @@ internal sealed partial class ModuleBinder
             return;
         }
 
+        var rootBinder = this;
+        while (rootBinder._parentNamespaceBinder is not null)
+        {
+            rootBinder = rootBinder._parentNamespaceBinder;
+        }
+
         foreach (var nested in _nestedNamespaceBinders)
         {
             foreach (var pair in _module.Types)
@@ -3732,7 +3738,12 @@ internal sealed partial class ModuleBinder
                 nested._module.Values.TryAdd(pair.Key, pair.Value);
             }
 
-            nested._resolver.InheritOuterNamespaceScopes(_resolver);
+            if (nested.NamespacePath.Count >= 2 &&
+                !nested.NamespacePath.Any(static segment =>
+                    string.Equals(segment, "global", StringComparison.Ordinal)))
+            {
+                nested._resolver.InheritOuterNamespaceScopes(rootBinder._resolver);
+            }
 
             nested.PropagateOuterScopeToNestedNamespaces();
         }

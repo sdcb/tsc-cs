@@ -2422,6 +2422,16 @@ public sealed partial class Checker
                 : contextualParameters is not null && runtimeParameterIndex < contextualParameters.Count
                     ? contextualParameters[runtimeParameterIndex]
                     : null;
+            if (contextualType is not null &&
+                parameter.IsRest &&
+                runtimeParameterIndex == runtimeParameters.Count - 1)
+            {
+                contextualParameter = CreateContextualRestParameter(
+                    contextualType,
+                    runtimeParameterIndex,
+                    parameter.Name.Value);
+            }
+
             parameters[runtimeParameterIndex] = _resolver.ResolveParameterWithTypeQueryBindings(
                 parameter,
                 resolvedEnvironment,
@@ -5874,7 +5884,21 @@ public sealed partial class Checker
 
         return materialized is TupleType tuple && tuple.ElementTypes.Count > 0
             ? new UnionType(tuple.ElementTypes)
-            : materialized;
+            : ReportNonIterableSpread(spreadElement.Expression, materialized);
+    }
+
+    private TsType ReportNonIterableSpread(ExpressionSyntax expression, TsType rawSpreadType)
+    {
+        var spreadType = TypeRelations.Materialize(rawSpreadType);
+        if (spreadType is ErrorType || spreadType.IsNever)
+        {
+            return ErrorType.Instance;
+        }
+
+        // Provenance: pinned typescript-go checkIteratedTypeOrElementType reports
+        // TS2488 at the spread expression and substitutes errorType for downstream checks.
+        Report(expression.Span, 2488, DiagnosticMessages.Format(2488, spreadType.DisplayName));
+        return ErrorType.Instance;
     }
 
     private TsType ResolveIdentifier(IdentifierExpressionSyntax identifier)
@@ -5974,7 +5998,7 @@ public sealed partial class Checker
             return ErrorType.Instance;
         }
 
-        var missingNameCode = identifier.Value is "console" or "document" ? 2584 : 2304;
+        var missingNameCode = GetCannotFindNameDiagnosticCode(identifier.Value);
         var suggestion = missingNameCode == 2304 ? FindIdentifierSpellingSuggestion(identifier.Value) : null;
         if (suggestion is not null)
         {
@@ -5986,6 +6010,24 @@ public sealed partial class Checker
         }
 
         return ErrorType.Instance;
+    }
+
+    private int GetCannotFindNameDiagnosticCode(string name)
+    {
+        if (name is "console" or "document")
+        {
+            return 2584;
+        }
+
+        if (name is "process" or "require" or "Buffer" or "module" or "NodeJS")
+        {
+            // Provenance: pinned typescript-go getCannotFindNameDiagnosticForName.
+            // Omitted `types` means wildcard resolution can discover @types/node, while an
+            // explicit `types` list needs `node` added before that lookup can succeed.
+            return Options?.HasExplicitTypes == false ? 2580 : 2591;
+        }
+
+        return 2304;
     }
 
     private string? FindIdentifierSpellingSuggestion(string name)
@@ -8021,15 +8063,21 @@ public sealed partial class Checker
 
         if (!TryReportNullishLiteralOperand(operand))
         {
-            var displayName = GetExpressionDisplayName(operand);
-            if (!NoUncheckedIndexedAccess)
+            if (TryGetEntityNameDisplay(operand, out var entityName, includeOptional: true) &&
+                entityName.Length < 100)
             {
-                var code = hasUndefined && hasNull ? 18049 : hasUndefined ? 18048 : 18047;
-                Report(operand.Span, code, DiagnosticMessages.Format(code, displayName));
+                var code = hasUndefined
+                    ? hasNull ? 18049 : 18048
+                    : 18047;
+                Report(operand.Span, code, DiagnosticMessages.Format(code, entityName));
             }
             else
             {
-                ReportPossiblyNullishAccess(operand, operand.Span, hasUndefined, hasNull, displayName);
+                ReportPossiblyNullishAccess(
+                    operand,
+                    operand.Span,
+                    hasUndefined,
+                    hasNull);
             }
         }
 
@@ -8047,6 +8095,15 @@ public sealed partial class Checker
         var left = contextualType is null
             ? CheckExpression(nodes[^1].Left)
             : CheckExpressionWithContextPropagated(nodes[^1].Left, contextualType).Type;
+        if (IsUnassignedIdentifierOperand(nodes[^1].Left))
+        {
+            // A typed but definitely-unassigned local still evaluates as `undefined` at
+            // runtime. Preserve that falsy branch type while checking treating it as truthy
+            // inside the short-circuit branch. Provenance: pinned typescript-go flow analysis
+            // starts an uninitialized local with an optional initial flow type.
+            left = AddOptionalUndefined(left);
+        }
+
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             left = CheckLogicalAndWithLeft(nodes[i], left, i == 0 ? contextualType : null);
@@ -8105,6 +8162,11 @@ public sealed partial class Checker
         var left = contextualType is null
             ? CheckExpression(nodes[^1].Left)
             : CheckExpressionWithContextPropagated(nodes[^1].Left, contextualType).Type;
+        if (IsUnassignedIdentifierOperand(nodes[^1].Left))
+        {
+            left = AddOptionalUndefined(left);
+        }
+
         for (var i = nodes.Count - 1; i >= 0; i--)
         {
             left = CheckLogicalOrWithLeft(nodes[i], left, i == 0 ? contextualType : null);
@@ -8273,6 +8335,16 @@ public sealed partial class Checker
     // so NarrowTypeForTruthy alone cannot distinguish it from a conditional that may be nullish.
     private static bool IsDefinitelyTruthyLogicalOperand(TsType rawType) =>
         (TypeFlagsClassifier.GetFlags(rawType) & TypeFlags.Object) != 0;
+
+    private bool IsUnassignedIdentifierOperand(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        return expression is IdentifierExpressionSyntax identifier &&
+            TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+            _flow.Assigned.TryGetValue(symbol, out var assigned) &&
+            !assigned &&
+            !IsBenignUnassigned(symbol);
+    }
 
     private static List<BinaryExpressionSyntax> CollectLeftAssociativeBinaryChain(
         BinaryExpressionSyntax expression,
@@ -8849,7 +8921,7 @@ public sealed partial class Checker
                     ? spreadType
                     : TryGetIterableElementType(spreadType, out var spreadElement)
                         ? spreadElement
-                        : spreadType];
+                        : ReportNonIterableSpread(spreadArgument.Expression, spreadType)];
                 inferredTypeArguments = new Dictionary<object, TsType>(ReferenceEqualityComparer.Instance);
             }
         }
@@ -8906,7 +8978,7 @@ public sealed partial class Checker
             (argumentTypes, inferredTypeArguments) = CheckArgumentsWithContext(callee, call.Arguments, explicitTypeArguments, contextualReturnType, isNew: false);
         }
 
-        var mismatchCode = IsImportedCallee(call.Expression) ? 2322 : 2345;
+        var mismatchCode = 2345;
         var invocationType = CheckInvocation(
             callee,
             call.Span,
@@ -9347,7 +9419,25 @@ public sealed partial class Checker
                                 CreateContextualFallbackMapping(mapping, typeParameters))),
                         })
                         .ToArray();
-                    parameterType = new FunctionType(contextualParameters, PrimitiveType.Any);
+                    // Return-context inference is provisional while arguments are checked. Use
+                    // those provisional bindings as the callback return context so fresh string
+                    // and object literals retain literal types; unmapped return variables fall
+                    // back to `any` as before. Provenance: pinned typescript-go
+                    // instantiateContextualType applies inferenceContext.returnMapper here.
+                    var returnContextMapping = new Dictionary<object, TsType>(
+                        mapping,
+                        ReferenceEqualityComparer.Instance);
+                    foreach (var typeParameter in typeParameters)
+                    {
+                        if (!returnContextMapping.ContainsKey(typeParameter.Identity))
+                        {
+                            returnContextMapping[typeParameter.Identity] = PrimitiveType.Any;
+                        }
+                    }
+
+                    var contextualReturn = TypeRelations.Materialize(
+                        TypeRelations.Substitute(functionContext.ReturnType, returnContextMapping));
+                    parameterType = new FunctionType(contextualParameters, contextualReturn);
                 }
                 else if (UnwrapParentheses(arguments[i]) is ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
                 {
@@ -10084,6 +10174,16 @@ public sealed partial class Checker
 
         var materializedParameterType = TypeRelations.Materialize(parameterType);
         var parameterIsFunction = materializedParameterType is FunctionType;
+        var hasFunctionReturnProvisional = materializedParameterType is FunctionType parameterFunctionType &&
+            hasInferentialFunction &&
+            mapping.Any(pair =>
+                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(pair.Value, provisional) &&
+                ContainsAnyTypeParameterIdentityCore(
+                    parameterFunctionType.ReturnType,
+                    identity => ReferenceEquals(identity, pair.Key),
+                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                    0));
         var parameterIsDirectTypeParameter = materializedParameterType is TypeParameterType;
         var directParameterIdentity = materializedParameterType is TypeParameterType directSignatureParameter
             ? directSignatureParameter.Identity
@@ -10149,8 +10249,7 @@ public sealed partial class Checker
             argumentIsContextIndependent &&
             !argumentIsNestedCall &&
             !argumentIsTypeParameter &&
-            !IsFunctionTypedInferenceCandidate(argumentType) &&
-            !TypeOperations.ContainsUnresolved(argumentType);
+            !IsFunctionTypedInferenceCandidate(argumentType);
         var hasOpenContextIndependentArgumentProvisional =
             canReplaceOpenContextIndependentProvisional &&
             mapping.Any(pair =>
@@ -10171,7 +10270,7 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional && !hasFunctionReturnProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -10194,7 +10293,11 @@ public sealed partial class Checker
             argumentMapping,
             typeParameters,
             constraintRejected: constraintRejected,
-            deferWidening: hasClosedContextIndependentArgumentProvisional);
+            // Function-return inference is not a top-level type-parameter occurrence in
+            // the parameter signature, so fresh literal results (for example `() => "a"`)
+            // stay literal. Provenance: pinned typescript-go inference.go
+            // InferenceState.topLevel / getCovariantInference.
+            deferWidening: hasClosedContextIndependentArgumentProvisional || parameterIsFunction);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -10245,7 +10348,14 @@ public sealed partial class Checker
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional)
+                var replaceFunctionReturnProvisional = hasFunctionReturnProvisional &&
+                    materializedParameterType is FunctionType functionReturnType &&
+                    ContainsAnyTypeParameterIdentityCore(
+                        functionReturnType.ReturnType,
+                        identity => ReferenceEquals(identity, pair.Key),
+                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+                        0);
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional || replaceFunctionReturnProvisional)
                 {
                     var replacement = pair.Value;
                     if ((replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional) &&
@@ -11512,6 +11622,21 @@ public sealed partial class Checker
                     return CheckInvocation(callables[0], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType);
                 }
 
+                if (callables.Length == union.Types.Count &&
+                    isNew == false &&
+                    TryCombineUnionCallableSignatures(callables, out var combinedCallable))
+                {
+                    return InvokeFunction(
+                        combinedCallable,
+                        callSpan,
+                        calleeSpan,
+                        argumentExpressions,
+                        argumentTypes,
+                        explicitTypeArguments,
+                        inferredTypeArguments,
+                        mismatchCode);
+                }
+
                 return new UnionType(callables.Select(type => CheckInvocation(type, callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode, isNew, contextualReturnType)));
             default:
                 if (isTypeParameterCallee && !isNew && !HasCallSignatures(callee))
@@ -11530,6 +11655,45 @@ public sealed partial class Checker
 
                 return PrimitiveType.Any;
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go getUnionSignatures and
+    // combineUnionOrIntersectionMemberSignatures. When every callable constituent contributes a
+    // single non-generic signature, the union is callable through one combined signature whose
+    // parameter types are intersections and whose return type is the union of returns. This
+    // keeps differing arities/optionality compatible (for example `() => void | (x: T) => R`)
+    // without weakening argument or return checking.
+    private static bool TryCombineUnionCallableSignatures(
+        IReadOnlyList<TsType> callables,
+        out FunctionType combined)
+    {
+        combined = null!;
+        if (callables.Count < 2)
+        {
+            return false;
+        }
+
+        FunctionType? result = null;
+        foreach (var callable in callables)
+        {
+            var signature = TypeRelations.Materialize(callable) switch
+            {
+                FunctionType function => function,
+                ObjectType { CallSignatures.Count: 1 } callableObject => callableObject.CallSignatures[0],
+                _ => null,
+            };
+            if (signature is null || signature.TypeParameters.Count > 0)
+            {
+                return false;
+            }
+
+            result = result is null
+                ? signature
+                : CombineUnionOrIntersectionMemberSignatures(result, signature, isUnion: true);
+        }
+
+        combined = result!;
+        return true;
     }
 
     private bool IsUntypedFunctionCall(TsType funcType, TsType apparentFuncType)
@@ -11878,11 +12042,57 @@ public sealed partial class Checker
             {
                 var returnType = SubstituteFunctionResultType(failureCandidate.ReturnType, mapping);
                 ReportLastOverloadFailure(substitutedParameters, argumentTypes, argumentExpressions);
+
+                // Provenance: pinned typescript-go getCandidateForOverloadFailure ->
+                // pickLongestCandidateSignature. Diagnostics name the last failing overload, but
+                // the expression type comes from the first overload whose parameter count can
+                // accept the arguments (or the longest candidate when none can).
+                var resultCandidate = PickOverloadFailureCandidate(signatures, argumentTypes.Count);
+                if (!ReferenceEquals(resultCandidate, failureCandidate) &&
+                    TryMatchSignature(
+                        resultCandidate.TypeParameters,
+                        resultCandidate.Parameters,
+                        argumentTypes,
+                        explicitTypeArguments,
+                        inferredTypeArguments,
+                        out var resultMapping,
+                        out _,
+                        resultCandidate.ReturnType,
+                        contextualReturnType))
+                {
+                    return SubstituteFunctionResultType(resultCandidate.ReturnType, resultMapping);
+                }
+
                 return returnType;
             }
         }
 
         return InvokeFunction(signatures[^1], callSpan, calleeSpan, argumentExpressions, argumentTypes, explicitTypeArguments, inferredTypeArguments, mismatchCode);
+    }
+
+    private static FunctionType PickOverloadFailureCandidate(
+        IReadOnlyList<FunctionType> signatures,
+        int argumentCount)
+    {
+        var maxParameterCount = -1;
+        var maxParameterIndex = 0;
+        for (var i = 0; i < signatures.Count; i++)
+        {
+            var signature = signatures[i];
+            if (signature.Parameters.Any(static parameter => parameter.IsRest) ||
+                signature.Parameters.Count >= argumentCount)
+            {
+                return signature;
+            }
+
+            if (signature.Parameters.Count > maxParameterCount)
+            {
+                maxParameterCount = signature.Parameters.Count;
+                maxParameterIndex = i;
+            }
+        }
+
+        return signatures[maxParameterIndex];
     }
 
     private void ReportLastOverloadFailure(
@@ -13068,6 +13278,21 @@ public sealed partial class Checker
             PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } => true,
             ArrayType { IsReadonly: false } => true,
             ObjectType { Name: { } name } when BaseGenericName(name) == "Array" => true,
+            ObjectType obj when
+                obj.CallSignatures.Count == 0 &&
+                obj.ConstructSignatures.Count == 0 &&
+                obj.Properties.Count == 0 &&
+                obj.IndexSignatures.Count > 0 &&
+                obj.IndexSignatures.All(signature =>
+                    IsSimpleClosedConstraintType(signature.KeyType) &&
+                    IsSimpleClosedConstraintType(signature.ValueType)) => true,
+            ObjectType obj when
+                obj.Name is null &&
+                obj.CallSignatures.Count == 0 &&
+                obj.ConstructSignatures.Count == 0 &&
+                obj.IndexSignatures.Count == 0 &&
+                obj.Properties.Count > 0 &&
+                obj.Properties.All(static property => IsSimpleClosedConstraintType(property.Type)) => true,
             UnionType union => union.Types.All(static member =>
                 member is LiteralType ||
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } ||
@@ -13078,6 +13303,48 @@ public sealed partial class Checker
             IntersectionType intersection => intersection.Types.Any(static member =>
                 member is LiteralType ||
                 member is PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" }),
+            _ => false,
+        };
+    }
+
+    private static bool IsSimpleClosedConstraintType(TsType rawType, int depth = 0)
+    {
+        if (depth > 6)
+        {
+            return false;
+        }
+
+        if (rawType is DeferredType or TypeParameterType)
+        {
+            return false;
+        }
+
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            PrimitiveType or LiteralType or EnumType => true,
+            ObjectType obj when
+                obj.CallSignatures.Count == 0 &&
+                obj.ConstructSignatures.Count == 0 &&
+                obj.Properties.Count == 0 &&
+                obj.IndexSignatures.Count > 0 &&
+                obj.IndexSignatures.All(signature =>
+                    IsSimpleClosedConstraintType(signature.KeyType, depth + 1) &&
+                    IsSimpleClosedConstraintType(signature.ValueType, depth + 1)) => true,
+            // A named, non-generic object (such as the bundled `Function` interface) is
+            // concrete at the constraint boundary. Do not walk its recursive members here;
+            // this predicate runs in hot inference paths and must stay shallow.
+            ObjectType { Name: not null } obj =>
+                (obj.TypeArguments is null or { Count: 0 }) &&
+                (obj.GenericArguments is null or { Count: 0 }),
+            ObjectType { Name: null } obj =>
+                (obj.TypeArguments is null or { Count: 0 }) &&
+                (obj.GenericArguments is null or { Count: 0 }) &&
+                obj.Properties.Count > 0 &&
+                obj.Properties.All(property => IsSimpleClosedConstraintType(property.Type, depth + 1)),
+            UnionType union => union.Types.All(member => IsSimpleClosedConstraintType(member, depth + 1)),
+            IntersectionType intersection => intersection.Types.All(member => IsSimpleClosedConstraintType(member, depth + 1)),
+            ArrayType array => IsSimpleClosedConstraintType(array.ElementType, depth + 1),
             _ => false,
         };
     }
@@ -17634,6 +17901,12 @@ public sealed partial class Checker
             {
                 contextualError = ValidateObjectLiteralArgument(literal, sourceObject, targetObject);
                 hadError |= contextualError;
+                if (contextualError)
+                {
+                    // Provenance: isSignatureApplicable checks arguments in order and
+                    // stops at the first argument that fails the relation.
+                    return false;
+                }
             }
 
             var acceptsOptionalUndefined = AcceptsOptionalUndefinedArgument(parameter, argumentTypes[i], target);
@@ -17659,6 +17932,10 @@ public sealed partial class Checker
                         mismatchCode,
                         argumentExpressions[i]);
                 }
+
+                // Provenance: pinned typescript-go isSignatureApplicable
+                // returns false as soon as an argument fails its parameter relation.
+                return false;
             }
         }
 
@@ -18752,7 +19029,8 @@ public sealed partial class Checker
             access.Name.Span,
             access.Expression.Span,
             GetExpressionDisplayName(access.Expression),
-            access.Expression);
+            access.Expression,
+            suppressNullishReceiverReport: IsOptionalChainParticipant(access));
         if (TryGetExpandedClassMethodOverloads(expressionType, access.Name.Value, out var classOverloads))
         {
             propertyType = classOverloads;
@@ -18836,7 +19114,8 @@ public sealed partial class Checker
         TextSpan expressionSpan,
         string targetDisplayName,
         ExpressionSyntax expressionSyntax,
-        bool includeIndexSignatureUndefined = true)
+        bool includeIndexSignatureUndefined = true,
+        bool suppressNullishReceiverReport = false)
     {
         var type = TypeRelations.Materialize(rawType);
         if (type.IsAny || ContainsAnyType(type) ||
@@ -18848,15 +19127,14 @@ public sealed partial class Checker
 
         if (type is PrimitiveType { DisplayName: "null" or "undefined" } nullish)
         {
-            if (StrictNullChecks)
+            if (StrictNullChecks && !suppressNullishReceiverReport)
             {
                 var isUndefined = nullish.DisplayName == "undefined";
                 ReportPossiblyNullishAccess(
                     expressionSyntax,
                     expressionSpan,
                     hasUndefined: isUndefined,
-                    hasNull: !isUndefined,
-                    targetDisplayName);
+                    hasNull: !isUndefined);
             }
 
             return ErrorType.Instance;
@@ -18871,7 +19149,8 @@ public sealed partial class Checker
                 expressionSpan,
                 targetDisplayName,
                 expressionSyntax,
-                includeIndexSignatureUndefined);
+                includeIndexSignatureUndefined,
+                suppressNullishReceiverReport);
         }
 
         if (type is TypeParameterType { Constraint: not null } parameterType)
@@ -18886,7 +19165,8 @@ public sealed partial class Checker
                     expressionSpan,
                     targetDisplayName,
                     expressionSyntax,
-                    includeIndexSignatureUndefined);
+                    includeIndexSignatureUndefined,
+                    suppressNullishReceiverReport);
             }
         }
 
@@ -18909,7 +19189,8 @@ public sealed partial class Checker
         TextSpan expressionSpan,
         string targetDisplayName,
         ExpressionSyntax expressionSyntax,
-        bool includeIndexSignatureUndefined)
+        bool includeIndexSignatureUndefined,
+        bool suppressNullishReceiverReport)
     {
         if (union.Types.Any(static member => ContainsAnyType(member)))
         {
@@ -18920,28 +19201,26 @@ public sealed partial class Checker
         var nonNullishMembers = union.Types.Where(static member => member is not PrimitiveType { DisplayName: "null" or "undefined" }).ToArray();
         if (nonNullishMembers.Length == 0)
         {
-            if (StrictNullChecks)
+            if (StrictNullChecks && !suppressNullishReceiverReport)
             {
                 ReportPossiblyNullishAccess(
                     expressionSyntax,
                     expressionSpan,
                     nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }),
-                    nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }),
-                    targetDisplayName);
+                    nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }));
             }
 
             return ErrorType.Instance;
         }
 
         var nullishReported = false;
-        if (NoUncheckedIndexedAccess && StrictNullChecks && nullishMembers.Length > 0)
+        if (StrictNullChecks && nullishMembers.Length > 0 && !suppressNullishReceiverReport)
         {
             ReportPossiblyNullishAccess(
                 expressionSyntax,
                 expressionSpan,
                 nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }),
-                nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }),
-                targetDisplayName);
+                nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "null" }));
             nullishReported = true;
         }
 
@@ -18952,13 +19231,6 @@ public sealed partial class Checker
             .GetPropertyOfUnionOrIntersectionType(effectiveUnion, propertyName);
         if (resolvedProperty is not null)
         {
-            if (!nullishReported && StrictNullChecks && nullishMembers.Length > 0)
-            {
-                var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
-                Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
-                return ErrorType.Instance;
-            }
-
             return GetResolvedPropertyReadType(resolvedProperty);
         }
 
@@ -18968,7 +19240,7 @@ public sealed partial class Checker
         // union has no common non-public declaration.
         if (nonNullishMembers.Any(member => HasNonPublicPropertyDeclaration(member, propertyName)))
         {
-            var nonPublicOwner = nullishReported ? effectiveUnion : union;
+            var nonPublicOwner = nullishReported || nullishMembers.Length > 0 ? effectiveUnion : union;
             Report(nameSpan, 2339, DiagnosticMessages.Format(2339, propertyName, nonPublicOwner.DisplayName));
             return ErrorType.Instance;
         }
@@ -18988,16 +19260,9 @@ public sealed partial class Checker
             propertyTypes.Add(WithResolvedDeclaredDefaults(TypeRelations.SubstituteThis(memberPropertyType, member), member));
         }
 
-        if (missingMembers.Count == 0 && !nullishReported && StrictNullChecks && nullishMembers.Length > 0)
-        {
-            var code = nullishMembers.Any(static member => member is PrimitiveType { DisplayName: "undefined" }) ? 18048 : 18047;
-            Report(expressionSpan, code, DiagnosticMessages.Format(code, targetDisplayName));
-            return ErrorType.Instance;
-        }
-
         if (missingMembers.Count > 0)
         {
-            var missingOwner = nullishReported ? effectiveUnion : union;
+            var missingOwner = nullishReported || nullishMembers.Length > 0 ? effectiveUnion : union;
             var message = DiagnosticMessages.Format(2339, propertyName, missingOwner.DisplayName);
             message += "\n  " + DiagnosticMessages.Format(2339, propertyName, missingMembers[0].DisplayName);
 
@@ -19207,21 +19472,13 @@ public sealed partial class Checker
     // Provenance: pinned typescript-go internal/checker/checker.go
     // reportObjectPossiblyNullOrUndefinedError: entity-name expressions report the full
     // dotted name with TS18047/18048/18049, while other expressions report the object form
-    // TS2531/2532/2533. Existing non-option diagnostics keep their original formatting.
+    // TS2531/2532/2533.
     private void ReportPossiblyNullishAccess(
         ExpressionSyntax? expression,
         TextSpan fallbackSpan,
         bool hasUndefined,
-        bool hasNull,
-        string legacyDisplayName)
+        bool hasNull)
     {
-        if (!NoUncheckedIndexedAccess)
-        {
-            var legacyCode = hasUndefined ? 18048 : 18047;
-            Report(fallbackSpan, legacyCode, DiagnosticMessages.Format(legacyCode, legacyDisplayName));
-            return;
-        }
-
         if (expression is not null &&
             TryGetEntityNameDisplay(expression, out var entityName) &&
             entityName.Length < 100)
@@ -19239,7 +19496,10 @@ public sealed partial class Checker
         Report(fallbackSpan, objectCode, DiagnosticMessages.Format(objectCode));
     }
 
-    private static bool TryGetEntityNameDisplay(ExpressionSyntax expression, out string display)
+    private static bool TryGetEntityNameDisplay(
+        ExpressionSyntax expression,
+        out string display,
+        bool includeOptional = false)
     {
         switch (expression)
         {
@@ -19247,7 +19507,12 @@ public sealed partial class Checker
                 display = identifier.Value;
                 return true;
             case PropertyAccessExpressionSyntax access:
-                if (TryGetEntityNameDisplay(access.Expression, out var prefix))
+                if (!includeOptional && access.IsOptional)
+                {
+                    break;
+                }
+
+                if (TryGetEntityNameDisplay(access.Expression, out var prefix, includeOptional))
                 {
                     display = prefix + "." + access.Name.Value;
                     return true;
@@ -20552,15 +20817,13 @@ public sealed partial class Checker
 
         if (StrictNullChecks && TryGetPossiblyNullishAccessFacts(expressionType, out var hasUndefined, out var hasNull))
         {
-            ReportPossiblyNullishAccess(
-                access.Expression,
-                access.Expression.Span,
-                hasUndefined,
-                hasNull,
-                GetExpressionDisplayName(access.Expression));
-            if (!NoUncheckedIndexedAccess)
+            if (!IsOptionalChainParticipant(access))
             {
-                return ErrorType.Instance;
+                ReportPossiblyNullishAccess(
+                    access.Expression,
+                    access.Expression.Span,
+                    hasUndefined,
+                    hasNull);
             }
 
             expressionType = RemoveNullish(expressionType);
@@ -22498,7 +22761,9 @@ public sealed partial class Checker
             {
                 var parameter = arrow.Parameters[i];
                 var hasContextualParameter =
-                    contextualType is not null && i < contextualType.Parameters.Count ||
+                    contextualType is not null &&
+                    (i < contextualType.Parameters.Count ||
+                     parameter.IsRest && i == arrow.Parameters.Count - 1) ||
                     contextualParameters is not null && i < contextualParameters.Count;
                 if (parameter.Type is null && parameter.Initializer is null && !hasContextualParameter && parameter.Name is IdentifierNameSyntax parameterName)
                 {
@@ -22516,6 +22781,16 @@ public sealed partial class Checker
                 : contextualParameters is not null && i < contextualParameters.Count
                     ? contextualParameters[i]
                     : null;
+            if (contextualType is not null &&
+                arrow.Parameters[i].IsRest &&
+                i == arrow.Parameters.Count - 1)
+            {
+                contextualParameter = CreateContextualRestParameter(
+                    contextualType,
+                    i,
+                    arrow.Parameters[i].Name.Value);
+            }
+
             parameters[i] = _resolver.ResolveParameterWithTypeQueryBindings(
                 arrow.Parameters[i],
                 environment,
@@ -22569,6 +22844,15 @@ public sealed partial class Checker
                     : contextualParameters is not null && i < contextualParameters.Count
                         ? contextualParameters[i]
                         : null;
+                if (contextualType is not null &&
+                    arrow.Parameters[i].IsRest &&
+                    i == arrow.Parameters.Count - 1)
+                {
+                    contextualParameter = CreateContextualRestParameter(
+                        contextualType,
+                        i,
+                        arrow.Parameters[i].Name.Value);
+                }
                 var parameterType = ResolveFunctionBodyParameterType(
                     arrow.Parameters[i],
                     parameters[i],

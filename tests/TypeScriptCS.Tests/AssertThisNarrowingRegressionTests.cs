@@ -74,7 +74,7 @@ public sealed class AssertThisNarrowingRegressionTests
             """);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((27, 18048, "'provider' is possibly 'undefined'."),
+        Assert.Equal((27, 2532, "Object is possibly 'undefined'."),
             (diagnostic.Line, diagnostic.Code, diagnostic.Message));
     }
 
@@ -104,7 +104,7 @@ public sealed class AssertThisNarrowingRegressionTests
             """);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((17, 18048), (diagnostic.Line, diagnostic.Code));
+        Assert.Equal((17, 2532), (diagnostic.Line, diagnostic.Code));
     }
 
     [Fact]
@@ -131,7 +131,7 @@ public sealed class AssertThisNarrowingRegressionTests
             """);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((14, 18048), (diagnostic.Line, diagnostic.Code));
+        Assert.Equal((14, 2532), (diagnostic.Line, diagnostic.Code));
     }
 
     [Fact]
@@ -157,7 +157,7 @@ public sealed class AssertThisNarrowingRegressionTests
             """);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal(18048, diagnostic.Code);
+        Assert.Equal(2532, diagnostic.Code);
     }
 
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source)

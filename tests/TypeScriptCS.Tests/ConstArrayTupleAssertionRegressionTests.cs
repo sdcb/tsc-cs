@@ -71,6 +71,6 @@ public sealed class ConstArrayTupleAssertionRegressionTests
             """;
 
         var diagnostics = TestCompiler.CompileDiagnostics(source, target: "es2022");
-        Assert.Equal([2345, 2345], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal([2345], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
     }
 }

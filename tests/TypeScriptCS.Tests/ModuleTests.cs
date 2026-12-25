@@ -774,8 +774,8 @@ public sealed class ModuleTests
         var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
 
         var diagnostic = Assert.Single(result.Diagnostics);
-        Assert.Equal(2322, diagnostic.Code);
-        Assert.Contains("not assignable to type 'number'", diagnostic.Message);
+        Assert.Equal(2345, diagnostic.Code);
+        Assert.Contains("is not assignable to parameter of type 'number'", diagnostic.Message);
     }
 
     [Fact]

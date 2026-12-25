@@ -32,7 +32,7 @@ public sealed class EitherOptionUnionAccessRegressionTests
 
         var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source));
         Assert.Equal(2339, diagnostic.Code);
-        Assert.Contains("Property 'missing' does not exist on type 'EitherOption<{ first: string; second: number; }> | undefined'.", diagnostic.Message);
+        Assert.Contains("Property 'missing' does not exist on type 'EitherOption<{ first: string; second: number; }>'.", diagnostic.Message);
     }
 }
 

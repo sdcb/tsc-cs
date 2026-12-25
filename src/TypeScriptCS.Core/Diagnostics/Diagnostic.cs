@@ -83,23 +83,8 @@ public sealed class DiagnosticBag
             }
 
             var bytes = source.Bytes[start..end];
-            var position = 0;
-            while (position < bytes.Length && bytes[position] is (byte)' ' or (byte)'\t')
-            {
-                position++;
-            }
-
-            var isLineComment = position + 1 < bytes.Length && bytes[position] == '/' && bytes[position + 1] == '/';
-            var isBlockComment = position + 1 < bytes.Length && bytes[position] == '/' && bytes[position + 1] == '*';
-            if (!isLineComment && !isBlockComment)
-            {
-                continue;
-            }
-
-            var commentBytes = bytes[position..];
-            var ignoreIndex = commentBytes.IndexOf("@ts-ignore"u8);
-            var expectErrorIndex = commentBytes.IndexOf("@ts-expect-error"u8);
-            if (ignoreIndex < 0 && expectErrorIndex < 0)
+            var directiveBytes = GetDirectiveCommentBytes(bytes);
+            if (directiveBytes.Length == 0)
             {
                 continue;
             }
@@ -137,6 +122,81 @@ public sealed class DiagnosticBag
             }
         }
     }
+
+    private static ReadOnlySpan<byte> GetDirectiveCommentBytes(ReadOnlySpan<byte> bytes)
+    {
+        var firstNonWhitespace = 0;
+        while (firstNonWhitespace < bytes.Length && bytes[firstNonWhitespace] is (byte)' ' or (byte)'\t')
+        {
+            firstNonWhitespace++;
+        }
+
+        // Preserve block-comment directive support (including multi-line block comments whose
+        // opening line carries the directive).
+        if (firstNonWhitespace + 1 < bytes.Length &&
+            bytes[firstNonWhitespace] == '/' &&
+            bytes[firstNonWhitespace + 1] == '*')
+        {
+            return HasDirectiveMarker(bytes[firstNonWhitespace..])
+                ? bytes[firstNonWhitespace..]
+                : ReadOnlySpan<byte>.Empty;
+        }
+
+        // Line comments may follow code on the same line (for example `cond ? a : // @ts-expect-error`).
+        // Skip quoted strings and templates so directive-like text inside literals is ignored.
+        var inSingle = false;
+        var inDouble = false;
+        var inTemplate = false;
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            var current = bytes[i];
+            if (inSingle || inDouble || inTemplate)
+            {
+                if (current == (byte)'\\')
+                {
+                    i++;
+                    continue;
+                }
+
+                if (inSingle && current == (byte)'\'') inSingle = false;
+                else if (inDouble && current == (byte)'"') inDouble = false;
+                else if (inTemplate && current == (byte)'`') inTemplate = false;
+                continue;
+            }
+
+            if (current == (byte)'\'') inSingle = true;
+            else if (current == (byte)'"') inDouble = true;
+            else if (current == (byte)'`') inTemplate = true;
+            else if (current == (byte)'/' && i + 1 < bytes.Length && bytes[i + 1] == '/')
+            {
+                var comment = bytes[i..];
+                return HasDirectiveMarker(comment) ? comment : ReadOnlySpan<byte>.Empty;
+            }
+            else if (current == (byte)'/' && i + 1 < bytes.Length && bytes[i + 1] == '*')
+            {
+                var close = bytes[(i + 2)..].IndexOf("*/"u8);
+                if (close < 0)
+                {
+                    return ReadOnlySpan<byte>.Empty;
+                }
+
+                var end = i + 2 + close + 2;
+                var comment = bytes[i..end];
+                if (HasDirectiveMarker(comment))
+                {
+                    return comment;
+                }
+
+                i = end - 1;
+            }
+        }
+
+        return ReadOnlySpan<byte>.Empty;
+    }
+
+    private static bool HasDirectiveMarker(ReadOnlySpan<byte> commentBytes) =>
+        commentBytes.IndexOf("@ts-ignore"u8) >= 0 ||
+        commentBytes.IndexOf("@ts-expect-error"u8) >= 0;
 
     private static bool IsBlankOrCommentOnlyLine(SourceText source, int line)
     {

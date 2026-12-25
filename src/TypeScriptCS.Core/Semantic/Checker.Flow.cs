@@ -1231,8 +1231,8 @@ public sealed partial class Checker
     {
         merged.Conditions.RemoveAll(origin => !other.Conditions.Contains(origin));
         merged.UnionFilteredPaths.RemoveWhere(path => !other.UnionFilteredPaths.Contains(path));
-        MergeAssignedState(merged, other);
         MergeNarrowedState(merged, other);
+        MergeAssignedState(merged, other);
         MergeNarrowedPaths(merged, other);
     }
 
@@ -1280,10 +1280,55 @@ public sealed partial class Checker
             }
         }
 
+        foreach (var symbol in merged.Assigned.Keys.Concat(other.Assigned.Keys))
+        {
+            if (symbol.IsEvolvingAny &&
+                !narrowedSymbols.Any(existing => ReferenceEquals(existing, symbol)))
+            {
+                narrowedSymbols.Add(symbol);
+            }
+        }
+
         foreach (var symbol in narrowedSymbols)
         {
             var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
             var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
+            if (symbol.IsEvolvingAny)
+            {
+                // Provenance: pinned typescript-go flow analysis starts an uninitialized
+                // evolving-any binding at `undefined` (or `any` without strict null checks)
+                // and unions that initial type with assigned branch types. A branch assigned
+                // `any` has no narrowed entry because it equals the declared type, so inspect
+                // the pre-merge assigned map to distinguish it from a genuinely unassigned path.
+                TsType BranchType(FlowState state, bool hasNarrowed, TsType? narrowed)
+                {
+                    if (hasNarrowed)
+                    {
+                        return narrowed!;
+                    }
+
+                    if (state.Assigned.TryGetValue(symbol, out var assigned))
+                    {
+                        if (assigned)
+                        {
+                            return PrimitiveType.Any;
+                        }
+
+                        return StrictNullChecks ? PrimitiveType.Undefined : PrimitiveType.Any;
+                    }
+
+                    return symbol.Type;
+                }
+
+                var combined = new UnionType((IEnumerable<TsType>)new[]
+                {
+                    BranchType(merged, hasLeft, leftType),
+                    BranchType(other, hasRight, rightType),
+                });
+                merged.Narrowed[symbol] = combined;
+                continue;
+            }
+
             if (hasLeft && hasRight &&
                 leftType is ReducedIntersectionNeverType && ReferenceEquals(leftType, rightType))
             {
@@ -2164,6 +2209,13 @@ public sealed partial class Checker
                     ApplyEqualityNarrowing(state, binary, whenTrue);
                     return;
             }
+
+            // Relational and arithmetic binary expressions do not narrow their operands.
+            // In particular `value?.length > 0` leaves both the optional-chain receiver and
+            // the nullable property value un-narrowed, even when the comparison appears in a
+            // larger logical condition.
+            return;
+
         }
 
         if (TryApplyOptionalChainNarrowing(state, condition, whenTrue))

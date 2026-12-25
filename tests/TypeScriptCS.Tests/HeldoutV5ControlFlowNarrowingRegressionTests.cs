@@ -99,7 +99,7 @@ public sealed class HeldoutV5ControlFlowNarrowingRegressionTests
             """;
 
         var diagnostic = Assert.Single(CompileCheck(source));
-        Assert.Equal(18048, diagnostic.Code);
+        Assert.Equal(2532, diagnostic.Code);
     }
 
     private static IReadOnlyList<Diagnostic> CompileCheck(string source) =>

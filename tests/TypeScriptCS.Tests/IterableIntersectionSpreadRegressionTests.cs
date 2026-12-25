@@ -127,7 +127,9 @@ public sealed class IterableIntersectionSpreadRegressionTests
         var diagnostics = TestCompiler.CompileDiagnosticsWithLineCode(source);
         Assert.DoesNotContain(diagnostics, static diagnostic => diagnostic.Line == 4);
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal((5, 2322), (diagnostic.Line, diagnostic.Code));
+        Assert.Equal((3, 2488), (diagnostic.Line, diagnostic.Code));
+        Assert.Contains("number | IterableValue", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains("[Symbol.iterator]", diagnostic.Message, StringComparison.Ordinal);
     }
 }
 

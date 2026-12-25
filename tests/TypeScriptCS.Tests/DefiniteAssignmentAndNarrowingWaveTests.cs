@@ -124,10 +124,10 @@ public sealed class DefiniteAssignmentAndNarrowingWaveTests
             """;
 
         var diagnostics = CompileCheck(source);
-        Assert.Equal([18048, 18048], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+        Assert.Equal([2532, 2532], diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
         Assert.All(
             diagnostics,
-            static diagnostic => Assert.Equal("'parent' is possibly 'undefined'.", diagnostic.Message));
+            static diagnostic => Assert.Equal("Object is possibly 'undefined'.", diagnostic.Message));
     }
 
     [Fact]

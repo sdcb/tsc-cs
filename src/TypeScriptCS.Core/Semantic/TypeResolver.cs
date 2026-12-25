@@ -4043,7 +4043,6 @@ public sealed class TypeResolver
 
     internal void InheritOuterNamespaceScopes(TypeResolver outer)
     {
-        var active = new HashSet<(NamespaceScope Outer, NamespaceScope Inner)>();
         foreach (var pair in outer._namespaces)
         {
             var outerScope = outer.ResolveNamespaceAlias(pair.Value);
@@ -4053,73 +4052,35 @@ public sealed class TypeResolver
                 _namespaces[pair.Key] = innerScope;
             }
 
-            MergeOuterNamespaceScope(outer, outerScope, innerScope, active, 0);
-        }
-    }
-
-    private static void MergeOuterNamespaceScope(
-        TypeResolver outerResolver,
-        NamespaceScope outer,
-        NamespaceScope inner,
-        HashSet<(NamespaceScope Outer, NamespaceScope Inner)> active,
-        int depth)
-    {
-        if (depth > 32 || !active.Add((outer, inner)))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (var pair in outer.Types)
+            foreach (var member in outerScope.Types)
             {
-                inner.Types.TryAdd(pair.Key, pair.Value);
+                innerScope.Types.TryAdd(member.Key, member.Value);
             }
 
-            foreach (var pair in outer.ExportedTypes)
+            foreach (var member in outerScope.ExportedTypes)
             {
-                inner.ExportedTypes.TryAdd(pair.Key, pair.Value);
+                innerScope.ExportedTypes.TryAdd(member.Key, member.Value);
             }
 
-            foreach (var pair in outer.Values)
+            foreach (var member in outerScope.Values)
             {
-                inner.Values.TryAdd(pair.Key, pair.Value);
+                innerScope.Values.TryAdd(member.Key, member.Value);
             }
 
-            foreach (var pair in outer.ExportedValues)
+            foreach (var member in outerScope.ExportedValues)
             {
-                inner.ExportedValues.TryAdd(pair.Key, pair.Value);
+                innerScope.ExportedValues.TryAdd(member.Key, member.Value);
             }
 
-            foreach (var name in outer.ExportedNamespaces)
+            foreach (var name in outerScope.ExportedNamespaces)
             {
-                inner.ExportedNamespaces.Add(name);
+                innerScope.ExportedNamespaces.Add(name);
             }
 
-            foreach (var pair in outer.NamespaceValueDeclarations)
+            foreach (var member in outerScope.NamespaceValueDeclarations)
             {
-                inner.NamespaceValueDeclarations.TryAdd(pair.Key, pair.Value);
+                innerScope.NamespaceValueDeclarations.TryAdd(member.Key, member.Value);
             }
-
-            foreach (var pair in outer.Namespaces)
-            {
-                if (!inner.Namespaces.TryGetValue(pair.Key, out var nestedInner))
-                {
-                    nestedInner = new NamespaceScope(pair.Key) { Parent = inner };
-                    inner.Namespaces[pair.Key] = nestedInner;
-                }
-
-                MergeOuterNamespaceScope(
-                    outerResolver,
-                    outerResolver.ResolveNamespaceAlias(pair.Value),
-                    nestedInner,
-                    active,
-                    depth + 1);
-            }
-        }
-        finally
-        {
-            active.Remove((outer, inner));
         }
     }
 
@@ -5060,6 +5021,14 @@ public sealed class TypeResolver
                 {
                     AddObjectHeritage(baseType);
                 }
+                else if (resolvedBase is FunctionType callableBase)
+                {
+                    (callSignatures ??= new List<FunctionType>()).Add(callableBase);
+                }
+                else if (resolvedBase is ConstructorType constructableBase)
+                {
+                    (constructSignatures ??= new List<ConstructorType>()).Add(constructableBase);
+                }
                 else if (resolvedBase is IntersectionType baseIntersection)
                 {
                     foreach (var rawBasePart in baseIntersection.Types)
@@ -5068,6 +5037,14 @@ public sealed class TypeResolver
                         if (basePart is ObjectType partObject)
                         {
                             AddObjectHeritage(partObject);
+                        }
+                        else if (basePart is FunctionType partCallable)
+                        {
+                            (callSignatures ??= new List<FunctionType>()).Add(partCallable);
+                        }
+                        else if (basePart is ConstructorType partConstructable)
+                        {
+                            (constructSignatures ??= new List<ConstructorType>()).Add(partConstructable);
                         }
                         else if (basePart is ArrayType partArray)
                         {
@@ -5921,17 +5898,17 @@ public sealed class TypeResolver
 
         try
         {
-            var builder = ImmutableDictionary.CreateBuilder<string, TsType>();
+            var inferenceEnvironment = new Dictionary<string, TsType>(StringComparer.Ordinal);
             foreach (var pair in environment)
             {
-                builder[pair.Key] = pair.Value;
+                inferenceEnvironment[pair.Key] = pair.Value;
             }
 
             foreach (var parameter in declaration.Parameters)
             {
-                if (parameter.Name is IdentifierNameSyntax parameterName && !builder.ContainsKey(parameterName.Value))
+                if (parameter.Name is IdentifierNameSyntax parameterName && !inferenceEnvironment.ContainsKey(parameterName.Value))
                 {
-                    builder[parameterName.Value] = parameter.Type is null
+                    inferenceEnvironment[parameterName.Value] = parameter.Type is null
                         ? PrimitiveType.Any
                         : ResolveType(parameter.Type, environment);
                 }
@@ -5946,15 +5923,15 @@ public sealed class TypeResolver
                         projections);
                     foreach (var projection in projections)
                     {
-                        if (!builder.ContainsKey(projection.Name))
+                        if (!inferenceEnvironment.ContainsKey(projection.Name))
                         {
-                            builder[projection.Name] = projection.Project(parameterType);
+                            inferenceEnvironment[projection.Name] = projection.Project(parameterType);
                         }
                     }
                 }
             }
 
-            var inferenceEnvironment = builder.ToImmutable();
+            AddSimpleLocalVariableDeclarations(declaration.Body, inferenceEnvironment);
             TsType? inferred = null;
             var sawReturnStatement = false;
             var sawBareReturn = false;
@@ -6070,6 +6047,25 @@ public sealed class TypeResolver
                 return InferSimpleCallReturnType(call, environment);
             case NewExpressionSyntax newExpression:
                 return InferSimpleNewExpressionType(newExpression, environment);
+            case ArrowFunctionSyntax arrow:
+                return InferSimpleFunctionType(
+                    arrow.Parameters,
+                    arrow.TypeParameters,
+                    arrow.ReturnType,
+                    arrow.Body,
+                    (arrow.Modifiers & SyntaxModifiers.Async) != 0,
+                    isGenerator: false,
+                    environment);
+            case FunctionExpressionSyntax functionExpression:
+                var declaration = functionExpression.Declaration;
+                return InferSimpleFunctionType(
+                    declaration.Parameters,
+                    declaration.TypeParameters,
+                    declaration.ReturnType,
+                    declaration.Body,
+                    (declaration.Modifiers & SyntaxModifiers.Async) != 0,
+                    declaration.IsGenerator,
+                    environment);
             case ObjectLiteralExpressionSyntax objectLiteral:
                 return InferSimpleObjectLiteralType(objectLiteral, environment);
             case ArrayLiteralExpressionSyntax arrayLiteral:
@@ -6104,6 +6100,152 @@ public sealed class TypeResolver
                 return new ArrayType(elementType);
             default:
                 return PrimitiveType.Any;
+        }
+    }
+
+    private TsType InferSimpleFunctionType(
+        IReadOnlyList<ParameterSyntax> parameters,
+        IReadOnlyList<TypeParameterSyntax> typeParameters,
+        TypeSyntax? returnTypeSyntax,
+        SyntaxNode? body,
+        bool isAsync,
+        bool isGenerator,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var functionEnvironment = CreateMethodEnvironment(environment, typeParameters);
+        var resolvedParameters = ResolveRuntimeParameters(
+            parameters,
+            functionEnvironment,
+            reportUnusedRenames: false,
+            out var valueBindings);
+        TypePredicateInfo? typePredicate = null;
+        TsType returnType;
+        if (returnTypeSyntax is TypePredicateSyntax predicate)
+        {
+            typePredicate = TypePredicateInfo.FromSyntax(
+                predicate,
+                predicate.Type is null
+                    ? null
+                    : ResolveTypeWithTypeQueryBindings(predicate.Type, functionEnvironment, valueBindings));
+            returnType = predicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
+        }
+        else if (returnTypeSyntax is not null)
+        {
+            returnType = ResolveTypeWithTypeQueryBindings(returnTypeSyntax, functionEnvironment, valueBindings);
+        }
+        else
+        {
+            var bodyEnvironment = new Dictionary<string, TsType>(functionEnvironment, StringComparer.Ordinal);
+            var runtimeParameters = GetRuntimeParameters(parameters);
+            for (var i = 0; i < runtimeParameters.Count && i < resolvedParameters.Length; i++)
+            {
+                var parameterSyntax = runtimeParameters[i];
+                var parameterType = resolvedParameters[i].Type;
+                if (parameterSyntax.Name is IdentifierNameSyntax parameterName)
+                {
+                    bodyEnvironment[parameterName.Value] = parameterType;
+                    continue;
+                }
+
+                var projections = new List<BindingProjection>();
+                CollectParameterBindingProjections(parameterSyntax.Name, bindingElement: null, projection: null, projections);
+                foreach (var projection in projections)
+                {
+                    bodyEnvironment[projection.Name] = projection.Project(parameterType);
+                }
+            }
+
+            if (body is ExpressionSyntax expressionBody)
+            {
+                returnType = InferSimpleReturnExpressionType(expressionBody, bodyEnvironment);
+            }
+            else if (body is BlockSyntax blockBody)
+            {
+                AddSimpleLocalVariableDeclarations(blockBody, bodyEnvironment);
+                TsType? inferred = null;
+                var sawBareReturn = false;
+                var sawReturn = false;
+                foreach (var returnStatement in EnumerateReturnStatements(blockBody))
+                {
+                    sawReturn = true;
+                    if (returnStatement.Expression is null)
+                    {
+                        sawBareReturn = true;
+                        continue;
+                    }
+
+                    var candidate = InferSimpleReturnExpressionType(returnStatement.Expression, bodyEnvironment);
+                    if (candidate.IsAny)
+                    {
+                        inferred = PrimitiveType.Any;
+                        break;
+                    }
+
+                    inferred = inferred is null ? candidate : new UnionType([inferred, candidate]);
+                }
+
+                returnType = inferred is null
+                    ? sawReturn || sawBareReturn ? PrimitiveType.Undefined : PrimitiveType.Void
+                    : sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
+            }
+            else
+            {
+                returnType = PrimitiveType.Any;
+            }
+        }
+
+        if (isAsync && !isGenerator)
+        {
+            returnType = WrapPromiseTypeForInference(returnType);
+        }
+        else if (isGenerator && returnTypeSyntax is null)
+        {
+            returnType = _libraries is not null && _libraries.TryGetType("Generator", out var generatorType) &&
+                generatorType is InterfaceSymbol generatorInterface
+                    ? generatorInterface.Instantiate([PrimitiveType.Any, returnType, PrimitiveType.Unknown])
+                    : new ObjectType($"Generator<any, {returnType.DisplayName}, unknown>");
+        }
+
+        return new FunctionType(
+            resolvedParameters,
+            returnType,
+            typeParameters: GetTypeParameters(functionEnvironment, typeParameters),
+            typePredicate: typePredicate);
+    }
+
+    private void AddSimpleLocalVariableDeclarations(BlockSyntax body, Dictionary<string, TsType> environment)
+    {
+        foreach (var statement in body.Statements)
+        {
+            if (statement is VariableStatementSyntax variableStatement)
+            {
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    var declaredType = declaration.Type is not null
+                        ? ResolveType(declaration.Type, environment)
+                        : null;
+                    var initializerType = declaration.Initializer is not null
+                        ? InferSimpleReturnExpressionType(declaration.Initializer, environment)
+                        : null;
+                    var bindingType = declaredType ?? initializerType ?? PrimitiveType.Any;
+                    if (declaration.Name is IdentifierNameSyntax identifier)
+                    {
+                        environment[identifier.Value] = bindingType;
+                        continue;
+                    }
+
+                    var projections = new List<BindingProjection>();
+                    CollectParameterBindingProjections(declaration.Name, bindingElement: null, projection: null, projections);
+                    foreach (var projection in projections)
+                    {
+                        environment[projection.Name] = projection.Project(bindingType);
+                    }
+                }
+            }
+            else if (statement is IfStatementSyntax ifStatement)
+            {
+                TryApplySimpleNullishGuardAssignment(ifStatement, environment);
+            }
         }
     }
 
