@@ -4701,7 +4701,7 @@ public static class TypeRelations
 
                 if (type.InstantiationIdentity is { } instantiationIdentity &&
                     next.InstantiationIdentity is null &&
-                    CanAttachInstantiationIdentity(next))
+                    CanTransferInstantiationIdentity(next))
                 {
                     next.InstantiationIdentity = instantiationIdentity;
                 }
@@ -11386,7 +11386,9 @@ public static class TypeRelations
     {
         if (typeParameters.Count > 0 &&
             type.InstantiationIdentity is null &&
-            CanAttachInstantiationIdentity(type))
+            (symbol is TypeAliasSymbol
+                ? CanTransferInstantiationIdentity(type)
+                : CanAttachInstantiationIdentity(type)))
         {
             type.InstantiationIdentity = new TypeInstantiationIdentity(symbol, typeParameters, arguments);
         }
@@ -11401,6 +11403,19 @@ public static class TypeRelations
         ArrayType or TupleType => true,
         _ => false,
     };
+
+    // Non-generic named objects are owned by their declaration symbol and reused across unrelated
+    // aliases. Stamping an alias instantiation identity onto one would make every later occurrence
+    // look like that first instantiation during inference and relation checking. Generic interface
+    // and class instantiations already receive their own identity from TypeResolver.
+    private static bool CanTransferInstantiationIdentity(TsType type) =>
+        CanAttachInstantiationIdentity(type) &&
+        type is not ObjectType
+        {
+            Name: not null,
+            GenericSymbol: not null,
+            GenericArguments: null or { Count: 0 },
+        };
 
     internal static TsType Substitute(TsType type, IReadOnlyDictionary<object, TsType> mapping)
     {
@@ -11555,7 +11570,7 @@ public static class TypeRelations
             if (ReferenceEquals(substituted, type) ||
                 type.InstantiationIdentity is not { } instantiationIdentity ||
                 substituted.InstantiationIdentity is not null ||
-                !CanAttachInstantiationIdentity(substituted))
+                !CanTransferInstantiationIdentity(substituted))
             {
                 return substituted;
             }
