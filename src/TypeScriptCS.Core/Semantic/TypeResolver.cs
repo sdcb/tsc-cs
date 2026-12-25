@@ -5365,12 +5365,35 @@ public sealed class TypeResolver
                 switch (member)
                 {
                     case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
+                        var propertyEnvironment = environment;
+                        if (property.Type is null &&
+                            property.Initializer is { } propertyInitializer &&
+                            !environment.ContainsKey("this") &&
+                            propertyInitializer.Text.Contains("this", StringComparison.Ordinal))
+                        {
+                            // Instance field initializers can reference earlier members through `this`
+                            // (for example `readonly onDidChange = this._emitter.event`). Expose the
+                            // members resolved so far through a lazy self type, matching getter inference.
+                            var thisType = new ObjectType(
+                                "this",
+                                () => properties?.ToArray() ?? [],
+                                environment);
+                            var propertyEnvironmentBuilder = ImmutableDictionary.CreateBuilder<string, TsType>();
+                            foreach (var pair in environment)
+                            {
+                                propertyEnvironmentBuilder[pair.Key] = pair.Value;
+                            }
+
+                            propertyEnvironmentBuilder["this"] = thisType;
+                            propertyEnvironment = propertyEnvironmentBuilder.ToImmutable();
+                        }
+
                         var propertyType = property.Type is not null
                             ? ResolveType(property.Type, environment)
                             : property.Initializer is ClassExpressionSyntax classInitializer
-                                ? ResolveClassExpressionConstructor(classInitializer, environment)
+                                ? ResolveClassExpressionConstructor(classInitializer, propertyEnvironment)
                                 : property.Initializer is not null
-                                    ? InferClassPropertyInitializerType(property, environment)
+                                    ? InferClassPropertyInitializerType(property, propertyEnvironment)
                                     : PrimitiveType.Any;
                         properties ??= new List<TsProperty>(declaration.Members.Count);
                         AddOrReplaceProperty(
@@ -5971,6 +5994,14 @@ public sealed class TypeResolver
         var properties = new List<TsProperty>();
         List<TsType>? genericSpreadTypes = null;
 
+        static string GetObjectLiteralPropertyName(NameSyntax name)
+        {
+            var value = name.Value;
+            return value.Length >= 2 && (value[0] == '\'' || value[0] == '"')
+                ? value[1..^1]
+                : value;
+        }
+
         void SetProperty(TsProperty property)
         {
             var existingIndex = properties.FindIndex(existing => existing.Name == property.Name);
@@ -6009,14 +6040,8 @@ public sealed class TypeResolver
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
-                    var name = property.Name.Value;
-                    if (name.Length >= 2 && (name[0] == '\'' || name[0] == '"'))
-                    {
-                        name = name[1..^1];
-                    }
-
                     SetProperty(new TsProperty(
-                        name,
+                        GetObjectLiteralPropertyName(property.Name),
                         InferSimpleReturnExpressionType(property.Initializer, environment),
                         false,
                         false,
@@ -6032,6 +6057,38 @@ public sealed class TypeResolver
                         shorthandType,
                         false,
                         false,
+                        IsObjectLiteralDirectProperty: true));
+                    break;
+                case MethodDeclarationSyntax method:
+                    var methodEnvironment = CreateMethodEnvironment(environment, method.TypeParameters);
+                    var methodParameters = ResolveRuntimeParameters(
+                        method.Parameters,
+                        methodEnvironment,
+                        reportUnusedRenames: method.Body is null,
+                        out _);
+                    var methodReturnType = method.ReturnType is not null
+                        ? ResolveType(method.ReturnType, methodEnvironment)
+                        : InferSimpleMethodReturnType(method, methodParameters, methodEnvironment);
+                    SetProperty(new TsProperty(
+                        GetObjectLiteralPropertyName(method.Name),
+                        new FunctionType(
+                            methodParameters,
+                            methodReturnType,
+                            GetObjectLiteralPropertyName(method.Name),
+                            typeParameters: GetTypeParameters(methodEnvironment, method.TypeParameters)),
+                        method.IsOptional,
+                        false,
+                        IsObjectLiteralDirectProperty: true));
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    var getterType = getter.ReturnType is not null
+                        ? ResolveType(getter.ReturnType, environment)
+                        : InferGetterReturnType(getter, environment, properties, []);
+                    SetProperty(new TsProperty(
+                        GetObjectLiteralPropertyName(getter.Name),
+                        getterType,
+                        false,
+                        true,
                         IsObjectLiteralDirectProperty: true));
                     break;
                 case SpreadAssignmentSyntax spread:
@@ -6153,7 +6210,7 @@ public sealed class TypeResolver
 
         if (LookupLocalValue(name) is { } localValue)
         {
-            type = localValue.IsTypeResolved
+            type = localValue.IsTypeResolved || localValue is ImportedValueSymbol
                 ? ResolveValueTypeForInference(localValue)
                 : PrimitiveType.Any;
             return true;
@@ -7086,6 +7143,17 @@ public sealed class TypeResolver
                 }
 
                 return objectType.GetIndexValueType(PrimitiveType.String) ?? PrimitiveType.Any;
+            case ModuleNamespaceType namespaceType:
+                var namespaceLookup = namespaceType.Target.Context.LookupExport(namespaceType.Target, propertyName);
+                return namespaceLookup.Status == ExportLookupStatus.Found &&
+                    namespaceLookup.Binding is
+                    {
+                        IsTypeOnly: false,
+                        ValueSymbol: { } namespaceValue,
+                        Owner: { } namespaceOwner,
+                    }
+                    ? ResolveLinkedValueType(namespaceOwner, namespaceValue)
+                    : PrimitiveType.Any;
             case ArrayType or TupleType:
                 return propertyName == "length" ? PrimitiveType.Number : PrimitiveType.Any;
             case PrimitiveType { DisplayName: "string" }:
@@ -7261,8 +7329,21 @@ public sealed class TypeResolver
             return PrimitiveType.Any;
         }
 
-        return sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
+        var result = sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
+        if ((method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator)
+        {
+            result = WrapPromiseTypeForInference(result);
+        }
+
+        return result;
     }
+
+    private TsType WrapPromiseTypeForInference(TsType returnType) =>
+        _libraries is not null &&
+        _libraries.TryGetType("Promise", out var promiseType) &&
+        promiseType is InterfaceSymbol promiseInterface
+            ? promiseInterface.Instantiate([returnType])
+            : new ObjectType($"Promise<{returnType.DisplayName}>");
 
     private bool TryApplySimpleNullishGuardAssignment(
         IfStatementSyntax ifStatement,
