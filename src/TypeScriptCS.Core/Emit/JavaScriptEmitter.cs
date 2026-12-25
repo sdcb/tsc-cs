@@ -4896,6 +4896,13 @@ public sealed partial class JavaScriptEmitter
             return true;
         }
 
+        // Preserve oracle formatting: async arrow functions with a single parameter
+        // always print a parenthesized parameter list, even when the source omitted it.
+        if ((arrow.Modifiers & SyntaxModifiers.Async) != 0 && arrow.Parameters.Count > 0)
+        {
+            return true;
+        }
+
         var bytes = arrow.Source.Bytes;
         var start = Math.Clamp(arrow.Span.Start, 0, bytes.Length);
         if ((arrow.Modifiers & SyntaxModifiers.Async) != 0 && start + 5 <= bytes.Length)

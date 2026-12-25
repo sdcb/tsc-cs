@@ -70,7 +70,7 @@ public sealed class ModernStatementEmitterTests
     }
 
     [Fact]
-    public void PreservesArrowParameterParenthesesFromSource()
+    public void PreservesSyncArrowParenthesesAndParenthesizesAsyncParameter()
     {
         const string source = "const f = (x: number) => x;\nconst g = x => x;\nconst h = async x => x;\n";
 
@@ -78,7 +78,7 @@ public sealed class ModernStatementEmitterTests
             "\"use strict\";\n" +
             "const f = (x) => x;\n" +
             "const g = x => x;\n" +
-            "const h = async x => x;\n",
+            "const h = async (x) => x;\n",
             Emit(source));
     }
 
