@@ -20,7 +20,7 @@ public sealed partial class DeclarationEmitter
             case VariableStatementSyntax variableStatement:
                 foreach (var declaration in variableStatement.DeclarationList.Declarations)
                 {
-                    CheckVariableDeclarationSerialization(declaration);
+                    CheckVariableDeclarationSerialization(variableStatement, declaration);
                 }
 
                 break;
@@ -33,7 +33,9 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void CheckVariableDeclarationSerialization(VariableDeclarationSyntax declaration)
+    private void CheckVariableDeclarationSerialization(
+        VariableStatementSyntax statement,
+        VariableDeclarationSyntax declaration)
     {
         if (_diagnostics is null ||
             declaration.Type is not null ||
@@ -43,7 +45,15 @@ public sealed partial class DeclarationEmitter
         }
 
         var inferred = InferVariableDeclarationType(declaration, scope: null);
-        CheckSerializedType(inferred, declaration.Name.Span);
+        string? exportedVariableName = null;
+        if (_sourceFile is { IsExternalModule: true } &&
+            (statement.Modifiers & SyntaxModifiers.Export) != 0 &&
+            declaration.Name is IdentifierNameSyntax identifier)
+        {
+            exportedVariableName = identifier.Value;
+        }
+
+        CheckSerializedType(inferred, declaration.Name.Span, exportedVariableName);
     }
 
     private void CheckFunctionDeclarationSerialization(FunctionDeclarationSyntax declaration)
@@ -105,10 +115,17 @@ public sealed partial class DeclarationEmitter
         }
     }
 
-    private void CheckSerializedType(DeclaredType type, TextSpan span) =>
-        CheckSerializedType(type, span, depth: 0);
+    private void CheckSerializedType(
+        DeclaredType type,
+        TextSpan span,
+        string? exportedVariableName = null) =>
+        CheckSerializedType(type, span, depth: 0, exportedVariableName);
 
-    private void CheckSerializedType(DeclaredType type, TextSpan span, int depth)
+    private void CheckSerializedType(
+        DeclaredType type,
+        TextSpan span,
+        int depth,
+        string? exportedVariableName)
     {
         if (_diagnostics is null || depth > SerializationDiagnosticDepthLimit)
         {
@@ -129,39 +146,56 @@ public sealed partial class DeclarationEmitter
                             DiagnosticMessages.Format(4118, propertyName));
                     }
 
-                    if (!property.ReuseTypeAnnotation)
+                    if (exportedVariableName is not null &&
+                        property.NameNode is ComputedPropertyNameSyntax computedName &&
+                        SourceFileForNode(computedName) is { } owner &&
+                        TryResolveExternalComputedKeyReference(
+                            owner,
+                            computedName.Expression,
+                            out var rootName,
+                            out var symbol,
+                            out var accessibleName) &&
+                        symbol is not null &&
+                        accessibleName is null)
                     {
-                        CheckSerializedType(property.Type, span, depth + 1);
+                        var moduleName = "\"" + GetExternalModuleDiagnosticName(symbol.File) + "\"";
+                        _diagnostics.ReportError(
+                            _sourceFile.Source,
+                            span,
+                            4023,
+                            DiagnosticMessages.Format(4023, exportedVariableName, rootName, moduleName));
                     }
+
+                    CheckSerializedType(property.Type, span, depth + 1, exportedVariableName);
                 }
 
                 break;
             case ArrayDeclaredType array:
-                CheckSerializedType(array.ElementType, span, depth + 1);
+                CheckSerializedType(array.ElementType, span, depth + 1, exportedVariableName);
                 break;
             case TupleDeclaredType tuple:
                 foreach (var element in tuple.Types)
                 {
-                    CheckSerializedType(element, span, depth + 1);
+                    CheckSerializedType(element, span, depth + 1, exportedVariableName);
                 }
 
                 break;
             case UnionDeclaredType union:
                 foreach (var constituent in union.Types)
                 {
-                    CheckSerializedType(constituent, span, depth + 1);
+                    CheckSerializedType(constituent, span, depth + 1, exportedVariableName);
                 }
 
                 break;
             case IntersectionDeclaredType intersection:
                 foreach (var constituent in intersection.Types)
                 {
-                    CheckSerializedType(constituent, span, depth + 1);
+                    CheckSerializedType(constituent, span, depth + 1, exportedVariableName);
                 }
 
                 break;
             case FunctionDeclaredType function:
-                CheckSerializedType(function.ReturnType, span, depth + 1);
+                CheckSerializedType(function.ReturnType, span, depth + 1, exportedVariableName);
                 break;
             case SyntaxDeclaredType { Syntax: TypeQuerySyntax query }:
             {
@@ -173,7 +207,7 @@ public sealed partial class DeclarationEmitter
                     return;
                 }
 
-                CheckSerializedType(resolved, span, depth + 1);
+                CheckSerializedType(resolved, span, depth + 1, exportedVariableName);
                 break;
             }
         }

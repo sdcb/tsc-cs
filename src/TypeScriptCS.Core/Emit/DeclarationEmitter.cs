@@ -1270,9 +1270,16 @@ public sealed partial class DeclarationEmitter
             }
 
             var inferred = InferVariableDeclarationType(declaration, scope: null);
+            var isConstUniqueSymbol = declarationKind == "const" &&
+                                      declaration.Initializer is CallExpressionSyntax symbolCall &&
+                                      IsGlobalSymbolFactoryCall(symbolCall, scope: null);
             if (declaration.Name is IdentifierNameSyntax identifierName)
             {
-                CheckSerializedType(inferred, identifierName.Span);
+                var exportedVariableName = (_sourceFile.IsExternalModule &&
+                                           (statement.Modifiers & SyntaxModifiers.Export) != 0)
+                    ? identifierName.Value
+                    : null;
+                CheckSerializedType(inferred, identifierName.Span, exportedVariableName);
             }
 
             _writer.Write(": ");
@@ -1282,7 +1289,14 @@ public sealed partial class DeclarationEmitter
                 declaration.Name.Span);
             try
             {
-                _declaredTypePrinter.Print(inferred, parentContext);
+                if (isConstUniqueSymbol)
+                {
+                    _writer.Write("unique symbol");
+                }
+                else
+                {
+                    _declaredTypePrinter.Print(inferred, parentContext);
+                }
             }
             finally
             {

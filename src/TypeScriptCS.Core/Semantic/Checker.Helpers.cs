@@ -1490,7 +1490,8 @@ public sealed partial class Checker
                 var result = CheckObjectLiteralWithContext(
                     literal,
                     objectContext,
-                    reportMemberErrors: reportContextualMismatches);
+                    reportMemberErrors: reportContextualMismatches,
+                    reportDirectExcessErrors: reportContextualMismatches);
                 if (_objectSpreadContextDepth == 0 &&
                     !collapsedUnionContext &&
                     literal.Properties.Count == 0 &&
@@ -5116,9 +5117,12 @@ public sealed partial class Checker
         ObjectLiteralExpressionSyntax literal,
         ObjectType? context,
         bool reportMemberErrors = true,
-        bool inConstContext = false)
+        bool inConstContext = false,
+        bool reportSpreadOverwriteErrors = true,
+        bool reportDirectExcessErrors = true)
     {
         SyncTypeRelationStrictness();
+        var hasDuplicatePropertyNames = ReportObjectLiteralDuplicatePropertyNames(literal);
         var properties = new List<TsProperty>(literal.Properties.Count);
         Dictionary<string, TextSpan>? propertySpans = null;
         Dictionary<string, TextSpan>? directExcessSpans = null;
@@ -5137,12 +5141,14 @@ public sealed partial class Checker
         Dictionary<SpreadAssignmentSyntax, List<TsProperty>?>? spreadProperties = null;
         var hasSpreadAny = false;
         var hadError = false;
+        var hasSuppressedMemberError = false;
 
         // Track a narrow proof that the whole literal is assignable to the direct object
         // context. Every condition is lowered below when syntax, target shape, or a suppressed
         // property relation result makes the proof inapplicable; ordinary fallback remains the
         // whole-object relation path.
         var canCertifyContextAssignable =
+            !hasDuplicatePropertyNames &&
             !inConstContext &&
             context is not null &&
             literal.Properties.Count > 0 &&
@@ -5186,6 +5192,7 @@ public sealed partial class Checker
         }
 
         var effectiveReportMemberErrors = reportMemberErrors && !hasSpreadAny;
+        var effectiveReportDirectExcessErrors = reportDirectExcessErrors && !hasSpreadAny;
 
         int FindPropertyIndex(string name)
         {
@@ -5335,7 +5342,9 @@ public sealed partial class Checker
                     nestedObject,
                     nestedContext,
                     effectiveReportMemberErrors,
-                    inConstContext: true);
+                    inConstContext: true,
+                    reportSpreadOverwriteErrors: reportSpreadOverwriteErrors,
+                    reportDirectExcessErrors: effectiveReportDirectExcessErrors);
             }
             else
             {
@@ -5402,6 +5411,10 @@ public sealed partial class Checker
                         // a second outer argument/assignment diagnostic for the same property.
                         effectiveValueType = validationType!;
                     }
+                    else
+                    {
+                        hasSuppressedMemberError = true;
+                    }
                 }
             }
             else if (targetType is not null)
@@ -5422,14 +5435,18 @@ public sealed partial class Checker
                         ReportRelationFailure(effectiveValueType, targetType, nameSpan, 2322);
                         hadError = true;
                     }
+                    else
+                    {
+                        hasSuppressedMemberError = true;
+                    }
                 }
             }
             else if (context is not null)
             {
                 canCertifyContextAssignable = false;
-                if (effectiveReportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
+                if (effectiveReportDirectExcessErrors && !SuppressComputedExcessPropertyReport(propertyName))
                 {
-                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[name] = nameSpan;
+                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal)).TryAdd(name, nameSpan);
                 }
             }
 
@@ -5444,7 +5461,7 @@ public sealed partial class Checker
                     IsObjectLiteralDirectProperty: true));
                 if (propertySpans is not null)
                 {
-                    propertySpans[name] = nameSpan;
+                    propertySpans.TryAdd(name, nameSpan);
                 }
 
                 if (resolvedKey.IsSymbolKey)
@@ -5616,6 +5633,10 @@ public sealed partial class Checker
                                 hadError = true;
                                 effectiveShorthandType = validationType!;
                             }
+                            else
+                            {
+                                hasSuppressedMemberError = true;
+                            }
                         }
                     }
                     else if (targetType is not null)
@@ -5632,14 +5653,19 @@ public sealed partial class Checker
                                 ReportRelationFailure(effectiveShorthandType, targetType, shorthand.Name.Span, 2322);
                                 hadError = true;
                             }
+                            else
+                            {
+                                hasSuppressedMemberError = true;
+                            }
                         }
                     }
                     else if (context is not null)
                     {
                         canCertifyContextAssignable = false;
-                        if (effectiveReportMemberErrors)
+                        if (effectiveReportDirectExcessErrors)
                         {
-                            (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[shorthand.Name.Value] = shorthand.Name.Span;
+                            (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))
+                                .TryAdd(shorthand.Name.Value, shorthand.Name.Span);
                         }
                     }
 
@@ -5652,7 +5678,7 @@ public sealed partial class Checker
                         IsObjectLiteralDirectProperty: true));
                     if (propertySpans is not null)
                     {
-                        propertySpans[shorthand.Name.Value] = shorthand.Name.Span;
+                        propertySpans.TryAdd(shorthand.Name.Value, shorthand.Name.Span);
                     }
 
                     break;
@@ -5729,6 +5755,10 @@ public sealed partial class Checker
                                         ReportRelationFailure(methodFunctionType, contextualValidationType, method.Name.Span, 2322);
                                         hadError = true;
                                     }
+                                    else
+                                    {
+                                        hasSuppressedMemberError = true;
+                                    }
                                 }
                             }
                             else
@@ -5743,11 +5773,16 @@ public sealed partial class Checker
                                             ReportRelationFailure(methodFunctionType, contextualTargetType, method.Name.Span, 2322);
                                             hadError = true;
                                         }
+                                        else
+                                        {
+                                            hasSuppressedMemberError = true;
+                                        }
                                     }
                                 }
-                                else if (context is not null && effectiveReportMemberErrors)
+                                else if (context is not null && effectiveReportDirectExcessErrors)
                                 {
-                                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[methodName] = method.Name.Span;
+                                    (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))
+                                        .TryAdd(methodName, method.Name.Span);
                                 }
                             }
                         }
@@ -5761,7 +5796,7 @@ public sealed partial class Checker
                             IsObjectLiteralDirectProperty: true));
                         if (propertySpans is not null)
                         {
-                            propertySpans[methodName] = method.Name.Span;
+                            propertySpans.TryAdd(methodName, method.Name.Span);
                         }
 
                         break;
@@ -5787,7 +5822,7 @@ public sealed partial class Checker
                         IsObjectLiteralDirectProperty: true));
                     if (propertySpans is not null)
                     {
-                        propertySpans[getterName] = getter.Name.Span;
+                        propertySpans.TryAdd(getterName, getter.Name.Span);
                     }
 
                     break;
@@ -5808,7 +5843,7 @@ public sealed partial class Checker
 
                     if (propertySpans is not null)
                     {
-                        propertySpans[setterName] = setter.Name.Span;
+                        propertySpans.TryAdd(setterName, setter.Name.Span);
                     }
 
                     break;
@@ -5829,7 +5864,7 @@ public sealed partial class Checker
                             if (propertySpans is not null &&
                                 propertySpans.Remove(spreadProperty.Name, out var existingSpan) &&
                                 !spreadProperty.IsOptional &&
-                                reportMemberErrors)
+                                reportSpreadOverwriteErrors)
                             {
                                 Report(existingSpan, 2783, DiagnosticMessages.Format(2783, spreadProperty.Name));
                             }
@@ -5928,8 +5963,9 @@ public sealed partial class Checker
         // properties that survive later spreads are checked as excess, and the first
         // excess property is reported unless a known-property mismatch already failed.
         if (context is not null &&
-            effectiveReportMemberErrors &&
+            effectiveReportDirectExcessErrors &&
             !hadError &&
+            !hasSuppressedMemberError &&
             directExcessSpans is not null &&
             directExcessSpans.Count > 0)
         {
@@ -6836,6 +6872,218 @@ public sealed partial class Checker
         ComputedPropertyNameSyntax computed when computed.Expression is LiteralExpressionSyntax literal => Unquote(literal.Text ?? string.Empty),
         _ => Unquote(name.Value),
     };
+
+    [Flags]
+    private enum ObjectLiteralGrammarMemberKind
+    {
+        Property = 1,
+        Method = 2,
+        GetAccessor = 4,
+        SetAccessor = 8,
+    }
+
+    // Provenance: pinned typescript-go 89d5d5b internal/checker/grammarchecks.go
+    // checkGrammarObjectLiteralExpression. Duplicate data properties report TS1117 at
+    // the later property name. Method/accessor duplicates have distinct diagnostics
+    // in upstream; preserve their early-return behavior so a later data-property
+    // duplicate is not over-reported when an earlier mixed/accessor conflict stops
+    // the grammar pass.
+    private bool ReportObjectLiteralDuplicatePropertyNames(ObjectLiteralExpressionSyntax literal)
+    {
+        if (literal.Properties.Count < 2)
+        {
+            return false;
+        }
+
+        Dictionary<string, ObjectLiteralGrammarMemberKind>? seen = null;
+        var hasDuplicateProperties = false;
+        foreach (var element in literal.Properties)
+        {
+            NameSyntax name;
+            ObjectLiteralGrammarMemberKind currentKind;
+            switch (element)
+            {
+                case PropertyAssignmentSyntax property:
+                    name = property.Name;
+                    currentKind = ObjectLiteralGrammarMemberKind.Property;
+                    break;
+                case ShorthandPropertyAssignmentSyntax shorthand:
+                    name = shorthand.Name;
+                    currentKind = ObjectLiteralGrammarMemberKind.Property;
+                    break;
+                case MethodDeclarationSyntax method:
+                    name = method.Name;
+                    currentKind = ObjectLiteralGrammarMemberKind.Method;
+                    break;
+                case GetAccessorDeclarationSyntax getter:
+                    name = getter.Name;
+                    currentKind = ObjectLiteralGrammarMemberKind.GetAccessor;
+                    break;
+                case SetAccessorDeclarationSyntax setter:
+                    name = setter.Name;
+                    currentKind = ObjectLiteralGrammarMemberKind.SetAccessor;
+                    break;
+                default:
+                    continue;
+            }
+
+            if (!TryGetObjectLiteralGrammarPropertyName(name, out var key))
+            {
+                continue;
+            }
+
+            seen ??= new Dictionary<string, ObjectLiteralGrammarMemberKind>(StringComparer.Ordinal);
+            if (!seen.TryGetValue(key, out var existingKind))
+            {
+                seen.Add(key, currentKind);
+                continue;
+            }
+
+            if (existingKind == ObjectLiteralGrammarMemberKind.Property &&
+                currentKind == ObjectLiteralGrammarMemberKind.Property)
+            {
+                Report(name.Span, 1117, DiagnosticMessages.Format(1117));
+                hasDuplicateProperties = true;
+                continue;
+            }
+
+            if (existingKind == ObjectLiteralGrammarMemberKind.Method &&
+                currentKind == ObjectLiteralGrammarMemberKind.Method)
+            {
+                // TS2300 for duplicate object-literal methods is produced by the
+                // identifier/declaration duplicate path; keep scanning for TS1117.
+                continue;
+            }
+
+            const ObjectLiteralGrammarMemberKind accessorMask =
+                ObjectLiteralGrammarMemberKind.GetAccessor | ObjectLiteralGrammarMemberKind.SetAccessor;
+            if ((existingKind & accessorMask) != 0 && (currentKind & accessorMask) != 0)
+            {
+                if (existingKind != accessorMask && currentKind != existingKind)
+                {
+                    seen[key] = existingKind | currentKind;
+                    continue;
+                }
+
+                return hasDuplicateProperties;
+            }
+
+            return hasDuplicateProperties;
+        }
+
+        return hasDuplicateProperties;
+    }
+
+    private bool TryGetObjectLiteralGrammarPropertyName(NameSyntax name, out string propertyName)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax:
+                propertyName = DecodeObjectLiteralIdentifierEscapes(name.Value);
+                return propertyName.Length > 0;
+            case LiteralNameSyntax { Kind: SyntaxKind.NumericLiteral } literal:
+                propertyName = TemplateLiteralFormatting.FormatNumberLiteral(literal.Value);
+                return propertyName.Length > 0;
+            case LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literal:
+                var decoded = JsStringLiteralDecoder.DecodeQuoted(literal.Source.Slice(literal.Span));
+                propertyName = decoded.IsValid ? decoded.Value : Unquote(literal.Value);
+                return true;
+            case ComputedPropertyNameSyntax computed:
+                var keyType = TypeRelations.Materialize(EvaluateBindingComputedPropertyName(computed));
+                if (keyType is LiteralType literalType)
+                {
+                    switch (literalType.BaseType.DisplayName)
+                    {
+                        case "string":
+                            propertyName = TypeOperations.Unquote(literalType.Value);
+                            return true;
+                        case "number":
+                            propertyName = TemplateLiteralFormatting.FormatNumberLiteral(TypeOperations.Unquote(literalType.Value));
+                            return true;
+                        case "symbol":
+                            propertyName = GetPropertyName(computed);
+                            return true;
+                    }
+                }
+
+                propertyName = string.Empty;
+                return false;
+            default:
+                propertyName = string.Empty;
+                return false;
+        }
+    }
+
+    private static string DecodeObjectLiteralIdentifierEscapes(string raw)
+    {
+        if (raw.IndexOf('\\') < 0)
+        {
+            return raw;
+        }
+
+        var builder = new System.Text.StringBuilder(raw.Length);
+        var position = 0;
+        while (position < raw.Length)
+        {
+            var escape = raw.IndexOf('\\', position);
+            if (escape < 0)
+            {
+                builder.Append(raw, position, raw.Length - position);
+                break;
+            }
+
+            builder.Append(raw, position, escape - position);
+            if (escape + 1 >= raw.Length || raw[escape + 1] != 'u')
+            {
+                return raw;
+            }
+
+            var cursor = escape + 2;
+            int codePoint;
+            if (cursor < raw.Length && raw[cursor] == '{')
+            {
+                var close = raw.IndexOf('}', cursor + 1);
+                if (close < 0 ||
+                    !int.TryParse(
+                        raw.AsSpan(cursor + 1, close - cursor - 1),
+                        System.Globalization.NumberStyles.AllowHexSpecifier,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out codePoint) ||
+                    codePoint is < 0 or > 0x10FFFF)
+                {
+                    return raw;
+                }
+
+                position = close + 1;
+            }
+            else
+            {
+                if (cursor + 4 > raw.Length ||
+                    !int.TryParse(
+                        raw.AsSpan(cursor, 4),
+                        System.Globalization.NumberStyles.AllowHexSpecifier,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out codePoint) ||
+                    codePoint < 0)
+                {
+                    return raw;
+                }
+
+                position = cursor + 4;
+            }
+
+            if (codePoint is >= 0xD800 and <= 0xDFFF)
+            {
+                builder.Append((char)codePoint);
+            }
+            else
+            {
+                builder.Append(char.ConvertFromUtf32(codePoint));
+            }
+        }
+
+        return builder.ToString();
+    }
 
     private void CheckComputedPropertyName(NameSyntax name)
     {

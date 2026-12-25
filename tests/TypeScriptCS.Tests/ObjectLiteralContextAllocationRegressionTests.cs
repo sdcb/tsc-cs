@@ -3,7 +3,7 @@ namespace TypeScriptCS.Tests;
 public sealed class ObjectLiteralContextAllocationRegressionTests
 {
     [Fact]
-    public void DuplicatePropertiesKeepFirstOrderAndLatestExcessSpanAfterIndexPromotion()
+    public void DuplicatePropertiesKeepFirstExcessSpanAndReportLaterDuplicate()
     {
         const string source = """
             type Target = { keep?: number };
@@ -23,15 +23,20 @@ public sealed class ObjectLiteralContextAllocationRegressionTests
             void value;
             """;
 
-        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source, target: "es2022"));
-        Assert.Equal((13, 3, 2353), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, target: "es2022");
+        Assert.Equal(
+            [(3, 3, 2353), (13, 3, 1117)],
+            diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
         Assert.Equal(
             "Object literal may only specify known properties, and 'excessFirst' does not exist in type 'Target'.",
-            diagnostic.Message);
+            diagnostics[0].Message);
+        Assert.Equal(
+            "An object literal cannot have multiple properties with the same name.",
+            diagnostics[1].Message);
     }
 
     [Fact]
-    public void SpreadOverwritesUseLatestSpanAndRemoveExcessBeforeReporting()
+    public void SpreadOverwritesUseFirstExplicitSpansAndReportDuplicateGrammarError()
     {
         const string source = """
             type Target = { overridden?: number };
@@ -47,10 +52,13 @@ public sealed class ObjectLiteralContextAllocationRegressionTests
 
         var diagnostics = TestCompiler.CompileDiagnosticsWithPositions(source, target: "es2022");
         Assert.Equal(
-            [(5, 3, 2783), (6, 3, 2783)],
+            [(4, 3, 2783), (5, 3, 2783), (6, 3, 1117)],
             diagnostics.Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)).ToArray());
-        Assert.Contains("'excess' is specified more than once", diagnostics[0].Message, StringComparison.Ordinal);
-        Assert.Contains("'overridden' is specified more than once", diagnostics[1].Message, StringComparison.Ordinal);
+        Assert.Contains("'overridden' is specified more than once", diagnostics[0].Message, StringComparison.Ordinal);
+        Assert.Contains("'excess' is specified more than once", diagnostics[1].Message, StringComparison.Ordinal);
+        Assert.Equal(
+            "An object literal cannot have multiple properties with the same name.",
+            diagnostics[2].Message);
     }
 
     [Fact]

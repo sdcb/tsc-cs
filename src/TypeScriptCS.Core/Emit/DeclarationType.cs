@@ -13,7 +13,8 @@ internal sealed record NamedDeclaredType(
     bool IsClassReference = false,
     TypeAliasDeclarationSyntax? TypeAlias = null,
     InterfaceDeclarationSyntax? Interface = null,
-    IReadOnlyList<TypeSyntax>? TypeArguments = null) : DeclaredType;
+    IReadOnlyList<TypeSyntax>? TypeArguments = null,
+    ModuleDeclarationSyntax? Module = null) : DeclaredType;
 
 internal sealed record ModuleNamespaceDeclaredType(SourceFileSyntax File) : DeclaredType;
 
@@ -45,7 +46,8 @@ internal sealed record DeclaredProperty(
     NameSyntax? NameNode = null,
     bool ReuseTypeAnnotation = false,
     string? NonSerializablePropertyName = null,
-    TypeSyntax? AnnotationSyntax = null);
+    TypeSyntax? AnnotationSyntax = null,
+    bool MapNameNode = true);
 
 internal static class DeclaredBindingPattern
 {
@@ -384,7 +386,7 @@ internal sealed class DeclaredTypePrinter(
         writer.Indent();
         foreach (var property in objectType.Properties)
         {
-            if (property.NameNode is not null)
+            if (property.NameNode is not null && property.MapNameNode)
             {
                 typePrinter.PrintSourceName(property.NameNode);
             }

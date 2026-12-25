@@ -320,6 +320,11 @@ public sealed partial class DeclarationEmitter
         switch (member)
         {
             case PropertySignatureSyntax property:
+                if (property.Name is ComputedPropertyNameSyntax computedProperty)
+                {
+                    CollectExpressionReferences(computedProperty.Expression, references, EmptyNameSet, bound);
+                }
+
                 if (property.Type is not null) CollectTypeReferences(property.Type, references, bound, EmptyNameSet);
                 break;
             case IndexSignatureSyntax index:
@@ -327,6 +332,11 @@ public sealed partial class DeclarationEmitter
                 CollectTypeReferences(index.ValueType, references, bound, EmptyNameSet);
                 break;
             case MethodSignatureSyntax method:
+                if (method.Name is ComputedPropertyNameSyntax computedMethod)
+                {
+                    CollectExpressionReferences(computedMethod.Expression, references, EmptyNameSet, bound);
+                }
+
                 CollectSignatureReferences(method.TypeParameters, method.Parameters, method.ReturnType, references, bound);
                 break;
             case CallSignatureSyntax call:
@@ -404,6 +414,30 @@ public sealed partial class DeclarationEmitter
             case ObjectDeclaredType objectType:
                 foreach (var property in objectType.Properties)
                 {
+                    if (property.NameNode is ComputedPropertyNameSyntax computedName)
+                    {
+                        var owner = SourceFileForNode(computedName);
+                        if (owner is not null &&
+                            _sourceFile is not null &&
+                            IsSameSourceFile(owner, _sourceFile))
+                        {
+                            CollectExpressionReferences(computedName.Expression, references, localValues, bound);
+                        }
+                        else if (owner is not null &&
+                                 TryResolveExternalComputedKeyReference(
+                                     owner,
+                                     computedName.Expression,
+                                     out _,
+                                     out _,
+                                     out var accessibleName) &&
+                                 accessibleName is not null &&
+                                 !localValues.Contains(accessibleName) &&
+                                 !bound.Contains(accessibleName))
+                        {
+                            references.Add(accessibleName);
+                        }
+                    }
+
                     CollectDeclaredTypeReferences(property.Type, references, bound, localValues);
                 }
 

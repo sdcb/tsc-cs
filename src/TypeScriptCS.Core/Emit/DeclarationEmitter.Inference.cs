@@ -149,9 +149,15 @@ public sealed partial class DeclarationEmitter
     }
 
     private DeclaredType ConvertExternalObjectType(ObjectTypeSyntax objectType, SourceFileSyntax owner)
+        => ConvertObjectMembersToDeclaredType(objectType.Members, owner);
+
+    private DeclaredType ConvertObjectMembersToDeclaredType(
+        IReadOnlyList<TypeElementSyntax> members,
+        SourceFileSyntax owner)
     {
         var properties = new List<DeclaredProperty>();
-        foreach (var member in objectType.Members)
+        var mapNameNode = _sourceFile is not null && IsSameSourceFile(owner, _sourceFile);
+        foreach (var member in members)
         {
             if (member is not PropertySignatureSyntax property)
             {
@@ -159,10 +165,6 @@ public sealed partial class DeclarationEmitter
             }
 
             var name = GetPropertyNameText(property.Name);
-            if (!IsSimpleDeclaredPropertyName(name))
-            {
-                name = JsStringCodec.Quote(name);
-            }
 
             var propertyType = property.Type is not null
                 ? ConvertExternalDeclarationType(property.Type, owner)
@@ -179,8 +181,10 @@ public sealed partial class DeclarationEmitter
                 name,
                 property.IsOptional,
                 propertyType,
+                NameNode: property.Name,
                 ReuseTypeAnnotation: property.Type is not null,
-                AnnotationSyntax: annotationSyntax));
+                AnnotationSyntax: annotationSyntax,
+                MapNameNode: mapNameNode));
         }
 
         return new ObjectDeclaredType(properties);
@@ -435,6 +439,11 @@ public sealed partial class DeclarationEmitter
                 name,
                 SourceFile: resolved.File,
                 TypeAlias: typeAlias,
+                TypeArguments: arguments),
+            ModuleDeclarationSyntax moduleDeclaration => new NamedDeclaredType(
+                name,
+                SourceFile: resolved.File,
+                Module: moduleDeclaration,
                 TypeArguments: arguments),
             _ => new NamedDeclaredType(name, SourceFile: resolved.File, TypeArguments: arguments),
         };
@@ -841,6 +850,16 @@ public sealed partial class DeclarationEmitter
             switch (element)
             {
                 case PropertyAssignmentSyntax property:
+                    if (property.Name is ComputedPropertyNameSyntax computedPropertyName &&
+                        TryResolveStaticComputedPropertyName(computedPropertyName, scope, out var staticPropertyName))
+                    {
+                        properties.Add(new DeclaredProperty(
+                            staticPropertyName,
+                            Optional: false,
+                            InferExpressionType(property.Initializer, scope)));
+                        break;
+                    }
+
                     properties.Add(new DeclaredProperty(
                         property.Name.Source.ToString(property.Name.Span),
                         Optional: false,
@@ -857,7 +876,7 @@ public sealed partial class DeclarationEmitter
                         shorthand.Name));
                     break;
                 case SpreadAssignmentSyntax spread:
-                    if (InferExpressionType(spread.Expression, scope) is ObjectDeclaredType spreadType)
+                    if (TryExpandObjectSpreadType(spread.Expression, scope) is { } spreadType)
                     {
                         foreach (var property in spreadType.Properties)
                         {
@@ -871,6 +890,129 @@ public sealed partial class DeclarationEmitter
         }
 
         return new ObjectDeclaredType(properties);
+    }
+
+    private bool TryResolveStaticComputedPropertyName(
+        ComputedPropertyNameSyntax computed,
+        InferenceScope? scope,
+        out string propertyName)
+    {
+        propertyName = string.Empty;
+        if (computed.Expression is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+            } stringLiteral)
+        {
+            propertyName = FormatStringPropertyName(stringLiteral.CookedValue);
+            return true;
+        }
+
+        if (computed.Expression is not IdentifierExpressionSyntax identifier ||
+            scope?.TryGetLocal(identifier.Value, out _) == true)
+        {
+            return false;
+        }
+
+        var resolved = ResolveNameDeclaration(CurrentFile(scope), identifier.Value);
+        if (resolved?.Declaration.Statement is not VariableStatementSyntax
+            {
+                DeclarationList.DeclarationKind: SyntaxKind.ConstKeyword,
+            } ||
+            resolved.Declaration.VariableDeclaration is not
+            {
+                Type: null,
+                Initializer: LiteralExpressionSyntax initializer,
+            })
+        {
+            return false;
+        }
+
+        switch (initializer.Kind)
+        {
+            case SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral:
+                propertyName = FormatStringPropertyName(initializer.CookedValue);
+                return true;
+            case SyntaxKind.NumericLiteralExpression:
+                propertyName = initializer.Text;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static string FormatStringPropertyName(string value) =>
+        IsSimpleDeclaredPropertyName(value) ? value : JsStringCodec.Quote(value);
+
+    private ObjectDeclaredType? TryExpandObjectSpreadType(ExpressionSyntax expression, InferenceScope? scope)
+    {
+        var type = InferExpressionType(expression, scope);
+        return ExpandObjectType(type, scope, depth: 0);
+    }
+
+    private ObjectDeclaredType? ExpandObjectType(DeclaredType type, InferenceScope? scope, int depth)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        switch (type)
+        {
+            case ObjectDeclaredType objectType:
+                return objectType;
+            case NamedDeclaredType { TypeAlias: { Type: { } aliasType }, SourceFile: { } aliasFile }:
+                return ExpandObjectSyntaxType(aliasType, aliasFile, scope, depth + 1);
+            case NamedDeclaredType { Interface: { } interfaceDeclaration, SourceFile: { } interfaceFile }:
+                return (ObjectDeclaredType)ConvertObjectMembersToDeclaredType(interfaceDeclaration.Members, interfaceFile);
+            case SyntaxDeclaredType syntax:
+                var owner = SourceFileForNode(syntax.Syntax) ?? CurrentFile(scope) ?? _sourceFile;
+                return owner is null
+                    ? null
+                    : ExpandObjectSyntaxType(syntax.Syntax, owner, scope, depth + 1);
+            default:
+                return null;
+        }
+    }
+
+    private ObjectDeclaredType? ExpandObjectSyntaxType(
+        TypeSyntax syntax,
+        SourceFileSyntax owner,
+        InferenceScope? scope,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return null;
+        }
+
+        switch (syntax)
+        {
+            case ParenthesizedTypeSyntax parenthesized:
+                return ExpandObjectSyntaxType(parenthesized.Type, owner, scope, depth + 1);
+            case ObjectTypeSyntax objectType:
+                return (ObjectDeclaredType)ConvertObjectMembersToDeclaredType(objectType.Members, owner);
+            case TypeReferenceSyntax { TypeArguments.Count: 0 } reference:
+                var resolved = reference.TypeName switch
+                {
+                    IdentifierNameSyntax identifier => ResolveNameDeclaration(owner, identifier.Value),
+                    QualifiedNameSyntax qualified => TryResolveQualifiedTypeDeclaration(owner, qualified),
+                    _ => null,
+                };
+                if (resolved is null)
+                {
+                    return null;
+                }
+
+                return resolved.Declaration.Statement switch
+                {
+                    TypeAliasDeclarationSyntax alias => ExpandObjectSyntaxType(alias.Type, resolved.File, scope, depth + 1),
+                    InterfaceDeclarationSyntax interfaceDeclaration =>
+                        (ObjectDeclaredType)ConvertObjectMembersToDeclaredType(interfaceDeclaration.Members, resolved.File),
+                    _ => null,
+                };
+            default:
+                return null;
+        }
     }
 
     private ArrayDeclaredType InferArrayLiteralType(ArrayLiteralExpressionSyntax literal, InferenceScope? scope)
@@ -1062,6 +1204,91 @@ public sealed partial class DeclarationEmitter
         {
             return path.Replace('\\', '/');
         }
+    }
+
+    private static IdentifierExpressionSyntax? GetRootIdentifierExpression(ExpressionSyntax expression) =>
+        expression switch
+        {
+            IdentifierExpressionSyntax identifier => identifier,
+            PropertyAccessExpressionSyntax access => GetRootIdentifierExpression(access.Expression),
+            ElementAccessExpressionSyntax element => GetRootIdentifierExpression(element.Expression),
+            ParenthesizedExpressionSyntax parenthesized => GetRootIdentifierExpression(parenthesized.Expression),
+            NonNullExpressionSyntax nonNull => GetRootIdentifierExpression(nonNull.Expression),
+            _ => null,
+        };
+
+    private bool TryResolveExternalComputedKeyReference(
+        SourceFileSyntax owner,
+        ExpressionSyntax expression,
+        out string rootName,
+        out ResolvedDeclaration? symbol,
+        out string? accessibleLocalName)
+    {
+        rootName = string.Empty;
+        symbol = null;
+        accessibleLocalName = null;
+        var root = GetRootIdentifierExpression(expression);
+        if (root is null)
+        {
+            return false;
+        }
+
+        rootName = root.Value;
+        var external = ResolveNameDeclaration(owner, rootName);
+        if (external is null)
+        {
+            return false;
+        }
+
+        symbol = external;
+        if (_sourceFile is null ||
+            IsSameSourceFile(owner, _sourceFile) ||
+            !external.File.IsExternalModule ||
+            IsSameSourceFile(external.File, _sourceFile))
+        {
+            accessibleLocalName = rootName;
+            return false;
+        }
+
+        var current = ResolveNameDeclaration(_sourceFile, rootName);
+        if (current is not null && IsSameResolvedDeclaration(current, external))
+        {
+            accessibleLocalName = rootName;
+        }
+
+        return true;
+    }
+
+    private static bool IsSameResolvedDeclaration(ResolvedDeclaration? left, ResolvedDeclaration? right)
+    {
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        return IsSameSourceFile(left.File, right.File) &&
+               ReferenceEquals(left.Declaration.Statement, right.Declaration.Statement) &&
+               (left.Declaration.VariableDeclaration is null
+                   ? right.Declaration.VariableDeclaration is null
+                   : ReferenceEquals(left.Declaration.VariableDeclaration, right.Declaration.VariableDeclaration));
+    }
+
+    private static string GetExternalModuleDiagnosticName(SourceFileSyntax file)
+    {
+        var path = NormalizeProjectPath(file.Source.FilePath);
+        if (path.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
+        {
+            return path[..^5];
+        }
+
+        if (path.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
+        {
+            return path[..^6];
+        }
+
+        var extension = Path.GetExtension(path);
+        return extension.Length == 0 ? path : path[..^extension.Length];
     }
 
     private static bool IsSameSourceFile(SourceFileSyntax left, SourceFileSyntax right) =>
@@ -1471,8 +1698,13 @@ public sealed partial class DeclarationEmitter
                     InferFunctionReturnType(function, declarationScope)),
                 ClassDeclarationSyntax classDeclaration =>
                     new NamedDeclaredType(name, classDeclaration, declarationFile, IsClassReference: true),
-                EnumDeclarationSyntax or InterfaceDeclarationSyntax or TypeAliasDeclarationSyntax or ModuleDeclarationSyntax =>
-                    new NamedDeclaredType(name),
+                InterfaceDeclarationSyntax interfaceDeclaration =>
+                    new NamedDeclaredType(name, SourceFile: declarationFile, Interface: interfaceDeclaration),
+                TypeAliasDeclarationSyntax typeAlias =>
+                    new NamedDeclaredType(name, SourceFile: declarationFile, TypeAlias: typeAlias),
+                ModuleDeclarationSyntax moduleDeclaration =>
+                    new NamedDeclaredType(name, SourceFile: declarationFile, Module: moduleDeclaration),
+                EnumDeclarationSyntax => new NamedDeclaredType(name, SourceFile: declarationFile),
                 _ => new KeywordDeclaredType("any"),
             };
             _topLevelTypes[key] = result;
@@ -1501,6 +1733,14 @@ public sealed partial class DeclarationEmitter
         if (call.Expression is IdentifierExpressionSyntax { Value: "import" })
         {
             return InferDynamicImportType(call, scope);
+        }
+
+        if (IsGlobalSymbolFactoryCall(call, scope))
+        {
+            // Symbol() and Symbol.for() produce symbol values. Direct `const` initializers
+            // print as `unique symbol` at declaration emit (handled by EmitVariable), while
+            // ordinary value reads widen to `symbol`.
+            return new KeywordDeclaredType("symbol");
         }
 
         if (IsObjectAssignCall(call))
@@ -1559,6 +1799,31 @@ public sealed partial class DeclarationEmitter
         return bindings.Count == 0
             ? function.ReturnType
             : SubstituteDeclaredType(function.ReturnType, bindings);
+    }
+
+    private bool IsGlobalSymbolFactoryCall(CallExpressionSyntax call, InferenceScope? scope)
+    {
+        if (scope?.TryGetLocal("Symbol", out _) == true)
+        {
+            return false;
+        }
+
+        var current = CurrentFile(scope);
+        if (current is not null && ResolveNameDeclaration(current, "Symbol") is not null)
+        {
+            return false;
+        }
+
+        if (call.Expression is IdentifierExpressionSyntax { Value: "Symbol" })
+        {
+            return call.Arguments.Count == 0;
+        }
+
+        return call.Expression is PropertyAccessExpressionSyntax
+        {
+            Expression: IdentifierExpressionSyntax { Value: "Symbol" },
+            Name.Value: "for",
+        };
     }
 
     private static bool IsObjectAssignCall(CallExpressionSyntax call) =>
@@ -1985,6 +2250,11 @@ public sealed partial class DeclarationEmitter
                     : null;
             case NamedDeclaredType { Interface: not null } named when named.SourceFile is not null:
                 return TryGetInterfaceMemberType(named.Interface, named.SourceFile, name, []);
+            case NamedDeclaredType { Module: not null } named when named.SourceFile is not null:
+            {
+                var resolved = ResolveNamespaceMemberDeclaration(named.SourceFile, named.Name, name);
+                return resolved is null ? null : ResolveExportedMemberType(resolved);
+            }
             case ObjectDeclaredType objectType:
                 return objectType.Properties
                     .FirstOrDefault(property => string.Equals(property.Name, name, StringComparison.Ordinal))?.Type;
@@ -2044,6 +2314,18 @@ public sealed partial class DeclarationEmitter
                 classDeclaration,
                 resolved.File,
                 IsClassReference: true),
+            InterfaceDeclarationSyntax interfaceDeclaration => new NamedDeclaredType(
+                resolved.Declaration.Name,
+                SourceFile: resolved.File,
+                Interface: interfaceDeclaration),
+            TypeAliasDeclarationSyntax typeAlias => new NamedDeclaredType(
+                resolved.Declaration.Name,
+                SourceFile: resolved.File,
+                TypeAlias: typeAlias),
+            ModuleDeclarationSyntax moduleDeclaration => new NamedDeclaredType(
+                resolved.Declaration.Name,
+                SourceFile: resolved.File,
+                Module: moduleDeclaration),
             _ => new NamedDeclaredType(resolved.Declaration.Name, SourceFile: resolved.File),
         };
     }

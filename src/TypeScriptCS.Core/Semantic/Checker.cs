@@ -1568,9 +1568,15 @@ public sealed partial class Checker
                     else
                     {
                         // Top-level const object declarations retain whole-object mismatch reporting
-                        // while still contextually typing function-valued properties.
+                        // for member relation errors while still contextually typing function-valued
+                        // properties and reporting object-literal grammar/spread-overwrite errors.
                         RegisterContextualExpressionTypes(literal, targetObject);
-                        var contextual = CheckObjectLiteralWithContext(literal, targetObject, reportMemberErrors: false);
+                        var contextual = CheckObjectLiteralWithContext(
+                            literal,
+                            targetObject,
+                            reportMemberErrors: false,
+                            reportDirectExcessErrors: true,
+                            reportSpreadOverwriteErrors: true);
                         initializerType = contextual.Type;
                         hadContextualError = false;
                         contextualAssignableCertificate = contextual.IsCertifiedAssignableToContext;
