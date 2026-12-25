@@ -2735,7 +2735,7 @@ public sealed class TypeResolver
     private readonly Func<ValueSymbol, TsType>? _resolveValueType;
     private readonly BundledLibraryLoader? _libraries;
     private readonly IReadOnlyDictionary<string, ModuleBinder>? _umdNamespaceTargets;
-    private readonly HashSet<InterfaceDeclarationSyntax> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
+    private readonly Dictionary<InterfaceDeclarationSyntax, HashSet<string>> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceSymbol> _completingInterfaceDefaults = new(ReferenceEqualityComparer.Instance);
@@ -4889,9 +4889,16 @@ public sealed class TypeResolver
 
     internal ResolvedObjectMembers ResolveInterfaceMembers(InterfaceDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
-        if (!_resolvingInterfaces.Add(declaration))
+        var argumentsKey = GetInterfaceMemberResolutionKey(declaration.TypeParameters, suppliedArguments);
+        if (_resolvingInterfaces.TryGetValue(declaration, out var activeArguments) && !activeArguments.Add(argumentsKey))
         {
             return ResolvedObjectMembers.Provisional;
+        }
+
+        if (activeArguments is null)
+        {
+            activeArguments = new HashSet<string>(StringComparer.Ordinal) { argumentsKey };
+            _resolvingInterfaces[declaration] = activeArguments;
         }
 
         var pushedNamespace = PushDeclarationNamespace(declaration);
@@ -5165,8 +5172,43 @@ public sealed class TypeResolver
                 _namespaceScopes.Pop();
             }
 
-            _resolvingInterfaces.Remove(declaration);
+            activeArguments.Remove(argumentsKey);
+            if (activeArguments.Count == 0)
+            {
+                _resolvingInterfaces.Remove(declaration);
+            }
         }
+    }
+
+    private static string GetInterfaceMemberResolutionKey(
+        IReadOnlyList<TypeParameterSyntax> parameters,
+        IReadOnlyDictionary<string, TsType>? suppliedArguments)
+    {
+        if (parameters.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var arguments = new TsType[parameters.Count];
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            var parameter = parameters[i];
+            if (suppliedArguments is not null &&
+                suppliedArguments.TryGetValue(parameter.Name.Value, out var supplied))
+            {
+                arguments[i] = supplied;
+            }
+            else if (suppliedArguments is not null && i < suppliedArguments.Count)
+            {
+                arguments[i] = suppliedArguments.ElementAt(i).Value;
+            }
+            else
+            {
+                arguments[i] = new TypeParameterType(parameter.Name.Value, identity: parameter);
+            }
+        }
+
+        return TypeSymbol.BuildInstantiationKey(arguments);
     }
 
     private static bool PropertiesIdentical(TsProperty left, TsProperty right)
@@ -5198,7 +5240,7 @@ public sealed class TypeResolver
         }
 
         if (arraySymbol is not InterfaceSymbol arrayInterface ||
-            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.Contains(declaration.Declaration)))
+            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.ContainsKey(declaration.Declaration)))
         {
             return;
         }
@@ -8521,7 +8563,7 @@ public sealed class TypeResolver
 
     private bool IsActivelyResolvingHeritage(SyntaxNode heritage)
     {
-        foreach (var declaration in _resolvingInterfaces)
+        foreach (var declaration in _resolvingInterfaces.Keys)
         {
             if (declaration.Extends.Any(extended => ReferenceEquals(extended, heritage)))
             {
