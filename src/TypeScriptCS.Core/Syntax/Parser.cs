@@ -1676,7 +1676,7 @@ public sealed class Parser
                 while (true)
                 {
                     var typeStart = _current.Start;
-                    var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true);
+                    var expression = ParsePostfixExpression(ParsePrimaryExpression(), allowCalls: true, allowInstantiationExpression: false);
                     var typeArguments = At(SyntaxKind.LessThanToken) ? ParseTypeArguments() : [];
                     types.Add(new ExpressionWithTypeArgumentsSyntax(_source, SpanFrom(typeStart), expression, typeArguments));
                     trailingCommaStart = null;
@@ -3830,47 +3830,99 @@ public sealed class Parser
                 }
             }
 
-            if (!At(SyntaxKind.OpenParenToken))
-            {
-                return false;
-            }
-
-            // A parenthesized function type can itself be followed by an arrow body,
-            // e.g. `<A>(): ((value: A) => A) => ...`. In that case the outer `(` is not
-            // a parameter list; reject it here and let ParsePrimaryType parse the group.
-            var first = PeekToken(1);
-            if (first.Kind is not (SyntaxKind.CloseParenToken or SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or SyntaxKind.DotDotDotToken) &&
-                !IsIdentifier(first.Kind) && first.Kind != SyntaxKind.ThisKeyword)
-            {
-                return false;
-            }
-
-            var depth = 0;
-            while (!At(SyntaxKind.EndOfFileToken))
-            {
-                if (At(SyntaxKind.OpenParenToken))
-                {
-                    depth++;
-                }
-                else if (At(SyntaxKind.CloseParenToken))
-                {
-                    depth--;
-                    if (depth == 0)
-                    {
-                        NextToken();
-                        return At(SyntaxKind.EqualsGreaterThanToken);
-                    }
-                }
-
-                NextToken();
-            }
-
-            return false;
+            return LooksLikeFunctionTypeParameters();
         }
         finally
         {
             RestoreState(state);
         }
+    }
+
+    // Mirrors internal/parser/parser.go nextIsUnambiguouslyStartOfFunctionType /
+    // skipParameterStart. A balanced parenthesized group followed by `=>` is not
+    // necessarily a function type: in `x is (A | B) => ...`, `(A | B)` is the
+    // asserted parenthesized type and the `=>` belongs to the enclosing arrow.
+    private bool LooksLikeFunctionTypeParameters()
+    {
+        if (!At(SyntaxKind.OpenParenToken))
+        {
+            return false;
+        }
+
+        NextToken();
+        if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.DotDotDotToken))
+        {
+            return true;
+        }
+
+        // Consume parameter modifiers only when another parameter-start token follows,
+        // so contextual keyword parameter names such as `(readonly: T) => ...` stay
+        // parameter names rather than being treated as modifiers.
+        while (IsModifierKind(_current.Kind))
+        {
+            var next = PeekToken(1);
+            if (next.PrecedingLineBreak ||
+                !(next.Kind is SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken or
+                    SyntaxKind.DotDotDotToken or SyntaxKind.ThisKeyword) &&
+                !IsIdentifierToken(next.Kind))
+            {
+                break;
+            }
+
+            NextToken();
+        }
+
+        Take(SyntaxKind.DotDotDotToken);
+        if (IsIdentifier(_current.Kind) || At(SyntaxKind.ThisKeyword))
+        {
+            NextToken();
+        }
+        else if (At(SyntaxKind.OpenBracketToken) || At(SyntaxKind.OpenBraceToken))
+        {
+            var reportsBefore = _diagnostics.ReportCount;
+            var pendingAwaitCount = _pendingReservedWordDiagnostics?.Count ?? 0;
+            try
+            {
+                if (At(SyntaxKind.OpenBraceToken))
+                {
+                    _ = ParseObjectBindingPattern();
+                }
+                else
+                {
+                    _ = ParseArrayBindingPattern();
+                }
+            }
+            finally
+            {
+                if (_pendingReservedWordDiagnostics is { } pending && pending.Count > pendingAwaitCount)
+                {
+                    pending.RemoveRange(pendingAwaitCount, pending.Count - pendingAwaitCount);
+                }
+            }
+
+            if (_diagnostics.ReportCount != reportsBefore)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        if (At(SyntaxKind.ColonToken) || At(SyntaxKind.CommaToken) ||
+            At(SyntaxKind.QuestionToken) || At(SyntaxKind.EqualsToken))
+        {
+            return true;
+        }
+
+        if (At(SyntaxKind.CloseParenToken))
+        {
+            NextToken();
+            return At(SyntaxKind.EqualsGreaterThanToken);
+        }
+
+        return false;
     }
 
     private FunctionTypeSyntax ParseFunctionOrConstructorType(int start, bool isConstructor)
@@ -3904,7 +3956,7 @@ public sealed class Parser
             TypeSyntax? constraint = null;
             if (Take(SyntaxKind.ExtendsKeyword))
             {
-                constraint = ParseUnionType();
+                constraint = ParseTypeCore(allowConditional: false);
             }
 
             TypeSyntax inferred = new InferTypeSyntax(_source, SpanFrom(inferStart), name, constraint);
@@ -3935,7 +3987,7 @@ public sealed class Parser
     private TypeSyntax ParsePostfixType()
     {
         var type = ParsePrimaryType();
-        while (At(SyntaxKind.OpenBracketToken))
+        while (!_current.PrecedingLineBreak && At(SyntaxKind.OpenBracketToken))
         {
             NextToken();
             if (Take(SyntaxKind.CloseBracketToken))
@@ -4926,6 +4978,12 @@ public sealed class Parser
             }
 
             followedByCloseParen = new bool[openCount + 1];
+            var initialGroupAtDepth = new int[openCount + 1];
+            for (var index = 1; index <= openCount; index++)
+            {
+                initialGroupAtDepth[index] = index;
+            }
+
             var depth = openCount;
             while (!At(SyntaxKind.EndOfFileToken))
             {
@@ -4945,12 +5003,16 @@ public sealed class Parser
                 if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.CloseBracketToken) || At(SyntaxKind.CloseBraceToken))
                 {
                     var completedDepth = depth;
+                    var initialGroupIndex = completedDepth >= 1 && completedDepth <= openCount
+                        ? initialGroupAtDepth[completedDepth]
+                        : 0;
                     depth--;
                     NextToken();
-                    if (completedDepth >= 1 && completedDepth <= openCount)
+                    if (initialGroupIndex != 0)
                     {
                         initialGroupClosed = true;
-                        followedByCloseParen[completedDepth] = At(SyntaxKind.CloseParenToken);
+                        followedByCloseParen[initialGroupIndex] = At(SyntaxKind.CloseParenToken);
+                        initialGroupAtDepth[completedDepth] = 0;
                     }
 
                     if (depth <= 0)
@@ -4969,48 +5031,18 @@ public sealed class Parser
             RestoreState(initialState);
         }
 
-        var innermostLooksLikeArrow = false;
-        if (followedByCloseParen[openCount])
+        for (var index = 1; index <= openCount; index++)
         {
-            var rewindState = CaptureState();
-            try
+            if (initialGroupClosed && !followedByCloseParen[index])
             {
-                for (var index = 1; index < openCount; index++)
-                {
-                    NextToken();
-                }
-
-                innermostLooksLikeArrow = LooksLikeArrowFunction();
+                break;
             }
-            finally
+
+            if (LooksLikeArrowFunction())
             {
-                RestoreState(rewindState);
+                break;
             }
-        }
 
-        var absorbedCount = 0;
-        if (!initialGroupClosed)
-        {
-            // All consecutive opens enclose the remaining expression to EOF. Flattening
-            // them iteratively matches the recursive recovery AST while avoiding one full
-            // lookahead scan at every nested open.
-            absorbedCount = openCount;
-        }
-        else
-        {
-            for (var index = 1; index <= openCount; index++)
-            {
-                if (!followedByCloseParen[index] || index == openCount && innermostLooksLikeArrow)
-                {
-                    break;
-                }
-
-                absorbedCount++;
-            }
-        }
-
-        for (var index = 0; index < absorbedCount; index++)
-        {
             openStarts.Add(_current.Start);
             NextToken();
         }
@@ -5384,7 +5416,8 @@ public sealed class Parser
         ExpressionSyntax expression,
         bool allowCalls,
         bool allowPostfixUpdate = true,
-        bool allowElementAccess = true)
+        bool allowElementAccess = true,
+        bool allowInstantiationExpression = true)
     {
         while (true)
         {
@@ -5396,6 +5429,22 @@ public sealed class Parser
                 continue;
             }
 
+            if (At(SyntaxKind.QuestionDotToken) && PeekKind(1) == SyntaxKind.LessThanToken && LooksLikeOptionalCallTypeArguments())
+            {
+                NextToken();
+                var optionalTypeArguments = ParseTypeArguments();
+                var arguments = ParseArguments(out var trailingCommaSpan);
+                expression = new CallExpressionSyntax(
+                    _source,
+                    TextSpan.FromBounds(expression.Span.Start, _lastEnd),
+                    expression,
+                    optionalTypeArguments,
+                    arguments,
+                    isOptional: true,
+                    trailingCommaSpan: trailingCommaSpan);
+                continue;
+            }
+
             IReadOnlyList<TypeSyntax> typeArguments = [];
             var parsedInstantiation = false;
             if (allowCalls && At(SyntaxKind.LessThanToken))
@@ -5404,7 +5453,7 @@ public sealed class Parser
                 {
                     typeArguments = ParseTypeArguments();
                 }
-                else if (LooksLikeInstantiationTypeArguments())
+                else if (allowInstantiationExpression && LooksLikeInstantiationExpressionTypeArguments())
                 {
                     var operatorStart = _current.Start;
                     var instantiationTypeArguments = ParseTypeArguments();
@@ -5413,11 +5462,17 @@ public sealed class Parser
                         TextSpan.FromBounds(expression.Span.Start, _lastEnd),
                         expression,
                         instantiationTypeArguments);
-                    _diagnostics.ReportError(
-                        _source,
-                        new TextSpan(operatorStart, 1),
-                        1477,
-                        DiagnosticMessages.Format(1477));
+                    if (At(SyntaxKind.DotToken) ||
+                        At(SyntaxKind.QuestionDotToken) && PeekKind(1) != SyntaxKind.OpenParenToken &&
+                        PeekKind(1) != SyntaxKind.OpenBracketToken)
+                    {
+                        _diagnostics.ReportError(
+                            _source,
+                            new TextSpan(operatorStart, 1),
+                            1477,
+                            DiagnosticMessages.Format(1477));
+                    }
+
                     parsedInstantiation = true;
                 }
             }
@@ -7089,13 +7144,52 @@ public sealed class Parser
     }
 
     private bool LooksLikeCallTypeArguments() =>
-        LooksLikeTypeArguments(static kind => kind is SyntaxKind.OpenParenToken or
+        LooksLikeTypeArguments(static token => token.Kind is SyntaxKind.OpenParenToken or
             SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead);
 
-    private bool LooksLikeInstantiationTypeArguments() =>
-        LooksLikeTypeArguments(static kind => kind is SyntaxKind.DotToken or SyntaxKind.QuestionDotToken);
+    private bool LooksLikeOptionalCallTypeArguments()
+    {
+        if (!At(SyntaxKind.QuestionDotToken) || PeekKind(1) != SyntaxKind.LessThanToken)
+        {
+            return false;
+        }
 
-    private bool LooksLikeTypeArguments(Func<SyntaxKind, bool> follower)
+        var state = CaptureState();
+        try
+        {
+            NextToken();
+            return LooksLikeTypeArguments(static token => token.Kind == SyntaxKind.OpenParenToken);
+        }
+        finally
+        {
+            RestoreState(state);
+        }
+    }
+
+    private bool LooksLikeInstantiationExpressionTypeArguments() =>
+        LooksLikeTypeArguments(static token => CanFollowTypeArgumentsInExpression(token));
+
+    // Mirrors canFollowTypeArgumentsInExpression in internal/parser/parser.go. It prefers
+    // type-argument interpretation for calls/templates, after line breaks, before binary
+    // operators (except the ambiguous +, -, <, and > forms), and before tokens that cannot
+    // start an expression. This covers standalone instantiation expressions used as call
+    // arguments, assignments, array elements, conditional branches, and return values.
+    private static bool CanFollowTypeArgumentsInExpression(Token token)
+    {
+        switch (token.Kind)
+        {
+            case SyntaxKind.OpenParenToken or SyntaxKind.NoSubstitutionTemplateLiteral or SyntaxKind.TemplateHead:
+                return true;
+            case SyntaxKind.LessThanToken or SyntaxKind.GreaterThanToken or SyntaxKind.PlusToken or SyntaxKind.MinusToken:
+                return false;
+        }
+
+        return token.PrecedingLineBreak ||
+            GetBinaryPrecedence(token.Kind) >= 0 ||
+            !IsStartOfExpressionKind(token.Kind);
+    }
+
+    private bool LooksLikeTypeArguments(Func<Token, bool> follower)
     {
         if (!At(SyntaxKind.LessThanToken) || _current.PrecedingLineBreak)
         {
@@ -7144,8 +7238,17 @@ public sealed class Parser
                 return false;
             }
 
+            // The expression parser rescans a closing '>' into >> / >= etc. when those
+            // bytes are adjacent. Such a token is a binary operator, not a type-argument
+            // terminator, so do not commit to the speculative generic parse.
+            var closingEnd = _current.End;
+            if ((uint)closingEnd < (uint)_source.Length && _source[closingEnd] is (byte)'>' or (byte)'=')
+            {
+                return false;
+            }
+
             NextToken();
-            return _diagnostics.ReportCount == reportsBefore && follower(_current.Kind);
+            return _diagnostics.ReportCount == reportsBefore && follower(_current);
         }
         finally
         {
