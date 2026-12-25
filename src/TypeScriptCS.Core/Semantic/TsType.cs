@@ -1218,6 +1218,8 @@ public sealed class ObjectType : TsType
     private readonly object? _dynamicPropertiesLock;
     private List<TsProperty>? _dynamicProperties;
     private IReadOnlyList<TsProperty>? _properties;
+    [ThreadStatic]
+    private static HashSet<ObjectType>? t_resolvingProperties;
     private readonly IReadOnlyDictionary<string, TsType>? _typeArguments;
     private IReadOnlyList<ConstructorType>? _constructSignatures;
     private IReadOnlyList<FunctionType>? _callSignatures;
@@ -1411,15 +1413,30 @@ public sealed class ObjectType : TsType
                 return _properties;
             }
 
-            var resolved = _propertyResolver?.Invoke() ?? [];
-            if (ReferenceEquals(resolved, ProvisionalTypeList<TsProperty>.Instance))
+            var resolving = t_resolvingProperties;
+            if (resolving is not null && resolving.Contains(this))
             {
-                return resolved;
+                return ProvisionalTypeList<TsProperty>.Instance;
             }
 
-            return _properties = IsArrayDerived && ArrayElementType is { } elementType
-                ? AddArrayDerivedMembers(resolved, elementType)
-                : resolved;
+            resolving ??= t_resolvingProperties = new HashSet<ObjectType>(ReferenceEqualityComparer.Instance);
+            resolving.Add(this);
+            try
+            {
+                var resolved = _propertyResolver?.Invoke() ?? [];
+                if (ReferenceEquals(resolved, ProvisionalTypeList<TsProperty>.Instance))
+                {
+                    return resolved;
+                }
+
+                return _properties = IsArrayDerived && ArrayElementType is { } elementType
+                    ? AddArrayDerivedMembers(resolved, elementType)
+                    : resolved;
+            }
+            finally
+            {
+                resolving.Remove(this);
+            }
         }
     }
 
@@ -2299,6 +2316,48 @@ public static class TypeRelations
 
         private static int GetKeyHashCode(object key) =>
             key is TsType type ? type.EnsureIdentityHashCode() : key.GetHashCode();
+    }
+
+    private sealed class IntersectionComparisonKey : IEquatable<IntersectionComparisonKey>
+    {
+        private readonly object[] _constituents;
+
+        internal IntersectionComparisonKey(object[] constituents)
+        {
+            _constituents = constituents;
+        }
+
+        public bool Equals(IntersectionComparisonKey? other)
+        {
+            if (other is null || _constituents.Length != other._constituents.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < _constituents.Length; i++)
+            {
+                if (!object.Equals(_constituents[i], other._constituents[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is IntersectionComparisonKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(_constituents.Length);
+            foreach (var constituent in _constituents)
+            {
+                hash.Add(constituent);
+            }
+
+            return hash.ToHashCode();
+        }
     }
 
     private sealed class TypeIdentityComparer : IEqualityComparer<TsType>
@@ -13257,13 +13316,95 @@ public static class TypeRelations
             return instantiationIdentity;
         }
 
+        // Fresh intersection wrappers are routinely created while walking recursive
+        // properties (IsIntersectionAssignableToObject). Key them by their normalized
+        // constituent set so the active relation stack cuts the coinductive cycle instead
+        // of treating every equivalent wrapper as a new type identity.
         return type switch
         {
             ObjectType { Name: not null } named => named.Name,
             TypeParameterType parameter => parameter.Identity,
             LiteralType literal => $"{literal.BaseType.DisplayName}:{literal.Value}",
             EnumType enumType => enumType,
+            IntersectionType intersection => CreateIntersectionComparisonKey(intersection),
             _ => type,
         };
     }
+
+    private static IntersectionComparisonKey CreateIntersectionComparisonKey(IntersectionType intersection)
+    {
+        var constituents = new List<object>();
+        CollectComparisonKeys(
+            intersection,
+            constituents,
+            new HashSet<TsType>(ReferenceEqualityComparer.Instance),
+            depth: 0);
+        var distinct = constituents.Distinct().ToList();
+        distinct.Sort(CompareComparisonKeyConstituents);
+        return new IntersectionComparisonKey(distinct.ToArray());
+    }
+
+    private static void CollectComparisonKeys(
+        TsType type,
+        List<object> constituents,
+        HashSet<TsType> active,
+        int depth)
+    {
+        if (depth > 16 || !active.Add(type))
+        {
+            constituents.Add(type);
+            return;
+        }
+
+        try
+        {
+            if (type is IntersectionType { InstantiationIdentity: null } nested)
+            {
+                foreach (var member in nested.Types)
+                {
+                    CollectComparisonKeys(member, constituents, active, depth + 1);
+                }
+
+                return;
+            }
+
+            constituents.Add(GetComparisonKey(type));
+        }
+        finally
+        {
+            active.Remove(type);
+        }
+    }
+
+    private static int CompareComparisonKeyConstituents(object? left, object? right)
+    {
+        var comparison = string.CompareOrdinal(
+            GetComparisonKeySortToken(left),
+            GetComparisonKeySortToken(right));
+        if (comparison != 0)
+        {
+            return comparison;
+        }
+
+        return RuntimeHelpers.GetHashCode(left!).CompareTo(RuntimeHelpers.GetHashCode(right!));
+    }
+
+    private static string GetComparisonKeySortToken(object? value) => value switch
+    {
+        null => string.Empty,
+        string text => $"s:{text.Length}:{text}",
+        TypeInstantiationIdentity identity => $"i:{identity.Symbol.Name}:{identity.Arguments.Count}",
+        TsType type => $"t:{type.GetType().Name}:{GetSafeComparisonDisplayName(type)}",
+        _ => $"o:{value.GetType().FullName}",
+    };
+
+    private static string GetSafeComparisonDisplayName(TsType type) => type switch
+    {
+        ObjectType { Name: not null } named => named.Name,
+        ObjectType { AliasDisplayName: not null } named => named.AliasDisplayName,
+        EnumType enumType => enumType.Name,
+        PrimitiveType primitive => primitive.DisplayName,
+        DeferredType => string.Empty,
+        _ => string.Empty,
+    };
 }

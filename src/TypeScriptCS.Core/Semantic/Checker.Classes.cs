@@ -43,6 +43,7 @@ public sealed partial class Checker
 
         CheckPrivateIdentifierAssignmentsOutsideClassBodies();
         PrepareClassHeritageDeclarations();
+        EnsureAllClassStaticMemberCaches();
 
         foreach (var statement in _sourceFile.Statements)
         {
@@ -1119,6 +1120,24 @@ public sealed partial class Checker
         }
     }
 
+    private readonly HashSet<VariableDeclarationSyntax> _resolvingNamespaceClassVariableTypes =
+        new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
+
+    private readonly record struct NamespaceClassScopeFrame(bool PushedNamespaceBlockDepth);
+
+    private readonly record struct NamespaceClassResolutionContext(
+        int ResolverNamespaceScopeCount,
+        bool PushedAliasScope,
+        Dictionary<string, ValueSymbol>[]? PreviousLocalValueScopes,
+        Dictionary<string, TypeSymbol>[]? PreviousLocalTypeScopes);
+
+    private readonly record struct NamespaceClassAliasTarget(
+        bool Found,
+        TypeSymbol? TypeSymbol,
+        ValueSymbol? ValueSymbol,
+        NamespaceScope? NamespaceScope,
+        NamespaceScope? OwnerScope);
+
     private void CheckClassDeclarationStatement(
         StatementSyntax statement,
         IReadOnlyList<string> namespacePath,
@@ -1132,12 +1151,25 @@ public sealed partial class Checker
                 CheckClassFunctionDeclarationMerge(classDeclaration, namespacePath, inAmbientContext);
                 var classSymbol = ResolveClassSymbol(namespacePath, classDeclaration);
                 var pushedScopes = namespacePath.Count == 0 ? 0 : _resolver.PushNamespaceScopes(namespacePath);
+                var pushedAliasScopes = 0;
+                if (namespacePath.Count > 0 &&
+                    CreateNamespaceClassAliasTypeScopeForPath(namespacePath) is { } aliasTypeScope)
+                {
+                    _resolver.PushNamespaceScope(aliasTypeScope);
+                    pushedAliasScopes = 1;
+                }
+
                 try
                 {
                     CheckClassDeclaration(classDeclaration, classSymbol, inAmbientContext);
                 }
                 finally
                 {
+                    if (pushedAliasScopes > 0)
+                    {
+                        _resolver.PopNamespaceScopes(pushedAliasScopes);
+                    }
+
                     if (pushedScopes > 0)
                     {
                         _resolver.PopNamespaceScopes(pushedScopes);
@@ -1155,27 +1187,919 @@ public sealed partial class Checker
                 var nestedPath = module.Name is IdentifierNameSyntax moduleName
                     ? (namespacePath.Count == 0 ? [moduleName.Value] : [.. namespacePath, moduleName.Value])
                     : namespacePath;
-                foreach (var nested in moduleBlock.Statements)
+                var scopeFrame = PushNamespaceClassScope(nestedPath);
+                try
                 {
-                    if (ambient)
+                    foreach (var nested in moduleBlock.Statements)
                     {
-                        if (nested is ClassDeclarationSyntax)
+                        if (ambient)
                         {
-                            continue;
+                            if (nested is ClassDeclarationSyntax)
+                            {
+                                continue;
+                            }
+
+                            if (nested is ModuleDeclarationSyntax)
+                            {
+                                CheckAmbientClassDeclarationStatement(nested);
+                                continue;
+                            }
                         }
 
-                        if (nested is ModuleDeclarationSyntax)
-                        {
-                            CheckAmbientClassDeclarationStatement(nested);
-                            continue;
-                        }
+                        CheckClassDeclarationStatement(nested, nestedPath, ambient);
                     }
-
-                    CheckClassDeclarationStatement(nested, nestedPath, ambient);
+                }
+                finally
+                {
+                    PopNamespaceClassScope(scopeFrame);
                 }
 
                 break;
         }
+    }
+
+    private NamespaceClassScopeFrame PushNamespaceClassScope(IReadOnlyList<string> namespacePath)
+    {
+        var namespaceScope = namespacePath.Count == 0 ? null : _resolver.FindNamespaceScope(namespacePath);
+        var valueScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+        var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        if (namespaceScope is not null)
+        {
+            PopulateNamespaceClassValueScope(valueScope, namespaceScope);
+            foreach (var scope in EnumerateNamespaceScopeChain(namespaceScope))
+            {
+                foreach (var pair in CreateNamespaceClassTypeScope(scope))
+                {
+                    typeScope.TryAdd(pair.Key, pair.Value);
+                }
+            }
+        }
+
+        _localScopes.Push(valueScope);
+        _localTypeScopes.Push(typeScope);
+        _namespaceBlockDepth++;
+        return new NamespaceClassScopeFrame(PushedNamespaceBlockDepth: true);
+    }
+
+    private Dictionary<string, TypeSymbol> CreateNamespaceClassTypeScope(NamespaceScope namespaceScope)
+    {
+        var typeScope = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        foreach (var pair in namespaceScope.Types)
+        {
+            typeScope[pair.Key] = pair.Value;
+        }
+
+        foreach (var pair in namespaceScope.Namespaces)
+        {
+            if (pair.Value.AliasTargetPath is not { Count: > 0 } targetPath ||
+                typeScope.ContainsKey(pair.Key))
+            {
+                continue;
+            }
+
+            var target = ResolveNamespaceClassAliasTarget(targetPath, namespaceScope);
+            if (target.TypeSymbol is { } aliasType)
+            {
+                typeScope[pair.Key] = aliasType;
+            }
+        }
+
+        return typeScope;
+    }
+
+    private void PopNamespaceClassScope(NamespaceClassScopeFrame frame)
+    {
+        if (frame.PushedNamespaceBlockDepth)
+        {
+            _namespaceBlockDepth--;
+        }
+
+        _localTypeScopes.Pop();
+        _localScopes.Pop();
+    }
+
+    private static IEnumerable<NamespaceScope> EnumerateNamespaceScopeChain(NamespaceScope? scope)
+    {
+        for (var current = scope; current is not null; current = current.Parent)
+        {
+            yield return current;
+        }
+    }
+
+    private void PopulateNamespaceClassValueScope(
+        Dictionary<string, ValueSymbol> scope,
+        NamespaceScope namespaceScope)
+    {
+        foreach (var pair in namespaceScope.Values)
+        {
+            scope[pair.Key] = CreateNamespaceClassValueSymbol(pair.Value, namespaceScope);
+        }
+
+        foreach (var pair in namespaceScope.NamespaceValueDeclarations)
+        {
+            if (!scope.ContainsKey(pair.Key))
+            {
+                scope[pair.Key] = CreateNamespaceClassValueSymbol(pair.Value, namespaceScope);
+            }
+        }
+
+        foreach (var pair in namespaceScope.Namespaces)
+        {
+            if (pair.Value.AliasTargetPath is { Count: > 0 } aliasPath)
+            {
+                var target = ResolveNamespaceClassAliasTarget(aliasPath, namespaceScope);
+                if (!target.Found)
+                {
+                    // Keep a local binding for unresolved aliases so their uses do not cascade
+                    // into spurious TS2304 diagnostics; the binder reports the invalid alias
+                    // target at its declaration.
+                    scope.TryAdd(
+                        pair.Key,
+                        new ValueSymbol(pair.Key, default)
+                        {
+                            Type = PrimitiveType.Any,
+                            IsTypeResolved = true,
+                        });
+                    continue;
+                }
+
+                var aliasValue = CreateNamespaceClassAliasValueSymbol(pair.Key, target);
+                if (aliasValue is not null)
+                {
+                    scope[pair.Key] = aliasValue;
+                }
+                else
+                {
+                    // Type-only import-equals aliases do not introduce a value binding; value
+                    // lookup falls through to the namespace type scope and reports TS2693.
+                    scope.Remove(pair.Key);
+                }
+
+                continue;
+            }
+
+            if (scope.TryGetValue(pair.Key, out var existing) &&
+                !ValueSymbol.IsNamespaceValueSymbol(existing))
+            {
+                continue;
+            }
+
+            scope[pair.Key] = new ValueSymbol(pair.Key, default)
+            {
+                Type = CreateNamespaceClassNamespaceObjectType(pair.Key, pair.Value),
+                IsTypeResolved = true,
+            };
+        }
+    }
+
+    private ValueSymbol CreateNamespaceClassValueSymbol(
+        ValueSymbol symbol,
+        NamespaceScope? ownerScope)
+    {
+        if (symbol.VariableDeclaration is { } variableDeclaration)
+        {
+            if (symbol.IsTypeResolved &&
+                symbol.Type is not null &&
+                symbol.Type is not DeferredType &&
+                (ownerScope is null || symbol.Type is not PrimitiveType { IsAny: true }))
+            {
+                return symbol;
+            }
+
+            return new ValueSymbol(symbol.Name, symbol.Span)
+            {
+                Modifiers = symbol.Modifiers,
+                IsConst = symbol.IsConst,
+                DeclarationKind = symbol.DeclarationKind,
+                VariableDeclaration = variableDeclaration,
+                DeferredTypeResolver = () => ResolveNamespaceClassVariableType(variableDeclaration, ownerScope),
+            };
+        }
+
+        if (symbol.IsFunction || symbol.FunctionDeclaration is not null)
+        {
+            if (symbol.IsTypeResolved &&
+                symbol.Type is not null &&
+                symbol.Type is not DeferredType &&
+                symbol.Type is not PrimitiveType { IsAny: true })
+            {
+                return symbol;
+            }
+
+            var wrapper = new ValueSymbol(symbol.Name, symbol.Span)
+            {
+                Modifiers = symbol.Modifiers,
+                IsFunction = true,
+                FunctionDeclaration = symbol.FunctionDeclaration,
+                DeferredTypeResolver = () => ResolveNamespaceClassFunctionType(symbol, ownerScope),
+            };
+            CopyFunctionDeclarations(symbol, wrapper);
+            return wrapper;
+        }
+
+        if (symbol.ClassDeclaration is not null ||
+            symbol.EnumDeclaration is not null ||
+            symbol.DeclarationTypeSymbol is ClassSymbol or EnumSymbol)
+        {
+            if (symbol.IsTypeResolved &&
+                symbol.Type is not null &&
+                symbol.Type is not DeferredType &&
+                symbol.Type is not PrimitiveType { IsAny: true })
+            {
+                return symbol;
+            }
+
+            var wrapper = new ValueSymbol(symbol.Name, symbol.Span)
+            {
+                Modifiers = symbol.Modifiers,
+                IsConst = symbol.IsConst,
+                DeclarationKind = symbol.DeclarationKind,
+                ClassDeclaration = symbol.ClassDeclaration,
+                EnumDeclaration = symbol.EnumDeclaration,
+                DeclarationTypeSymbol = symbol.DeclarationTypeSymbol,
+                ExportExpressionDeclaration = symbol.ExportExpressionDeclaration,
+                DeferredTypeResolver = () => ResolveNamespaceClassSymbolType(symbol, ownerScope),
+            };
+            foreach (var declaration in symbol.EnumDeclarations)
+            {
+                if (!ReferenceEquals(declaration, wrapper.EnumDeclaration))
+                {
+                    wrapper.AddEnumDeclaration(declaration);
+                }
+            }
+
+            return wrapper;
+        }
+
+        return symbol;
+    }
+
+    private static void CopyFunctionDeclarations(ValueSymbol source, ValueSymbol destination)
+    {
+        foreach (var declaration in source.FunctionDeclarations)
+        {
+            if (destination.FunctionDeclaration is null)
+            {
+                destination.FunctionDeclaration = declaration;
+            }
+            else if (!ReferenceEquals(destination.FunctionDeclaration, declaration))
+            {
+                destination.AddFunctionDeclaration(declaration);
+            }
+        }
+    }
+
+    private TsType ResolveNamespaceClassFunctionType(ValueSymbol symbol, NamespaceScope? ownerScope)
+    {
+        var context = PushNamespaceClassResolutionContext(ownerScope);
+        try
+        {
+            if (symbol.IsTypeResolved &&
+                symbol.Type is not null &&
+                symbol.Type is not PrimitiveType { IsAny: true })
+            {
+                var rawType = symbol.Type;
+                return rawType is DeferredType ? TypeRelations.Materialize(rawType) : rawType;
+            }
+
+            // The single-file checker stores namespace functions as resolved "any" stubs.
+            var clone = new ValueSymbol(symbol.Name, symbol.Span)
+            {
+                Modifiers = symbol.Modifiers,
+                IsFunction = true,
+                FunctionDeclaration = symbol.FunctionDeclaration,
+            };
+            CopyFunctionDeclarations(symbol, clone);
+            ResolveValueSymbolType(clone, topLevel: false);
+            var cloneType = clone.Type;
+            return cloneType is DeferredType
+                ? TypeRelations.Materialize(cloneType)
+                : cloneType ?? PrimitiveType.Any;
+        }
+        finally
+        {
+            PopNamespaceClassResolutionContext(context);
+        }
+    }
+
+    private TsType ResolveNamespaceClassSymbolType(ValueSymbol symbol, NamespaceScope? ownerScope)
+    {
+        var context = PushNamespaceClassResolutionContext(ownerScope);
+        try
+        {
+            ResolveValueSymbolType(symbol, topLevel: false);
+            var rawType = symbol.Type;
+            if (rawType is null)
+            {
+                return PrimitiveType.Any;
+            }
+
+            return rawType is DeferredType ? TypeRelations.Materialize(rawType) : rawType;
+        }
+        finally
+        {
+            PopNamespaceClassResolutionContext(context);
+        }
+    }
+
+    private ValueSymbol? CreateNamespaceClassAliasValueSymbol(
+        string aliasName,
+        NamespaceClassAliasTarget target)
+    {
+        if (target.NamespaceScope is { } targetScope)
+        {
+            return new ValueSymbol(aliasName, default)
+            {
+                Type = CreateNamespaceClassNamespaceObjectType(aliasName, targetScope),
+                IsTypeResolved = true,
+            };
+        }
+
+        if (target.ValueSymbol is { } targetValue)
+        {
+            return CreateNamespaceClassValueSymbol(targetValue, target.OwnerScope);
+        }
+
+        return null;
+    }
+
+    private TsType ResolveNamespaceClassVariableType(
+        VariableDeclarationSyntax declaration,
+        NamespaceScope? ownerScope)
+    {
+        if (!_resolvingNamespaceClassVariableTypes.Add(declaration))
+        {
+            return PrimitiveType.Any;
+        }
+
+        var context = PushNamespaceClassResolutionContext(ownerScope);
+        try
+        {
+            if (declaration.Type is { } declaredType)
+            {
+                return _resolver.ResolveType(declaredType, EmptyTypeEnvironment);
+            }
+
+            if (declaration.Initializer is { } initializer)
+            {
+                return InferNamespaceClassVariableInitializerType(initializer);
+            }
+
+            return PrimitiveType.Any;
+        }
+        finally
+        {
+            PopNamespaceClassResolutionContext(context);
+            _resolvingNamespaceClassVariableTypes.Remove(declaration);
+        }
+    }
+
+    private TsType InferNamespaceClassVariableInitializerType(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        if (expression is AsExpressionSyntax { Kind: SyntaxKind.SatisfiesExpression } satisfiesExpression)
+        {
+            expression = satisfiesExpression.Expression;
+        }
+
+        // Resolve the value-side identifiers before invoking the resolver's simple
+        // expression inference. Using a lazy value environment here would also feed
+        // value-side types into type positions such as `as C` or `factory<C>()`,
+        // where the namespace type scope must decide the meaning of `C`.
+        ResolveNamespaceClassInferenceIdentifiers(expression);
+        var inferred = _resolver.InferSimpleExpressionReturnType(expression, EmptyTypeEnvironment);
+        return inferred ?? PrimitiveType.Any;
+    }
+
+    private void ResolveNamespaceClassInferenceIdentifiers(ExpressionSyntax expression)
+    {
+        switch (expression)
+        {
+            case IdentifierExpressionSyntax identifier:
+                if (TryLookupLocalValue(identifier.Value, out var symbol) &&
+                    !symbol.IsTypeResolved)
+                {
+                    ResolveValueSymbolType(symbol, topLevel: false);
+                }
+
+                break;
+            case ParenthesizedExpressionSyntax parenthesized:
+                ResolveNamespaceClassInferenceIdentifiers(parenthesized.Expression);
+                break;
+            case PropertyAccessExpressionSyntax access:
+                ResolveNamespaceClassInferenceIdentifiers(access.Expression);
+                break;
+            case PrefixUnaryExpressionSyntax prefix:
+                ResolveNamespaceClassInferenceIdentifiers(prefix.Operand);
+                break;
+            case PostfixUnaryExpressionSyntax postfix:
+                ResolveNamespaceClassInferenceIdentifiers(postfix.Operand);
+                break;
+            case BinaryExpressionSyntax binary:
+                ResolveNamespaceClassInferenceIdentifiers(binary.Left);
+                ResolveNamespaceClassInferenceIdentifiers(binary.Right);
+                break;
+            case ConditionalExpressionSyntax conditional:
+                ResolveNamespaceClassInferenceIdentifiers(conditional.WhenTrue);
+                ResolveNamespaceClassInferenceIdentifiers(conditional.WhenFalse);
+                break;
+            case NonNullExpressionSyntax nonNull:
+                ResolveNamespaceClassInferenceIdentifiers(nonNull.Expression);
+                break;
+            case AsExpressionSyntax assertion:
+                ResolveNamespaceClassInferenceIdentifiers(assertion.Expression);
+                break;
+            case TypeAssertionExpressionSyntax typeAssertion:
+                ResolveNamespaceClassInferenceIdentifiers(typeAssertion.Expression);
+                break;
+            case CallExpressionSyntax call:
+                ResolveNamespaceClassInferenceIdentifiers(call.Expression);
+                ResolveNamespaceClassInferenceArguments(call.Arguments);
+                break;
+            case NewExpressionSyntax newExpression:
+                ResolveNamespaceClassInferenceIdentifiers(newExpression.Expression);
+                ResolveNamespaceClassInferenceArguments(newExpression.Arguments);
+                break;
+            case ArrayLiteralExpressionSyntax arrayLiteral:
+                foreach (var element in arrayLiteral.Elements)
+                {
+                    ResolveNamespaceClassInferenceIdentifiers(element);
+                }
+
+                break;
+            case ObjectLiteralExpressionSyntax objectLiteral:
+                foreach (var property in objectLiteral.Properties)
+                {
+                    switch (property)
+                    {
+                        case PropertyAssignmentSyntax assignment:
+                            if (assignment.Name is ComputedPropertyNameSyntax computed)
+                            {
+                                ResolveNamespaceClassInferenceIdentifiers(computed.Expression);
+                            }
+
+                            ResolveNamespaceClassInferenceIdentifiers(assignment.Initializer);
+                            break;
+                        case ShorthandPropertyAssignmentSyntax shorthand:
+                            if (TryLookupLocalValue(shorthand.Name.Value, out var shorthandSymbol) &&
+                                !shorthandSymbol.IsTypeResolved)
+                            {
+                                ResolveValueSymbolType(shorthandSymbol, topLevel: false);
+                            }
+
+                            if (shorthand.Initializer is { } shorthandInitializer)
+                            {
+                                ResolveNamespaceClassInferenceIdentifiers(shorthandInitializer);
+                            }
+
+                            break;
+                        case SpreadAssignmentSyntax spread:
+                            ResolveNamespaceClassInferenceIdentifiers(spread.Expression);
+                            break;
+                    }
+                }
+
+                break;
+            case SpreadElementSyntax spreadElement:
+                ResolveNamespaceClassInferenceIdentifiers(spreadElement.Expression);
+                break;
+        }
+    }
+
+    private void ResolveNamespaceClassInferenceArguments(IReadOnlyList<ExpressionSyntax> arguments)
+    {
+        foreach (var argument in arguments)
+        {
+            ResolveNamespaceClassInferenceIdentifiers(argument);
+        }
+    }
+
+    private NamespaceScope? CreateNamespaceClassAliasTypeScopeForPath(IReadOnlyList<string> namespacePath)
+    {
+        var chain = new List<NamespaceScope>();
+        for (var length = namespacePath.Count; length >= 1; length--)
+        {
+            if (_resolver.FindNamespaceScope(namespacePath.Take(length).ToArray()) is not { } scope ||
+                chain.Any(existing => ReferenceEquals(existing, scope)))
+            {
+                continue;
+            }
+
+            chain.Add(scope);
+        }
+
+        return CreateNamespaceClassAliasTypeScope(chain);
+    }
+
+    private NamespaceScope? CreateNamespaceClassAliasTypeScope(
+        IReadOnlyList<NamespaceScope> scopesInnerToOuter)
+    {
+        NamespaceScope? aliasScope = null;
+        foreach (var scope in scopesInnerToOuter)
+        {
+            foreach (var pair in scope.Namespaces)
+            {
+                if (pair.Value.AliasTargetPath is not { Count: > 0 } targetPath)
+                {
+                    continue;
+                }
+
+                aliasScope ??= new NamespaceScope("__namespaceClassAliases");
+                if (aliasScope.Types.ContainsKey(pair.Key) ||
+                    aliasScope.Namespaces.ContainsKey(pair.Key) ||
+                    aliasScope.Values.ContainsKey(pair.Key))
+                {
+                    continue;
+                }
+
+                var target = ResolveNamespaceClassAliasTarget(targetPath, scope);
+                if (!target.Found)
+                {
+                    continue;
+                }
+
+                if (target.TypeSymbol is { } typeSymbol)
+                {
+                    aliasScope.Types[pair.Key] = typeSymbol;
+                    aliasScope.ExportedTypes[pair.Key] = typeSymbol;
+                }
+
+                if (target.ValueSymbol is { } valueSymbol)
+                {
+                    aliasScope.Values[pair.Key] = valueSymbol;
+                    aliasScope.ExportedValues[pair.Key] = valueSymbol;
+                }
+
+                if (target.NamespaceScope is { } targetScope)
+                {
+                    aliasScope.Namespaces[pair.Key] = targetScope;
+                    aliasScope.ExportedNamespaces.Add(pair.Key);
+                }
+            }
+        }
+
+        return aliasScope;
+    }
+
+    private NamespaceClassAliasTarget ResolveNamespaceClassAliasTarget(
+        IReadOnlyList<string> targetPath,
+        NamespaceScope? declaringScope)
+    {
+        return ResolveNamespaceClassAliasTargetCore(targetPath, declaringScope, depth: 0);
+    }
+
+    private NamespaceClassAliasTarget ResolveNamespaceClassAliasTargetCore(
+        IReadOnlyList<string> targetPath,
+        NamespaceScope? declaringScope,
+        int depth)
+    {
+        if (depth > 16 || targetPath.Count == 0)
+        {
+            return default;
+        }
+
+        foreach (var scope in EnumerateNamespaceScopeChain(declaringScope))
+        {
+            if (TryResolveNamespaceClassAliasTargetInScope(scope, targetPath, depth, out var resolution))
+            {
+                return resolution;
+            }
+        }
+
+        if (_resolver.FindNamespaceScope(targetPath) is { } targetNamespace)
+        {
+            return new NamespaceClassAliasTarget(true, null, null, targetNamespace, null);
+        }
+
+        if (_resolver.FindGlobalNamespaceScope(targetPath) is { } globalNamespace)
+        {
+            return new NamespaceClassAliasTarget(true, null, null, globalNamespace, null);
+        }
+
+        if (targetPath.Count >= 2)
+        {
+            var prefix = targetPath.Take(targetPath.Count - 1).ToArray();
+            if (_resolver.FindNamespaceScope(prefix) is { } prefixScope &&
+                TryLookupNamespaceClassAliasMember(prefixScope, targetPath[^1], out var member))
+            {
+                return member;
+            }
+
+            if (_resolver.FindGlobalNamespaceScope(prefix) is { } globalPrefixScope &&
+                TryLookupNamespaceClassAliasMember(globalPrefixScope, targetPath[^1], out var globalMember))
+            {
+                return globalMember;
+            }
+        }
+        else
+        {
+            var name = targetPath[0];
+            if (_types.TryGetValue(name, out var topLevelType))
+            {
+                return new NamespaceClassAliasTarget(true, topLevelType, null, null, null);
+            }
+
+            if (_values.TryGetValue(name, out var topLevelValue))
+            {
+                return new NamespaceClassAliasTarget(
+                    true,
+                    topLevelValue.DeclarationTypeSymbol,
+                    topLevelValue,
+                    null,
+                    null);
+            }
+        }
+
+        return default;
+    }
+
+    private bool TryResolveNamespaceClassAliasTargetInScope(
+        NamespaceScope scope,
+        IReadOnlyList<string> targetPath,
+        int depth,
+        out NamespaceClassAliasTarget resolution)
+    {
+        var currentScope = scope;
+        for (var index = 0; index < targetPath.Count; index++)
+        {
+            var segment = targetPath[index];
+            if (index == targetPath.Count - 1)
+            {
+                if (TryLookupNamespaceClassAliasMember(currentScope, segment, out resolution))
+                {
+                    return true;
+                }
+
+                if (currentScope.Namespaces.TryGetValue(segment, out var nested))
+                {
+                    if (nested.AliasTargetPath is { Count: > 0 } nestedPath)
+                    {
+                        resolution = ResolveNamespaceClassAliasTargetCore(nestedPath, currentScope, depth + 1);
+                        return resolution.Found;
+                    }
+
+                    resolution = new NamespaceClassAliasTarget(true, null, null, nested, currentScope);
+                    return true;
+                }
+
+                resolution = default;
+                return false;
+            }
+
+            if (!currentScope.Namespaces.TryGetValue(segment, out var nestedScope))
+            {
+                resolution = default;
+                return false;
+            }
+
+            if (nestedScope.AliasTargetPath is { Count: > 0 } nestedTargetPath)
+            {
+                var nestedResolution = ResolveNamespaceClassAliasTargetCore(nestedTargetPath, currentScope, depth + 1);
+                if (!nestedResolution.Found || nestedResolution.NamespaceScope is null)
+                {
+                    resolution = default;
+                    return false;
+                }
+
+                currentScope = nestedResolution.NamespaceScope;
+                continue;
+            }
+
+            currentScope = nestedScope;
+        }
+
+        resolution = default;
+        return false;
+    }
+
+    private static bool TryLookupNamespaceClassAliasMember(
+        NamespaceScope scope,
+        string name,
+        out NamespaceClassAliasTarget resolution)
+    {
+        var hasValue = scope.ExportedValues.TryGetValue(name, out var valueSymbol) ||
+                       scope.Values.TryGetValue(name, out valueSymbol) ||
+                       scope.NamespaceValueDeclarations.TryGetValue(name, out valueSymbol);
+        var hasType = scope.ExportedTypes.TryGetValue(name, out var typeSymbol) ||
+                      scope.Types.TryGetValue(name, out typeSymbol);
+        if (hasValue || hasType)
+        {
+            resolution = new NamespaceClassAliasTarget(
+                true,
+                hasType ? typeSymbol : valueSymbol?.DeclarationTypeSymbol,
+                hasValue ? valueSymbol : null,
+                null,
+                scope);
+            return true;
+        }
+
+        resolution = default;
+        return false;
+    }
+
+    private NamespaceClassResolutionContext PushNamespaceClassResolutionContext(NamespaceScope? ownerScope)
+    {
+        var previousLocalValueScopes = _localScopes.ToArray();
+        var previousLocalTypeScopes = _localTypeScopes.ToArray();
+        _localScopes.Clear();
+        _localTypeScopes.Clear();
+
+        if (ownerScope is null)
+        {
+            return new NamespaceClassResolutionContext(
+                0,
+                false,
+                previousLocalValueScopes,
+                previousLocalTypeScopes);
+        }
+
+        var chain = new List<NamespaceScope>();
+        foreach (var scope in EnumerateNamespaceScopeChain(ownerScope))
+        {
+            chain.Add(scope);
+        }
+
+        for (var index = chain.Count - 1; index >= 0; index--)
+        {
+            var scope = chain[index];
+            _resolver.PushNamespaceScope(scope);
+            var valueScope = new Dictionary<string, ValueSymbol>(StringComparer.Ordinal);
+            PopulateNamespaceClassValueScope(valueScope, scope);
+            _localScopes.Push(valueScope);
+            _localTypeScopes.Push(CreateNamespaceClassTypeScope(scope));
+        }
+
+        var pushedAliasScope = false;
+        if (CreateNamespaceClassAliasTypeScope(chain) is { } aliasScope)
+        {
+            _resolver.PushNamespaceScope(aliasScope);
+            pushedAliasScope = true;
+        }
+
+        return new NamespaceClassResolutionContext(
+            chain.Count,
+            pushedAliasScope,
+            previousLocalValueScopes,
+            previousLocalTypeScopes);
+    }
+
+    private void PopNamespaceClassResolutionContext(NamespaceClassResolutionContext context)
+    {
+        if (context.PreviousLocalValueScopes is not null)
+        {
+            _localScopes.Clear();
+            _localTypeScopes.Clear();
+            if (context.PreviousLocalTypeScopes is { } previousTypeScopes)
+            {
+                for (var index = previousTypeScopes.Length - 1; index >= 0; index--)
+                {
+                    _localTypeScopes.Push(previousTypeScopes[index]);
+                }
+            }
+
+            for (var index = context.PreviousLocalValueScopes.Length - 1; index >= 0; index--)
+            {
+                _localScopes.Push(context.PreviousLocalValueScopes[index]);
+            }
+        }
+
+        if (context.PushedAliasScope)
+        {
+            _resolver.PopNamespaceScopes(1);
+        }
+
+        if (context.ResolverNamespaceScopeCount > 0)
+        {
+            _resolver.PopNamespaceScopes(context.ResolverNamespaceScopeCount);
+        }
+    }
+
+    private ObjectType CreateNamespaceClassNamespaceObjectType(
+        string name,
+        NamespaceScope namespaceScope,
+        int depth = 0)
+    {
+        return new ObjectType(
+            $"typeof {name}",
+            () => CreateNamespaceClassNamespaceProperties(namespaceScope, depth));
+    }
+
+    private IReadOnlyList<TsProperty> CreateNamespaceClassNamespaceProperties(
+        NamespaceScope namespaceScope,
+        int depth)
+    {
+        var properties = new List<TsProperty>();
+        if (depth > 16)
+        {
+            return properties;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var context = PushNamespaceClassResolutionContext(namespaceScope);
+        try
+        {
+            foreach (var pair in namespaceScope.ExportedValues)
+            {
+                var symbol = pair.Value;
+                if (namespaceScope.ExportedNamespaces.Contains(pair.Key) &&
+                    ValueSymbol.IsNamespaceValueSymbol(symbol))
+                {
+                    continue;
+                }
+
+                var type = ResolveNamespaceClassValueType(symbol, namespaceScope);
+                if (seen.Add(pair.Key))
+                {
+                    properties.Add(new TsProperty(pair.Key, type, false, false));
+                }
+            }
+
+            foreach (var nestedName in namespaceScope.ExportedNamespaces)
+            {
+                if (!namespaceScope.Namespaces.TryGetValue(nestedName, out var nestedScope))
+                {
+                    continue;
+                }
+
+                if (nestedScope.AliasTargetPath is { Count: > 0 } targetPath)
+                {
+                    var target = ResolveNamespaceClassAliasTarget(targetPath, namespaceScope);
+                    if (!target.Found)
+                    {
+                        if (seen.Add(nestedName))
+                        {
+                            properties.Add(new TsProperty(nestedName, PrimitiveType.Any, false, false));
+                        }
+
+                        continue;
+                    }
+
+                    if (target.NamespaceScope is { } targetNamespaceScope)
+                    {
+                        if (seen.Add(nestedName))
+                        {
+                            properties.Add(new TsProperty(
+                                nestedName,
+                                CreateNamespaceClassNamespaceObjectType(
+                                    nestedName,
+                                    targetNamespaceScope,
+                                    depth + 1),
+                                false,
+                                false));
+                        }
+
+                        continue;
+                    }
+
+                    if (target.ValueSymbol is { } targetValue && seen.Add(nestedName))
+                    {
+                        properties.Add(new TsProperty(
+                            nestedName,
+                            ResolveNamespaceClassValueType(targetValue, target.OwnerScope ?? namespaceScope),
+                            false,
+                            false));
+                    }
+
+                    continue;
+                }
+
+                if (seen.Add(nestedName))
+                {
+                    properties.Add(new TsProperty(
+                        nestedName,
+                        CreateNamespaceClassNamespaceObjectType(nestedName, nestedScope, depth + 1),
+                        false,
+                        false));
+                }
+            }
+        }
+        finally
+        {
+            PopNamespaceClassResolutionContext(context);
+        }
+
+        return properties;
+    }
+
+    private TsType ResolveNamespaceClassValueType(ValueSymbol symbol, NamespaceScope? ownerScope)
+    {
+        var localSymbol = CreateNamespaceClassValueSymbol(symbol, ownerScope);
+        if (!localSymbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(localSymbol, topLevel: false);
+        }
+
+        var rawType = localSymbol.Type;
+        if (rawType is null)
+        {
+            return PrimitiveType.Any;
+        }
+
+        return rawType is DeferredType ? TypeRelations.Materialize(rawType) : rawType;
     }
 
     private void CheckInterfaceDeclarationHeritage(
@@ -1514,6 +2438,7 @@ public sealed partial class Checker
         ClassDeclarationSyntax declaration,
         IReadOnlyDictionary<string, TsType> environment)
     {
+        EnsureClassStaticMemberCache(declaration);
         var namespacePath = _classDeclarationNamespacePaths.TryGetValue(declaration, out var recordedPath)
             ? recordedPath
             : [];
@@ -1740,6 +2665,10 @@ public sealed partial class Checker
                     ? resolvedValue.ClassDeclaration ?? importedClass.Declaration
                     : null;
                 var importedType = TypeRelations.Materialize(resolvedValue.Type) as ObjectType;
+                if (importedDeclaration is not null)
+                {
+                    ownerChecker.EnsureClassStaticMemberCache(importedDeclaration);
+                }
                 return new ResolvedClassStaticBase(
                     ownerChecker,
                     importedDeclaration,
@@ -1763,6 +2692,10 @@ public sealed partial class Checker
 
         var classSymbol = value.DeclarationTypeSymbol as ClassSymbol;
         var declaration = value.ClassDeclaration ?? classSymbol?.Declaration;
+        if (declaration is not null)
+        {
+            EnsureClassStaticMemberCache(declaration);
+        }
         var valueType = TypeRelations.Materialize(value.Type) as ObjectType;
         return new ResolvedClassStaticBase(
             this,

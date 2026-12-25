@@ -1,3 +1,4 @@
+using System.Collections;
 using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
@@ -6,6 +7,520 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
+    // Static members are a symbol table in the upstream checker. Keep the same shape here:
+    // all member names are visible while individual member types are still being resolved,
+    // so a static initializer such as `static EMPTY = C.make()` can look up `make` without
+    // restarting the whole member table and recursing until the stack overflows.
+    internal void EnsureClassStaticMemberCache(ClassDeclarationSyntax declaration)
+    {
+        if (!_classStaticMemberCache.ContainsKey(declaration))
+        {
+            _classStaticMemberCache[declaration] = new ClassStaticMemberProperties(this, declaration);
+        }
+    }
+
+    private void EnsureAllClassStaticMemberCaches()
+    {
+        if (_classHeritageDeclarationOrder is null)
+        {
+            return;
+        }
+
+        foreach (var declaration in _classHeritageDeclarationOrder)
+        {
+            EnsureClassStaticMemberCache(declaration);
+        }
+    }
+
+    private sealed class ClassStaticMemberProperties : IReadOnlyList<TsProperty>
+    {
+        private readonly Checker _checker;
+        private readonly ClassDeclarationSyntax _declaration;
+        private List<ClassStaticMemberSlot>? _slots;
+        private List<int>? _activeSlots;
+        private IReadOnlyDictionary<string, TsType>? _environment;
+        private bool _resolvingAll;
+        private bool _resolvedAll;
+
+        internal ClassStaticMemberProperties(Checker checker, ClassDeclarationSyntax declaration)
+        {
+            _checker = checker;
+            _declaration = declaration;
+        }
+
+        public int Count
+        {
+            get
+            {
+                EnsureResolvedAll();
+                return _slots!.Count;
+            }
+        }
+
+        public TsProperty this[int index]
+        {
+            get
+            {
+                EnsureResolvedAll();
+                return GetSlotProperty(index);
+            }
+        }
+
+        public IEnumerator<TsProperty> GetEnumerator()
+        {
+            EnsureResolvedAll();
+            for (var i = 0; i < _slots!.Count; i++)
+            {
+                yield return GetSlotProperty(i);
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        private void EnsureSlots()
+        {
+            if (_slots is not null)
+            {
+                return;
+            }
+
+            var slots = new List<ClassStaticMemberSlot>();
+            var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var member in _declaration.Members)
+            {
+                string? name;
+                bool isOptional;
+                bool isReadonly;
+                switch (member)
+                {
+                    case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) != 0:
+                        name = Unquote(property.Name.Value);
+                        isOptional = property.IsOptional;
+                        isReadonly = (property.Modifiers & SyntaxModifiers.Readonly) != 0;
+                        break;
+                    case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) != 0:
+                        name = Unquote(method.Name.Value);
+                        isOptional = method.IsOptional;
+                        isReadonly = (method.Modifiers & SyntaxModifiers.Readonly) != 0;
+                        break;
+                    case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) != 0:
+                        name = Unquote(getter.Name.Value);
+                        isOptional = false;
+                        isReadonly = false;
+                        break;
+                    case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) != 0:
+                        name = Unquote(setter.Name.Value);
+                        isOptional = false;
+                        isReadonly = false;
+                        break;
+                    default:
+                        continue;
+                }
+
+                if (!indexes.TryGetValue(name, out var index))
+                {
+                    index = slots.Count;
+                    indexes[name] = index;
+                    var slot = new ClassStaticMemberSlot();
+                    slots.Add(slot);
+                    slot.Shell = new TsProperty(
+                        name,
+                        new ClassStaticPropertyDeferredType(this, index),
+                        isOptional,
+                        isReadonly,
+                        Declaration: member);
+                }
+                else
+                {
+                    slots[index].Shell = slots[index].Shell with
+                    {
+                        IsOptional = isOptional,
+                        IsReadonly = isReadonly,
+                        Declaration = member,
+                    };
+                }
+
+                slots[index].Members.Add(member);
+            }
+
+            _slots = slots;
+        }
+
+        private void EnsureResolvedAll()
+        {
+            if (_resolvedAll || _resolvingAll)
+            {
+                return;
+            }
+
+            EnsureSlots();
+            _resolvingAll = true;
+            try
+            {
+                for (var i = 0; i < _slots!.Count; i++)
+                {
+                    _ = ResolveSlot(i);
+                }
+
+                _resolvedAll = true;
+            }
+            finally
+            {
+                _resolvingAll = false;
+            }
+        }
+
+        private TsProperty GetSlotProperty(int index)
+        {
+            EnsureSlots();
+            var slot = _slots![index];
+            if (slot.Resolving)
+            {
+                return slot.Shell;
+            }
+
+            return slot.Resolved ?? slot.Shell;
+        }
+
+        internal TsType ResolveSlotType(int index)
+        {
+            EnsureSlots();
+            var slot = _slots![index];
+            if (slot.Resolving)
+            {
+                return MarkResolutionCycle(index);
+            }
+
+            if (slot.Resolved is not null)
+            {
+                return slot.Resolved.Type;
+            }
+
+            return ResolveSlot(index).Type;
+        }
+
+        private TsProperty ResolveSlot(int index)
+        {
+            EnsureSlots();
+            var slot = _slots![index];
+            if (slot.Resolved is not null)
+            {
+                return slot.Resolved;
+            }
+
+            if (slot.Resolving)
+            {
+                _ = MarkResolutionCycle(index);
+                return slot.Shell;
+            }
+
+            slot.Resolving = true;
+            (_activeSlots ??= []).Add(index);
+            try
+            {
+                _environment ??= _checker._resolver.CreateTypeArgumentMap(_declaration.TypeParameters);
+                var properties = new List<TsProperty>(1);
+                foreach (var member in slot.Members)
+                {
+                    AddOrMergeStaticProperty(properties, ResolveClassStaticMember(member, _environment));
+                }
+
+                slot.Resolved = properties[0];
+                MaterializeOwnStaticDependencies(slot.Resolved.Type);
+                if (slot.HasCircularType)
+                {
+                    slot.Resolved = slot.Resolved with { Type = ResolveCircularPropertyType(slot) };
+                }
+
+                return slot.Resolved;
+            }
+            finally
+            {
+                _activeSlots.RemoveAt(_activeSlots.Count - 1);
+                slot.Resolving = false;
+            }
+        }
+
+        private TsType MarkResolutionCycle(int index)
+        {
+            if (_activeSlots is not null)
+            {
+                var cycleStart = _activeSlots.LastIndexOf(index);
+                if (cycleStart >= 0)
+                {
+                    for (var i = cycleStart; i < _activeSlots.Count; i++)
+                    {
+                        _slots![_activeSlots[i]].HasCircularType = true;
+                    }
+                }
+            }
+
+            return PrimitiveType.Any;
+        }
+
+        private void MaterializeOwnStaticDependencies(TsType type, HashSet<TsType>? active = null, int depth = 0)
+        {
+            if (depth > 8)
+            {
+                return;
+            }
+
+            active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+            if (!active.Add(type))
+            {
+                return;
+            }
+
+            switch (type)
+            {
+                case ClassStaticPropertyDeferredType deferred when ReferenceEquals(deferred.Owner, this):
+                    _ = TypeRelations.Materialize(deferred);
+                    break;
+                case UnionType union:
+                    foreach (var member in union.Types)
+                    {
+                        MaterializeOwnStaticDependencies(member, active, depth + 1);
+                    }
+
+                    break;
+                case IntersectionType intersection:
+                    foreach (var member in intersection.Types)
+                    {
+                        MaterializeOwnStaticDependencies(member, active, depth + 1);
+                    }
+
+                    break;
+                case ArrayType array:
+                    MaterializeOwnStaticDependencies(array.ElementType, active, depth + 1);
+                    break;
+                case TupleType tuple:
+                    foreach (var element in tuple.ElementTypes)
+                    {
+                        MaterializeOwnStaticDependencies(element, active, depth + 1);
+                    }
+
+                    break;
+                case FunctionType function:
+                    foreach (var parameter in function.Parameters)
+                    {
+                        MaterializeOwnStaticDependencies(parameter.Type, active, depth + 1);
+                    }
+
+                    MaterializeOwnStaticDependencies(function.ReturnType, active, depth + 1);
+                    break;
+                case ConstructorType constructor:
+                    foreach (var parameter in constructor.Parameters)
+                    {
+                        MaterializeOwnStaticDependencies(parameter.Type, active, depth + 1);
+                    }
+
+                    MaterializeOwnStaticDependencies(constructor.InstanceType, active, depth + 1);
+                    break;
+            }
+        }
+
+        private TsType ResolveCircularPropertyType(ClassStaticMemberSlot slot)
+        {
+            if (_checker.Strict && !slot.CircularityReported)
+            {
+                foreach (var member in slot.Members)
+                {
+                    if (member is PropertyDeclarationSyntax { Type: null, Initializer: not null } property)
+                    {
+                        slot.CircularityReported = true;
+                        _checker.Report(
+                            property.Name.Span,
+                            7022,
+                            DiagnosticMessages.Format(7022, Unquote(property.Name.Value)));
+                        break;
+                    }
+                }
+            }
+
+            return PrimitiveType.Any;
+        }
+
+        private TsProperty ResolveClassStaticMember(
+            SyntaxNode member,
+            IReadOnlyDictionary<string, TsType> environment)
+        {
+            // Mirrors the per-member type extraction in ResolveClassStaticProperties, while
+            // this list owns caching and cycle handling so in-progress members stay visible.
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property:
+                    TsType propertyType;
+                    if (property.Type is not null)
+                    {
+                        propertyType = _checker._resolver.ResolveType(property.Type, environment);
+                    }
+                    else if (property.Initializer is not null)
+                    {
+                        propertyType = _checker.InferClassStaticInitializerType(property.Initializer, environment);
+                    }
+                    else
+                    {
+                        propertyType = _checker.TryInferStaticBlockPropertyType(_declaration, property, environment) ??
+                            PrimitiveType.Any;
+                    }
+
+                    return new TsProperty(
+                        Unquote(property.Name.Value),
+                        propertyType,
+                        property.IsOptional,
+                        (property.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        Declaration: property);
+
+                case MethodDeclarationSyntax method:
+                    var methodEnvironment = _checker._resolver.CreateTypeArgumentMap(method.TypeParameters, environment);
+                    var methodValueBindings = TypeResolver.CreateTypeQueryBindings();
+                    var runtimeParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
+                    var parameters = new ParameterType[runtimeParameters.Count];
+                    for (var i = 0; i < runtimeParameters.Count; i++)
+                    {
+                        parameters[i] = _checker._resolver.ResolveParameterWithTypeQueryBindings(
+                            runtimeParameters[i],
+                            methodEnvironment,
+                            methodValueBindings,
+                            reportUnusedRenames: method.Body is null);
+                    }
+
+                    TypePredicateInfo? methodPredicate = null;
+                    TsType returnType;
+                    if (method.ReturnType is TypePredicateSyntax typePredicate)
+                    {
+                        methodPredicate = TypePredicateInfo.FromSyntax(
+                            typePredicate,
+                            typePredicate.Type is null
+                                ? null
+                                : _checker._resolver.ResolveTypeWithTypeQueryBindings(
+                                    typePredicate.Type,
+                                    methodEnvironment,
+                                    methodValueBindings));
+                        returnType = typePredicate.IsAsserts ? PrimitiveType.Void : PrimitiveType.Boolean;
+                    }
+                    else
+                    {
+                        returnType = method.ReturnType is null
+                            ? PrimitiveType.Any
+                            : _checker._resolver.ResolveTypeWithTypeQueryBindings(
+                                method.ReturnType,
+                                methodEnvironment,
+                                methodValueBindings);
+                    }
+
+                    return new TsProperty(
+                        Unquote(method.Name.Value),
+                        new FunctionType(
+                            parameters,
+                            returnType,
+                            typeParameters: TypeResolver.GetTypeParameters(methodEnvironment, method.TypeParameters),
+                            typePredicate: methodPredicate),
+                        method.IsOptional,
+                        (method.Modifiers & SyntaxModifiers.Readonly) != 0,
+                        Declaration: method);
+
+                case GetAccessorDeclarationSyntax getter:
+                    var getterType = getter.ReturnType is not null
+                        ? _checker._resolver.ResolveType(getter.ReturnType, environment)
+                        : getter.Body is { Statements.Count: 1 } getterBody &&
+                          getterBody.Statements[0] is ReturnStatementSyntax { Expression: { } getterExpression }
+                            ? _checker._resolver.InferSimpleExpressionReturnType(getterExpression, environment)
+                            : PrimitiveType.Any;
+                    return new TsProperty(
+                        Unquote(getter.Name.Value),
+                        getterType,
+                        IsOptional: false,
+                        IsReadonly: false,
+                        Declaration: getter);
+
+                case SetAccessorDeclarationSyntax setter:
+                    TsType setterType = PrimitiveType.Any;
+                    if (setter.Parameters.Count > 0)
+                    {
+                        var setterBindings = TypeResolver.CreateTypeQueryBindings();
+                        setterType = _checker._resolver.ResolveParameterWithTypeQueryBindings(
+                            setter.Parameters[0],
+                            environment,
+                            setterBindings,
+                            reportUnusedRenames: setter.Body is null).Type;
+                    }
+
+                    return new TsProperty(
+                        Unquote(setter.Name.Value),
+                        setterType,
+                        IsOptional: false,
+                        IsReadonly: false,
+                        Declaration: setter);
+
+                default:
+                    throw new InvalidOperationException($"Unexpected class static member: {member.GetType().Name}");
+            }
+        }
+
+        private sealed class ClassStaticMemberSlot
+        {
+            internal List<SyntaxNode> Members { get; } = [];
+
+            internal TsProperty Shell { get; set; } = null!;
+
+            internal TsProperty? Resolved { get; set; }
+
+            internal bool Resolving { get; set; }
+
+            internal bool HasCircularType { get; set; }
+
+            internal bool CircularityReported { get; set; }
+        }
+
+        private sealed class ClassStaticPropertyDeferredType : DeferredType
+        {
+            private readonly ClassStaticMemberProperties _owner;
+            private readonly int _index;
+            private bool _materializing;
+
+            internal ClassStaticPropertyDeferredType(ClassStaticMemberProperties owner, int index)
+            {
+                _owner = owner;
+                _index = index;
+            }
+
+            internal ClassStaticMemberProperties Owner => _owner;
+
+            public override string DisplayName => _materializing
+                ? PrimitiveType.Any.DisplayName
+                : Materialize().DisplayName;
+
+            public override bool IsAny => _materializing ? true : Materialize().IsAny;
+
+            public override bool IsNever => _materializing ? false : Materialize().IsNever;
+
+            public override bool IsObjectLike => _materializing ? false : Materialize().IsObjectLike;
+
+            internal override TsType Materialize()
+            {
+                if (_materializing)
+                {
+                    return PrimitiveType.Any;
+                }
+
+                _materializing = true;
+                try
+                {
+                    var resolved = _owner.ResolveSlotType(_index);
+                    return ReferenceEquals(resolved, this) ? PrimitiveType.Any : resolved;
+                }
+                finally
+                {
+                    _materializing = false;
+                }
+            }
+
+            internal override TsType Substitute(TypeRelations.TypeSubstituter substituter) =>
+                substituter.Apply(Materialize());
+        }
+    }
+
     private bool IsBlockScopedUsedBeforeDeclaration(ValueSymbol symbol, TextSpan useSpan)
     {
         if (symbol.DeclarationKind is not (

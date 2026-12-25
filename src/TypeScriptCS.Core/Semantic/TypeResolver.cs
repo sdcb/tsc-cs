@@ -2826,6 +2826,22 @@ public sealed class TypeResolver
 
     internal UnionOrIntersectionPropertyResolver? UnionOrIntersectionPropertyResolver { get; set; }
 
+    private void EnsureClassStaticMemberCache(ClassDeclarationSyntax declaration)
+    {
+        if (LocalTypeLookup?.Target is Checker checker)
+        {
+            checker.EnsureClassStaticMemberCache(declaration);
+        }
+    }
+
+    private void EnsureClassStaticMemberCache(ValueSymbol? value)
+    {
+        if (value?.ClassDeclaration is { } declaration)
+        {
+            EnsureClassStaticMemberCache(declaration);
+        }
+    }
+
     public TypeResolver(
         SourceText source,
         DiagnosticBag diagnostics,
@@ -5108,6 +5124,7 @@ public sealed class TypeResolver
 
     internal ResolvedObjectMembers ResolveClassMembers(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
+        EnsureClassStaticMemberCache(declaration);
         if (!_resolvingClasses.Add(declaration))
         {
             return ResolvedObjectMembers.Provisional;
@@ -7302,6 +7319,7 @@ public sealed class TypeResolver
 
     public TsType? ResolveClassArrayElementType(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
     {
+        EnsureClassStaticMemberCache(declaration);
         var environment = CreateEnvironment(declaration.TypeParameters, suppliedArguments);
         return ResolveClassArrayElementTypeCore(declaration, environment);
     }
@@ -7730,6 +7748,10 @@ public sealed class TypeResolver
         }
         else if (_types.TryGetValue(name, out symbol))
         {
+            if (symbol is ClassSymbol classSymbol)
+            {
+                EnsureClassStaticMemberCache(classSymbol.Declaration);
+            }
             if (symbol is InterfaceSymbol scriptInterface && LocalTypeLookup?.Target is Checker checker)
             {
                 checker.TryMergeGlobalScriptInterface(scriptInterface);
@@ -11982,6 +12004,7 @@ public sealed class TypeResolver
 
         if (value is not null)
         {
+            EnsureClassStaticMemberCache(value);
             var type = _resolveValueType is not null ? _resolveValueType(value) : value.Type;
             if (value is ImportedValueSymbol imported)
             {
@@ -12236,6 +12259,7 @@ public sealed class TypeResolver
 
     private TsType ResolveValueTypeForInference(ValueSymbol symbol)
     {
+        EnsureClassStaticMemberCache(symbol);
         // ResolveValueForTypeQuery owns the IsTypeResolved transition through
         // ResolveValueSymbolType. Marking the symbol resolved before invoking the callback
         // skips resolution of imported class values reached from field/type-query inference.
