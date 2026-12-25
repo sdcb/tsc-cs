@@ -747,11 +747,26 @@ public sealed partial class Checker
         return expression is AsExpressionSyntax assertion && IsConstAssertion(assertion);
     }
 
-    internal static TsType WidenType(TsType type) => WidenType(type, active: null);
-
-    private static TsType WidenType(TsType type, HashSet<TsType>? active)
+    internal static TsType WidenType(TsType type)
     {
         type = TypeRelations.Materialize(type);
+        return RequiresWidening(type)
+            ? WidenType(type, active: null, new WideningContext())
+            : type;
+    }
+
+    private static TsType WidenType(
+        TsType type,
+        HashSet<TsType>? active,
+        WideningContext context)
+    {
+        type = TypeRelations.Materialize(type);
+        if (type is ObjectType { Name: null, AliasDisplayName: null } cachedSource &&
+            context.TryGetObject(cachedSource, out var cachedObject))
+        {
+            return cachedObject;
+        }
+
         if (active is not null && !active.Add(type))
         {
             return type;
@@ -764,15 +779,15 @@ public sealed partial class Checker
                 case LiteralType literal:
                     return literal.IsFresh ? literal.BaseType : literal;
                 case ArrayType array:
-                    active ??= new HashSet<TsType> { type };
-                    return new ArrayType(WidenType(array.ElementType, active), array.IsReadonly);
+                    active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance) { type };
+                    return new ArrayType(WidenType(array.ElementType, active, context), array.IsReadonly);
                 case TupleType tuple:
-                    active ??= new HashSet<TsType> { type };
+                    active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance) { type };
                     return new TupleType(
-                        tuple.ElementTypes.Select(element => WidenType(element, active)).ToArray(),
+                        tuple.ElementTypes.Select(element => WidenType(element, active, context)).ToArray(),
                         tuple.IsReadonly,
                         tuple.OptionalElements,
-                        tuple.DeclaredElementTypes?.Select(element => WidenType(element, active)).ToArray(),
+                        tuple.DeclaredElementTypes?.Select(element => WidenType(element, active, context)).ToArray(),
                         tuple.RestElements);
                 case UnionType union:
                     if (!union.Types.Any(RequiresWidening))
@@ -780,25 +795,30 @@ public sealed partial class Checker
                         return union;
                     }
 
-                    active ??= new HashSet<TsType> { type };
-                    return CreateCollapsedUnion(union.Types.Select(member => WidenType(member, active)));
+                    active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance) { type };
+                    return CreateCollapsedUnion(union.Types.Select(member => WidenType(member, active, context)));
                 case ObjectType { Name: null, AliasDisplayName: null } obj:
-                    return new ObjectType(
+                    active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance) { type };
+                    var ancestors = active.ToArray();
+                    var widenedObject = new ObjectType(
                         null,
-                        () => obj.Properties.Select(property => property with { Type = WidenObjectPropertyType(property.Type) }).ToArray(),
-                        indexValueType: obj.IndexValueType is null ? null : WidenType(obj.IndexValueType),
+                        () => WidenObjectProperties(obj, ancestors, context),
                         constructSignatures: obj.ConstructSignatures,
                         callSignatures: obj.CallSignatures,
-                        indexSignatures: obj.IndexSignatures.Select(signature =>
-                            new IndexSignatureType(
-                                signature.KeyType,
-                                WidenType(signature.ValueType),
-                                signature.IsReadonly,
-                                signature.ParameterName)).ToArray())
+                        indexSignatureResolver: () => WidenObjectIndexSignatures(obj, ancestors, context))
                     {
                         IsFreshLiteral = obj.IsFreshLiteral,
                         IsMaterializedMappedType = obj.IsMaterializedMappedType,
                     };
+                    if (!context.TryAddObject(obj, widenedObject, out cachedObject))
+                    {
+                        return cachedObject;
+                    }
+
+                    widenedObject.IndexValueType = obj.IndexValueType is null
+                        ? null
+                        : WidenObjectPropertyType(obj.IndexValueType, active, context);
+                    return widenedObject;
                 default:
                     return type;
             }
@@ -810,6 +830,62 @@ public sealed partial class Checker
                 active.Remove(type);
             }
         }
+    }
+
+    private sealed class WideningContext
+    {
+        private readonly object _sync = new();
+        private readonly Dictionary<TsType, TsType> _widenedObjects =
+            new(ReferenceEqualityComparer.Instance);
+
+        public bool TryGetObject(TsType original, out TsType widened)
+        {
+            lock (_sync)
+            {
+                return _widenedObjects.TryGetValue(original, out widened!);
+            }
+        }
+
+        public bool TryAddObject(TsType original, TsType widened, out TsType existing)
+        {
+            lock (_sync)
+            {
+                if (_widenedObjects.TryGetValue(original, out existing!))
+                {
+                    return false;
+                }
+
+                _widenedObjects.Add(original, widened);
+                existing = widened;
+                return true;
+            }
+        }
+    }
+
+    private static IReadOnlyList<TsProperty> WidenObjectProperties(
+        ObjectType obj,
+        TsType[] ancestors,
+        WideningContext context)
+    {
+        var active = new HashSet<TsType>(ancestors, ReferenceEqualityComparer.Instance);
+        return obj.Properties.Select(property => property with
+        {
+            Type = WidenObjectPropertyType(property.Type, active, context),
+        }).ToArray();
+    }
+
+    private static IReadOnlyList<IndexSignatureType> WidenObjectIndexSignatures(
+        ObjectType obj,
+        TsType[] ancestors,
+        WideningContext context)
+    {
+        var active = new HashSet<TsType>(ancestors, ReferenceEqualityComparer.Instance);
+        return obj.IndexSignatures.Select(signature =>
+            new IndexSignatureType(
+                signature.KeyType,
+                WidenObjectPropertyType(signature.ValueType, active, context),
+                signature.IsReadonly,
+                signature.ParameterName)).ToArray();
     }
 
     // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
@@ -942,11 +1018,14 @@ public sealed partial class Checker
             !_sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static TsType WidenObjectPropertyType(TsType type)
+    private static TsType WidenObjectPropertyType(
+        TsType type,
+        HashSet<TsType>? active,
+        WideningContext context)
     {
         // A union obtained from a declared property type has only regular literal members;
         // WidenType preserves it instead of collapsing `"valid" | "dirty"` to `string`.
-        return WidenType(TypeRelations.Materialize(type));
+        return WidenType(TypeRelations.Materialize(type), active, context);
     }
 
     private static bool RequiresWidening(TsType rawType)

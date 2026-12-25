@@ -536,7 +536,7 @@ public sealed class UnionType : TsType
             }
         }
 
-        return type is ObjectType
+        if (type is not ObjectType
         {
             Name: null,
             IndexValueType: null,
@@ -545,11 +545,35 @@ public sealed class UnionType : TsType
             IsMaterializedMappedType: false,
             SourceMappedType: null,
             MappedIntersectionSource: null,
-        } obj &&
-            obj.Properties.Count == 0 &&
-            obj.IndexSignatures.Count == 0 &&
-            obj.CallSignatures.Count == 0 &&
-            obj.ConstructSignatures.Count == 0;
+        } obj)
+        {
+            return false;
+        }
+
+        var properties = obj.Properties;
+        if (ReferenceEquals(properties, ProvisionalTypeList<TsProperty>.Instance) ||
+            properties.Count != 0)
+        {
+            return false;
+        }
+
+        var indexSignatures = obj.IndexSignatures;
+        if (ReferenceEquals(indexSignatures, ProvisionalTypeList<IndexSignatureType>.Instance) ||
+            indexSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        var callSignatures = obj.CallSignatures;
+        if (ReferenceEquals(callSignatures, ProvisionalTypeList<FunctionType>.Instance) ||
+            callSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        var constructSignatures = obj.ConstructSignatures;
+        return !ReferenceEquals(constructSignatures, ProvisionalTypeList<ConstructorType>.Instance) &&
+            constructSignatures.Count == 0;
     }
 
     private static bool IsDefinitelyNonNullishForEmptyObject(TsType rawType) =>
