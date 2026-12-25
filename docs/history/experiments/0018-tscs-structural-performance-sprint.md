@@ -241,6 +241,10 @@ CoreCLR and Native AOT timings are never mixed.
   paired noise (medium ~1.8% faster in one direction, +0.4% declarations; the
   swapped run reversed medium and an unchanged single-file `huge-file` row moved
   by 8.5%, showing host drift). No cap was retained.
+- **Type-grammar fast path probe** (separate isolated worktree after `73bd21e`):
+  skipping simple keyword-only inline type grammar walks moved `huge-file` check
+  from 48.9 to 47.2 ms in direct 8-pair timing, but total wall was unchanged
+  (122.5 vs 123.4 ms) and harness A/B was within 0.4-0.7% noise; not retained.
 - Earlier relation-key, active-pair-set and duplicate-relation probes from
   Experiment 0017 were not repeated; their negative results still govern that
   design space.
@@ -256,7 +260,7 @@ CoreCLR and Native AOT timings are never mixed.
 | Curated gate | **PASS** — 179 passed / 27 retained oracle-baseline / 3 skipped; candidate regressions 0, new skips 0, missing expected 0, integrity failures 0 |
 | Held-out v1-v8 | **635 configurations, 522 executed, 484 passed, 38 retained oracle-baseline, 113 visible skips, 0 candidate mismatches** |
 | Real projects | **16/16 check PASS**; 15 applicable emit projects produced **1,242 byte-identical files**; `type-fest` remains declaration-only N/A |
-| Robustness full, default seed `20261225` | **27/27 PASS**, 54/54 normal exits, 0 timeouts, 0 abnormal exits, 3.20 s |
+| Robustness full, default seed `20261225` + seeds `1`, `42`, `0xDEADBEEF` | **108/108 PASS**, 216/216 normal exits, 0 timeouts, 0 abnormal exits; default run 3.20 s |
 | Unfrozen exploratory v9 re-sample | **66 passed / 25 failed / 14 skipped**; 25 candidate mismatches, not more than the `e19b8cf` baseline |
 
 No frozen oracle, manifest, expected output, baseline, release document, asset,
