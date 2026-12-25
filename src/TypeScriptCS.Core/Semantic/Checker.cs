@@ -1911,8 +1911,31 @@ public sealed partial class Checker
                     ownerChecker.EnsureTopLevelBindingPatternValuesRegistered();
                 }
 
-                ownerChecker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
-                imported.Type = resolution.Symbol.Type;
+                if (!resolution.Symbol.IsTypeResolved &&
+                    resolution.Symbol.VariableDeclaration is
+                    {
+                        Name: IdentifierNameSyntax,
+                        Type: { } importedTypeSyntax,
+                    } importedVariable &&
+                    importedTypeSyntax is not TypeOperatorSyntax
+                    {
+                        OperatorToken: SyntaxKind.UniqueKeyword,
+                    })
+                {
+                    // Importing an annotated variable only needs its declared type. Checking
+                    // the owner's initializer eagerly here recursively descends through
+                    // dependency chains and can exhaust the stack on deep module graphs; the
+                    // owner module still checks its initializer on its own pass because the
+                    // symbol remains unresolved.
+                    imported.Type = ownerChecker.ResolveDeclaredVariableTypeForImport(
+                        resolution.Symbol,
+                        importedVariable);
+                }
+                else
+                {
+                    ownerChecker.ResolveValueSymbolType(resolution.Symbol, topLevel: false);
+                    imported.Type = resolution.Symbol.Type;
+                }
                 if (IsOpaqueExportEqualsNamespaceProperty(resolution.Symbol) &&
                     TryResolveExportEqualsNamespaceMember(resolution.Owner, imported.ExportName) is { } member)
                 {
@@ -1952,6 +1975,23 @@ public sealed partial class Checker
                 imported.Issue = ImportedValueIssue.Missing;
                 imported.Type = ErrorType.Instance;
                 break;
+        }
+    }
+
+    internal TsType ResolveDeclaredVariableTypeForImport(
+        ValueSymbol symbol,
+        VariableDeclarationSyntax declaration)
+    {
+        var namespaceScopeCount = _resolver.PushDeclarationNamespaceScopes(symbol);
+        try
+        {
+            return declaration.Type is { } declaredType
+                ? _resolver.ResolveType(declaredType, CurrentTypeEnvironment)
+                : PrimitiveType.Any;
+        }
+        finally
+        {
+            _resolver.PopNamespaceScopes(namespaceScopeCount);
         }
     }
 
