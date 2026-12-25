@@ -1319,7 +1319,20 @@ public sealed class ObjectType : TsType
 
     public IReadOnlyDictionary<string, TsType>? TypeArguments => _typeArguments;
 
-    internal TypeSymbol? GenericSymbol { get; set; }
+    private TypeSymbol? _genericSymbol;
+
+    internal TypeSymbol? GenericSymbol
+    {
+        get => _genericSymbol;
+        set
+        {
+            _genericSymbol = value;
+            if (value is ClassSymbol classSymbol)
+            {
+                TypeRelations.RegisterClassSymbol(classSymbol);
+            }
+        }
+    }
 
     internal IReadOnlyList<TsType>? GenericArguments { get; set; }
 
@@ -1784,9 +1797,10 @@ public sealed class ObjectType : TsType
     private static string FormatProperty(TsProperty property)
     {
         var typeName = property.Type.DisplayName;
+        var readonlyPrefix = property.IsReadonly ? "readonly " : string.Empty;
         if (!property.IsOptional)
         {
-            return $"{property.Name}: {typeName}";
+            return $"{readonlyPrefix}{property.Name}: {typeName}";
         }
 
         if (TypeRelations.StrictNullChecks &&
@@ -1796,7 +1810,7 @@ public sealed class ObjectType : TsType
             typeName += " | undefined";
         }
 
-        return $"{property.Name}?: {typeName}";
+        return $"{readonlyPrefix}{property.Name}?: {typeName}";
     }
 
     private static bool ContainsUndefined(TsType rawType, HashSet<TsType> active)
@@ -2500,6 +2514,16 @@ public static class TypeRelations
 
     [ThreadStatic]
     private static Stack<HashSet<TsType>>? t_thisIdentityActivePool;
+
+    private sealed class ClassSymbolsBySource
+    {
+        public Dictionary<string, List<WeakReference<ClassSymbol>>> ByName { get; } =
+            new(StringComparer.Ordinal);
+    }
+
+    private static readonly ConditionalWeakTable<SyntaxNode, ClassSymbol> DeclaringClassByMember = new();
+    private static readonly ConditionalWeakTable<ClassSymbol, object> RegisteredClassSymbols = new();
+    private static readonly ConditionalWeakTable<SourceText, ClassSymbolsBySource> ClassesBySource = new();
 
     private const int MaxRelationFamilyDepth = 5;
     private const int MaxRelationRecursionDepth = 100;
@@ -7020,6 +7044,12 @@ public static class TypeRelations
                 sourcePropertyTypeBound = GetRelationPropertyType(source, sourceProperty, bindSourceThis);
             }
 
+            if (CheckPropertyVisibility(source, target, sourceProperty, targetProperty) is { } visibilityFailure)
+            {
+                failure = visibilityFailure;
+                return false;
+            }
+
             if (sourceProperty is { IsOptional: true } && StrictNullChecks)
             {
                 if (ExactOptionalPropertyTypes)
@@ -7153,6 +7183,527 @@ public static class TypeRelations
         }
 
         return true;
+    }
+
+    private enum MemberAccessibility
+    {
+        Public,
+        Protected,
+        Private,
+    }
+
+    // Provenance: pinned typescript-go internal/checker/utilities.go
+    // getDeclarationModifierFlagsFromSymbol and relater.go propertyRelatedTo. Upstream derives
+    // these modifiers from declarations for class members and from CheckFlags for synthetic
+    // union/intersection members, with private taking precedence over public and public over
+    // protected. Anonymous and mapped members have no non-public visibility.
+    private static MemberAccessibility GetMemberAccessibility(TsProperty property)
+    {
+        if (property.CheckFlags.HasAny(CheckFlags.ContainsPrivate))
+        {
+            return MemberAccessibility.Private;
+        }
+
+        if (property.CheckFlags.HasAny(CheckFlags.ContainsPublic))
+        {
+            return MemberAccessibility.Public;
+        }
+
+        return property.CheckFlags.HasAny(CheckFlags.ContainsProtected)
+            ? MemberAccessibility.Protected
+            : MemberAccessibility.Public;
+    }
+
+    private static RelationFailure? CheckPropertyVisibility(
+        ObjectType source,
+        ObjectType target,
+        TsProperty? sourceProperty,
+        TsProperty targetProperty)
+    {
+        var targetAccessibility = GetMemberAccessibility(targetProperty);
+        var sourceAccessibility = sourceProperty is null
+            ? MemberAccessibility.Public
+            : GetMemberAccessibility(sourceProperty);
+
+        if (sourceAccessibility == MemberAccessibility.Public &&
+            targetAccessibility == MemberAccessibility.Public)
+        {
+            return null;
+        }
+
+        if (targetAccessibility == MemberAccessibility.Public &&
+            sourceProperty is not null &&
+            MappedTargetOmitsNonPublicDeclaration(target, sourceProperty))
+        {
+            return null;
+        }
+
+        var outer = Mismatch(source, target);
+        var propertyName = targetProperty.DeclarationName ?? targetProperty.Name;
+        if (sourceAccessibility == MemberAccessibility.Private ||
+            targetAccessibility == MemberAccessibility.Private)
+        {
+            if (sourceProperty is not null &&
+                sourceAccessibility == MemberAccessibility.Private &&
+                targetAccessibility == MemberAccessibility.Private &&
+                SameMemberDeclaration(sourceProperty, targetProperty))
+            {
+                return null;
+            }
+
+            string message;
+            if (sourceAccessibility == MemberAccessibility.Private &&
+                targetAccessibility == MemberAccessibility.Private)
+            {
+                message = DiagnosticMessages.Format(2442, propertyName);
+            }
+            else
+            {
+                var privateType = sourceAccessibility == MemberAccessibility.Private ? source : target;
+                var otherType = sourceAccessibility == MemberAccessibility.Private ? target : source;
+                message = DiagnosticMessages.Format(
+                    2325,
+                    propertyName,
+                    FormatDiagnosticTypeDisplay(GetRelationErrorType(privateType)),
+                    FormatDiagnosticTypeDisplay(GetRelationErrorType(otherType)));
+            }
+
+            return new RelationFailure(outer.Message, ["  " + message], outer.PreferredCode);
+        }
+
+        if (targetAccessibility == MemberAccessibility.Protected)
+        {
+            if (IsValidProtectedOverride(source, target, sourceProperty, targetProperty))
+            {
+                return null;
+            }
+
+            var message = DiagnosticMessages.Format(
+                2443,
+                propertyName,
+                GetDeclaringClassDisplayName(source, sourceProperty),
+                GetDeclaringClassDisplayName(target, targetProperty));
+            return new RelationFailure(outer.Message, ["  " + message], outer.PreferredCode);
+        }
+
+        if (sourceAccessibility == MemberAccessibility.Protected)
+        {
+            var message = DiagnosticMessages.Format(
+                2444,
+                propertyName,
+                FormatDiagnosticTypeDisplay(GetRelationErrorType(source)),
+                FormatDiagnosticTypeDisplay(GetRelationErrorType(target)));
+            return new RelationFailure(outer.Message, ["  " + message], outer.PreferredCode);
+        }
+
+        return null;
+    }
+
+    private static ObjectType GetRelationErrorType(ObjectType objectType)
+    {
+        var current = objectType;
+        HashSet<ClassSymbol>? active = null;
+        while (GetSingleBaseForNonAugmentingSubtype(current) is { } baseType)
+        {
+            active ??= new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance);
+            if (!active.Add((ClassSymbol)current.GenericSymbol!))
+            {
+                break;
+            }
+
+            current = baseType;
+        }
+
+        return current;
+    }
+
+    private static ObjectType? GetSingleBaseForNonAugmentingSubtype(ObjectType objectType)
+    {
+        if (objectType.GenericSymbol is not ClassSymbol classSymbol ||
+            HasOwnInstanceMembers(classSymbol.Declaration))
+        {
+            return null;
+        }
+
+        return GetSingleDeclaredBaseClassName(classSymbol.Declaration) is { } baseName &&
+            ResolveClassSymbolByName(classSymbol.Declaration.Source, baseName) is { } baseClass &&
+            baseClass.Type is ObjectType baseObjectType
+                ? baseObjectType
+                : null;
+    }
+
+    private static bool HasOwnInstanceMembers(ClassDeclarationSyntax declaration)
+    {
+        foreach (var member in declaration.Members)
+        {
+            switch (member)
+            {
+                case PropertyDeclarationSyntax property when (property.Modifiers & SyntaxModifiers.Static) == 0:
+                case MethodDeclarationSyntax method when (method.Modifiers & SyntaxModifiers.Static) == 0:
+                case GetAccessorDeclarationSyntax getter when (getter.Modifiers & SyntaxModifiers.Static) == 0:
+                case SetAccessorDeclarationSyntax setter when (setter.Modifiers & SyntaxModifiers.Static) == 0:
+                    return true;
+                case ConstructorDeclarationSyntax:
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MappedTargetOmitsNonPublicDeclaration(ObjectType target, TsProperty sourceProperty)
+    {
+        // Homomorphic mapped types derive their keys from keyof, which omits non-public class
+        // members. The resolver currently carries those source properties through a mapped
+        // object, so keep the oracle's absent-member behavior when the mapped source is the
+        // same declaring class as the non-public property being related.
+        if (!target.IsMaterializedMappedType ||
+            target.GenericSymbol is not TypeAliasSymbol ||
+            target.GenericArguments is not { Count: > 0 } genericArguments ||
+            genericArguments[0] is not ObjectType mappedSource ||
+            mappedSource.GenericSymbol is not ClassSymbol mappedClass)
+        {
+            return false;
+        }
+
+        if (sourceProperty.Declaration is not null &&
+            IsMemberDeclarationOfClass(mappedClass.Declaration, sourceProperty.Declaration))
+        {
+            return true;
+        }
+
+        if (sourceProperty.Declaration is not null)
+        {
+            return false;
+        }
+
+        var mappedProperty = FindPropertyByName(mappedSource, mappedSource.Properties, sourceProperty.Name);
+        return mappedProperty is not null &&
+            GetMemberAccessibility(mappedProperty) != MemberAccessibility.Public &&
+            SameMemberDeclaration(sourceProperty, mappedProperty);
+    }
+
+    internal static void RegisterClassSymbol(ClassSymbol symbol)
+    {
+        if (RegisteredClassSymbols.TryGetValue(symbol, out _))
+        {
+            return;
+        }
+
+        var registration = new object();
+        if (!ReferenceEquals(RegisteredClassSymbols.GetValue(symbol, _ => registration), registration))
+        {
+            return;
+        }
+
+        var declaration = symbol.Declaration;
+        foreach (var member in declaration.Members)
+        {
+            DeclaringClassByMember.AddOrUpdate(member, symbol);
+            if (member is ConstructorDeclarationSyntax constructor)
+            {
+                foreach (var parameter in constructor.Parameters)
+                {
+                    DeclaringClassByMember.AddOrUpdate(parameter, symbol);
+                }
+            }
+        }
+
+        var sourceClasses = ClassesBySource.GetValue(
+            declaration.Source,
+            static _ => new ClassSymbolsBySource());
+        lock (sourceClasses)
+        {
+            if (!sourceClasses.ByName.TryGetValue(symbol.Name, out var symbols))
+            {
+                symbols = [];
+                sourceClasses.ByName[symbol.Name] = symbols;
+            }
+
+            var alreadyRegistered = false;
+            for (var i = symbols.Count - 1; i >= 0; i--)
+            {
+                if (!symbols[i].TryGetTarget(out var existing))
+                {
+                    symbols.RemoveAt(i);
+                    continue;
+                }
+
+                if (ReferenceEquals(existing, symbol))
+                {
+                    alreadyRegistered = true;
+                }
+            }
+
+            if (!alreadyRegistered)
+            {
+                symbols.Add(new WeakReference<ClassSymbol>(symbol));
+            }
+        }
+    }
+
+    private static bool IsValidProtectedOverride(
+        ObjectType source,
+        ObjectType target,
+        TsProperty? sourceProperty,
+        TsProperty targetProperty)
+    {
+        if (sourceProperty is null)
+        {
+            return false;
+        }
+
+        if (GetMemberAccessibility(sourceProperty) == MemberAccessibility.Protected &&
+            SameMemberDeclaration(sourceProperty, targetProperty))
+        {
+            return true;
+        }
+
+        var sourceDeclaringClass = GetDeclaringClassSymbol(source, sourceProperty);
+        var targetDeclaringClass = GetDeclaringClassSymbol(target, targetProperty);
+        if (sourceDeclaringClass is not null &&
+            targetDeclaringClass is not null &&
+            IsClassDerivedFrom(sourceDeclaringClass, targetDeclaringClass))
+        {
+            return true;
+        }
+
+        var sourceClass = sourceDeclaringClass ?? source.GenericSymbol as ClassSymbol;
+        var targetClass = targetDeclaringClass ?? target.GenericSymbol as ClassSymbol;
+        if (sourceClass is null || targetClass is null)
+        {
+            return false;
+        }
+
+        if (IsClassDerivedFrom(sourceClass, targetClass))
+        {
+            return true;
+        }
+
+        if (targetDeclaringClass is null)
+        {
+            return false;
+        }
+
+        foreach (var sourceMember in source.Properties)
+        {
+            if (sourceMember.Declaration is not null &&
+                IsMemberDeclarationOfClass(targetDeclaringClass.Declaration, sourceMember.Declaration))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static ClassSymbol? GetDeclaringClassSymbol(ObjectType objectType, TsProperty property)
+    {
+        if (property.Declaration is not null &&
+            DeclaringClassByMember.TryGetValue(property.Declaration, out var declaringClass))
+        {
+            return declaringClass;
+        }
+
+        return objectType.GenericSymbol is ClassSymbol classSymbol &&
+            property.Declaration is not null &&
+            IsMemberDeclarationOfClass(classSymbol.Declaration, property.Declaration)
+                ? classSymbol
+                : null;
+    }
+
+    private static string GetDeclaringClassDisplayName(ObjectType objectType, TsProperty? property)
+    {
+        if (property is not null &&
+            GetDeclaringClassSymbol(objectType, property) is { } declaringClass)
+        {
+            return objectType.GenericSymbol is ClassSymbol owner && ReferenceEquals(owner, declaringClass)
+                ? FormatDiagnosticTypeDisplay(objectType)
+                : declaringClass.Type.DisplayName;
+        }
+
+        if (objectType.GenericSymbol is ClassSymbol classSymbol &&
+            GetSingleDeclaredBaseClassName(classSymbol.Declaration) is { } baseClassName)
+        {
+            return baseClassName;
+        }
+
+        return FormatDiagnosticTypeDisplay(objectType);
+    }
+
+    private static bool IsClassDerivedFrom(ClassSymbol sourceClass, ClassSymbol targetClass) =>
+        IsClassDerivedFrom(
+            sourceClass,
+            targetClass,
+            new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+
+    private static bool IsClassDerivedFrom(
+        ClassSymbol sourceClass,
+        ClassSymbol targetClass,
+        HashSet<ClassSymbol> active)
+    {
+        if (ReferenceEquals(sourceClass, targetClass))
+        {
+            return true;
+        }
+
+        if (!active.Add(sourceClass))
+        {
+            return false;
+        }
+
+        foreach (var clause in sourceClass.Declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                if (GetHeritageEntityName(heritage.Expression) is not { } name)
+                {
+                    continue;
+                }
+
+                if (ResolveClassSymbolByName(sourceClass.Declaration.Source, name) is { } baseClass)
+                {
+                    if (IsClassDerivedFrom(baseClass, targetClass, active))
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (string.Equals(name, targetClass.Name, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static ClassSymbol? ResolveClassSymbolByName(SourceText source, string name)
+    {
+        if (!ClassesBySource.TryGetValue(source, out var sourceClasses))
+        {
+            return null;
+        }
+
+        lock (sourceClasses)
+        {
+            if (!sourceClasses.ByName.TryGetValue(name, out var symbols))
+            {
+                return null;
+            }
+
+            ClassSymbol? match = null;
+            for (var i = symbols.Count - 1; i >= 0; i--)
+            {
+                if (!symbols[i].TryGetTarget(out var symbol))
+                {
+                    symbols.RemoveAt(i);
+                    continue;
+                }
+
+                if (match is not null)
+                {
+                    return null;
+                }
+
+                match = symbol;
+            }
+
+            return match;
+        }
+    }
+
+    private static string? GetSingleDeclaredBaseClassName(ClassDeclarationSyntax declaration)
+    {
+        string? baseName = null;
+        foreach (var clause in declaration.HeritageClauses)
+        {
+            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
+            foreach (var heritage in clause.Types)
+            {
+                if (baseName is not null || GetHeritageEntityName(heritage.Expression) is not { } name)
+                {
+                    return null;
+                }
+
+                baseName = name;
+            }
+        }
+
+        return baseName;
+    }
+
+    private static string? GetHeritageEntityName(ExpressionSyntax expression) => expression switch
+    {
+        IdentifierExpressionSyntax identifier => identifier.Value,
+        PropertyAccessExpressionSyntax propertyAccess => propertyAccess.Name.Value,
+        _ => null,
+    };
+
+    private static bool IsMemberDeclarationOfClass(ClassDeclarationSyntax declaration, SyntaxNode member)
+    {
+        if (!ReferenceEquals(declaration.Source, member.Source))
+        {
+            return false;
+        }
+
+        foreach (var classMember in declaration.Members)
+        {
+            if (ReferenceEquals(classMember, member))
+            {
+                return true;
+            }
+
+            if (classMember is ConstructorDeclarationSyntax constructor && member is ParameterSyntax parameter)
+            {
+                foreach (var constructorParameter in constructor.Parameters)
+                {
+                    if (ReferenceEquals(constructorParameter, parameter))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool SameMemberDeclaration(TsProperty left, TsProperty right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left.Declaration is not null && right.Declaration is not null)
+        {
+            return ReferenceEquals(left.Declaration, right.Declaration);
+        }
+
+        if (left.Declaration is null && right.Declaration is null)
+        {
+            return true;
+        }
+
+        var synthetic = left.Declaration is null ? left : right;
+        var concrete = left.Declaration is null ? right : left;
+        return string.Equals(synthetic.DeclarationName, concrete.DeclarationName, StringComparison.Ordinal) &&
+            synthetic.NameSpan is { } nameSpan &&
+            concrete.NameSpan == nameSpan &&
+            synthetic.TypeSpan == concrete.TypeSpan;
     }
 
     private static IReadOnlyList<FunctionType> BindCallSignaturesForRelation(
