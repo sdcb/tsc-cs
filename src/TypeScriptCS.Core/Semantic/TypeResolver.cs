@@ -5619,7 +5619,7 @@ public sealed class TypeResolver
         }
 
         var inferred = InferSimpleReturnExpressionType(initializer, environment);
-        return preservesLiteral ? inferred : Checker.WidenType(inferred);
+        return preservesLiteral ? inferred : EnumLiteralWidening.Widen(Checker.WidenType(inferred));
     }
 
     internal IReadOnlyList<IndexSignatureType> ResolveClassStaticIndexSignatures(
@@ -5817,9 +5817,10 @@ public sealed class TypeResolver
                 return PrimitiveType.Void;
             }
 
-            return sawBareReturn
+            var result = sawBareReturn
                 ? new UnionType([inferred, PrimitiveType.Undefined])
                 : inferred;
+            return EnumLiteralWidening.Widen(result);
         }
         finally
         {
@@ -5986,7 +5987,7 @@ public sealed class TypeResolver
             inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
         }
 
-        return inferred ?? PrimitiveType.Any;
+        return inferred is null ? PrimitiveType.Any : EnumLiteralWidening.Widen(inferred);
     }
 
     private TsType InferSimpleObjectLiteralType(ObjectLiteralExpressionSyntax literal, IReadOnlyDictionary<string, TsType> environment)
@@ -7329,7 +7330,8 @@ public sealed class TypeResolver
             return PrimitiveType.Any;
         }
 
-        var result = sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred;
+        var result = EnumLiteralWidening.Widen(
+            sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred);
         if ((method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator)
         {
             result = WrapPromiseTypeForInference(result);
@@ -12941,7 +12943,21 @@ public sealed class TypeResolver
     internal TsType GetEnumValueMemberType(EnumSymbol symbol, string memberName)
     {
         var member = GetEnumMembers(symbol).FirstOrDefault(candidate => candidate.Name == memberName);
-        return member is null ? GetEnumType(symbol) : BuildEnumValueMemberType((EnumType)symbol.Type, symbol.Name, member);
+        if (member is null)
+        {
+            return GetEnumType(symbol);
+        }
+
+        var memberType = BuildEnumValueMemberType((EnumType)symbol.Type, symbol.Name, member);
+        if (memberType is LiteralType literal)
+        {
+            // Value-position enum members are fresh-like literals: a mutable binding, parameter,
+            // field or inferred return initialized from them widens to the enum's declared type
+            // (getWidenedLiteralType / getBaseTypeOfEnumLikeType in the pinned checker).
+            EnumLiteralWidening.Register(literal, GetEnumType(symbol));
+        }
+
+        return memberType;
     }
 
     internal bool TryGetEnumMemberTruthiness(EnumSymbol symbol, string memberName, out bool isTruthy)
@@ -12981,8 +12997,14 @@ public sealed class TypeResolver
         // String and mixed enums are unions of their nominal member types. Numeric enums retain
         // EnumType for their established numeric relation and narrowing behavior, while each
         // qualified numeric member is still exposed as a literal member type below.
+        if (symbol.ExpandedMemberType is { } cachedExpanded)
+        {
+            return cachedExpanded;
+        }
+
         var union = new UnionType(members.Select(member => BuildEnumValueMemberType(enumType, symbol.Name, member)));
         union.AliasDisplayName = symbol.Name;
+        symbol.ExpandedMemberType = union;
         return union;
     }
 
@@ -14113,4 +14135,217 @@ public sealed class TypeResolver
     }
 
     private static string UnquotePropertyName(string name) => name.Length >= 2 && (name[0] == '\'' || name[0] == '"') ? name[1..^1] : name;
+}
+
+/// <summary>
+/// Value-position enum member references are nominal literal types (for example
+/// <c>ExpParseMode.Skip</c>), matching the pinned checker's fresh enum literal types before
+/// widening. Mutable bindings widen those literals to the enum's declared type instead of
+/// keeping the first member encountered by inference. The parent link is kept beside the
+/// literal instance so literal identity and member-level diagnostics stay intact.
+/// </summary>
+internal static class EnumLiteralWidening
+{
+    private static readonly ConditionalWeakTable<LiteralType, TsType> t_parentTypes = new();
+
+    internal static void Register(LiteralType literal, TsType parentType) =>
+        t_parentTypes.AddOrUpdate(literal, parentType);
+
+    internal static TsType Widen(TsType rawType) => Widen(rawType, active: null, depth: 0);
+
+    internal static TsType WidenForValueSymbol(TsType rawType, ValueSymbol symbol)
+    {
+        if (rawType is not (LiteralType or UnionType or ArrayType or TupleType or ObjectType))
+        {
+            return rawType;
+        }
+
+        if (symbol is ImportedValueSymbol or NamespaceValueSymbol)
+        {
+            return rawType;
+        }
+
+        if (symbol.VariableDeclaration is { } declaration)
+        {
+            if (declaration.Type is not null)
+            {
+                return rawType;
+            }
+
+            // Const scalar initializers keep their literal identity; fresh object and array
+            // literals still widen their mutable properties/elements (for example
+            // `const box = { mode: Mode.A }` has property type `Mode`).
+            if (symbol.IsConst &&
+                declaration.Initializer is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax))
+            {
+                return rawType;
+            }
+
+            return Widen(rawType);
+        }
+
+        if (symbol.FunctionDeclaration is not null ||
+            symbol.ClassDeclaration is not null ||
+            symbol.EnumDeclaration is not null ||
+            symbol.ExportExpressionDeclaration is not null ||
+            symbol.DeclarationKind is not null)
+        {
+            return rawType;
+        }
+
+        // Parameters with default initializers are bound as inferred values. Explicitly
+        // annotated parameters carry declared member unions, which are not registered here.
+        return Widen(rawType);
+    }
+
+    private static TsType Widen(TsType rawType, HashSet<TsType>? active, int depth)
+    {
+        if (depth > 32)
+        {
+            return rawType;
+        }
+
+        switch (rawType)
+        {
+            case LiteralType literal:
+                return t_parentTypes.TryGetValue(literal, out var parentType) ? parentType : rawType;
+            case ArrayType array:
+                var elementType = Widen(array.ElementType, active, depth + 1);
+                return ReferenceEquals(elementType, array.ElementType)
+                    ? rawType
+                    : new ArrayType(elementType, array.IsReadonly);
+            case TupleType tuple:
+                var elementsChanged = false;
+                var elements = new TsType[tuple.ElementTypes.Count];
+                for (var i = 0; i < elements.Length; i++)
+                {
+                    elements[i] = Widen(tuple.ElementTypes[i], active, depth + 1);
+                    elementsChanged |= !ReferenceEquals(elements[i], tuple.ElementTypes[i]);
+                }
+
+                TsType[]? declaredElements = null;
+                if (tuple.DeclaredElementTypes is { } declared)
+                {
+                    declaredElements = new TsType[declared.Count];
+                    for (var i = 0; i < declaredElements.Length; i++)
+                    {
+                        declaredElements[i] = Widen(declared[i], active, depth + 1);
+                        elementsChanged |= !ReferenceEquals(declaredElements[i], declared[i]);
+                    }
+                }
+
+                return elementsChanged
+                    ? new TupleType(
+                        elements,
+                        tuple.IsReadonly,
+                        tuple.OptionalElements,
+                        declaredElements,
+                        tuple.RestElements)
+                    : rawType;
+            case UnionType union:
+                TsType[]? mapped = null;
+                for (var i = 0; i < union.Types.Count; i++)
+                {
+                    var member = union.Types[i];
+                    var widened = Widen(member, active, depth + 1);
+                    if (!ReferenceEquals(widened, member))
+                    {
+                        mapped ??= union.Types.ToArray();
+                        mapped[i] = widened;
+                    }
+                }
+
+                if (mapped is null)
+                {
+                    return rawType;
+                }
+
+                var shared = mapped[0];
+                for (var i = 1; i < mapped.Length; i++)
+                {
+                    if (!ReferenceEquals(mapped[i], shared))
+                    {
+                        shared = null;
+                        break;
+                    }
+                }
+
+                if (shared is not null)
+                {
+                    return shared;
+                }
+
+                var rebuilt = UnionType.CreateFromResolvedTypes(mapped);
+                rebuilt.AliasDisplayName = union.AliasDisplayName;
+                return rebuilt.Types.Count == 1 ? rebuilt.Types[0] : rebuilt;
+            case ObjectType { Name: null, AliasDisplayName: null } obj when
+                !obj.IsMaterializedMappedType &&
+                !obj.IsSyntheticOverloadHolder &&
+                obj.MappedIntersectionSource is null &&
+                obj.SourceMappedType is null:
+                active ??= new HashSet<TsType>(ReferenceEqualityComparer.Instance);
+                if (!active.Add(obj))
+                {
+                    return rawType;
+                }
+
+                try
+                {
+                    var properties = obj.Properties;
+                    List<TsProperty>? mappedProperties = null;
+                    for (var i = 0; i < properties.Count; i++)
+                    {
+                        var property = properties[i];
+                        var widened = Widen(property.Type, active, depth + 1);
+                        if (!ReferenceEquals(widened, property.Type))
+                        {
+                            mappedProperties ??= new List<TsProperty>(properties);
+                            mappedProperties[i] = property with { Type = widened };
+                        }
+                    }
+
+                    var indexValueType = obj.IndexValueType is { } valueType
+                        ? Widen(valueType, active, depth + 1)
+                        : null;
+                    var changed = mappedProperties is not null ||
+                        indexValueType is not null && !ReferenceEquals(indexValueType, obj.IndexValueType);
+                    IndexSignatureType[]? mappedIndexSignatures = null;
+                    for (var i = 0; i < obj.IndexSignatures.Count; i++)
+                    {
+                        var signature = obj.IndexSignatures[i];
+                        var widened = Widen(signature.ValueType, active, depth + 1);
+                        if (!ReferenceEquals(widened, signature.ValueType))
+                        {
+                            mappedIndexSignatures ??= obj.IndexSignatures.ToArray();
+                            mappedIndexSignatures[i] = signature with { ValueType = widened };
+                            changed = true;
+                        }
+                    }
+
+                    if (!changed)
+                    {
+                        return rawType;
+                    }
+
+                    IReadOnlyList<TsProperty> resolvedProperties = mappedProperties ?? obj.Properties;
+                    return new ObjectType(
+                        null,
+                        () => resolvedProperties,
+                        indexValueType: indexValueType ?? obj.IndexValueType,
+                        constructSignatures: obj.ConstructSignatures,
+                        callSignatures: obj.CallSignatures,
+                        indexSignatures: mappedIndexSignatures ?? obj.IndexSignatures)
+                    {
+                        IsFreshLiteral = obj.IsFreshLiteral,
+                        IsMaterializedMappedType = obj.IsMaterializedMappedType,
+                    };
+                }
+                finally
+                {
+                    active.Remove(obj);
+                }
+            default:
+                return rawType;
+        }
+    }
 }

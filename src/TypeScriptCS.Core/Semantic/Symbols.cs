@@ -1219,6 +1219,8 @@ public sealed class EnumSymbol : TypeSymbol
     private List<EnumDeclarationSyntax>? _mergedDeclarations;
     private EnumType? _type;
 
+    internal TsType? ExpandedMemberType { get; set; }
+
     public EnumSymbol(EnumDeclarationSyntax declaration)
         : base(declaration.Name.Value, declaration.Name.Span)
     {
@@ -1252,6 +1254,7 @@ public sealed class EnumSymbol : TypeSymbol
 
         (_mergedDeclarations ??= []).Add(declaration);
         _type = null;
+        ExpandedMemberType = null;
     }
 
     public override TsType Type => _type ??= BuildEnumType(AllDeclarations);
@@ -1411,14 +1414,38 @@ public class ValueSymbol(string name, TextSpan span) : TsSymbol(name, span)
     private List<EnumDeclarationSyntax>? _enumDeclarations;
     private List<ValueSymbol>? _mergedNamespaceValues;
     private List<TextSpan>? _additionalDeclarationSpans;
+    private TsType? _widenedType;
+    private TsType? _widenedTypeSource;
 
     /// <summary>Checker-owned caches and derived links, separated from declaration metadata.</summary>
     public ValueSymbolLinks Links { get; } = new();
 
     public TsType Type
     {
-        get => Links.ResolvedType;
-        set => Links.ResolvedType = value;
+        get
+        {
+            var rawType = Links.ResolvedType;
+            if (rawType is not (LiteralType or UnionType or ArrayType or TupleType or ObjectType))
+            {
+                return rawType;
+            }
+
+            if (ReferenceEquals(_widenedTypeSource, rawType))
+            {
+                return _widenedType!;
+            }
+
+            var widenedType = EnumLiteralWidening.WidenForValueSymbol(rawType, this);
+            _widenedTypeSource = rawType;
+            _widenedType = widenedType;
+            return widenedType;
+        }
+        set
+        {
+            Links.ResolvedType = value;
+            _widenedTypeSource = null;
+            _widenedType = null;
+        }
     }
 
     public SyntaxModifiers Modifiers { get; init; }
