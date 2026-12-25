@@ -122,6 +122,7 @@ public sealed partial class Checker
     private readonly HashSet<VariableDeclarationSyntax> _deferredTopLevelInitializerBodies =
         new(SyntaxIdentityComparer<VariableDeclarationSyntax>.Instance);
     private ValueSymbol? _evolvingArrayOperationTargetSymbol;
+    private HashSet<ValueSymbol>? _forInRightHandSideSymbols;
     private FlowState _flow = new();
     private TsType? _currentThisType;
     // Readonly instance properties declared directly on the class whose constructor body is
@@ -5007,7 +5008,34 @@ public sealed partial class Checker
         {
             _flow = _flow.Clone();
             var entryFlow = _flow.Clone();
-            var rightHandSideType = TypeRelations.Materialize(CheckExpression(forInStatement.Expression));
+            var previousForInRightHandSideSymbols = _forInRightHandSideSymbols;
+            var forInRightHandSideSymbols = previousForInRightHandSideSymbols is null
+                ? new HashSet<ValueSymbol>(ReferenceEqualityComparer.Instance)
+                : new HashSet<ValueSymbol>(previousForInRightHandSideSymbols, ReferenceEqualityComparer.Instance);
+            if (forInStatement.InitializerDeclaration is { } initializerDeclaration)
+            {
+                foreach (var declaration in initializerDeclaration.Declarations)
+                {
+                    if (declaration.Name is IdentifierNameSyntax identifier &&
+                        TryLookupValueIncludingGlobals(identifier.Value, out var symbol) &&
+                        ReferenceEquals(symbol.VariableDeclaration, declaration))
+                    {
+                        forInRightHandSideSymbols.Add(symbol);
+                    }
+                }
+            }
+
+            _forInRightHandSideSymbols = forInRightHandSideSymbols;
+            TsType rightHandSideType;
+            try
+            {
+                rightHandSideType = TypeRelations.Materialize(CheckExpression(forInStatement.Expression));
+            }
+            finally
+            {
+                _forInRightHandSideSymbols = previousForInRightHandSideSymbols;
+            }
+
             var iteratedType = RemoveNullish(rightHandSideType);
             if (!IsValidForInRightHandSideType(iteratedType))
             {
@@ -5859,6 +5887,13 @@ public sealed partial class Checker
 
         if (TryLookupValueIncludingGlobals(identifier.Value, out var symbol))
         {
+            if (_forInRightHandSideSymbols?.Contains(symbol) == true)
+            {
+                // The loop initializer has not been checked yet while its right-hand side is
+                // evaluated, so a self-reference observes the provisional any type.
+                return PrimitiveType.Any;
+            }
+
             if (IsBlockScopedUsedBeforeDeclaration(symbol, identifier.Span))
             {
                 Report(identifier.Span, 2448, DiagnosticMessages.Format(2448, identifier.Value));
@@ -10021,6 +10056,18 @@ public sealed partial class Checker
                     break;
                 }
             }
+
+            if (!refineProvisionalContext &&
+                contextualParameters.Length > 0 &&
+                ContainsAnyTypeParameterIdentity(parameterFunction.ReturnType, contextualParameters))
+            {
+                var expectedReturnType = TypeRelations.Materialize(
+                    TypeRelations.Substitute(parameterFunction.ReturnType, mapping));
+                if (!AreKnownIdentical(expectedReturnType, argumentFunction.ReturnType))
+                {
+                    refineProvisionalContext = true;
+                }
+            }
         }
 
         var materializedParameterType = TypeRelations.Materialize(parameterType);
@@ -10086,6 +10133,18 @@ public sealed partial class Checker
                 contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional) &&
                 IsClosedContextualReturnProvisional(provisional));
+        var canReplaceOpenContextIndependentProvisional =
+            argumentIsContextIndependent &&
+            !argumentIsNestedCall &&
+            !argumentIsTypeParameter &&
+            !IsFunctionTypedInferenceCandidate(argumentType) &&
+            !TypeOperations.ContainsUnresolved(argumentType);
+        var hasOpenContextIndependentArgumentProvisional =
+            canReplaceOpenContextIndependentProvisional &&
+            mapping.Any(pair =>
+                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
+                ReferenceEquals(pair.Value, provisional) &&
+                IsOpenContextualReturnProvisional(provisional));
         var hasDirectOpenContextIndependentArgumentProvisional =
             argumentIsContextIndependent &&
             hasDirectContextualReturnProvisional &&
@@ -10093,6 +10152,7 @@ public sealed partial class Checker
         var hasDirectContextSensitiveArgumentProvisional =
             replaceContextSensitiveDirectProvisional && hasDirectContextualReturnProvisional;
         var hasContextIndependentArgumentProvisional = hasClosedContextIndependentArgumentProvisional ||
+            hasOpenContextIndependentArgumentProvisional ||
             hasDirectOpenContextIndependentArgumentProvisional;
         var hasDirectParameterProvisional = replaceReturnIntersectionProvisional &&
             TypeRelations.Materialize(parameterType) is TypeParameterType directParameter &&
@@ -10160,7 +10220,10 @@ public sealed partial class Checker
                 var replaceOpenTypeParameterUnionProvisional = IsOpenTypeParameterUnion(provisional);
                 var replaceContextIndependentArgumentProvisional =
                     argumentIsContextIndependent &&
-                    (!argumentIsNestedCall && IsClosedContextualReturnProvisional(provisional) ||
+                    (!argumentIsNestedCall &&
+                     (IsClosedContextualReturnProvisional(provisional) ||
+                      canReplaceOpenContextIndependentProvisional &&
+                      IsOpenContextualReturnProvisional(provisional)) ||
                      parameterIsDirectTypeParameter &&
                      IsOpenContextualReturnProvisional(provisional) &&
                      !IsAssignableToConsideringUnconstrainedTypeParameter(pair.Value, provisional));

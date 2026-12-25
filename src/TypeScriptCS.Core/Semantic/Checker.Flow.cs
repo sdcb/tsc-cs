@@ -3891,7 +3891,13 @@ public sealed partial class Checker
         if (TryGetStructuralFlowPath(expression, out var path, out var rootNonNullAsserted) &&
             path is { Root: not null } targetPath)
         {
-            NarrowFlowPath(state, targetPath, type => narrow(type, truthy), enumMemberSymbol, rootNonNullAsserted);
+            NarrowFlowPath(
+                state,
+                targetPath,
+                type => narrow(type, truthy),
+                enumMemberSymbol,
+                rootNonNullAsserted,
+                allowPartialUnionPropertyPath: IsOptionalChainParticipant(expression));
             return;
         }
 
@@ -3906,7 +3912,8 @@ public sealed partial class Checker
         FlowPath path,
         Func<TsType, TsType> narrow,
         EnumSymbol? enumMemberSymbol = null,
-        bool rootNonNullAsserted = false)
+        bool rootNonNullAsserted = false,
+        bool allowPartialUnionPropertyPath = false)
     {
         var propertyPath = path.Property;
         if (propertyPath is null)
@@ -4069,7 +4076,8 @@ public sealed partial class Checker
 
             if (!isDiscriminantProperty)
             {
-                if (kept.Count == rootUnion.Types.Count && narrowedPaths.Count > 0)
+                if ((kept.Count == rootUnion.Types.Count || allowPartialUnionPropertyPath) &&
+                    narrowedPaths.Count > 0)
                 {
                     state.Paths.SetNarrowed(
                         path,

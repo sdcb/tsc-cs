@@ -106,6 +106,39 @@ public sealed class ContextualTypePropagationRegressionTests
     }
 
     [Fact]
+    public void GenericMemoAssertionUsesCallbackReturnInference()
+    {
+        const string source = """
+            type BivariantCallback<T extends (...args: any[]) => any> = {
+              bivariance(...args: Parameters<T>): ReturnType<T>;
+            }['bivariance'];
+            type ReferenceType = { contextElement?: Element } | Element;
+            type Prettify<T> = { [K in keyof T]: T[K] } & {};
+            interface Base<RT extends ReferenceType = ReferenceType> {
+              refs: { setReference: (node: RT | null) => void };
+            }
+            interface Extended<RT> {
+              setReference: BivariantCallback<(node: RT | null) => void>;
+            }
+            type Combined<RT extends ReferenceType> = Prettify<Base & { refs: Extended<RT> }>;
+            declare function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
+            function allowedAssertion<RT extends ReferenceType>() {
+              const refs = {setReference: (node: RT | null) => { void node; }};
+              return useMemo(() => ({refs}), [refs]) as Combined<RT>;
+            }
+            function rejectedAnnotation<RT extends ReferenceType>() {
+              const refs = {setReference: (node: RT | null) => { void node; }};
+              const result: Combined<RT> = useMemo(() => ({refs}), [refs]);
+              return result;
+            }
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics(source, target: "es2022"));
+        Assert.Equal(2322, diagnostic.Code);
+        Assert.Contains("The types of 'refs.setReference' are incompatible", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void OptionalMethodCallKeepsOverloadCallbackContext()
     {
         const string source = """

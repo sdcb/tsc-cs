@@ -4041,6 +4041,88 @@ public sealed class TypeResolver
         return scope;
     }
 
+    internal void InheritOuterNamespaceScopes(TypeResolver outer)
+    {
+        var active = new HashSet<(NamespaceScope Outer, NamespaceScope Inner)>();
+        foreach (var pair in outer._namespaces)
+        {
+            var outerScope = outer.ResolveNamespaceAlias(pair.Value);
+            if (!_namespaces.TryGetValue(pair.Key, out var innerScope))
+            {
+                innerScope = new NamespaceScope(pair.Key);
+                _namespaces[pair.Key] = innerScope;
+            }
+
+            MergeOuterNamespaceScope(outer, outerScope, innerScope, active, 0);
+        }
+    }
+
+    private static void MergeOuterNamespaceScope(
+        TypeResolver outerResolver,
+        NamespaceScope outer,
+        NamespaceScope inner,
+        HashSet<(NamespaceScope Outer, NamespaceScope Inner)> active,
+        int depth)
+    {
+        if (depth > 32 || !active.Add((outer, inner)))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var pair in outer.Types)
+            {
+                inner.Types.TryAdd(pair.Key, pair.Value);
+            }
+
+            foreach (var pair in outer.ExportedTypes)
+            {
+                inner.ExportedTypes.TryAdd(pair.Key, pair.Value);
+            }
+
+            foreach (var pair in outer.Values)
+            {
+                inner.Values.TryAdd(pair.Key, pair.Value);
+            }
+
+            foreach (var pair in outer.ExportedValues)
+            {
+                inner.ExportedValues.TryAdd(pair.Key, pair.Value);
+            }
+
+            foreach (var name in outer.ExportedNamespaces)
+            {
+                inner.ExportedNamespaces.Add(name);
+            }
+
+            foreach (var pair in outer.NamespaceValueDeclarations)
+            {
+                inner.NamespaceValueDeclarations.TryAdd(pair.Key, pair.Value);
+            }
+
+            foreach (var pair in outer.Namespaces)
+            {
+                if (!inner.Namespaces.TryGetValue(pair.Key, out var nestedInner))
+                {
+                    nestedInner = new NamespaceScope(pair.Key) { Parent = inner };
+                    inner.Namespaces[pair.Key] = nestedInner;
+                }
+
+                MergeOuterNamespaceScope(
+                    outerResolver,
+                    outerResolver.ResolveNamespaceAlias(pair.Value),
+                    nestedInner,
+                    active,
+                    depth + 1);
+            }
+        }
+        finally
+        {
+            active.Remove((outer, inner));
+        }
+    }
+
     internal void RegisterNamespaceAlias(
         IReadOnlyList<string> namespacePath,
         string aliasName,
@@ -5191,26 +5273,37 @@ public sealed class TypeResolver
             return string.Empty;
         }
 
-        var arguments = new TsType[parameters.Count];
-        for (var i = 0; i < arguments.Length; i++)
+        var builder = new System.Text.StringBuilder();
+        for (var i = 0; i < parameters.Count; i++)
         {
             var parameter = parameters[i];
+            TsType? argument = null;
             if (suppliedArguments is not null &&
                 suppliedArguments.TryGetValue(parameter.Name.Value, out var supplied))
             {
-                arguments[i] = supplied;
+                argument = supplied;
             }
             else if (suppliedArguments is not null && i < suppliedArguments.Count)
             {
-                arguments[i] = suppliedArguments.ElementAt(i).Value;
+                argument = suppliedArguments.ElementAt(i).Value;
+            }
+
+            builder.Append(i);
+            builder.Append(':');
+            if (argument is null)
+            {
+                builder.Append("declared:");
+                builder.Append(parameter.Name.Value);
             }
             else
             {
-                arguments[i] = new TypeParameterType(parameter.Name.Value, identity: parameter);
+                builder.Append(RuntimeHelpers.GetHashCode(argument));
             }
+
+            builder.Append(';');
         }
 
-        return TypeSymbol.BuildInstantiationKey(arguments);
+        return builder.ToString();
     }
 
     private static bool PropertiesIdentical(TsProperty left, TsProperty right)
@@ -8173,8 +8266,7 @@ public sealed class TypeResolver
 
     internal TsType InstantiateTypeAlias(TypeAliasSymbol alias, IReadOnlyList<TsType> arguments)
     {
-        if (arguments.Count == 0 ||
-            alias.Declaration.TypeParameters.Count == 0)
+        if (alias.Declaration.TypeParameters.Count == 0)
         {
             return TypeRelations.WithInstantiationIdentity(
                 alias.Instantiate(arguments),
@@ -8412,9 +8504,13 @@ public sealed class TypeResolver
             // expansion cycles on the TS2589 path.
             var constraintDeferralAllowed = t_typeParameterConstraintBoundaryDepth > frame.TypeParameterConstraintBoundaryDepth &&
                 !ContainsUnexpandedActiveAlias(arguments);
-            if ((t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth ||
-                 constraintDeferralAllowed) &&
-                TypeOperations.ActiveMapped is null)
+            var conditionalPropertyDeferralAllowed =
+                alias.Declaration.Type is ConditionalTypeSyntax &&
+                t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth;
+            if ((t_objectPropertyTypeBoundaryDepth > frame.ObjectPropertyTypeBoundaryDepth &&
+                 TypeOperations.ActiveMapped is null) ||
+                conditionalPropertyDeferralAllowed ||
+                (constraintDeferralAllowed && TypeOperations.ActiveMapped is null))
             {
                 return TypeRelations.WithInstantiationIdentity(
                     new TypeAliasReference(alias, arguments),

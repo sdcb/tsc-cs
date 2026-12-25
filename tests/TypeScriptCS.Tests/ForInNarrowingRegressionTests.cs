@@ -64,4 +64,23 @@ public sealed class ForInNarrowingRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022", strict: true));
     }
+
+    [Fact]
+    public void ForInSelfReferenceUsesProvisionalAnyDuringRhsEvaluation()
+    {
+        const string source = """
+            for (var key in key) { }
+            for (var nested in nested.length) { }
+            var existing = "value";
+            for (var existing in existing) { }
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(
+            source,
+            target: "es2022",
+            strict: false,
+            sortByFile: false));
+        Assert.Equal((4, 22, 2407), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("has type 'string'.", diagnostic.Message, StringComparison.Ordinal);
+    }
 }

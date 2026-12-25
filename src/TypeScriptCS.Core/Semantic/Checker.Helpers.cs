@@ -5798,9 +5798,11 @@ public sealed partial class Checker
             }
             var effectiveValueType = inConstContext
                 ? GetRegularTypeOfLiteralType(valueResult.Type)
-                : targetType is not null && !ShouldPreserveLiteral(targetType) &&
+                : targetType is not null &&
                     valueExpression is not (ObjectLiteralExpressionSyntax or ArrayLiteralExpressionSyntax)
-                    ? WidenType(valueResult.Type)
+                    ? (ShouldPreserveLiteral(targetType)
+                        ? GetRegularTypeOfLiteralType(valueResult.Type)
+                        : WidenType(valueResult.Type))
                     : valueResult.Type;
             if (!inConstContext && targetType is null && resolvedKey.IsComputed)
             {

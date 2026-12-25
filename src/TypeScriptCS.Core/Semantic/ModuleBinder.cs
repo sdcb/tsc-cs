@@ -3732,6 +3732,8 @@ internal sealed partial class ModuleBinder
                 nested._module.Values.TryAdd(pair.Key, pair.Value);
             }
 
+            nested._resolver.InheritOuterNamespaceScopes(_resolver);
+
             nested.PropagateOuterScopeToNestedNamespaces();
         }
     }

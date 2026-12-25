@@ -94,4 +94,28 @@ public sealed class ExtendContextualTypingRegressionTests
             diagnostics,
             static diagnostic => Assert.Equal("Parameter 'i' implicitly has an 'any' type.", diagnostic.Message));
     }
+
+    [Fact]
+    public void AssertionDoesNotOverrideGenericArgumentInference()
+    {
+        const string source = """
+            interface Context<T> {
+              Provider: (props: { value: T; children?: unknown }) => unknown;
+              Consumer: (props: { children: (value: T) => unknown }) => unknown;
+              displayName?: string;
+            }
+            type FieldErrors<T> = { [K in keyof T]?: string };
+            interface FormState<T> { errors: FieldErrors<T> }
+            interface UseFormGetFieldState<T> { (formState: FormState<T>): void }
+            interface UseFormReturn<T extends Record<string, any>> {
+              getFieldState: UseFormGetFieldState<T>;
+            }
+            declare function useContext<T>(context: Context<T>): T;
+            declare const HookFormContext: Context<UseFormReturn<Record<string, any>> | null>;
+            export const useFormContext = <T extends Record<string, any>>(): UseFormReturn<T> =>
+              useContext(HookFormContext) as UseFormReturn<T>;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
 }
