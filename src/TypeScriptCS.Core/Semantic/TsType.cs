@@ -1206,6 +1206,11 @@ public sealed class IntersectionType : TsType
 
     public string? AliasDisplayName { get; internal set; }
 
+    // The cached key snapshots every mutable field it reads (constituent instantiation
+    // identities and anonymous-object alias names), so it is reused only while those
+    // snapshots still match. The entry itself is immutable and replaced atomically.
+    internal object? ComparisonKeyCache;
+
     public override string DisplayName => AliasDisplayName ?? string.Join(" & ", Types.Select(static type => type.DisplayName));
 
     public override bool IsAny => Types.Count == 1 && Types[0].IsAny;
@@ -2366,10 +2371,19 @@ public static class TypeRelations
     private sealed class IntersectionComparisonKey : IEquatable<IntersectionComparisonKey>
     {
         private readonly object[] _constituents;
+        private readonly int _hashCode;
 
         internal IntersectionComparisonKey(object[] constituents)
         {
             _constituents = constituents;
+            var hash = new HashCode();
+            hash.Add(constituents.Length);
+            foreach (var constituent in constituents)
+            {
+                hash.Add(constituent);
+            }
+
+            _hashCode = hash.ToHashCode();
         }
 
         public bool Equals(IntersectionComparisonKey? other)
@@ -2392,16 +2406,69 @@ public static class TypeRelations
 
         public override bool Equals(object? obj) => obj is IntersectionComparisonKey other && Equals(other);
 
-        public override int GetHashCode()
+        public override int GetHashCode() => _hashCode;
+    }
+
+    private readonly struct ComparisonKeyState(
+        TsType type,
+        TypeInstantiationIdentity? instantiationIdentity)
+    {
+        public TsType Type { get; } = type;
+
+        public TypeInstantiationIdentity? InstantiationIdentity { get; } = instantiationIdentity;
+    }
+
+    private readonly struct SortableComparisonKeyConstituent(object value, string sortToken)
+    {
+        public object Value { get; } = value;
+
+        public string SortToken { get; } = sortToken;
+    }
+
+    private sealed class ComparisonKeyConstituentComparer : IComparer<SortableComparisonKeyConstituent>
+    {
+        public static readonly ComparisonKeyConstituentComparer Instance = new();
+
+        public int Compare(SortableComparisonKeyConstituent left, SortableComparisonKeyConstituent right)
         {
-            var hash = new HashCode();
-            hash.Add(_constituents.Length);
-            foreach (var constituent in _constituents)
+            var comparison = string.CompareOrdinal(left.SortToken, right.SortToken);
+            if (comparison != 0)
             {
-                hash.Add(constituent);
+                return comparison;
             }
 
-            return hash.ToHashCode();
+            return RuntimeHelpers.GetHashCode(left.Value).CompareTo(RuntimeHelpers.GetHashCode(right.Value));
+        }
+    }
+
+    private sealed class IntersectionComparisonKeyCacheEntry(
+        IntersectionComparisonKey key,
+        ComparisonKeyState[] states,
+        ObjectType[] aliasObjects,
+        string?[] aliasDisplayNames)
+    {
+        public IntersectionComparisonKey Key { get; } = key;
+
+        public bool IsValid()
+        {
+            for (var i = 0; i < states.Length; i++)
+            {
+                var state = states[i];
+                if (!ReferenceEquals(state.Type.InstantiationIdentity, state.InstantiationIdentity))
+                {
+                    return false;
+                }
+            }
+
+            for (var i = 0; i < aliasObjects.Length; i++)
+            {
+                if (!string.Equals(aliasObjects[i].AliasDisplayName, aliasDisplayNames[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 
@@ -14111,8 +14178,13 @@ public static class TypeRelations
     };
 
     private static object GetComparisonKey(TsType type)
+        => GetComparisonKey(type, type.InstantiationIdentity);
+
+    private static object GetComparisonKey(
+        TsType type,
+        TypeInstantiationIdentity? instantiationIdentity)
     {
-        if (type.InstantiationIdentity is { } instantiationIdentity)
+        if (instantiationIdentity is not null)
         {
             return instantiationIdentity;
         }
@@ -14134,23 +14206,84 @@ public static class TypeRelations
 
     private static IntersectionComparisonKey CreateIntersectionComparisonKey(IntersectionType intersection)
     {
-        var constituents = new List<object>();
+        if (System.Threading.Volatile.Read(ref intersection.ComparisonKeyCache) is IntersectionComparisonKeyCacheEntry cached &&
+            cached.IsValid())
+        {
+            return cached.Key;
+        }
+
+        var constituents = new List<object>(intersection.Types.Count);
+        var states = new List<ComparisonKeyState>(intersection.Types.Count + 1);
+        List<ObjectType>? aliasObjects = null;
+        List<string?>? aliasDisplayNames = null;
         CollectComparisonKeys(
             intersection,
             constituents,
             new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-            depth: 0);
-        var distinct = constituents.Distinct().ToList();
-        distinct.Sort(CompareComparisonKeyConstituents);
-        return new IntersectionComparisonKey(distinct.ToArray());
+            depth: 0,
+            states,
+            ref aliasObjects,
+            ref aliasDisplayNames);
+
+        var distinct = new HashSet<object>(constituents.Count);
+        var canonical = new object[constituents.Count];
+        var canonicalCount = 0;
+        foreach (var constituent in constituents)
+        {
+            if (distinct.Add(constituent))
+            {
+                canonical[canonicalCount++] = constituent;
+            }
+        }
+
+        if (canonicalCount != canonical.Length)
+        {
+            Array.Resize(ref canonical, canonicalCount);
+        }
+
+        var sortable = new SortableComparisonKeyConstituent[canonicalCount];
+        for (var i = 0; i < canonicalCount; i++)
+        {
+            sortable[i] = new SortableComparisonKeyConstituent(
+                canonical[i],
+                GetComparisonKeySortToken(canonical[i]));
+        }
+
+        Array.Sort(sortable, ComparisonKeyConstituentComparer.Instance);
+        for (var i = 0; i < canonicalCount; i++)
+        {
+            canonical[i] = sortable[i].Value;
+        }
+
+        var key = new IntersectionComparisonKey(canonical);
+        var entry = new IntersectionComparisonKeyCacheEntry(
+            key,
+            states.ToArray(),
+            aliasObjects is { Count: > 0 } ? aliasObjects.ToArray() : Array.Empty<ObjectType>(),
+            aliasDisplayNames is { Count: > 0 } ? aliasDisplayNames.ToArray() : Array.Empty<string?>());
+        System.Threading.Volatile.Write(ref intersection.ComparisonKeyCache, entry);
+        return key;
     }
 
     private static void CollectComparisonKeys(
         TsType type,
         List<object> constituents,
         HashSet<TsType> active,
-        int depth)
+        int depth,
+        List<ComparisonKeyState> states,
+        ref List<ObjectType>? aliasObjects,
+        ref List<string?>? aliasDisplayNames)
     {
+        var instantiationIdentity = type.InstantiationIdentity;
+        states.Add(new ComparisonKeyState(type, instantiationIdentity));
+        if (type is ObjectType { Name: null } anonymousObject)
+        {
+            aliasObjects ??= [];
+            aliasDisplayNames ??= [];
+            aliasObjects.Add(anonymousObject);
+            aliasDisplayNames.Add(anonymousObject.AliasDisplayName);
+        }
+
         if (depth > 16 || !active.Add(type))
         {
             constituents.Add(type);
@@ -14159,35 +14292,29 @@ public static class TypeRelations
 
         try
         {
-            if (type is IntersectionType { InstantiationIdentity: null } nested)
+            if (type is IntersectionType nested && instantiationIdentity is null)
             {
                 foreach (var member in nested.Types)
                 {
-                    CollectComparisonKeys(member, constituents, active, depth + 1);
+                    CollectComparisonKeys(
+                        member,
+                        constituents,
+                        active,
+                        depth + 1,
+                        states,
+                        ref aliasObjects,
+                        ref aliasDisplayNames);
                 }
 
                 return;
             }
 
-            constituents.Add(GetComparisonKey(type));
+            constituents.Add(GetComparisonKey(type, instantiationIdentity));
         }
         finally
         {
             active.Remove(type);
         }
-    }
-
-    private static int CompareComparisonKeyConstituents(object? left, object? right)
-    {
-        var comparison = string.CompareOrdinal(
-            GetComparisonKeySortToken(left),
-            GetComparisonKeySortToken(right));
-        if (comparison != 0)
-        {
-            return comparison;
-        }
-
-        return RuntimeHelpers.GetHashCode(left!).CompareTo(RuntimeHelpers.GetHashCode(right!));
     }
 
     private static string GetComparisonKeySortToken(object? value) => value switch
