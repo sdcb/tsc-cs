@@ -264,7 +264,7 @@ CoreCLR and Native AOT timings are never mixed.
 | Curated gate | **PASS** — 179 passed / 27 retained oracle-baseline / 3 skipped; candidate regressions 0, new skips 0, missing expected 0, integrity failures 0 |
 | Held-out v1-v8 | **635 configurations, 522 executed, 484 passed, 38 retained oracle-baseline, 113 visible skips, 0 candidate mismatches** |
 | Real projects | **16/16 check PASS**; 15 applicable emit projects produced **1,242 byte-identical files**; `type-fest` remains declaration-only N/A |
-| Robustness full, default seed `20261225` + seeds `1`, `42`, `0xDEADBEEF` | **108/108 PASS**, 216/216 normal exits, 0 timeouts, 0 abnormal exits; default run 3.20 s |
+| Robustness full, 16 seeds (`20261225`, `1`, `42`, `0xDEADBEEF`, `3`, `7`, `99`, `123`, `777`, `1024`, `2024`, `31337`, `65535`, `123456`, `987654321`, `4294967295`) | **432/432 PASS**, 864/864 normal exits, 0 timeouts, 0 abnormal exits; default run 3.20 s |
 | Unfrozen exploratory v9 re-sample | **66 passed / 25 failed / 14 skipped**; 25 candidate mismatches, not more than the `e19b8cf` baseline |
 
 No frozen oracle, manifest, expected output, baseline, release document, asset,
@@ -317,7 +317,7 @@ Ignored local artifacts used for this record:
 
 - `artifacts/conformance/r3-curated/`, `r3-v1/` through `r3-v8/`, `r3-exploratory-v9/`
 - `artifacts/real-projects/r3-*`
-- `artifacts/harness-robustness-r3/robustness.json`
+- `artifacts/harness-robustness-r3/robustness.json` and `artifacts/harness-robustness-r3-seed-*`
 - `artifacts/benchmarks/3800x-ab-v030-final/`, `3800x-ab-final-v030/`, `3800x-ab-baseline-final/`, `3800x-ab-final-baseline/`, `3800x-final-vs-go/`, `3800x-final-vs-go-confirm/`
 - `artifacts/competitors/results/competitors-final-73bd21e-3800x/`
 - Local profile traces: `artifacts/profiles/r2-huge-file/`, `r2-huge-file-type-cache/`, `r2-huge-file-grammar/`, `r2-medium/`, `r3-medium/`
