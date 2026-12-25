@@ -12624,6 +12624,7 @@ public sealed partial class Checker
     private static bool IsSameInstantiationOrAssignable(TsType source, TsType target)
     {
         if (HaveSameGenericInstantiation(source, target) ||
+            AreSameGenericInstantiationsCoinductivelyEquivalent(source, target) ||
             TypeRelations.IsAssignableTo(source, target))
         {
             return true;

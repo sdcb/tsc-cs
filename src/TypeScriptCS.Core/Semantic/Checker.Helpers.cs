@@ -4,6 +4,7 @@ using TypeScriptCS.Project;
 using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
+using System.Runtime.CompilerServices;
 
 namespace TypeScriptCS.Semantic;
 
@@ -11656,5 +11657,1412 @@ public sealed partial class Checker
 
         value = true;
         return false;
+    }
+
+    private sealed class GenericEquivalenceContext
+    {
+        public Dictionary<object, List<(ObjectType Source, ObjectType Target)>> ActiveObjectsByDeclaration { get; } =
+            new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<object, object> TypeParameterMap { get; } = new(ReferenceEqualityComparer.Instance);
+    }
+
+    private sealed class ReferencePairKey(object left, object right)
+    {
+        public object Left { get; } = left;
+
+        public object Right { get; } = right;
+
+        public override bool Equals(object? obj) =>
+            obj is ReferencePairKey other &&
+            ReferenceEquals(Left, other.Left) &&
+            ReferenceEquals(Right, other.Right);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(RuntimeHelpers.GetHashCode(Left), RuntimeHelpers.GetHashCode(Right));
+    }
+
+    // Per the pinned checker's structural relation, a recursive generic instantiation is related
+    // coinductively: parameters that differ only after revisiting the same generic declaration do
+    // not make the instantiations structurally incompatible. Prove the same fact conservatively by
+    // comparing members in lockstep and stopping an assumption cycle when the same declaration pair
+    // repeats. Any unhandled deferred/conditional shape falls back to the full TypeRelations walk.
+    private static bool AreSameGenericInstantiationsCoinductivelyEquivalent(TsType source, TsType target)
+    {
+        if (source is not ObjectType sourceObject || target is not ObjectType targetObject ||
+            sourceObject.Name is not { Length: > 0 } sourceName ||
+            targetObject.Name is not { Length: > 0 } targetName ||
+            sourceObject.TypeArguments is not { Count: > 0 } sourceArguments ||
+            targetObject.TypeArguments is not { Count: > 0 } targetArguments ||
+            sourceArguments.Count != targetArguments.Count ||
+            !string.Equals(BaseGenericName(sourceName), BaseGenericName(targetName), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (sourceObject.GenericSymbol is not null &&
+            targetObject.GenericSymbol is not null &&
+            !ReferenceEquals(sourceObject.GenericSymbol, targetObject.GenericSymbol))
+        {
+            return false;
+        }
+
+        var genericSymbol = sourceObject.GenericSymbol ?? targetObject.GenericSymbol;
+        if (!TryGetGenericDeclarationParameters(genericSymbol, out var parameters) ||
+            parameters.Count != sourceArguments.Count ||
+            !SameGenericMemberSurface(sourceObject, targetObject))
+        {
+            return false;
+        }
+
+        var sourcePairs = sourceArguments.ToArray();
+        var targetPairs = targetArguments.ToArray();
+        var context = new GenericEquivalenceContext();
+        var hasArgumentDifference = false;
+        for (var i = 0; i < sourcePairs.Length; i++)
+        {
+            if (!string.Equals(sourcePairs[i].Key, parameters[i].Name.Value, StringComparison.Ordinal) ||
+                !string.Equals(targetPairs[i].Key, parameters[i].Name.Value, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (AreEquivalentTypeArgumentIdentity(sourcePairs[i].Value, targetPairs[i].Value, context))
+            {
+                continue;
+            }
+
+            if ((parameters[i].Modifiers & (SyntaxModifiers.In | SyntaxModifiers.Out)) != 0)
+            {
+                return false;
+            }
+
+            hasArgumentDifference = true;
+        }
+
+        if (!hasArgumentDifference)
+        {
+            return true;
+        }
+
+        var declarationKey = (object?)genericSymbol ?? $"generic:{BaseGenericName(sourceName)}:{string.Join(',', sourceArguments.Keys)}";
+        if (context.ActiveObjectsByDeclaration.ContainsKey(declarationKey))
+        {
+            return true;
+        }
+
+        var activeObjects = new List<(ObjectType Source, ObjectType Target)>
+        {
+            (sourceObject, targetObject),
+        };
+        context.ActiveObjectsByDeclaration[declarationKey] = activeObjects;
+        try
+        {
+            return !MayHaveObservableDifferenceInObjectMembers(sourceObject, targetObject, context, 0);
+        }
+        finally
+        {
+            context.ActiveObjectsByDeclaration.Remove(declarationKey);
+        }
+    }
+
+    private static bool MayHaveObservableDifferenceInObjectMembers(
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (depth > 48)
+        {
+            return true;
+        }
+
+        if (source.IsArrayDerived != target.IsArrayDerived ||
+            (source.ArrayElementType is null) != (target.ArrayElementType is null))
+        {
+            return true;
+        }
+
+        if (source.ArrayElementType is { } sourceElement && target.ArrayElementType is { } targetElement &&
+            MayHaveObservableDifference(sourceElement, targetElement, context, depth + 1))
+        {
+            return true;
+        }
+
+        var sourceProperties = source.Properties;
+        var targetProperties = target.Properties;
+        if (sourceProperties.Count != targetProperties.Count)
+        {
+            return true;
+        }
+
+        var targetByName = new Dictionary<string, TsProperty>(targetProperties.Count, StringComparer.Ordinal);
+        foreach (var property in targetProperties)
+        {
+            if (!targetByName.TryAdd(property.Name, property))
+            {
+                return true;
+            }
+        }
+
+        foreach (var sourceProperty in sourceProperties)
+        {
+            if (!targetByName.TryGetValue(sourceProperty.Name, out var targetProperty) ||
+                sourceProperty.IsOptional != targetProperty.IsOptional ||
+                sourceProperty.IsReadonly != targetProperty.IsReadonly ||
+                (sourceProperty.Declaration is not null || targetProperty.Declaration is not null) &&
+                !ReferenceEquals(sourceProperty.Declaration, targetProperty.Declaration) ||
+                MayHaveObservableDifference(sourceProperty.Type, targetProperty.Type, context, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var sourceIndexSignatures = source.IndexSignatures;
+        var targetIndexSignatures = target.IndexSignatures;
+        if (sourceIndexSignatures.Count != targetIndexSignatures.Count)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < sourceIndexSignatures.Count; i++)
+        {
+            var sourceSignature = sourceIndexSignatures[i];
+            var targetSignature = targetIndexSignatures[i];
+            if (sourceSignature.IsReadonly != targetSignature.IsReadonly ||
+                MayHaveObservableDifference(sourceSignature.KeyType, targetSignature.KeyType, context, depth + 1) ||
+                MayHaveObservableDifference(sourceSignature.ValueType, targetSignature.ValueType, context, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var sourceCalls = source.CallSignatures;
+        var targetCalls = target.CallSignatures;
+        if (sourceCalls.Count != targetCalls.Count)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < sourceCalls.Count; i++)
+        {
+            if (MayHaveObservableDifference(sourceCalls[i], targetCalls[i], context, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        var sourceConstructs = source.ConstructSignatures;
+        var targetConstructs = target.ConstructSignatures;
+        if (sourceConstructs.Count != targetConstructs.Count)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < sourceConstructs.Count; i++)
+        {
+            if (MayHaveObservableDifference(sourceConstructs[i], targetConstructs[i], context, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MayHaveObservableDifference(
+        TsType rawSource,
+        TsType rawTarget,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (depth > 48)
+        {
+            return true;
+        }
+
+        var source = UnwrapEquivalentTypeView(rawSource);
+        var target = UnwrapEquivalentTypeView(rawTarget);
+        if (ReferenceEquals(source, target) ||
+            AreEquivalentTypeArgumentIdentity(source, target, context))
+        {
+            return false;
+        }
+
+        switch (source)
+        {
+            case TypeParameterType:
+                return true;
+            case ArrayType sourceArray when target is ArrayType targetArray:
+                return sourceArray.IsReadonly != targetArray.IsReadonly ||
+                    MayHaveObservableDifference(sourceArray.ElementType, targetArray.ElementType, context, depth + 1);
+            case TupleType sourceTuple when target is TupleType targetTuple:
+                if (sourceTuple.IsReadonly != targetTuple.IsReadonly ||
+                    sourceTuple.ElementTypes.Count != targetTuple.ElementTypes.Count)
+                {
+                    return true;
+                }
+
+                for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
+                {
+                    if (sourceTuple.IsOptionalElement(i) != targetTuple.IsOptionalElement(i) ||
+                        sourceTuple.IsRestElement(i) != targetTuple.IsRestElement(i) ||
+                        MayHaveObservableDifference(sourceTuple.ElementTypes[i], targetTuple.ElementTypes[i], context, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case UnionType sourceUnion when target is UnionType targetUnion:
+                if (sourceUnion.Types.Count != targetUnion.Types.Count)
+                {
+                    return true;
+                }
+
+                for (var i = 0; i < sourceUnion.Types.Count; i++)
+                {
+                    if (MayHaveObservableDifference(sourceUnion.Types[i], targetUnion.Types[i], context, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case IntersectionType sourceIntersection when target is IntersectionType targetIntersection:
+                if (sourceIntersection.Types.Count != targetIntersection.Types.Count)
+                {
+                    return true;
+                }
+
+                for (var i = 0; i < sourceIntersection.Types.Count; i++)
+                {
+                    if (MayHaveObservableDifference(sourceIntersection.Types[i], targetIntersection.Types[i], context, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case TemplateLiteralType sourceTemplate when target is TemplateLiteralType targetTemplate:
+                if (!TemplateLiteralTypes.TextsEqual(sourceTemplate.Texts, targetTemplate.Texts) ||
+                    sourceTemplate.Types.Count != targetTemplate.Types.Count)
+                {
+                    return true;
+                }
+
+                for (var i = 0; i < sourceTemplate.Types.Count; i++)
+                {
+                    if (MayHaveObservableDifference(sourceTemplate.Types[i], targetTemplate.Types[i], context, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case TypeAliasReference sourceAlias when target is TypeAliasReference targetAlias:
+                if (!ReferenceEquals(sourceAlias.Alias, targetAlias.Alias) ||
+                    sourceAlias.Arguments.Count != targetAlias.Arguments.Count)
+                {
+                    return true;
+                }
+
+                for (var i = 0; i < sourceAlias.Arguments.Count; i++)
+                {
+                    if (MayHaveObservableDifference(sourceAlias.Arguments[i], targetAlias.Arguments[i], context, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case MappedType sourceMapped when target is MappedType targetMapped:
+                if (sourceMapped.IsOptional != targetMapped.IsOptional ||
+                    sourceMapped.IsReadonly != targetMapped.IsReadonly ||
+                    sourceMapped.RemoveOptional != targetMapped.RemoveOptional ||
+                    sourceMapped.RemoveReadonly != targetMapped.RemoveReadonly)
+                {
+                    return true;
+                }
+
+                var mappedSourceParameters = new List<TypeParameterType>(4) { sourceMapped.Parameter };
+                var mappedTargetParameters = new List<TypeParameterType>(4) { targetMapped.Parameter };
+                if (!AddMatchingMappedParameter(
+                        sourceMapped.HomomorphicSourceParameter,
+                        targetMapped.HomomorphicSourceParameter,
+                        mappedSourceParameters,
+                        mappedTargetParameters) ||
+                    !AddMatchingMappedParameter(
+                        sourceMapped.RebindableSourceParameter,
+                        targetMapped.RebindableSourceParameter,
+                        mappedSourceParameters,
+                        mappedTargetParameters) ||
+                    !AddMatchingMappedParameter(
+                        sourceMapped.HomomorphicSourceVariable,
+                        targetMapped.HomomorphicSourceVariable,
+                        mappedSourceParameters,
+                        mappedTargetParameters))
+                {
+                    return true;
+                }
+
+                var savedMappedMappings = PushTypeParameterMappings(mappedSourceParameters, mappedTargetParameters, context);
+                try
+                {
+                    return MayHaveObservableDifference(sourceMapped.Constraint, targetMapped.Constraint, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.NameType, targetMapped.NameType, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.ValueType, targetMapped.ValueType, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.HomomorphicSource, targetMapped.HomomorphicSource, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.HomomorphicConstraint, targetMapped.HomomorphicConstraint, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.RebindableNameType, targetMapped.RebindableNameType, context, depth + 1) ||
+                        MayHaveObservableDifferenceNullable(sourceMapped.RebindableValueType, targetMapped.RebindableValueType, context, depth + 1);
+                }
+                finally
+                {
+                    PopTypeParameterMappings(savedMappedMappings, context);
+                }
+            case KeyOfType sourceKeyOf when target is KeyOfType targetKeyOf:
+                return MayHaveObservableDifference(sourceKeyOf.Target, targetKeyOf.Target, context, depth + 1);
+            case IndexedAccessType sourceIndexed when target is IndexedAccessType targetIndexed:
+                return MayHaveObservableDifference(sourceIndexed.ObjectType, targetIndexed.ObjectType, context, depth + 1) ||
+                    MayHaveObservableDifference(sourceIndexed.IndexType, targetIndexed.IndexType, context, depth + 1);
+            case IntersectionAwareIndexedAccess sourceIndexedIntersection when target is IntersectionAwareIndexedAccess targetIndexedIntersection:
+                return MayHaveObservableDifference(sourceIndexedIntersection.ObjectType, targetIndexedIntersection.ObjectType, context, depth + 1) ||
+                    MayHaveObservableDifference(sourceIndexedIntersection.IndexType, targetIndexedIntersection.IndexType, context, depth + 1);
+            case ConditionalType sourceConditional when target is ConditionalType targetConditional:
+                var conditionalSourceParameters = new List<TypeParameterType>(1);
+                var conditionalTargetParameters = new List<TypeParameterType>(1);
+                if (!AddMatchingMappedParameter(
+                        sourceConditional.CheckParameter,
+                        targetConditional.CheckParameter,
+                        conditionalSourceParameters,
+                        conditionalTargetParameters))
+                {
+                    return true;
+                }
+
+                var savedConditionalMappings = PushTypeParameterMappings(
+                    conditionalSourceParameters,
+                    conditionalTargetParameters,
+                    context);
+                try
+                {
+                    return MayHaveObservableDifference(sourceConditional.CheckType, targetConditional.CheckType, context, depth + 1) ||
+                        MayHaveObservableDifference(sourceConditional.ExtendsType, targetConditional.ExtendsType, context, depth + 1) ||
+                        MayHaveObservableDifference(sourceConditional.TrueType, targetConditional.TrueType, context, depth + 1) ||
+                        MayHaveObservableDifference(sourceConditional.FalseType, targetConditional.FalseType, context, depth + 1);
+                }
+                finally
+                {
+                    PopTypeParameterMappings(savedConditionalMappings, context);
+                }
+            case FunctionType sourceFunction when target is FunctionType targetFunction:
+                return MayHaveObservableDifferenceInFunction(sourceFunction, targetFunction, context, depth + 1);
+            case ConstructorType sourceConstructor when target is ConstructorType targetConstructor:
+                return MayHaveObservableDifferenceInConstructor(sourceConstructor, targetConstructor, context, depth + 1);
+            case ObjectType sourceObject when target is ObjectType targetObject:
+                return MayHaveObservableDifferenceInObjects(sourceObject, targetObject, context, depth + 1);
+            default:
+                // The pinned checker also relates deferred/mapped/conditional views structurally.
+                // Anything beyond the transparent forms proved above goes through TypeRelations.
+                return true;
+        }
+    }
+
+    private static bool AddMatchingMappedParameter(
+        TypeParameterType? source,
+        TypeParameterType? target,
+        List<TypeParameterType> sourceParameters,
+        List<TypeParameterType> targetParameters)
+    {
+        if (source is null || target is null)
+        {
+            return source is null && target is null;
+        }
+
+        sourceParameters.Add(source);
+        targetParameters.Add(target);
+        return true;
+    }
+
+    private static bool MayHaveObservableDifferenceNullable(
+        TsType? source,
+        TsType? target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (source is null || target is null)
+        {
+            return source is not null || target is not null;
+        }
+
+        return MayHaveObservableDifference(source, target, context, depth + 1);
+    }
+
+    private static TsType UnwrapEquivalentTypeView(TsType type)
+    {
+        for (var i = 0; i < 16; i++)
+        {
+            switch (type)
+            {
+                case NoInferType noInfer:
+                    type = noInfer.Inner;
+                    continue;
+                case DeferredTypeReference deferredReference:
+                    type = deferredReference.Target;
+                    continue;
+                case NamedObjectReference namedReference:
+                    type = namedReference.Target;
+                    continue;
+                default:
+                    return type;
+            }
+        }
+
+        return type;
+    }
+
+    private static bool MayHaveObservableDifferenceInObjects(
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (depth > 48 || !TryGetSameObjectDeclarationKey(source, target, context, out var key))
+        {
+            return true;
+        }
+
+        if (key is TypeSymbol symbol &&
+            TryGetGenericDeclarationParameters(symbol, out var parameters) &&
+            parameters.Any(static parameter =>
+                (parameter.Modifiers & (SyntaxModifiers.In | SyntaxModifiers.Out)) != 0))
+        {
+            return true;
+        }
+
+        if (key is not ReferencePairKey && GenericArgumentsIdentical(source, target, context))
+        {
+            return false;
+        }
+
+        if (context.ActiveObjectsByDeclaration.TryGetValue(key, out var activeObjects))
+        {
+            var isNestedArgumentUse = activeObjects.Any(active =>
+                TypeArgumentsContainObjectPair(active.Source, active.Target, source, target, context, 0));
+            if (!isNestedArgumentUse)
+            {
+                // A repeated declaration reached from its own member graph is a coinductive
+                // structural cycle. If the nested instantiation sits inside a parent type
+                // argument (Map<string, Map<string, V>>), compare its members instead of
+                // assuming that the parent cycle proves those arguments equal.
+                return false;
+            }
+
+            activeObjects.Add((source, target));
+            try
+            {
+                return MayHaveObservableDifferenceInObjectMembers(source, target, context, depth + 1);
+            }
+            finally
+            {
+                activeObjects.RemoveAt(activeObjects.Count - 1);
+            }
+        }
+
+        var nestedActiveObjects = new List<(ObjectType Source, ObjectType Target)>
+        {
+            (source, target),
+        };
+        context.ActiveObjectsByDeclaration[key] = nestedActiveObjects;
+        try
+        {
+            return MayHaveObservableDifferenceInObjectMembers(source, target, context, depth + 1);
+        }
+        finally
+        {
+            context.ActiveObjectsByDeclaration.Remove(key);
+        }
+    }
+
+    private static bool TryGetSameObjectDeclarationKey(
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        out object key)
+    {
+        key = null!;
+        if (source.GenericSymbol is { } sourceSymbol && target.GenericSymbol is { } targetSymbol)
+        {
+            if (!ReferenceEquals(sourceSymbol, targetSymbol))
+            {
+                return false;
+            }
+
+            key = sourceSymbol;
+            return true;
+        }
+
+        var symbol = source.GenericSymbol ?? target.GenericSymbol;
+        if (symbol is not null)
+        {
+            if (!TryGetGenericDeclarationParameters(symbol, out var parameters) ||
+                !TypeArgumentsMatchDeclaration(source, parameters) ||
+                !TypeArgumentsMatchDeclaration(target, parameters) ||
+                !SameGenericMemberSurface(source, target))
+            {
+                return false;
+            }
+
+            key = symbol;
+            return true;
+        }
+
+        if (source.TypeArguments is { Count: > 0 } || target.TypeArguments is { Count: > 0 })
+        {
+            if (source.Name is not { Length: > 0 } sourceName ||
+                target.Name is not { Length: > 0 } targetName ||
+                !string.Equals(BaseGenericName(sourceName), BaseGenericName(targetName), StringComparison.Ordinal) ||
+                !GenericArgumentsIdentical(source, target, context))
+            {
+                return false;
+            }
+        }
+
+        key = new ReferencePairKey(source, target);
+        return true;
+    }
+
+    private static bool TypeArgumentsMatchDeclaration(
+        ObjectType obj,
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        var arguments = obj.TypeArguments;
+        if (parameters.Count == 0)
+        {
+            return arguments is null or { Count: 0 };
+        }
+
+        if (arguments is null || arguments.Count != parameters.Count)
+        {
+            return false;
+        }
+
+        var index = 0;
+        foreach (var key in arguments.Keys)
+        {
+            if (!string.Equals(key, parameters[index++].Name.Value, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool GenericArgumentsIdentical(
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context)
+    {
+        var sourceGenericArguments = source.GenericArguments;
+        var targetGenericArguments = target.GenericArguments;
+        if (sourceGenericArguments is { Count: > 0 } || targetGenericArguments is { Count: > 0 })
+        {
+            if (sourceGenericArguments is null || targetGenericArguments is null ||
+                sourceGenericArguments.Count != targetGenericArguments.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < sourceGenericArguments.Count; i++)
+            {
+                if (!AreEquivalentTypeArgumentIdentity(
+                        sourceGenericArguments[i],
+                        targetGenericArguments[i],
+                        context))
+                {
+                    return false;
+                }
+            }
+        }
+
+        var sourceArguments = source.TypeArguments;
+        var targetArguments = target.TypeArguments;
+        if (sourceArguments is null || sourceArguments.Count == 0 ||
+            targetArguments is null || targetArguments.Count == 0)
+        {
+            return sourceArguments is null or { Count: 0 } &&
+                targetArguments is null or { Count: 0 };
+        }
+
+        if (sourceArguments.Count != targetArguments.Count)
+        {
+            return false;
+        }
+
+        foreach (var pair in sourceArguments)
+        {
+            if (!targetArguments.TryGetValue(pair.Key, out var targetArgument) ||
+                !AreEquivalentTypeArgumentIdentity(pair.Value, targetArgument, context))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TypeArgumentsContainObjectPair(
+        ObjectType ancestorSource,
+        ObjectType ancestorTarget,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        if (ancestorSource.TypeArguments is { Count: > 0 } sourceArguments &&
+            ancestorTarget.TypeArguments is { Count: > 0 } targetArguments)
+        {
+            foreach (var sourcePair in sourceArguments)
+            {
+                if (targetArguments.TryGetValue(sourcePair.Key, out var targetArgument) &&
+                    TypePairContainsObjectPair(
+                        sourcePair.Value,
+                        targetArgument,
+                        source,
+                        target,
+                        context,
+                        depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (ancestorSource.GenericArguments is { Count: > 0 } sourceGenericArguments &&
+            ancestorTarget.GenericArguments is { Count: > 0 } targetGenericArguments)
+        {
+            var count = Math.Min(sourceGenericArguments.Count, targetGenericArguments.Count);
+            for (var i = 0; i < count; i++)
+            {
+                if (TypePairContainsObjectPair(
+                        sourceGenericArguments[i],
+                        targetGenericArguments[i],
+                        source,
+                        target,
+                        context,
+                        depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TypePairContainsObjectPair(
+        TsType rawSource,
+        TsType rawTarget,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        var currentSource = UnwrapEquivalentTypeView(rawSource);
+        var currentTarget = UnwrapEquivalentTypeView(rawTarget);
+        if (AreSameInstantiationPair(currentSource, currentTarget, source, target, context))
+        {
+            return true;
+        }
+
+        switch (currentSource)
+        {
+            case ArrayType sourceArray when currentTarget is ArrayType targetArray:
+                return TypePairContainsObjectPair(
+                    sourceArray.ElementType,
+                    targetArray.ElementType,
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case TupleType sourceTuple when currentTarget is TupleType targetTuple:
+                return AnyTuplePairContains(sourceTuple, targetTuple, source, target, context, depth + 1);
+            case UnionType sourceUnion when currentTarget is UnionType targetUnion:
+                return AnyTypeSetPairContains(
+                    sourceUnion.Types,
+                    targetUnion.Types,
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case IntersectionType sourceIntersection when currentTarget is IntersectionType targetIntersection:
+                return AnyTypeSetPairContains(
+                    sourceIntersection.Types,
+                    targetIntersection.Types,
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case TypeAliasReference sourceAlias when currentTarget is TypeAliasReference targetAlias:
+                return AnyTypeSetPairContains(
+                    sourceAlias.Arguments,
+                    targetAlias.Arguments,
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case KeyOfType sourceKeyOf when currentTarget is KeyOfType targetKeyOf:
+                return TypePairContainsObjectPair(
+                    sourceKeyOf.Target,
+                    targetKeyOf.Target,
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case IndexedAccessType sourceIndexed when currentTarget is IndexedAccessType targetIndexed:
+                return TypePairContainsObjectPair(
+                        sourceIndexed.ObjectType,
+                        targetIndexed.ObjectType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceIndexed.IndexType,
+                        targetIndexed.IndexType,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case IntersectionAwareIndexedAccess sourceIndexed when currentTarget is IntersectionAwareIndexedAccess targetIndexed:
+                return TypePairContainsObjectPair(
+                        sourceIndexed.ObjectType,
+                        targetIndexed.ObjectType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceIndexed.IndexType,
+                        targetIndexed.IndexType,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case ConditionalType sourceConditional when currentTarget is ConditionalType targetConditional:
+                return TypePairContainsObjectPair(
+                        sourceConditional.CheckType,
+                        targetConditional.CheckType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceConditional.ExtendsType,
+                        targetConditional.ExtendsType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    sourceConditional.ResolvedTrueType is { } sourceTrue &&
+                    targetConditional.ResolvedTrueType is { } targetTrue &&
+                    TypePairContainsObjectPair(
+                        sourceTrue,
+                        targetTrue,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    sourceConditional.ResolvedFalseType is { } sourceFalse &&
+                    targetConditional.ResolvedFalseType is { } targetFalse &&
+                    TypePairContainsObjectPair(
+                        sourceFalse,
+                        targetFalse,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case InferenceConditionalType sourceConditional when currentTarget is InferenceConditionalType targetConditional:
+                if (TypePairContainsObjectPair(
+                        sourceConditional.CheckType,
+                        targetConditional.CheckType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceConditional.ExtendsType,
+                        targetConditional.ExtendsType,
+                        source,
+                        target,
+                        context,
+                        depth + 1))
+                {
+                    return true;
+                }
+
+                return AnyTypeSetPairContains(
+                    sourceConditional.Environment.Values.ToArray(),
+                    targetConditional.Environment.Values.ToArray(),
+                    source,
+                    target,
+                    context,
+                    depth + 1);
+            case MappedType sourceMapped when currentTarget is MappedType targetMapped:
+                return TypePairContainsObjectPair(
+                        sourceMapped.Constraint,
+                        targetMapped.Constraint,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.NameType,
+                        targetMapped.NameType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.ValueType,
+                        targetMapped.ValueType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.HomomorphicSource,
+                        targetMapped.HomomorphicSource,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.HomomorphicConstraint,
+                        targetMapped.HomomorphicConstraint,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.RebindableNameType,
+                        targetMapped.RebindableNameType,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    AnyNullableTypePairContains(
+                        sourceMapped.RebindableValueType,
+                        targetMapped.RebindableValueType,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case FunctionType sourceFunction when currentTarget is FunctionType targetFunction:
+                return AnyParameterPairContains(
+                        sourceFunction.Parameters,
+                        targetFunction.Parameters,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceFunction.ReturnType,
+                        targetFunction.ReturnType,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case ConstructorType sourceConstructor when currentTarget is ConstructorType targetConstructor:
+                return AnyParameterPairContains(
+                        sourceConstructor.Parameters,
+                        targetConstructor.Parameters,
+                        source,
+                        target,
+                        context,
+                        depth + 1) ||
+                    TypePairContainsObjectPair(
+                        sourceConstructor.InstanceType,
+                        targetConstructor.InstanceType,
+                        source,
+                        target,
+                        context,
+                        depth + 1);
+            case ObjectType sourceObjectArgument when currentTarget is ObjectType targetObjectArgument:
+                if (TypeArgumentsContainObjectPair(
+                        sourceObjectArgument,
+                        targetObjectArgument,
+                        source,
+                        target,
+                        context,
+                        depth + 1))
+                {
+                    return true;
+                }
+
+                foreach (var sourceProperty in sourceObjectArgument.Properties)
+                {
+                    foreach (var targetProperty in targetObjectArgument.Properties)
+                    {
+                        if (string.Equals(sourceProperty.Name, targetProperty.Name, StringComparison.Ordinal) &&
+                            TypePairContainsObjectPair(
+                                sourceProperty.Type,
+                                targetProperty.Type,
+                                source,
+                                target,
+                                context,
+                                depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                foreach (var sourceSignature in sourceObjectArgument.IndexSignatures)
+                {
+                    foreach (var targetSignature in targetObjectArgument.IndexSignatures)
+                    {
+                        if (TypePairContainsObjectPair(
+                                sourceSignature.KeyType,
+                                targetSignature.KeyType,
+                                source,
+                                target,
+                                context,
+                                depth + 1) ||
+                            TypePairContainsObjectPair(
+                                sourceSignature.ValueType,
+                                targetSignature.ValueType,
+                                source,
+                                target,
+                                context,
+                                depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                foreach (var sourceSignature in sourceObjectArgument.CallSignatures)
+                {
+                    foreach (var targetSignature in targetObjectArgument.CallSignatures)
+                    {
+                        if (TypePairContainsObjectPair(
+                                sourceSignature,
+                                targetSignature,
+                                source,
+                                target,
+                                context,
+                                depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                foreach (var sourceSignature in sourceObjectArgument.ConstructSignatures)
+                {
+                    foreach (var targetSignature in targetObjectArgument.ConstructSignatures)
+                    {
+                        if (TypePairContainsObjectPair(
+                                sourceSignature,
+                                targetSignature,
+                                source,
+                                target,
+                                context,
+                                depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static bool AreSameInstantiationPair(
+        TsType source,
+        TsType target,
+        ObjectType expectedSource,
+        ObjectType expectedTarget,
+        GenericEquivalenceContext context)
+    {
+        if (ReferenceEquals(source, expectedSource) && ReferenceEquals(target, expectedTarget))
+        {
+            return true;
+        }
+
+        return source is ObjectType sourceObject &&
+            target is ObjectType targetObject &&
+            sourceObject.GenericSymbol is not null &&
+            ReferenceEquals(sourceObject.GenericSymbol, expectedSource.GenericSymbol) &&
+            targetObject.GenericSymbol is not null &&
+            ReferenceEquals(targetObject.GenericSymbol, expectedTarget.GenericSymbol) &&
+            GenericArgumentsIdentical(sourceObject, expectedSource, context) &&
+            GenericArgumentsIdentical(targetObject, expectedTarget, context);
+    }
+
+    private static bool AnyTuplePairContains(
+        TupleType sourceTuple,
+        TupleType targetTuple,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        foreach (var sourceElement in sourceTuple.ElementTypes)
+        {
+            foreach (var targetElement in targetTuple.ElementTypes)
+            {
+                if (TypePairContainsObjectPair(sourceElement, targetElement, source, target, context, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyTypeSetPairContains(
+        IReadOnlyList<TsType> sourceTypes,
+        IReadOnlyList<TsType> targetTypes,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        foreach (var sourceType in sourceTypes)
+        {
+            foreach (var targetType in targetTypes)
+            {
+                if (TypePairContainsObjectPair(sourceType, targetType, source, target, context, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyParameterPairContains(
+        IReadOnlyList<ParameterType> sourceParameters,
+        IReadOnlyList<ParameterType> targetParameters,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        foreach (var sourceParameter in sourceParameters)
+        {
+            foreach (var targetParameter in targetParameters)
+            {
+                if (TypePairContainsObjectPair(
+                        sourceParameter.Type,
+                        targetParameter.Type,
+                        source,
+                        target,
+                        context,
+                        depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyNullableTypePairContains(
+        TsType? sourceType,
+        TsType? targetType,
+        ObjectType source,
+        ObjectType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        return sourceType is not null &&
+            targetType is not null &&
+            TypePairContainsObjectPair(sourceType, targetType, source, target, context, depth + 1);
+    }
+
+    private static bool AreEquivalentTypeArgumentIdentity(
+        TsType source,
+        TsType target,
+        GenericEquivalenceContext context)
+    {
+        if (AreSameGenericArgumentIdentity(source, target))
+        {
+            return true;
+        }
+
+        if (source is TypeParameterType sourceParameter &&
+            target is TypeParameterType targetParameter &&
+            context.TypeParameterMap.TryGetValue(sourceParameter.Identity, out var mapped) &&
+            ReferenceEquals(mapped, targetParameter.Identity))
+        {
+            return true;
+        }
+
+        return source is ArrayType sourceArray &&
+            target is ArrayType targetArray &&
+            sourceArray.IsReadonly == targetArray.IsReadonly &&
+            AreEquivalentTypeArgumentIdentity(sourceArray.ElementType, targetArray.ElementType, context);
+    }
+
+    private static bool MayHaveObservableDifferenceInFunction(
+        FunctionType source,
+        FunctionType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (source.TypeParameters.Count != target.TypeParameters.Count ||
+            source.Parameters.Count != target.Parameters.Count ||
+            source.BivariantParameters != target.BivariantParameters)
+        {
+            return true;
+        }
+
+        var savedMappings = PushTypeParameterMappings(source.TypeParameters, target.TypeParameters, context);
+        try
+        {
+            for (var i = 0; i < source.Parameters.Count; i++)
+            {
+                var sourceParameter = source.Parameters[i];
+                var targetParameter = target.Parameters[i];
+                if (sourceParameter.IsOptional != targetParameter.IsOptional ||
+                    sourceParameter.IsRest != targetParameter.IsRest ||
+                    MayHaveObservableDifference(sourceParameter.Type, targetParameter.Type, context, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            if (MayHaveObservableDifference(source.ReturnType, target.ReturnType, context, depth + 1))
+            {
+                return true;
+            }
+
+            return MayHaveObservableDifferenceInPredicate(source.TypePredicate, target.TypePredicate, context, depth + 1);
+        }
+        finally
+        {
+            PopTypeParameterMappings(savedMappings, context);
+        }
+    }
+
+    private static bool MayHaveObservableDifferenceInConstructor(
+        ConstructorType source,
+        ConstructorType target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (source.TypeParameters.Count != target.TypeParameters.Count ||
+            source.Parameters.Count != target.Parameters.Count)
+        {
+            return true;
+        }
+
+        var savedMappings = PushTypeParameterMappings(source.TypeParameters, target.TypeParameters, context);
+        try
+        {
+            for (var i = 0; i < source.Parameters.Count; i++)
+            {
+                var sourceParameter = source.Parameters[i];
+                var targetParameter = target.Parameters[i];
+                if (sourceParameter.IsOptional != targetParameter.IsOptional ||
+                    sourceParameter.IsRest != targetParameter.IsRest ||
+                    MayHaveObservableDifference(sourceParameter.Type, targetParameter.Type, context, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return MayHaveObservableDifference(source.InstanceType, target.InstanceType, context, depth + 1);
+        }
+        finally
+        {
+            PopTypeParameterMappings(savedMappings, context);
+        }
+    }
+
+    private static bool MayHaveObservableDifferenceInPredicate(
+        TypePredicateInfo? source,
+        TypePredicateInfo? target,
+        GenericEquivalenceContext context,
+        int depth)
+    {
+        if (source is null || target is null)
+        {
+            return source is not null || target is not null;
+        }
+
+        if (source.Kind != target.Kind || source.HasAssertedType != target.HasAssertedType)
+        {
+            return true;
+        }
+
+        return source.HasAssertedType &&
+            MayHaveObservableDifference(source.AssertedType, target.AssertedType, context, depth + 1);
+    }
+
+    private static List<(object Identity, bool HadPrevious, object? Previous)> PushTypeParameterMappings(
+        IReadOnlyList<TypeParameterType> source,
+        IReadOnlyList<TypeParameterType> target,
+        GenericEquivalenceContext context)
+    {
+        var saved = new List<(object, bool, object?)>(source.Count);
+        for (var i = 0; i < source.Count && i < target.Count; i++)
+        {
+            var identity = source[i].Identity;
+            var hadPrevious = context.TypeParameterMap.TryGetValue(identity, out var previous);
+            saved.Add((identity, hadPrevious, previous));
+            context.TypeParameterMap[identity] = target[i].Identity;
+        }
+
+        return saved;
+    }
+
+    private static void PopTypeParameterMappings(
+        List<(object Identity, bool HadPrevious, object? Previous)> saved,
+        GenericEquivalenceContext context)
+    {
+        for (var i = saved.Count - 1; i >= 0; i--)
+        {
+            var entry = saved[i];
+            if (entry.HadPrevious)
+            {
+                context.TypeParameterMap[entry.Identity] = entry.Previous!;
+            }
+            else
+            {
+                context.TypeParameterMap.Remove(entry.Identity);
+            }
+        }
+    }
+
+
+    private static bool TryGetGenericDeclarationParameters(
+        TypeSymbol? symbol,
+        out IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        switch (symbol)
+        {
+            case ClassSymbol classSymbol:
+                parameters = classSymbol.Declaration.TypeParameters;
+                return true;
+            case InterfaceSymbol interfaceSymbol:
+                parameters = interfaceSymbol.Declaration.TypeParameters;
+                return true;
+            default:
+                parameters = [];
+                return false;
+        }
+    }
+
+    private static bool SameGenericMemberSurface(ObjectType source, ObjectType target)
+    {
+        var sourceProperties = source.Properties;
+        var targetProperties = target.Properties;
+        if (sourceProperties.Count != targetProperties.Count ||
+            source.CallSignatures.Count != target.CallSignatures.Count ||
+            source.ConstructSignatures.Count != target.ConstructSignatures.Count ||
+            source.IndexSignatures.Count != target.IndexSignatures.Count)
+        {
+            return false;
+        }
+
+        var targetByName = new Dictionary<string, TsProperty>(targetProperties.Count, StringComparer.Ordinal);
+        foreach (var property in targetProperties)
+        {
+            if (!targetByName.TryAdd(property.Name, property))
+            {
+                return false;
+            }
+        }
+
+        foreach (var sourceProperty in sourceProperties)
+        {
+            if (!targetByName.TryGetValue(sourceProperty.Name, out var targetProperty) ||
+                sourceProperty.IsOptional != targetProperty.IsOptional ||
+                sourceProperty.IsReadonly != targetProperty.IsReadonly ||
+                (sourceProperty.Declaration is not null || targetProperty.Declaration is not null) &&
+                !ReferenceEquals(sourceProperty.Declaration, targetProperty.Declaration))
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < source.CallSignatures.Count; i++)
+        {
+            var sourceSignature = source.CallSignatures[i];
+            var targetSignature = target.CallSignatures[i];
+            if (sourceSignature.TypeParameters.Count != targetSignature.TypeParameters.Count ||
+                sourceSignature.Parameters.Count != targetSignature.Parameters.Count)
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < source.ConstructSignatures.Count; i++)
+        {
+            var sourceSignature = source.ConstructSignatures[i];
+            var targetSignature = target.ConstructSignatures[i];
+            if (sourceSignature.TypeParameters.Count != targetSignature.TypeParameters.Count ||
+                sourceSignature.Parameters.Count != targetSignature.Parameters.Count)
+            {
+                return false;
+            }
+        }
+
+        for (var i = 0; i < source.IndexSignatures.Count; i++)
+        {
+            var sourceSignature = source.IndexSignatures[i];
+            var targetSignature = target.IndexSignatures[i];
+            if (!string.Equals(sourceSignature.ParameterName, targetSignature.ParameterName, StringComparison.Ordinal) ||
+                sourceSignature.IsReadonly != targetSignature.IsReadonly)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreSameGenericArgumentIdentity(TsType left, TsType right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        return (left, right) switch
+        {
+            (TypeParameterType leftParameter, TypeParameterType rightParameter) =>
+                ReferenceEquals(leftParameter.Identity, rightParameter.Identity),
+            (InferTypePlaceholder leftInfer, InferTypePlaceholder rightInfer) =>
+                ReferenceEquals(leftInfer.Identity, rightInfer.Identity),
+            (PrimitiveType leftPrimitive, PrimitiveType rightPrimitive) =>
+                string.Equals(leftPrimitive.DisplayName, rightPrimitive.DisplayName, StringComparison.Ordinal),
+            (LiteralType leftLiteral, LiteralType rightLiteral) =>
+                leftLiteral.Value == rightLiteral.Value &&
+                string.Equals(leftLiteral.BaseType.DisplayName, rightLiteral.BaseType.DisplayName, StringComparison.Ordinal),
+            _ => false,
+        };
     }
 }
