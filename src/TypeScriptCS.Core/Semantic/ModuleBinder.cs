@@ -2958,7 +2958,8 @@ internal sealed partial class ModuleBinder
         ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module) &&
         _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
         target.ImpliedNodeFormat == ModuleFormat.CommonJs &&
-        target.Syntax.IsExternalModule;
+        target.Syntax.IsExternalModule &&
+        !HasExportEqualsAssignment(target.Syntax);
 
     private bool ShouldWrapNodeCjsDefaultForReExport(ModuleExportDirective directive) =>
         directive.ImportedName == "default" &&
@@ -2966,7 +2967,21 @@ internal sealed partial class ModuleBinder
         ModuleFormatHelpers.IsNodeModuleKind(Context.Options.Module) &&
         _module.ImpliedNodeFormat == ModuleFormat.EsModule &&
         directive.Target.Module.ImpliedNodeFormat == ModuleFormat.CommonJs &&
-        directive.Target.Module.Syntax.IsExternalModule;
+        directive.Target.Module.Syntax.IsExternalModule &&
+        !HasExportEqualsAssignment(directive.Target.Module.Syntax);
+
+    private static bool HasExportEqualsAssignment(SourceFileSyntax syntax)
+    {
+        for (var i = 0; i < syntax.Statements.Count; i++)
+        {
+            if (syntax.Statements[i] is ExportAssignmentSyntax { IsExportEquals: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Provenance: pinned typescript-go internal/checker/checker.go isOnlyImportableAsDefault
