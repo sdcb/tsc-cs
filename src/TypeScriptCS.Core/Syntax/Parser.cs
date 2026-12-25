@@ -22,12 +22,15 @@ public sealed class Parser
     private bool _nextBlockOpensAnonymousModuleBody;
     private bool _currentClassIsAbstract;
     private int _classMemberListDepth;
+    private int _moduleBlockNestingDepth;
     private int _diagnosticCountAtStart;
-    private List<TextSpan>? _pendingReservedWordDiagnostics;
+    private List<PendingReservedAwaitIdentifier>? _pendingReservedWordDiagnostics;
     private List<TextSpan>? _pendingReturnOutsideFunctionDiagnostics;
     private bool _hasBufferedNext;
     private Token _bufferedNext;
     private ScannerState _bufferedNextState;
+
+    private readonly record struct PendingReservedAwaitIdentifier(TextSpan Span, bool IsTopLevelModuleCandidate);
 
     public Parser(SourceText source, DiagnosticBag diagnostics)
         : this(source, diagnostics, IsJsxFilePath(source.FilePath))
@@ -125,17 +128,30 @@ public sealed class Parser
             _inNamespaceBlock = previousNamespaceBlock;
         }
 
-        FlushReservedWordDiagnostics();
+        FlushReservedWordDiagnostics(isExternalModule);
         return new SourceFileSyntax(_source, statements, isExternalModule, hasAnyExport);
     }
 
     // Mirrors the pinned binder's contextual identifier check for `await` inside an
-    // [Await] context (class static blocks, async function signatures and bodies).
-    // The binder reports these only when the file has no parse diagnostics, so they
-    // are buffered during parsing and flushed once a clean parse completes.
-    private void RecordReservedAwaitIdentifier(TextSpan span) => (_pendingReservedWordDiagnostics ??= []).Add(span);
+    // [Await] context (class static blocks, async function signatures and bodies), and
+    // internal/binder/binder.go checkContextualIdentifier's TS1262 rule for top-level
+    // `await` bindings in an external module. The binder reports these only when the file
+    // has no parse diagnostics, so they are buffered during parsing and flushed once a
+    // clean parse completes. A single ordered list preserves source diagnostic ordering.
+    private void RecordReservedAwaitIdentifier(TextSpan span) =>
+        (_pendingReservedWordDiagnostics ??= []).Add(new PendingReservedAwaitIdentifier(span, IsTopLevelModuleCandidate: false));
 
-    private void FlushReservedWordDiagnostics()
+    private void RecordTopLevelAwaitIdentifier(TextSpan span)
+    {
+        if (!IsSourceFileTopLevelBindingContext)
+        {
+            return;
+        }
+
+        (_pendingReservedWordDiagnostics ??= []).Add(new PendingReservedAwaitIdentifier(span, IsTopLevelModuleCandidate: true));
+    }
+
+    private void FlushReservedWordDiagnostics(bool isExternalModule)
     {
         if (HasBlockingParseDiagnostic())
         {
@@ -144,9 +160,19 @@ public sealed class Parser
 
         if (_pendingReservedWordDiagnostics is { Count: > 0 } pending)
         {
-            foreach (var span in pending)
+            foreach (var item in pending)
             {
-                _diagnostics.ReportError(_source, span, 1359, DiagnosticMessages.Format(1359, "await"));
+                if (item.IsTopLevelModuleCandidate)
+                {
+                    if (isExternalModule)
+                    {
+                        _diagnostics.ReportError(_source, item.Span, 1262, DiagnosticMessages.Format(1262, "await"));
+                    }
+
+                    continue;
+                }
+
+                _diagnostics.ReportError(_source, item.Span, 1359, DiagnosticMessages.Format(1359, "await"));
             }
         }
 
@@ -1323,6 +1349,7 @@ public sealed class Parser
             name = At(SyntaxKind.OpenParenToken) || At(SyntaxKind.LessThanToken) || At(SyntaxKind.OpenBraceToken) || At(SyntaxKind.ColonToken)
                 ? MissingIdentifier("function name", reportError: !allowAnonymous)
                 : ParseBindingIdentifier("function name", recordReservedAwait: true);
+            RecordTopLevelAwaitIdentifierIfBinding(name);
         }
 
         var typeParameters = ParseTypeParameters();
@@ -1557,6 +1584,7 @@ public sealed class Parser
         else
         {
             name = ParseBindingIdentifier("class name", recordReservedAwait: true);
+            RecordTopLevelAwaitIdentifierIfBinding(name);
         }
 
         var typeParameters = ParseTypeParameters();
@@ -2173,6 +2201,7 @@ public sealed class Parser
 
     private static SyntaxModifiers ClassMemberModifierFlag(SyntaxKind kind) => kind switch
     {
+        SyntaxKind.ExportKeyword => SyntaxModifiers.Export,
         SyntaxKind.PublicKeyword => SyntaxModifiers.Public,
         SyntaxKind.PrivateKeyword => SyntaxModifiers.Private,
         SyntaxKind.ProtectedKeyword => SyntaxModifiers.Protected,
@@ -2590,6 +2619,7 @@ public sealed class Parser
         var previousNamespaceBlock = _inNamespaceBlock;
         _inModuleElementContext = true;
         _inNamespaceBlock = inNamespaceBlock;
+        _moduleBlockNestingDepth++;
         try
         {
             while (!At(SyntaxKind.CloseBraceToken) && !At(SyntaxKind.EndOfFileToken))
@@ -2622,6 +2652,7 @@ public sealed class Parser
         }
         finally
         {
+            _moduleBlockNestingDepth--;
             _inModuleElementContext = previousModuleElementContext;
             _inNamespaceBlock = previousNamespaceBlock;
         }
@@ -2752,6 +2783,7 @@ public sealed class Parser
     {
         var declarationStart = _current.Start;
         var name = ParseBindingNameOrPattern("variable name");
+        RecordTopLevelAwaitBindingNames(name);
         var hasExclamation = allowExclamation && name is IdentifierNameSyntax && Take(SyntaxKind.ExclamationToken);
         TypeSyntax? type = null;
         ExpressionSyntax? initializer = null;
@@ -3379,6 +3411,7 @@ public sealed class Parser
         if (IsIdentifierToken(_current.Kind) || At(SyntaxKind.TypeKeyword) && typeIsBinding)
         {
             defaultImport = ParseBindingIdentifier("default import name");
+            RecordTopLevelAwaitIdentifierIfBinding(defaultImport);
             if (At(SyntaxKind.EqualsToken))
             {
                 return ParseImportEqualsDeclaration(start, modifiers, isTypeOnly, defaultImport);
@@ -3391,6 +3424,7 @@ public sealed class Parser
         {
             Expect(SyntaxKind.AsKeyword, 1005, "'as' expected.");
             namespaceImport = ParseBindingIdentifier("namespace import name");
+            RecordTopLevelAwaitIdentifierIfBinding(namespaceImport);
         }
         else if (Take(SyntaxKind.OpenBraceToken))
         {
@@ -3585,6 +3619,11 @@ public sealed class Parser
         {
             _diagnostics.ReportError(_source, name.Span, 1003, "Identifier expected.");
             name = new IdentifierNameSyntax(_source, name.Span);
+        }
+
+        if (isImport && name is IdentifierNameSyntax importedLocalName)
+        {
+            RecordTopLevelAwaitIdentifierIfBinding(importedLocalName);
         }
 
         return (isTypeOnly, propertyName ?? name, name);
@@ -6042,6 +6081,56 @@ public sealed class Parser
         return MissingIdentifier(expected);
     }
 
+    // Mirrors ast.IsInTopLevelContext together with the module-boundary containers used
+    // by the parser: names directly in source statements belong to the source-file scope,
+    // while nested functions, class members, and namespace/module blocks do not.
+    private bool IsSourceFileTopLevelBindingContext =>
+        _moduleBlockNestingDepth == 0 && _functionBodyDepth == 0 && _classMemberListDepth == 0;
+
+    private void RecordTopLevelAwaitIdentifierIfBinding(IdentifierNameSyntax? name)
+    {
+        if (name is null)
+        {
+            return;
+        }
+
+        // Preserve lazy identifier decoding for ordinary top-level variable names.
+        var rawText = name.Source.Slice(name.Span);
+        if (!name.IsKeyword && rawText.IndexOf((byte)'\\') < 0)
+        {
+            return;
+        }
+
+        if (string.Equals(name.Value, "await", StringComparison.Ordinal))
+        {
+            RecordTopLevelAwaitIdentifier(name.Span);
+        }
+    }
+
+    private void RecordTopLevelAwaitBindingNames(NameSyntax name)
+    {
+        switch (name)
+        {
+            case IdentifierNameSyntax identifier:
+                RecordTopLevelAwaitIdentifierIfBinding(identifier);
+                break;
+            case ObjectBindingPatternSyntax objectPattern:
+                foreach (var element in objectPattern.Elements)
+                {
+                    RecordTopLevelAwaitBindingNames(element.Name);
+                }
+
+                break;
+            case ArrayBindingPatternSyntax arrayPattern:
+                foreach (var element in arrayPattern.Elements)
+                {
+                    RecordTopLevelAwaitBindingNames(element.Name);
+                }
+
+                break;
+        }
+    }
+
     private NameSyntax ParseBindingNameOrPattern(string expected)
     {
         RuntimeHelpers.EnsureSufficientExecutionStack();
@@ -6946,7 +7035,7 @@ public sealed class Parser
         SyntaxKind.OutKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.StaticKeyword;
 
     private static bool IsClassMemberModifier(SyntaxKind kind) => kind is
-        SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or SyntaxKind.ProtectedKeyword or
+        SyntaxKind.ExportKeyword or SyntaxKind.PublicKeyword or SyntaxKind.PrivateKeyword or SyntaxKind.ProtectedKeyword or
         SyntaxKind.ReadonlyKeyword or SyntaxKind.OverrideKeyword or SyntaxKind.StaticKeyword or
         SyntaxKind.AccessorKeyword;
 

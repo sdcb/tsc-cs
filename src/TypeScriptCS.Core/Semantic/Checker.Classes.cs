@@ -1,4 +1,6 @@
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
+using TypeScriptCS.StringUtil;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 
@@ -23,6 +25,7 @@ public sealed partial class Checker
     private readonly List<SyntaxNode> _enclosingClassBodies = [];
     private readonly Dictionary<SyntaxNode, SyntaxNode> _classBodiesByMember =
         new(ReferenceEqualityComparer.Instance);
+    private ModuleResolver? _importTypeModuleResolver;
     private int _activeClassBodyDepth;
 
     private void CheckClassDeclarations()
@@ -6173,6 +6176,7 @@ public sealed partial class Checker
         }
 
         var environment = _resolver.CreateTypeArgumentMapForGrammarCheck(typeParameters, outerEnvironment);
+        HashSet<string>? seenNames = null;
         foreach (var typeParameter in typeParameters)
         {
             CheckReservedTypeName(typeParameter.Name, 2368);
@@ -6184,6 +6188,15 @@ public sealed partial class Checker
             if (typeParameter.Default is not null)
             {
                 CheckTypeGrammar(typeParameter.Default, environment, namespacePath);
+            }
+
+            seenNames ??= new HashSet<string>(StringComparer.Ordinal);
+            if (!seenNames.Add(typeParameter.Name.Value))
+            {
+                Report(
+                    typeParameter.Name.Span,
+                    2300,
+                    DiagnosticMessages.Format(2300, typeParameter.Name.Value));
             }
         }
 
@@ -6208,6 +6221,17 @@ public sealed partial class Checker
         if (declaration.ReturnType is not null)
         {
             CheckTypeGrammar(declaration.ReturnType, functionEnvironment, namespacePath);
+        }
+
+        if (Strict &&
+            declaration.Body is null &&
+            declaration.ReturnType is null &&
+            declaration.Name.Value.Length > 0)
+        {
+            Report(
+                declaration.Name.Span,
+                7010,
+                DiagnosticMessages.Format(7010, declaration.Name.Value, "any"));
         }
 
         if (declaration.Body is not null)
@@ -6333,6 +6357,15 @@ public sealed partial class Checker
         switch (member)
         {
             case ConstructorDeclarationSyntax constructorDeclaration:
+                if (Options?.EffectiveExperimentalDecorators == true &&
+                    constructorDeclaration.Decorators.Count > 0)
+                {
+                    Report(
+                        constructorDeclaration.Decorators[0].Span,
+                        1206,
+                        DiagnosticMessages.Format(1206));
+                }
+
                 CheckDecoratorsGrammar(constructorDeclaration.Decorators, environment, namespacePath);
                 var constructorEnvironment = CheckTypeParametersGrammar(
                     constructorDeclaration.TypeParameters,
@@ -6641,6 +6674,7 @@ public sealed partial class Checker
                 CheckTypeGrammar(namedTupleMember.Type, environment, namespacePath);
                 break;
             case ImportTypeSyntax importType:
+                CheckImportTypeEsmCjsMismatch(importType);
                 CheckTypeGrammar(importType.Argument, environment, namespacePath);
                 if (importType.Attributes is not null)
                 {
@@ -6661,6 +6695,101 @@ public sealed partial class Checker
 
                 break;
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // resolveExternalModule (TS1542 branch for ImportType) and ast.HasResolutionModeOverride.
+    // The parser represents import-type attributes as an ObjectTypeSyntax rather than an
+    // ImportAttributesSyntax, so accept a valid `{ with: { "resolution-mode": ... } }`
+    // shape before treating the usage as a CommonJS-to-ESM type import mismatch.
+    private void CheckImportTypeEsmCjsMismatch(ImportTypeSyntax importType)
+    {
+        if (_module is null ||
+            _linkContext is null ||
+            _module.ImpliedNodeFormat == ModuleFormat.EsModule ||
+            _linkContext.Options.Module is not ("node16" or "node18") ||
+            HasImportTypeResolutionModeOverride(importType.Attributes))
+        {
+            return;
+        }
+
+        if (importType.Argument is not LiteralTypeSyntax
+            {
+                Literal: LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                } literal,
+            })
+        {
+            return;
+        }
+
+        _importTypeModuleResolver ??= new ModuleResolver(_linkContext.Options);
+        var resolution = _importTypeModuleResolver.Resolve(_module.FilePath, literal.CookedValue);
+        if (resolution is null)
+        {
+            return;
+        }
+
+        var target = _linkContext.GetModule(resolution.FilePath) ??
+                     _linkContext.GetAmbientModule(literal.CookedValue);
+        if (target is null ||
+            target.ImpliedNodeFormat != ModuleFormat.EsModule ||
+            !target.Syntax.IsExternalModule)
+        {
+            return;
+        }
+
+        Report(importType.Argument.Span, 1542, DiagnosticMessages.Format(1542));
+    }
+
+    private static bool HasImportTypeResolutionModeOverride(TypeSyntax? attributes)
+    {
+        if (attributes is not ObjectTypeSyntax outerObject)
+        {
+            return false;
+        }
+
+        foreach (var outerMember in outerObject.Members)
+        {
+            if (outerMember is not PropertySignatureSyntax
+                {
+                    Name: IdentifierNameSyntax { Value: "with" },
+                    Type: ObjectTypeSyntax attributeObject,
+                })
+            {
+                continue;
+            }
+
+            foreach (var attribute in attributeObject.Members)
+            {
+                if (attribute is not PropertySignatureSyntax property ||
+                    property.Type is not LiteralTypeSyntax
+                    {
+                        Literal: LiteralExpressionSyntax
+                        {
+                            Kind: SyntaxKind.StringLiteralExpression or SyntaxKind.NoSubstitutionTemplateLiteral,
+                        } value,
+                    })
+                {
+                    continue;
+                }
+
+                var name = property.Name switch
+                {
+                    LiteralNameSyntax { Kind: SyntaxKind.StringLiteral } literalName =>
+                        JsStringLiteralDecoder.DecodeQuoted(literalName.Source.Slice(literalName.Span)).Value,
+                    IdentifierNameSyntax identifierName => identifierName.Value,
+                    _ => null,
+                };
+                if (name == "resolution-mode" && value.CookedValue is "import" or "require")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private void CheckExpressionGrammar(

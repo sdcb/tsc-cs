@@ -2302,9 +2302,17 @@ internal sealed partial class ModuleBinder
                 ReportNotAModule(edge, target);
             }
 
-            if (ShouldReportEsmCjsMismatch(target))
+            if (ShouldReportEsmCjsMismatch(target) &&
+                !HasValidResolutionModeOverride(import.ImportAttributes))
             {
-                Report(edge.SpecifierSpan, 1479, DiagnosticMessages.Format(1479, edge.Specifier));
+                if (import.IsTypeOnly)
+                {
+                    Report(edge.SpecifierSpan, 1541, DiagnosticMessages.Format(1541));
+                }
+                else
+                {
+                    Report(edge.SpecifierSpan, 1479, DiagnosticMessages.Format(1479, edge.Specifier));
+                }
             }
 
             // Provenance: pinned typescript-go internal/checker/checker.go checkImportDeclaration.
@@ -2906,6 +2914,10 @@ internal sealed partial class ModuleBinder
 
         return false;
     }
+
+    private bool HasValidResolutionModeOverride(ImportAttributesSyntax? attributes) =>
+        attributes is not null &&
+        GetResolutionModeOverride(attributes, reportErrors: false) != ModuleFormat.None;
 
     private void ValidateImportClause(ImportDeclarationSyntax import)
     {
@@ -3549,7 +3561,8 @@ internal sealed partial class ModuleBinder
                 continue;
             }
 
-            if (ShouldReportEsmCjsMismatch(target))
+            if (ShouldReportEsmCjsMismatch(target) &&
+                !HasValidResolutionModeOverride(export.ImportAttributes))
             {
                 Report(edge.SpecifierSpan, 1479, DiagnosticMessages.Format(1479, edge.Specifier));
             }

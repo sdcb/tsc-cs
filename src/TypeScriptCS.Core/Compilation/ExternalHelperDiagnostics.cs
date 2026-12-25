@@ -10,6 +10,11 @@ public sealed partial class Compiler
 {
     private const string ExternalHelpersModuleName = "tslib";
 
+    private readonly record struct ExternalHelperRequest(
+        string Name,
+        TextSpan Span,
+        bool RequiresCommonJsEmit);
+
     // Provenance: pinned typescript-go internal/checker/checker.go
     // checkExternalEmitHelpers/checkExportDeclaration/checkExportSpecifier and
     // internal/compiler/fileloader.go's synthetic "tslib" import for ImportHelpers.
@@ -34,9 +39,10 @@ public sealed partial class Compiler
             return;
         }
 
-        List<(string Name, TextSpan Span)>? requiredHelpers = null;
+        List<ExternalHelperRequest>? requiredHelpers = null;
         foreach (var statement in module.Syntax.Statements)
         {
+            CollectAsyncHelperRequests(statement, project.Options, ref requiredHelpers);
             if (statement is not ExportDeclarationSyntax { ModuleSpecifier: not null } export)
             {
                 continue;
@@ -44,11 +50,11 @@ public sealed partial class Compiler
 
             if (export.NamespaceExport is not null)
             {
-                AddRequiredHelper(ref requiredHelpers, "__importStar", export.Span);
+                AddRequiredHelper(ref requiredHelpers, "__importStar", export.Span, requiresCommonJsEmit: true);
             }
             else if (export.NamedExports.Count == 0 && IsStarExportClause(export))
             {
-                AddRequiredHelper(ref requiredHelpers, "__exportStar", export.Span);
+                AddRequiredHelper(ref requiredHelpers, "__exportStar", export.Span, requiresCommonJsEmit: true);
             }
             else
             {
@@ -59,7 +65,7 @@ public sealed partial class Compiler
                     // requests __importDefault.
                     if (IsDefaultModuleExportName(specifier.LocalName))
                     {
-                        AddRequiredHelper(ref requiredHelpers, "__importDefault", specifier.Span);
+                        AddRequiredHelper(ref requiredHelpers, "__importDefault", specifier.Span, requiresCommonJsEmit: true);
                     }
                 }
             }
@@ -75,7 +81,11 @@ public sealed partial class Compiler
                 "commonjs",
                 StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            requiredHelpers.RemoveAll(static request => request.RequiresCommonJsEmit);
+            if (requiredHelpers.Count == 0)
+            {
+                return;
+            }
         }
 
         var helpersModule = ResolveExternalHelpersModule(
@@ -113,31 +123,250 @@ public sealed partial class Compiler
 
         var helperContext = helpersModule.Binder.Context;
         HashSet<string>? reportedHelpers = null;
-        foreach (var (helperName, span) in requiredHelpers)
+        foreach (var request in requiredHelpers)
         {
             reportedHelpers ??= new HashSet<string>(StringComparer.Ordinal);
-            if (!reportedHelpers.Add(helperName))
+            if (!reportedHelpers.Add(request.Name))
             {
                 continue;
             }
 
-            if (!HasExternalHelperExport(helperContext, helpersModule.Binder, helperName))
+            if (!HasExternalHelperExport(helperContext, helpersModule.Binder, request.Name))
             {
                 module.Diagnostics.ReportError(
                     module.Source,
-                    span,
+                    request.Span,
                     2343,
-                    DiagnosticMessages.Format(2343, ExternalHelpersModuleName, helperName));
+                    DiagnosticMessages.Format(2343, ExternalHelpersModuleName, request.Name));
             }
         }
     }
 
     private static void AddRequiredHelper(
-        ref List<(string Name, TextSpan Span)>? requiredHelpers,
+        ref List<ExternalHelperRequest>? requiredHelpers,
         string helperName,
-        TextSpan span)
+        TextSpan span,
+        bool requiresCommonJsEmit)
     {
-        (requiredHelpers ??= []).Add((helperName, span));
+        (requiredHelpers ??= []).Add(new ExternalHelperRequest(helperName, span, requiresCommonJsEmit));
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go checkSignatureDeclaration
+    // requests ExternalEmitHelpersAwaiter for async functions below ES2017 and
+    // ExternalEmitHelpersAsyncGeneratorIncludes for async generators below ES2018.
+    private static void CollectAsyncHelperRequests(
+        StatementSyntax statement,
+        CompilerOptions options,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        var targetVersion = options.TargetVersion;
+        if (targetVersion < 2018)
+        {
+            CollectStatementAsyncHelperRequests(statement, targetVersion, inAmbientContext: false, ref requiredHelpers);
+        }
+    }
+
+    private static void CollectStatementAsyncHelperRequests(
+        StatementSyntax statement,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        switch (statement)
+        {
+            case BlockSyntax block:
+                foreach (var nested in block.Statements)
+                {
+                    CollectStatementAsyncHelperRequests(nested, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case FunctionDeclarationSyntax functionDeclaration:
+                AddAsyncFunctionHelperRequests(
+                    functionDeclaration.Modifiers,
+                    functionDeclaration.IsGenerator,
+                    functionDeclaration.Name.Value.Length > 0
+                        ? functionDeclaration.Name.Span
+                        : GetFirstTokenSpan(functionDeclaration),
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                if (functionDeclaration.Body is { } functionBody)
+                {
+                    CollectStatementAsyncHelperRequests(functionBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                }
+
+                break;
+            case ClassDeclarationSyntax classDeclaration
+                when !inAmbientContext && (classDeclaration.Modifiers & SyntaxModifiers.Declare) == 0:
+                CollectClassMemberAsyncHelperRequests(
+                    classDeclaration.Members,
+                    targetVersion,
+                    inAmbientContext: false,
+                    ref requiredHelpers);
+                break;
+            case VariableStatementSyntax variableStatement:
+                foreach (var declaration in variableStatement.DeclarationList.Declarations)
+                {
+                    if (declaration.Initializer is not null)
+                    {
+                        CollectImmediateAsyncFunctionRequests(
+                            declaration.Initializer,
+                            targetVersion,
+                            inAmbientContext,
+                            ref requiredHelpers);
+                    }
+                }
+
+                break;
+            case ExpressionStatementSyntax expressionStatement:
+                CollectImmediateAsyncFunctionRequests(
+                    expressionStatement.Expression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+            case ReturnStatementSyntax { Expression: { } returnExpression }:
+                CollectImmediateAsyncFunctionRequests(returnExpression, targetVersion, inAmbientContext, ref requiredHelpers);
+                break;
+            case ExportAssignmentSyntax exportAssignment:
+                CollectImmediateAsyncFunctionRequests(
+                    exportAssignment.Expression,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+            case ModuleDeclarationSyntax moduleDeclaration
+                when !inAmbientContext &&
+                     (moduleDeclaration.Modifiers & SyntaxModifiers.Declare) == 0 &&
+                     moduleDeclaration.Name is not LiteralExpressionSyntax:
+                if (moduleDeclaration.ModuleBlock is { } moduleBlock)
+                {
+                    foreach (var nested in moduleBlock.Statements)
+                    {
+                        CollectStatementAsyncHelperRequests(nested, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static void CollectClassMemberAsyncHelperRequests(
+        IReadOnlyList<ClassElementSyntax> members,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        foreach (var member in members)
+        {
+            switch (member)
+            {
+                case MethodDeclarationSyntax method:
+                    AddAsyncFunctionHelperRequests(
+                        method.Modifiers,
+                        method.IsGenerator,
+                        method.Name.Span,
+                        targetVersion,
+                        inAmbientContext,
+                        ref requiredHelpers);
+                    if (method.Body is { } methodBody)
+                    {
+                        CollectStatementAsyncHelperRequests(methodBody, targetVersion, inAmbientContext, ref requiredHelpers);
+                    }
+
+                    break;
+                case PropertyDeclarationSyntax { Initializer: { } initializer }:
+                    CollectImmediateAsyncFunctionRequests(initializer, targetVersion, inAmbientContext, ref requiredHelpers);
+                    break;
+                case ClassStaticBlockDeclarationSyntax staticBlock:
+                    CollectStatementAsyncHelperRequests(staticBlock.Body, targetVersion, inAmbientContext, ref requiredHelpers);
+                    break;
+            }
+        }
+    }
+
+    private static void CollectImmediateAsyncFunctionRequests(
+        ExpressionSyntax expression,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+        {
+            expression = parenthesized.Expression;
+        }
+
+        switch (expression)
+        {
+            case ArrowFunctionSyntax arrow:
+                AddAsyncFunctionHelperRequests(
+                    arrow.Modifiers,
+                    isGenerator: false,
+                    GetFirstTokenSpan(arrow),
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+            case FunctionExpressionSyntax functionExpression:
+                var declaration = functionExpression.Declaration;
+                AddAsyncFunctionHelperRequests(
+                    declaration.Modifiers,
+                    declaration.IsGenerator,
+                    declaration.Name.Value.Length > 0
+                        ? declaration.Name.Span
+                        : GetFirstTokenSpan(functionExpression),
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+            case ClassExpressionSyntax classExpression:
+                CollectClassMemberAsyncHelperRequests(
+                    classExpression.Members,
+                    targetVersion,
+                    inAmbientContext,
+                    ref requiredHelpers);
+                break;
+        }
+    }
+
+    private static void AddAsyncFunctionHelperRequests(
+        SyntaxModifiers modifiers,
+        bool isGenerator,
+        TextSpan span,
+        int targetVersion,
+        bool inAmbientContext,
+        ref List<ExternalHelperRequest>? requiredHelpers)
+    {
+        if (inAmbientContext ||
+            (modifiers & SyntaxModifiers.Declare) != 0 ||
+            (modifiers & SyntaxModifiers.Async) == 0)
+        {
+            return;
+        }
+
+        if (isGenerator)
+        {
+            if (targetVersion < 2018)
+            {
+                AddRequiredHelper(ref requiredHelpers, "__await", span, requiresCommonJsEmit: false);
+                AddRequiredHelper(ref requiredHelpers, "__asyncGenerator", span, requiresCommonJsEmit: false);
+            }
+
+            return;
+        }
+
+        if (targetVersion < 2017)
+        {
+            AddRequiredHelper(ref requiredHelpers, "__awaiter", span, requiresCommonJsEmit: false);
+        }
+    }
+
+    private static TextSpan GetFirstTokenSpan(SyntaxNode node)
+    {
+        var scanner = new Scanner(node.Source, new DiagnosticBag(), node.Span.Start);
+        scanner.NextToken();
+        return scanner.Token.Span.Length > 0 ? scanner.Token.Span : node.Span;
     }
 
     private static SourceModule? ResolveExternalHelpersModule(
