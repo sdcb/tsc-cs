@@ -9,7 +9,10 @@ namespace TypeScriptCS.Semantic;
 
 public sealed partial class Checker
 {
-    private readonly record struct ContextCheckResult(TsType Type, bool HadError);
+    private readonly record struct ContextCheckResult(
+        TsType Type,
+        bool HadError,
+        bool IsCertifiedAssignableToContext = false);
     private readonly record struct ObjectDestructuringKey(TsType Type, string? PropertyName, TextSpan ErrorSpan);
     private HashSet<InterfaceSymbol>? _mergedGlobalScriptInterfaces;
     private int _objectSpreadContextDepth;
@@ -1503,7 +1506,10 @@ public sealed partial class Checker
                     return new ContextCheckResult(objectContext, result.HadError);
                 }
 
-                return new ContextCheckResult(result.Type, result.HadError);
+                return new ContextCheckResult(
+                    result.Type,
+                    result.HadError,
+                    result.IsCertifiedAssignableToContext);
             }
 
             var contextualFunction = expression is ArrowFunctionSyntax arrowExpression
@@ -5132,6 +5138,18 @@ public sealed partial class Checker
         var hasSpreadAny = false;
         var hadError = false;
 
+        // Track a narrow proof that the whole literal is assignable to the direct object
+        // context. Every condition is lowered below when syntax, target shape, or a suppressed
+        // property relation result makes the proof inapplicable; ordinary fallback remains the
+        // whole-object relation path.
+        var canCertifyContextAssignable =
+            !inConstContext &&
+            context is not null &&
+            literal.Properties.Count > 0 &&
+            HasDirectObjectLiteralCertificateElements(literal) &&
+            literal.Properties.Count == context.Properties.Count &&
+            IsObjectLiteralContextCertificateTarget(context);
+
         // Provenance: pinned typescript-go 89d5d5b internal/checker/checker.go
         // checkObjectLiteral / getSpreadType. Any spread makes the whole literal type
         // 'any' (suppressing contextual relation diagnostics), and pure object
@@ -5271,9 +5289,19 @@ public sealed partial class Checker
             ObjectLiteralResolvedKey resolvedKey)
         {
             var name = resolvedKey.Name;
+            if (resolvedKey.IndexKind is not null)
+            {
+                canCertifyContextAssignable = false;
+            }
+
             var targetProperty = resolvedKey.IndexKind is null
                 ? context?.Properties.FirstOrDefault(property => property.Name == name)
                 : null;
+            if (targetProperty is null)
+            {
+                canCertifyContextAssignable = false;
+            }
+
             var targetType = targetProperty is not null
                 ? GetContextualPropertyType(targetProperty)
                 : context is null
@@ -5330,6 +5358,7 @@ public sealed partial class Checker
 
             if (overwritten)
             {
+                canCertifyContextAssignable = false;
                 if (valueResult.HadError)
                 {
                     hadError = true;
@@ -5340,8 +5369,13 @@ public sealed partial class Checker
                 if (valueResult.HadError)
                 {
                     hadError = true;
+                    canCertifyContextAssignable = false;
                 }
-                else if (validationType is not null && HaveSameGenericInstantiation(effectiveValueType, validationType))
+                else if (validationType is null)
+                {
+                    canCertifyContextAssignable = false;
+                }
+                else if (HaveSameGenericInstantiation(effectiveValueType, validationType))
                 {
                     // Preserve the target's canonical representation when both types are
                     // known identical. Distinct alias instantiations can carry different
@@ -5350,9 +5384,10 @@ public sealed partial class Checker
                     // otherwise identical property.
                     effectiveValueType = validationType;
                 }
-                else if (validationType is not null &&
-                    !TypeRelations.IsAssignableToPropertyValue(effectiveValueType, targetProperty, validationType))
+                else if (!TypeRelations.IsAssignableToPropertyValue(effectiveValueType, targetProperty, validationType))
                 {
+                    // Suppressed member errors still make the whole-object proof unavailable.
+                    canCertifyContextAssignable = false;
                     if (effectiveReportMemberErrors)
                     {
                         ReportRelationFailure(effectiveValueType, validationType!, nameSpan, 2322);
@@ -5366,6 +5401,7 @@ public sealed partial class Checker
             }
             else if (targetType is not null)
             {
+                canCertifyContextAssignable = false;
                 if (valueResult.HadError)
                 {
                     hadError = true;
@@ -5385,6 +5421,7 @@ public sealed partial class Checker
             }
             else if (context is not null)
             {
+                canCertifyContextAssignable = false;
                 if (effectiveReportMemberErrors && !SuppressComputedExcessPropertyReport(propertyName))
                 {
                     (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[name] = nameSpan;
@@ -5517,6 +5554,11 @@ public sealed partial class Checker
             {
                 case PropertyAssignmentSyntax property:
                     CheckComputedPropertyName(property.Name);
+                    if (property.Name is ComputedPropertyNameSyntax)
+                    {
+                        canCertifyContextAssignable = false;
+                    }
+
                     CheckProperty(
                         elementIndex,
                         property.Name,
@@ -5527,6 +5569,11 @@ public sealed partial class Checker
                 case ShorthandPropertyAssignmentSyntax shorthand:
                     var shorthandType = ResolveIdentifierForProperty(shorthand.Name);
                     var targetProperty = context?.Properties.FirstOrDefault(property => property.Name == shorthand.Name.Value);
+                    if (targetProperty is null)
+                    {
+                        canCertifyContextAssignable = false;
+                    }
+
                     var targetType = targetProperty is not null
                         ? GetContextualPropertyType(targetProperty)
                         : context?.GetIndexValueType(PrimitiveType.String) ?? context?.IndexValueType;
@@ -5543,16 +5590,21 @@ public sealed partial class Checker
                     var shorthandOverwritten = WillBeOverwritten(elementIndex, shorthand.Name.Value);
                     if (shorthandOverwritten)
                     {
+                        canCertifyContextAssignable = false;
                     }
                     else if (targetProperty is not null)
                     {
-                        if (validationType is not null && HaveSameGenericInstantiation(effectiveShorthandType, validationType))
+                        if (validationType is null)
+                        {
+                            canCertifyContextAssignable = false;
+                        }
+                        else if (HaveSameGenericInstantiation(effectiveShorthandType, validationType))
                         {
                             effectiveShorthandType = validationType;
                         }
-                        else if (validationType is not null &&
-                            !TypeRelations.IsAssignableToPropertyValue(effectiveShorthandType, targetProperty, validationType))
+                        else if (!TypeRelations.IsAssignableToPropertyValue(effectiveShorthandType, targetProperty, validationType))
                         {
+                            canCertifyContextAssignable = false;
                             if (effectiveReportMemberErrors)
                             {
                                 ReportRelationFailure(effectiveShorthandType, validationType!, shorthand.Name.Span, 2322);
@@ -5563,6 +5615,7 @@ public sealed partial class Checker
                     }
                     else if (targetType is not null)
                     {
+                        canCertifyContextAssignable = false;
                         if (HaveSameGenericInstantiation(effectiveShorthandType, targetType))
                         {
                             effectiveShorthandType = targetType;
@@ -5578,6 +5631,7 @@ public sealed partial class Checker
                     }
                     else if (context is not null)
                     {
+                        canCertifyContextAssignable = false;
                         if (effectiveReportMemberErrors)
                         {
                             (directExcessSpans ??= new Dictionary<string, TextSpan>(StringComparer.Ordinal))[shorthand.Name.Value] = shorthand.Name.Span;
@@ -5599,6 +5653,7 @@ public sealed partial class Checker
                     break;
                 case MethodDeclarationSyntax method:
                     {
+                        canCertifyContextAssignable = false;
                         CheckComputedPropertyName(method.Name);
                         var methodName = GetPropertyName(method.Name);
                         var contextualMethodProperty = context?.Properties.FirstOrDefault(property => property.Name == methodName);
@@ -5707,6 +5762,7 @@ public sealed partial class Checker
                         break;
                     }
                 case GetAccessorDeclarationSyntax getter:
+                    canCertifyContextAssignable = false;
                     CheckComputedPropertyName(getter.Name);
                     var getterName = GetPropertyName(getter.Name);
                     if (_checkedObjectLiteralGetters.Add(getter))
@@ -5731,6 +5787,7 @@ public sealed partial class Checker
 
                     break;
                 case SetAccessorDeclarationSyntax setter:
+                    canCertifyContextAssignable = false;
                     CheckComputedPropertyName(setter.Name);
                     var setterName = GetPropertyName(setter.Name);
                     if (!properties.Any(existing => existing.Name == setterName))
@@ -5751,6 +5808,7 @@ public sealed partial class Checker
 
                     break;
                 case SpreadAssignmentSyntax spread:
+                    canCertifyContextAssignable = false;
                     var spreadType = spreadTypes is not null && spreadTypes.TryGetValue(spread, out var precomputedSpreadType)
                         ? precomputedSpreadType
                         : TypeRelations.Materialize(CheckObjectSpreadExpression(spread.Expression));
@@ -5881,7 +5939,111 @@ public sealed partial class Checker
             }
         }
 
-        return new ContextCheckResult(resultType, hadError);
+        var isCertifiedAssignableToContext =
+            canCertifyContextAssignable &&
+            context is not null &&
+            !hadError &&
+            properties.Count == context.Properties.Count &&
+            resultType is ObjectType { IsFreshLiteral: true } &&
+            spreadUnionMembers is null &&
+            genericSpreadTypes is null;
+        return new ContextCheckResult(resultType, hadError, isCertifiedAssignableToContext);
+    }
+
+    private static bool HasDirectObjectLiteralCertificateElements(ObjectLiteralExpressionSyntax literal)
+    {
+        for (var index = 0; index < literal.Properties.Count; index++)
+        {
+            switch (literal.Properties[index])
+            {
+                case PropertyAssignmentSyntax { Name: not ComputedPropertyNameSyntax }:
+                case ShorthandPropertyAssignmentSyntax { Initializer: null, HasEqualsToken: false }:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsObjectLiteralContextCertificateTarget(ObjectType context)
+    {
+        if (context.IsFreshLiteral ||
+            context.IsSyntheticOverloadHolder ||
+            context.IsMaterializedMappedType ||
+            context.IsUnresolvedMappedProxy ||
+            context.IsContextualMappedObject ||
+            context.SourceMappedType is not null ||
+            context.MappedIntersectionSource is not null ||
+            context.ArrayElementType is not null ||
+            context.IsArrayDerived ||
+            context.IndexValueType is not null ||
+            context.AliasDisplayName is not null ||
+            context.InstantiationIdentity is not null ||
+            context.GenericArguments is { Count: > 0 } ||
+            context.TypeArguments is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (context.GenericSymbol is InterfaceSymbol interfaceSymbol)
+        {
+            foreach (var declaration in interfaceSymbol.AllDeclarations)
+            {
+                if (declaration.Declaration.TypeParameters.Count > 0)
+                {
+                    return false;
+                }
+            }
+        }
+        else if (context.GenericSymbol is not null || context.Name is not null)
+        {
+            // Named non-interface objects (classes, namespaces, and static constructors)
+            // carry nominal or callable-member semantics beyond this direct proof. Anonymous
+            // object types and aliases of them retain a null Name and remain eligible.
+            return false;
+        }
+
+        if (context.IndexSignatures.Count != 0 ||
+            context.CallSignatures.Count != 0 ||
+            context.ConstructSignatures.Count != 0)
+        {
+            return false;
+        }
+
+        foreach (var property in context.Properties)
+        {
+            if (!IsObjectLiteralContextCertificatePropertyType(property.Type))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsObjectLiteralContextCertificatePropertyType(TsType rawType, int depth = 0)
+    {
+        if (depth > 16 || rawType.InstantiationIdentity is not null)
+        {
+            return false;
+        }
+
+        // Work from the target property's resolved representation without materializing
+        // deferred, mapped, conditional, or generic wrapper identities. The whole-object
+        // relation binds `this` through the same raw property type, so restricting this shape
+        // also rules out receiver-dependent property targets.
+        return rawType switch
+        {
+            PrimitiveType or LiteralType or EnumType or OpaqueType => true,
+            ArrayType array => IsObjectLiteralContextCertificatePropertyType(array.ElementType, depth + 1),
+            TupleType tuple => tuple.ElementTypes.All(element =>
+                IsObjectLiteralContextCertificatePropertyType(element, depth + 1)),
+            UnionType union => union.Types.Count > 0 && union.Types.All(member =>
+                IsObjectLiteralContextCertificatePropertyType(member, depth + 1)),
+            _ => false,
+        };
     }
 
     private static bool TryCollectPureObjectSpreadProperties(TsType rawType, out List<TsProperty> properties)

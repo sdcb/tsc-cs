@@ -1549,6 +1549,7 @@ public sealed partial class Checker
             var declaredType = declaration.Type is null ? null : _resolver.ResolveType(declaration.Type, CurrentTypeEnvironment);
             TsType? initializerType = null;
             var hadContextualError = false;
+            var contextualAssignableCertificate = false;
             if (declaration.Initializer is { } initializer)
             {
                 if (declaredType is ObjectType { Properties.Count: > 1 } targetObject &&
@@ -1561,6 +1562,7 @@ public sealed partial class Checker
                     var contextual = CheckObjectLiteralWithContext(literal, targetObject, reportMemberErrors: false);
                     initializerType = contextual.Type;
                     hadContextualError = false;
+                    contextualAssignableCertificate = contextual.IsCertifiedAssignableToContext;
                 }
                 else if (declaredType is not null)
                 {
@@ -1621,17 +1623,30 @@ public sealed partial class Checker
                 }
             }
 
-            var checkedInitializerType = declaredType is not null && initializerType is not null
-                ? WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType)
-                : initializerType;
+            TsType? checkedInitializerType;
             var initializerAssignable = true;
             if (declaredType is not null && initializerType is not null)
             {
-                initializerAssignable = initializerType.IsAny ||
-                    (declaredType is ObjectType
-                        ? ReferenceEquals(checkedInitializerType, declaredType) || ReferenceEquals(initializerType, declaredType) || initializerType.IsAny
-                        : TypeRelations.IsAssignableTo(initializerType, declaredType)) ||
-                    checkedInitializerType is not null && HaveSameGenericInstantiation(checkedInitializerType, declaredType);
+                if (contextualAssignableCertificate)
+                {
+                    // The contextual object-literal checker already proved every exact property
+                    // value assignable. Keep the declared flow type without repeating the
+                    // whole-object relation through widening and assignment checking.
+                    checkedInitializerType = declaredType;
+                }
+                else
+                {
+                    checkedInitializerType = WidenForAssignmentPreservingUniqueSymbols(initializerType, declaredType);
+                    initializerAssignable = initializerType.IsAny ||
+                        (declaredType is ObjectType
+                            ? ReferenceEquals(checkedInitializerType, declaredType) || ReferenceEquals(initializerType, declaredType) || initializerType.IsAny
+                            : TypeRelations.IsAssignableTo(initializerType, declaredType)) ||
+                        checkedInitializerType is not null && HaveSameGenericInstantiation(checkedInitializerType, declaredType);
+                }
+            }
+            else
+            {
+                checkedInitializerType = initializerType;
             }
 
             if (initializerType is not null &&
