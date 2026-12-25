@@ -5006,7 +5006,25 @@ public sealed partial class Checker
         try
         {
             _flow = _flow.Clone();
-            CheckExpression(forInStatement.Expression);
+            var entryFlow = _flow.Clone();
+            var rightHandSideType = TypeRelations.Materialize(CheckExpression(forInStatement.Expression));
+            var iteratedType = RemoveNullish(rightHandSideType);
+            if (!IsValidForInRightHandSideType(iteratedType))
+            {
+                Report(
+                    forInStatement.Expression.Span,
+                    2407,
+                    DiagnosticMessages.Format(2407, iteratedType.DisplayName));
+            }
+            else if (!FlowTypesMatch(iteratedType, rightHandSideType))
+            {
+                ApplyNarrowingToPath(
+                    _flow,
+                    forInStatement.Expression,
+                    (type, _) => RemoveNullish(type),
+                    truthy: true);
+            }
+
             if (forInStatement.InitializerDeclaration is { } declarationList)
             {
                 foreach (var declaration in declarationList.Declarations)
@@ -5037,10 +5055,11 @@ public sealed partial class Checker
             var bodyResult = CheckStatement(forInStatement.Statement);
             var result = new FlowResult();
             result.Terminating.AddRange(bodyResult.Terminating);
+            result.Normals.Add(entryFlow);
             result.Normals.AddRange(bodyResult.Normals);
             result.Normals.AddRange(bodyResult.Breaks);
             result.Normals.AddRange(bodyResult.Continues);
-            _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
+            _flow = MergeStates(result.Normals) ?? entryFlow;
             return result;
         }
         finally
@@ -5048,6 +5067,23 @@ public sealed partial class Checker
             _jumpContexts.Pop();
             _localScopes.Pop();
         }
+    }
+
+    private static bool IsValidForInRightHandSideType(TsType rawType)
+    {
+        var type = TypeRelations.Materialize(rawType);
+        return type switch
+        {
+            ErrorType or DeferredType or TypeParameterType => true,
+            PrimitiveType { IsAny: true } or PrimitiveType { IsNever: true } => true,
+            PrimitiveType { DisplayName: "object" } => true,
+            PrimitiveType or LiteralType or EnumType => false,
+            UnionType union => union.Types.All(IsValidForInRightHandSideType),
+            IntersectionType => true,
+            _ => type.IsObjectLike ||
+                type is ArrayType or TupleType or ObjectType or FunctionType or ConstructorType or
+                    ModuleNamespaceType or MappedType,
+        };
     }
 
     private FlowResult CheckForOfStatement(ForOfStatementSyntax forOfStatement)
