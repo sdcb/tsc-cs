@@ -11,6 +11,9 @@ public sealed partial class Checker
     private const char FlowPathPropertyEscape = '\u001E';
     private const string OptionalFlowPathProperty = "$optional";
 
+    private readonly Dictionary<EnumSymbol, Dictionary<string, double>> _flowEnumNumericValueCache =
+        new(ReferenceEqualityComparer.Instance);
+
     private readonly Dictionary<TsType, ValueSymbol> _flowThisSymbols = new(ReferenceEqualityComparer.Instance);
 
     private readonly ValueSymbol _optionalFlowSymbol = new("$optional", default)
@@ -3672,6 +3675,9 @@ public sealed partial class Checker
             var kept = new List<TsType>();
             var narrowedPaths = new List<TsType>();
             var hasPreviousPathType = state.Paths.TryGetValue(path, out var previousPathType);
+            var previousPathMembers = hasPreviousPathType
+                ? FlattenUnionMembers(previousPathType!).ToArray()
+                : null;
             foreach (var constituent in FlattenUnionMembers(rootUnion))
             {
                 var propertyType = GetPropertyPathTypeForNarrowing(constituent, path.Property, out var hasProperty);
@@ -3683,7 +3689,7 @@ public sealed partial class Checker
                     }
 
                     var currentMissingType = hasPreviousPathType
-                        ? IntersectNarrowedPathTypes(PrimitiveType.Undefined, previousPathType!)
+                        ? IntersectNarrowedPathTypes(PrimitiveType.Undefined, previousPathType!, previousPathMembers)
                         : PrimitiveType.Undefined;
                     var missingNarrowed = narrow(currentMissingType);
                     if (!missingNarrowed.IsNever)
@@ -3701,7 +3707,7 @@ public sealed partial class Checker
                 // property type to that accumulated narrowing instead of recomputing from the
                 // untouched declared property type, which would resurrect excluded values.
                 var currentPropertyType = hasPreviousPathType
-                    ? IntersectNarrowedPathTypes(propertyType, previousPathType!)
+                    ? IntersectNarrowedPathTypes(propertyType, previousPathType!, previousPathMembers)
                     : propertyType;
                 var narrowedProperty = narrow(currentPropertyType);
                 if (!narrowedProperty.IsNever)
@@ -3807,10 +3813,13 @@ public sealed partial class Checker
         return DecodeFlowPathProperty(leaf);
     }
 
-    private TsType IntersectNarrowedPathTypes(TsType rawSourceType, TsType rawFilterType)
+    private TsType IntersectNarrowedPathTypes(
+        TsType rawSourceType,
+        TsType rawFilterType,
+        TsType[]? precomputedFilterMembers = null)
     {
         var sourceMembers = FlattenUnionMembers(rawSourceType).ToArray();
-        var filterMembers = FlattenUnionMembers(rawFilterType).ToArray();
+        var filterMembers = precomputedFilterMembers ?? FlattenUnionMembers(rawFilterType).ToArray();
         if (sourceMembers.Length + filterMembers.Length >= 32 &&
             TryIntersectLiteralMembers(sourceMembers, filterMembers) is { } literalKept)
         {
@@ -3843,6 +3852,8 @@ public sealed partial class Checker
         TsType[] filterMembers)
     {
         var sourceKeys = new HashSet<(string BaseType, string Value)>();
+        HashSet<double>? sourcePlainNumbers = null;
+        HashSet<double>? sourceEnumNumbers = null;
         foreach (var member in sourceMembers)
         {
             if (member is not LiteralType literal)
@@ -3851,6 +3862,19 @@ public sealed partial class Checker
             }
 
             sourceKeys.Add((literal.BaseType.DisplayName, literal.Value));
+            if (literal.BaseType.DisplayName != "number")
+            {
+                continue;
+            }
+
+            if (TryParseNumericLiteralValue(literal.Value, out var plainNumber))
+            {
+                (sourcePlainNumbers ??= []).Add(plainNumber);
+            }
+            else if (TryResolveEnumMemberNumericValue(literal.Value, out var enumNumber))
+            {
+                (sourceEnumNumbers ??= []).Add(enumNumber);
+            }
         }
 
         var kept = new List<TsType>(filterMembers.Length);
@@ -3867,20 +3891,27 @@ public sealed partial class Checker
                 continue;
             }
 
-            if (literal.BaseType.DisplayName == "number")
+            if (literal.BaseType.DisplayName != "number")
             {
-                foreach (var sourceMember in sourceMembers)
+                continue;
+            }
+
+            if (TryParseNumericLiteralValue(literal.Value, out var filterPlainNumber))
+            {
+                if (sourcePlainNumbers?.Contains(filterPlainNumber) == true ||
+                    sourceEnumNumbers?.Contains(filterPlainNumber) == true)
                 {
-                    if (sourceMember is LiteralType
-                        {
-                            BaseType.DisplayName: "number",
-                        } sourceLiteral &&
-                        LiteralTypesMatchForNarrowing(sourceLiteral, literal))
-                    {
-                        kept.Add(member);
-                        break;
-                    }
+                    kept.Add(member);
                 }
+
+                continue;
+            }
+
+            if (sourcePlainNumbers is not null &&
+                TryResolveEnumMemberNumericValue(literal.Value, out var filterEnumNumber) &&
+                sourcePlainNumbers.Contains(filterEnumNumber))
+            {
+                kept.Add(member);
             }
         }
 
@@ -6247,24 +6278,44 @@ public sealed partial class Checker
             return false;
         }
 
-        var declarations = symbol.AllDeclarations;
-        var group = new EnumEvaluationGroup(declarations);
-        foreach (var declaration in declarations)
+        if (!_flowEnumNumericValueCache.TryGetValue(symbol, out var numericValues))
         {
-            foreach (var member in declaration.Members)
+            var declarations = symbol.AllDeclarations;
+            var group = declarations
+                .Select(declaration => _enumEvaluationGroups.GetValueOrDefault(declaration))
+                .FirstOrDefault(static existing => existing is not null);
+            if (group is null)
             {
-                group.MembersByName.TryAdd(GetEnumMemberName(member.Name), declaration);
+                group = new EnumEvaluationGroup(declarations);
+                foreach (var declaration in declarations)
+                {
+                    _enumEvaluationGroups[declaration] = group;
+                    foreach (var member in declaration.Members)
+                    {
+                        group.MembersByName.TryAdd(GetEnumMemberName(member.Name), declaration);
+                    }
+                }
             }
+
+            numericValues = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var declaration in declarations)
+            {
+                var values = EnsureEnumDeclarationValues(group, declaration);
+                foreach (var pair in values)
+                {
+                    if (pair.Value.IsNumber)
+                    {
+                        numericValues[pair.Key] = pair.Value.Number;
+                    }
+                }
+            }
+
+            _flowEnumNumericValueCache[symbol] = numericValues;
         }
 
-        foreach (var declaration in declarations)
+        if (numericValues.TryGetValue(memberName, out value))
         {
-            var values = EnsureEnumDeclarationValues(group, declaration);
-            if (values.TryGetValue(memberName, out var constant) && constant.IsNumber)
-            {
-                value = constant.Number;
-                return true;
-            }
+            return true;
         }
 
         value = 0;

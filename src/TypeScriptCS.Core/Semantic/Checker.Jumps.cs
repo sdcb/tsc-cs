@@ -60,7 +60,7 @@ public sealed partial class Checker
 
         var result = new FlowResult();
         FlowState? fallthrough = null;
-        var priorCaseValues = new List<TsType>();
+        var noMatchState = entryState.Clone();
         var hasDefault = false;
         _localScopes.Push(new Dictionary<string, ValueSymbol>(StringComparer.Ordinal));
         _jumpContexts.Push(new JumpContext(JumpContextKind.Switch));
@@ -68,12 +68,7 @@ public sealed partial class Checker
         {
             foreach (var clause in statement.Clauses)
             {
-                var clauseEntry = entryState.Clone();
-                foreach (var priorValue in priorCaseValues)
-                {
-                    ApplySwitchCaseNarrowing(clauseEntry, statement.Expression, priorValue, equal: false);
-                }
-
+                var clauseEntry = noMatchState.Clone();
                 if (clause is CaseClauseSyntax caseClause)
                 {
                     _flow = entryState.Clone();
@@ -90,7 +85,7 @@ public sealed partial class Checker
                         ? literalCaseValue
                         : checkedCaseType;
                     ApplySwitchCaseNarrowing(clauseEntry, statement.Expression, caseValue, equal: true);
-                    priorCaseValues.Add(caseValue);
+                    ApplySwitchCaseNarrowing(noMatchState, statement.Expression, caseValue, equal: false);
                 }
                 else
                 {
@@ -133,18 +128,10 @@ public sealed partial class Checker
 
             result.Normals.AddRange(result.Breaks);
             result.Breaks.Clear();
-            if (!hasDefault)
+            if (!hasDefault &&
+                !IsFlowExpressionUnreachable(noMatchState, statement.Expression))
             {
-                var residual = entryState.Clone();
-                foreach (var value in priorCaseValues)
-                {
-                    ApplySwitchCaseNarrowing(residual, statement.Expression, value, equal: false);
-                }
-
-                if (!IsFlowExpressionUnreachable(residual, statement.Expression))
-                {
-                    result.Normals.Add(residual);
-                }
+                result.Normals.Add(noMatchState);
             }
 
             _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
