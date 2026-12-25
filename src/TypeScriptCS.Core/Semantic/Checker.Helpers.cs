@@ -5119,7 +5119,7 @@ public sealed partial class Checker
         bool inConstContext = false)
     {
         SyncTypeRelationStrictness();
-        var properties = new List<TsProperty>();
+        var properties = new List<TsProperty>(literal.Properties.Count);
         Dictionary<string, TextSpan>? propertySpans = null;
         Dictionary<string, TextSpan>? directExcessSpans = null;
         List<TsType>? dynamicStringValues = null;
@@ -5253,6 +5253,11 @@ public sealed partial class Checker
 
         bool WillBeOverwritten(int index, string name)
         {
+            if (!hasSpread)
+            {
+                return false;
+            }
+
             for (var later = index + 1; later < literal.Properties.Count; later++)
             {
                 if (literal.Properties[later] is not SpreadAssignmentSyntax spread)
@@ -6042,6 +6047,81 @@ public sealed partial class Checker
                 IsObjectLiteralContextCertificatePropertyType(element, depth + 1)),
             UnionType union => union.Types.Count > 0 && union.Types.All(member =>
                 IsObjectLiteralContextCertificatePropertyType(member, depth + 1)),
+            _ => false,
+        };
+    }
+
+    private static bool IsCertifiedObjectLiteralMatch(ObjectLiteralExpressionSyntax literal, ObjectType context)
+    {
+        var propertyCount = context.Properties.Count;
+        if (propertyCount == 0 || propertyCount > 64 ||
+            literal.Properties.Count != propertyCount ||
+            !IsObjectLiteralContextCertificateTarget(context))
+        {
+            return false;
+        }
+
+        ulong seen = 0;
+        foreach (var element in literal.Properties)
+        {
+            if (element is not PropertyAssignmentSyntax
+                {
+                    Name: IdentifierNameSyntax identifier,
+                } assignment)
+            {
+                return false;
+            }
+
+            var targetIndex = -1;
+            for (var i = 0; i < propertyCount; i++)
+            {
+                if (context.Properties[i].Name == identifier.Value)
+                {
+                    targetIndex = i;
+                    break;
+                }
+            }
+
+            var bit = targetIndex >= 0 ? 1UL << targetIndex : 0;
+            if (targetIndex < 0 || (seen & bit) != 0 ||
+                !IsCertifiedLiteralValue(assignment.Initializer, context.Properties[targetIndex].Type, 0))
+            {
+                return false;
+            }
+
+            seen |= bit;
+        }
+
+        return seen == (propertyCount == 64 ? ulong.MaxValue : (1UL << propertyCount) - 1);
+    }
+
+    private static bool IsCertifiedLiteralValue(ExpressionSyntax expression, TsType rawType, int depth)
+    {
+        if (depth > 16)
+        {
+            return false;
+        }
+
+        return rawType switch
+        {
+            PrimitiveType { DisplayName: "string" } =>
+                expression is LiteralExpressionSyntax
+                {
+                    Kind: SyntaxKind.StringLiteralExpression,
+                },
+            PrimitiveType { DisplayName: "number" } => expression is
+                LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression } or
+                PrefixUnaryExpressionSyntax
+                {
+                    OperatorToken: SyntaxKind.PlusToken or SyntaxKind.MinusToken,
+                    Operand: LiteralExpressionSyntax { Kind: SyntaxKind.NumericLiteralExpression },
+                },
+            PrimitiveType { DisplayName: "boolean" } => expression is LiteralExpressionSyntax
+            {
+                Kind: SyntaxKind.TrueLiteralExpression or SyntaxKind.FalseLiteralExpression,
+            },
+            ArrayType array when expression is ArrayLiteralExpressionSyntax literal =>
+                literal.Elements.All(element => IsCertifiedLiteralValue(element, array.ElementType, depth + 1)),
             _ => false,
         };
     }

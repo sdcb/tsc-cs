@@ -90,4 +90,18 @@ public sealed class ObjectLiteralContextCertificateTests
         Assert.Contains("not assignable to type 'Box<number>'", diagnostic.Message);
         Assert.Contains("Types of property 'value' are incompatible.", diagnostic.Message);
     }
+
+    [Fact]
+    public void ArrayLiteralMismatchFallsBackToWholeObjectRelation()
+    {
+        const string source = """
+            interface Target { label: string; values: readonly number[] }
+            const bad: Target = { label: 'ok', values: [1, 'wrong'] };
+            """;
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions(source));
+        Assert.Equal((2, 7, 2322), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Contains("not assignable to type 'Target'", diagnostic.Message);
+        Assert.Contains("Types of property 'values' are incompatible.", diagnostic.Message);
+    }
 }

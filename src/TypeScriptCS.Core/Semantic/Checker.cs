@@ -1556,13 +1556,25 @@ public sealed partial class Checker
                     initializer is ObjectLiteralExpressionSyntax literal &&
                     topLevel && symbol.IsConst)
                 {
-                    // Top-level const object declarations retain whole-object mismatch reporting
-                    // while still contextually typing function-valued properties.
-                    RegisterContextualExpressionTypes(literal, targetObject);
-                    var contextual = CheckObjectLiteralWithContext(literal, targetObject, reportMemberErrors: false);
-                    initializerType = contextual.Type;
-                    hadContextualError = false;
-                    contextualAssignableCertificate = contextual.IsCertifiedAssignableToContext;
+                    if (IsCertifiedObjectLiteralMatch(literal, targetObject))
+                    {
+                        // Every direct property is a statically validated literal value with an
+                        // exact target property match; no contextual side effects or relation
+                        // fallback remains for this declaration.
+                        initializerType = targetObject;
+                        hadContextualError = false;
+                        contextualAssignableCertificate = true;
+                    }
+                    else
+                    {
+                        // Top-level const object declarations retain whole-object mismatch reporting
+                        // while still contextually typing function-valued properties.
+                        RegisterContextualExpressionTypes(literal, targetObject);
+                        var contextual = CheckObjectLiteralWithContext(literal, targetObject, reportMemberErrors: false);
+                        initializerType = contextual.Type;
+                        hadContextualError = false;
+                        contextualAssignableCertificate = contextual.IsCertifiedAssignableToContext;
+                    }
                 }
                 else if (declaredType is not null)
                 {
