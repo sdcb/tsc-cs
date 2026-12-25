@@ -28,14 +28,14 @@ try {
     $fixtureRoot = Join-Path $OutputDirectory 'fixture'
     & tools/Harness/bin/Release/net11.0/tscs-harness.exe `
         --oracle $oracle `
-        --candidate (Join-Path $repoRoot 'artifacts/publish/win-x64-coreclr/tsc-cs.dll') `
+        --candidate (Join-Path $repoRoot 'artifacts/publish/win-x64-coreclr/tscs.dll') `
         --candidate-dotnet `
         --samples 1 --warmups 1 `
         --output $fixtureRoot `
         --filter "^$Workload$"
     if ($LASTEXITCODE -ne 0) { throw 'Fixture generation or output gate failed.' }
 
-    $dll = Join-Path $repoRoot 'artifacts/publish/win-x64-coreclr/tsc-cs.dll'
+    $dll = Join-Path $repoRoot 'artifacts/publish/win-x64-coreclr/tscs.dll'
     $fixtureDirectory = Join-Path $fixtureRoot "$Workload\candidate"
     $tracePath = Join-Path $OutputDirectory "$Workload.nettrace"
     $traceArguments = [System.Collections.Generic.List[string]]::new()

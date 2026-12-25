@@ -15,7 +15,7 @@ try {
     if ($PublishAot) {
         dotnet publish src/TypeScriptCS.Cli/TypeScriptCS.Cli.csproj -c Release -r win-x64 -p:PublishAot=true --self-contained true -o artifacts/publish/win-x64-aot
         if ($LASTEXITCODE -ne 0) { throw 'Native AOT publish failed' }
-        & artifacts/publish/win-x64-aot/tsc-cs.exe --version
+        & artifacts/publish/win-x64-aot/tscs.exe --version
         if ($LASTEXITCODE -ne 0) { throw 'Published executable failed its smoke check' }
     }
 }

@@ -483,7 +483,7 @@ internal static class Program
             Path.Combine(root, ".reference", "typescript-go"),
             Path.Combine(root, "upstream.lock.json"),
             Path.Combine(root, "artifacts", "tools", "tsgo.exe"),
-            Path.Combine(root, "artifacts", "publish", "win-x64-aot", "tsc-cs.exe"),
+            Path.Combine(root, "artifacts", "publish", "win-x64-aot", "tscs.exe"),
             Path.Combine(root, "artifacts", "conformance", "latest"));
     }
 
@@ -763,7 +763,7 @@ internal static class Program
         Console.WriteLine("  --upstream <path>       Pinned typescript-go checkout (default .reference/typescript-go).");
         Console.WriteLine("  --lock <path>           upstream.lock.json used for provenance checks.");
         Console.WriteLine("  --oracle <exe>          Pinned tsgo executable.");
-        Console.WriteLine("  --candidate <exe>       Candidate tsc-cs executable.");
+        Console.WriteLine("  --candidate <exe>       Candidate tscs executable.");
         Console.WriteLine("  --output <dir>          Report and evidence directory.");
         Console.WriteLine("  --baseline <path>       Previous result baseline for comparison.json (default benchmarks/conformance/wave1-baseline.json).");
         Console.WriteLine("  --no-baseline           Disable baseline comparison output.");

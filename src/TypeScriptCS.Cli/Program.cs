@@ -108,9 +108,9 @@ static void WriteDiagnostic(Diagnostic diagnostic, string projectDirectory)
 
 static void PrintHelp()
 {
-    Console.WriteLine("TypeScriptCS compiler");
+    Console.WriteLine("tscs compiler");
     Console.WriteLine();
-    Console.WriteLine("Usage: tsc-cs [options] [files...]");
+    Console.WriteLine("Usage: tscs [options] [files...]");
     Console.WriteLine("  -p, --project <path>  Compile a tsconfig.json project.");
     Console.WriteLine("  --noEmit              Type-check without writing output.");
     Console.WriteLine("  --declaration         Emit declaration files.");

@@ -1,6 +1,8 @@
 # Remaining correctness and performance gaps (2026-12-25)
 
 Snapshot: compiler `e19b8cf` (`e19b8cfbf8c7d8ebedf2d6465ba39523273c17bf`).
+The `v0.3.0` release packages this compiler behavior and moves release archives,
+executables and the .NET tool command to `tscs` (package IDs are unchanged).
 This note is the current-gap handoff after the 11-hour wave; it does not relax or
 replace any frozen gate. Full evidence and measurements are in
 [Experiment 0017](../history/experiments/0017-tscs-overnight-correctness-verification-and-performance.md).

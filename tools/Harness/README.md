@@ -12,7 +12,7 @@ dotnet build tools/Harness/TypeScriptCS.Harness.csproj -c Release
 
 tools/Harness/bin/Release/net11.0/tscs-harness.exe robustness `
   --oracle artifacts/tools/tsgo.exe `
-  --candidate artifacts/publish/win-x64-aot/tsc-cs.exe `
+  --candidate artifacts/publish/win-x64-aot/tscs.exe `
   --profile full `
   --output artifacts/harness-robustness
 ```

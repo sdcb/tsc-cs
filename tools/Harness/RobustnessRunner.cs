@@ -567,7 +567,7 @@ internal static class RobustnessRunner
     {
         Console.WriteLine("TypeScriptCS deterministic robustness harness");
         Console.WriteLine();
-        Console.WriteLine("tscs-harness robustness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("tscs-harness robustness --oracle <tsgo> --candidate <tscs> [options]");
         Console.WriteLine("  --profile <sample|full>  Deterministic corpus subset (default full).");
         Console.WriteLine("  --seed <n>              Corpus seed in decimal or 0x form (default 20261225).");
         Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 10000).");

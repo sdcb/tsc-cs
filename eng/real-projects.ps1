@@ -6,7 +6,7 @@ param(
     [string]$Batch = '20261223',
     [string]$ProjectRoot = 'C:\Users\sdfly\scratch\tsc-cs-real-projects',
     [string]$Oracle = 'C:\Users\sdfly\scratch\tsc-cs-tools-scripttest\tsgo.exe',
-    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
+    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
     [ValidateSet('check', 'emit')]
     [string]$Variant = 'check',
     [string[]]$Filter = @(),

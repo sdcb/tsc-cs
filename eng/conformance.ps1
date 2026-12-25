@@ -6,7 +6,7 @@ param(
     [string]$Upstream = (Join-Path $PSScriptRoot '..\.reference\typescript-go'),
     [string]$LockFile = (Join-Path $PSScriptRoot '..\upstream.lock.json'),
     [string]$Oracle = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
-    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
+    [string]$Candidate = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\conformance\latest'),
     [string]$Baseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave1-baseline.json'),
     [string]$GateBaseline = (Join-Path $PSScriptRoot '..\benchmarks\conformance\wave6-baseline.json'),
@@ -122,7 +122,7 @@ try {
                 throw "Oracle executable not found: $Oracle. Run ./eng/bootstrap-oracle.ps1 first."
             }
 
-            $defaultCandidate = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tsc-cs.exe'))
+            $defaultCandidate = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tscs.exe'))
             if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
                 if ($NoBuild -or $Candidate -ne $defaultCandidate) {
                     throw "Candidate executable not found: $Candidate"

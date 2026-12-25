@@ -42,6 +42,6 @@ jobs:
       - name: Native executable smoke test
         shell: pwsh
         run: |
-          $output = & artifacts/publish/win-x64-aot/tsc-cs.exe --version
+          $output = & artifacts/publish/win-x64-aot/tscs.exe --version
           if ($LASTEXITCODE -ne 0 -or $output -notmatch '^Version ') { throw "Unexpected version output: $output" }
           $output

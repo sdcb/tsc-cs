@@ -1,10 +1,10 @@
 # Project state
 
-Updated: 2026-12-24
+Updated: 2026-12-25
 
 ## Phase
 
-Open-source preview (`v0.2.0`) of tsc# (`tscs`), an independent C#/.NET implementation of the
+Open-source preview (`v0.3.0`) of tsc# (`tscs`), an independent C#/.NET implementation of the
 TypeScript compiler. The project compares behavior against one pinned Go oracle and explores the
 practical .NET Native AOT performance frontier. No numeric parity target and no upstream-tracking
 commitment.
@@ -28,28 +28,38 @@ commitment.
 - structural, generic, class, module and control-flow checking with `tsgo 7.1` exit conventions
 - JavaScript (including downlevel transforms and CommonJS/ESM forms), declaration, declaration-map
   and V3 source-map emit
-- `tsc-cs` CLI (the legacy v0.2.0 command name; planned to become `tscs`), Native AOT publish,
+- `tscs` CLI (renamed from historical `tsc-cs` in v0.3.0), Native AOT publish,
   and `Sdcb.TypeScriptCS.Core` / `Sdcb.TypeScriptCS.Cli`
   packages attached to tag-driven GitHub Releases
 - all 108 pinned standard-library declaration files embedded as resources (SHA-256 verified);
   generated catalog of all 2,130 pinned upstream diagnostic templates
-- paired differential benchmark harness with byte-level output gate, elapsed/CPU/RSS reporting
-- manifest-driven conformance runner over pinned official compiler cases
+- paired differential benchmark harness with byte-level output, work metrics, elapsed/CPU/RSS and
+  noise-control reporting
+- reproducible four-tool black-box benchmark runner with quiet-host gates and all supported mode
+  comparisons (tsgo, tsc-rs 0.9.0, tsrs 7.1.0) and explicit N/A evidence
+- manifest-driven conformance runner over pinned official compiler cases, including frozen
+  held-out v1-v8 and 16 frozen real projects
+- deterministic robustness harness covering malformed UTF-8, deep nesting, long tokens,
+  diagnostic storms, large inputs, module graphs and seed-driven token soup
 
-## Clean acceptance snapshot (`v0.2.0`, 2026-12-24)
+## Clean acceptance snapshot (`v0.3.0`, 2026-12-25)
 
-- xUnit tests at `v0.2.0` release prep: 1,583 passed / 0 failed / 0 skipped
+- xUnit tests at `v0.3.0` release prep: **2,096 passed / 0 failed / 0 skipped**; a fresh detached
+  worktree at `e19b8cf` restored and passed the same 2,096 tests
 - curated gate (209 configurations): 179 passed / 27 retained oracle-baseline failed / 3 skipped;
   0 candidate-vs-oracle failures, 0 regressions, 0 new skips
-- frozen held-out samples v1–v6 (425 configurations): 336 executed configurations — 311 passed /
-  25 retained oracle-baseline failed / 89 skipped; 0 candidate-vs-oracle failures
-- frozen real projects: 11/12 projects pass check; floating-ui emits 97/97 byte-identical files
-  but reports 65 extra check diagnostics against oracle exit 0; 520 emitted artifacts are
-  byte-identical across the frozen project batches
-- Native AOT `win-x64` binary: 13,849,088 bytes (13.21 MiB) vs Go oracle 29,468,672 bytes
+- frozen held-out samples v1-v8 (635 configurations): 522 executed configurations — 484 passed /
+  38 retained oracle-baseline failed / 113 skipped; 0 candidate-vs-oracle failures
+- frozen real projects: 16/16 projects pass check with zero missing/extra diagnostics; 1,242
+  emitted files are byte-identical across 15 applicable projects (type-fest is declaration-only)
+- robustness full corpus: 432/432 cases across 16 seeds; 864/864 normal exits, 0 timeouts, 0
+  abnormal exits
+- Native AOT `win-x64` binary: 14,664,704 bytes (13.99 MiB) vs Go oracle 29,468,672 bytes
   (28.10 MiB)
-- output-gated benchmark (7 warmups + 9 samples): `version` 0.95×, `medium` 1.13×,
-  `declarations` 1.10×, `huge-file` 0.64×; lower peak RSS on all four workloads
+- output-gated benchmark (7 warmups + 9 samples): `version` 0.952×, `medium` 1.203×,
+  `declarations` 1.156×, `huge-file` 0.634×; lower peak RSS on all four workloads
+- four-tool benchmark gate: PASS, 252 measured samples, 12 capability probes, 3 explicit N/A
+  modes, 0 output-gate failures
 
 Correctness, real-project coverage, performance and robustness work continues on `main` after this
 snapshot. See [`docs/history/index.md`](docs/history/index.md) for the chronological history and
@@ -59,5 +69,9 @@ document map, and `docs/` for architecture notes and experiment records.
 
 Still an early preview rather than a complete `tsc` replacement: no watch/incremental/build mode,
 no language-service/LSP features, no full compiler-API compatibility, and the public NuGet API is
-unstable. Coverage is expanding beyond the curated/frozen gates toward the full official corpus;
-complex type-level edge cases remain. Synthetic benchmark speedups are not full-compiler claims.
+unstable. Frozen curated, held-out v1-v8 and real-project gates are candidate-clean, but an
+unfrozen exploratory held-out re-sample still found 25 candidate diagnostic mismatches in 91
+executed configurations; the full 12,444-case official corpus is not exhausted. Synthetic
+benchmark speedups are not full-compiler claims. See
+[`docs/research/remaining-gaps-20261225.md`](docs/research/remaining-gaps-20261225.md) for the
+next-wave backlog.

@@ -114,7 +114,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ needs.prepare.outputs.version }}'
-          $exe = "publish/${{ matrix.rid }}/tsc-cs.exe"
+          $exe = "publish/${{ matrix.rid }}/tscs.exe"
           $reported = & $exe --version
           if ($LASTEXITCODE -ne 0 -or $reported -ne "Version $version") {
             throw "Unexpected --version output: $reported (exit $LASTEXITCODE)"
@@ -130,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
-          exe="$PWD/publish/${{ matrix.rid }}/tsc-cs"
+          exe="$PWD/publish/${{ matrix.rid }}/tscs"
           chmod +x "$exe"
           reported="$("$exe" --version)"
           if [[ "$reported" != "Version $version" ]]; then
@@ -149,16 +149,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = '${{ needs.prepare.outputs.version }}'
           $rid = '${{ matrix.rid }}'
-          $name = "tsc-cs-$version-$rid"
+          $name = "tscs-$version-$rid"
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "publish/$rid/tsc-cs.exe" "$dir/tsc-cs.exe"
+          Copy-Item "publish/$rid/tscs.exe" "$dir/tscs.exe"
           Copy-Item LICENSE "$dir/LICENSE"
           Copy-Item THIRD_PARTY_NOTICES.md "$dir/THIRD_PARTY_NOTICES.md"
           @"
-          TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
+          tscs (TypeScriptCS) $version - Native AOT executable for $rid
           Upstream: https://github.com/sdcb/tscs
-          Usage: tsc-cs.exe --version
+          Usage: tscs.exe --version
           See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
           "@ | Set-Content -Encoding UTF8 "$dir/README.txt"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -170,23 +170,23 @@ jobs:
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           rid="${{ matrix.rid }}"
-          name="tsc-cs-$version-$rid"
+          name="tscs-$version-$rid"
           dir="dist/$name"
           mkdir -p "$dir"
-          cp "publish/$rid/tsc-cs" "$dir/tsc-cs"
-          chmod 755 "$dir/tsc-cs"
+          cp "publish/$rid/tscs" "$dir/tscs"
+          chmod 755 "$dir/tscs"
           cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
           cat > "$dir/README.txt" <<EOF
-          TypeScriptCS (tsc-cs) $version - Native AOT executable for $rid
+          tscs (TypeScriptCS) $version - Native AOT executable for $rid
           Upstream: https://github.com/sdcb/tscs
-          Usage: ./tsc-cs --version
+          Usage: ./tscs --version
           See LICENSE and THIRD_PARTY_NOTICES.md in this folder.
           EOF
           (cd dist && zip -q -r -9 "$name.zip" "$name")
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: asset-${{ matrix.rid }}
-          path: dist/tsc-cs-${{ needs.prepare.outputs.version }}-${{ matrix.rid }}.zip
+          path: dist/tscs-${{ needs.prepare.outputs.version }}-${{ matrix.rid }}.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -218,16 +218,16 @@ jobs:
           rm -rf "$NUGET_PACKAGES"
 
           # 1. Install the CLI as a .NET tool and compile a fixture
-          tool_dir="$RUNNER_TEMP/tsc-cs-tool"
+          tool_dir="$RUNNER_TEMP/tscs-tool"
           rm -rf "$tool_dir"
           dotnet tool install --tool-path "$tool_dir" --add-source "$feed" --no-cache \
             Sdcb.TypeScriptCS.Cli --version "$version"
-          "$tool_dir/tsc-cs" --version | tee "$RUNNER_TEMP/tool-version.txt"
+          "$tool_dir/tscs" --version | tee "$RUNNER_TEMP/tool-version.txt"
           grep -qx "Version $version" "$RUNNER_TEMP/tool-version.txt"
           smoke="$RUNNER_TEMP/smoke-tool"
           rm -rf "$smoke"
           cp -R benchmarks/fixtures/smoke "$smoke"
-          "$tool_dir/tsc-cs" -p "$smoke/tsconfig.json"
+          "$tool_dir/tscs" -p "$smoke/tsconfig.json"
           test -f "$smoke/out/index.js"
 
           # 2. Reference Core from a clean console project and use the parser/AST API
@@ -280,6 +280,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
           path: release-assets
@@ -302,15 +303,18 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          cat > release-notes.md <<EOF
-          ## TypeScriptCS (tsc-cs) $VERSION
+          if [[ -f "docs/releases/$TAG.md" ]]; then
+            cp "docs/releases/$TAG.md" release-notes.md
+          else
+            cat > release-notes.md <<EOF
+          ## tscs $VERSION
 
           Independent C#/.NET implementation of the TypeScript compiler, shipping Native AOT executables for Windows, Linux and macOS plus preview .NET packages.
 
           ### Assets
-          - \`tsc-cs-$VERSION-win-x64.zip\`, \`tsc-cs-$VERSION-win-x86.zip\`, \`tsc-cs-$VERSION-win-arm64.zip\`
-          - \`tsc-cs-$VERSION-linux-x64.zip\`, \`tsc-cs-$VERSION-linux-arm64.zip\`
-          - \`tsc-cs-$VERSION-osx-x64.zip\`, \`tsc-cs-$VERSION-osx-arm64.zip\`
+          - \`tscs-$VERSION-win-x64.zip\`, \`tscs-$VERSION-win-x86.zip\`, \`tscs-$VERSION-win-arm64.zip\`
+          - \`tscs-$VERSION-linux-x64.zip\`, \`tscs-$VERSION-linux-arm64.zip\`
+          - \`tscs-$VERSION-osx-x64.zip\`, \`tscs-$VERSION-osx-arm64.zip\`
           - \`Sdcb.TypeScriptCS.Core.$VERSION.nupkg\`, \`Sdcb.TypeScriptCS.Cli.$VERSION.nupkg\` (+ symbol packages)
           - \`SHA256SUMS.txt\`
 
@@ -321,11 +325,12 @@ jobs:
 
           **License:** Apache-2.0. Third-party notices are included in each archive and in the repository.
           EOF
+          fi
           extra=()
           if [[ "$TAG" == *-* ]]; then extra+=(--prerelease); fi
           gh release create "$TAG" release-assets/* \
             --repo "$GH_REPO" \
-            --title "TypeScriptCS $TAG" \
+            --title "tscs $TAG" \
             --notes-file release-notes.md \
             --verify-tag \
             "${extra[@]}"

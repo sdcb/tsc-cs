@@ -8,7 +8,7 @@
     <IsPackable>true</IsPackable>
     <PackageId>Sdcb.TypeScriptCS.Core</PackageId>
     <Title>TypeScriptCS Core</Title>
-    <Description>Compiler core for TypeScriptCS (tsc-cs), an independent C#/.NET implementation of the TypeScript compiler: scanner, parser and AST, binder, structural type checker, JavaScript/declaration/source-map emitters, project loading, and embedded standard-library declarations.</Description>
+    <Description>Compiler core for TypeScriptCS (tscs), an independent C#/.NET implementation of the TypeScript compiler: scanner, parser and AST, binder, structural type checker, JavaScript/declaration/source-map emitters, project loading, and embedded standard-library declarations.</Description>
     <PackageIcon>icon.png</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>

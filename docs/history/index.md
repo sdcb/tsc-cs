@@ -29,6 +29,9 @@ CONTRIBUTING, SECURITY, icon, package metadata and tag-driven release workflow) 
 in the repository root and [`STATE.md`](../../STATE.md), not as a numbered experiment.
 The public `v0.2.0` release (`dd18e6e`, 2026-12-24) packaged the wave 0016 snapshot and
 introduced the tsc# / `tscs` branding; its assets retain the historical `tsc-cs` names.
+The public `v0.3.0` release packages the wave 0017 snapshot (`e19b8cf`) and moves release
+archives, executables and the .NET tool command to `tscs` while keeping the package IDs
+unchanged.
 
 ## Experiment records (chronological)
 

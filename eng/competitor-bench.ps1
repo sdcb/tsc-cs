@@ -21,7 +21,7 @@ param(
     [string[]]$Workloads = @('smoke-emit', 'smoke-check'),
     [string]$CatalogPath = (Join-Path $PSScriptRoot '..\tools\Bench\workloads.json'),
     [string]$HarnessFixtureRoot = (Join-Path $PSScriptRoot '..\artifacts\benchmarks\latest'),
-    [string]$Tscs = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tsc-cs.exe'),
+    [string]$Tscs = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-aot\tscs.exe'),
     [string]$Tsgo = (Join-Path $PSScriptRoot '..\artifacts\tools\tsgo.exe'),
     [string]$TscRs = (Join-Path $PSScriptRoot '..\artifacts\competitors\ts-rust-0.9.0\tsc-rs-0.9.0-win32-x64\tsc.exe'),
     [string]$Tsrs = (Join-Path $PSScriptRoot '..\artifacts\competitors\tsrs-7.1.0\package\tsrs.exe'),

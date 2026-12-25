@@ -18,7 +18,7 @@ try {
 
     $arguments = @(
         '--oracle', [IO.Path]::GetFullPath($Oracle),
-        '--candidate', (Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tsc-cs.exe'),
+        '--candidate', (Join-Path $repoRoot 'artifacts\publish\win-x64-aot\tscs.exe'),
         '--samples', $Samples,
         '--warmups', $Warmups,
         '--output', [IO.Path]::GetFullPath($OutputDirectory),

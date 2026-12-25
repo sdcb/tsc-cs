@@ -497,7 +497,7 @@ internal static class Program
         Console.WriteLine("TypeScriptCS differential performance harness");
         Console.WriteLine();
         Console.WriteLine("Performance:");
-        Console.WriteLine("  tscs-harness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("  tscs-harness --oracle <tsgo> --candidate <tscs> [options]");
         Console.WriteLine("  --samples <n>   Measured paired samples (default 5).");
         Console.WriteLine("  --warmups <n>   Unrecorded warmup pairs (default 3).");
         Console.WriteLine("  --output <dir>  Fixture, raw artifact, and summary directory.");
@@ -506,7 +506,7 @@ internal static class Program
         Console.WriteLine("  --candidate-dotnet  Run --candidate as a managed DLL with dotnet.");
         Console.WriteLine();
         Console.WriteLine("Robustness:");
-        Console.WriteLine("  tscs-harness robustness --oracle <tsgo> --candidate <tsc-cs> [options]");
+        Console.WriteLine("  tscs-harness robustness --oracle <tsgo> --candidate <tscs> [options]");
         Console.WriteLine("  --profile <sample|full>  Deterministic corpus subset (default full).");
         Console.WriteLine("  --seed <n>              Corpus seed in decimal or 0x form (default 20261225).");
         Console.WriteLine("  --timeout-ms <n>        Per-process timeout (default 10000).");

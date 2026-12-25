@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest `0.2.x` preview release while the project is in its
+Security fixes are provided for the latest `0.3.x` preview release while the project is in its
 initial preview phase. Older preview builds are not supported.
 
 ## Reporting a vulnerability
@@ -17,7 +17,7 @@ tokens, private source code or other sensitive material.
 
 Please include, as applicable:
 
-- affected version (`tsc-cs --version` in v0.2.0) and platform/archive name;
+- affected version (`tscs --version`) and platform/archive name;
 - a description of the issue and its impact;
 - minimal reproduction steps or a proof of concept;
 - any suggested mitigation.
@@ -30,8 +30,7 @@ and credit the reporter in the advisory unless anonymity is requested.
 
 In scope:
 
-- the `tsc-cs` command-line compiler and Native AOT executables in v0.2.0 (the next release
-  moves the command to `tscs`);
+- the `tscs` command-line compiler and Native AOT executables in v0.3.0 and later;
 - `tsconfig.json`/JSONC parsing, module resolution and path handling;
 - file output behaviour, source-map/declaration emission and crash/hang issues triggered by
   untrusted input;

@@ -71,7 +71,7 @@ gate scripts under `eng/` and describe the results.
 
 Include:
 
-- the `tsc-cs --version` output (the v0.2.0 command name) and platform/runtime identifier;
+- the `tscs --version` output and platform/runtime identifier;
 - a minimal TypeScript/`tsconfig.json` reproduction or the relevant project shape;
 - expected behavior (with the pinned oracle if applicable) and actual behavior;
 - whether the issue affects checking, emit, CLI behavior, packaging or performance.

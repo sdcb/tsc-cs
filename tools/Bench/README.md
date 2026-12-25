@@ -14,7 +14,7 @@ The default paths are relative to the repository root and all live in the ignore
 
 | Tool | Identity | Default path |
 | --- | --- | --- |
-| tscs | tscs AOT | `artifacts/publish/win-x64-aot/tsc-cs.exe` |
+| tscs | tscs AOT | `artifacts/publish/win-x64-aot/tscs.exe` |
 | tsgo | tsgo | `artifacts/tools/tsgo.exe` |
 | tsc-rs | tsc-rs 0.9.0 | `artifacts/competitors/ts-rust-0.9.0/tsc-rs-0.9.0-win32-x64/tsc.exe` |
 | tsrs | tsrs 7.1.0 | `artifacts/competitors/tsrs-7.1.0/package/tsrs.exe` |
@@ -39,7 +39,7 @@ final performance measurement:
 ```powershell
 $main = 'C:\path\to\tsc-cs'
 pwsh -NoProfile -File eng/competitor-bench.ps1 `
-  -Tscs "$main\artifacts\publish\win-x64-aot\tsc-cs.exe" `
+  -Tscs "$main\artifacts\publish\win-x64-aot\tscs.exe" `
   -Tsgo "$main\artifacts\tools\tsgo.exe" `
   -TscRs "$main\artifacts\competitors\ts-rust-0.9.0\tsc-rs-0.9.0-win32-x64\tsc.exe" `
   -Tsrs "$main\artifacts\competitors\tsrs-7.1.0\package\tsrs.exe" `

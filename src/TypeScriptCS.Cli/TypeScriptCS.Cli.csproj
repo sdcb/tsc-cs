@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
-    <AssemblyName>tsc-cs</AssemblyName>
+    <AssemblyName>tscs</AssemblyName>
     <RootNamespace>TypeScriptCS.Cli</RootNamespace>
     <IsAotCompatible>true</IsAotCompatible>
     <PublishAot Condition="'$(PublishAot)' == ''">false</PublishAot>
@@ -10,9 +10,9 @@
     <IsPackable>true</IsPackable>
     <PackageId>Sdcb.TypeScriptCS.Cli</PackageId>
     <Title>TypeScriptCS CLI</Title>
-    <Description>Command-line TypeScript compiler (tsc-cs) from TypeScriptCS, an independent C#/.NET implementation. This package is a framework-dependent .NET tool; standalone Native AOT executables for Windows, Linux, and macOS are attached to GitHub Releases.</Description>
+    <Description>Command-line TypeScript compiler (tscs) from TypeScriptCS, an independent C#/.NET implementation. This package is a framework-dependent .NET tool; standalone Native AOT executables for Windows, Linux, and macOS are attached to GitHub Releases.</Description>
     <PackAsTool>true</PackAsTool>
-    <ToolCommandName>tsc-cs</ToolCommandName>
+    <ToolCommandName>tscs</ToolCommandName>
     <PackageIcon>icon.png</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>
