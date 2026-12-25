@@ -521,6 +521,9 @@ internal sealed class ModuleLinkContext
 
     public SourceModule? GetModule(string filePath) => _modules.GetValueOrDefault(filePath);
 
+    internal DiagnosticBag? GetSourceDiagnostics(SourceText source) =>
+        _modules.TryGetValue(source.FilePath, out var origin) ? origin.Diagnostics : null;
+
     public SourceModule? GetAmbientModule(string specifier)
     {
         if (_ambientModules.TryGetValue(specifier, out var exact))
@@ -563,6 +566,7 @@ internal sealed class ModuleLinkContext
             var module = _orderedModules[i];
             var checker = new Checker(module, this, libraries);
             module.Checker = checker;
+            checker.Resolver.SourceDiagnosticsLookup = GetSourceDiagnostics;
             var binder = new ModuleBinder(module, this, checker.Resolver);
             module.Binder = binder;
             binders.Add(binder);
@@ -646,6 +650,8 @@ internal sealed class ModuleLinkContext
                 };
                 var checker = new Checker(ambientModule, this, libraries);
                 ambientModule.Checker = checker;
+                checker.Resolver.SourceDiagnosticsLookup = GetSourceDiagnostics;
+                checker.Resolver.RouteDiagnosticsBySource = true;
                 var binder = new ModuleBinder(ambientModule, this, checker.Resolver);
                 ambientModule.Binder = binder;
                 _ambientModuleSources.Add(ambientModule);
@@ -1336,17 +1342,21 @@ internal sealed partial class ModuleBinder
         SourceModule module,
         ModuleLinkContext context,
         TypeResolver resolver,
-        ModuleBinder? parentNamespaceBinder = null)
+        ModuleBinder? parentNamespaceBinder = null,
+        IReadOnlyList<string>? namespacePath = null)
     {
         _module = module;
         Context = context;
         _resolver = resolver;
         _parentNamespaceBinder = parentNamespaceBinder;
+        NamespacePath = namespacePath ?? [];
     }
 
     public ModuleLinkContext Context { get; }
 
     public SourceModule Module => _module;
+
+    internal IReadOnlyList<string> NamespacePath { get; }
 
     /// <summary>
     /// Root value type of a resolved JSON module. Importers use this directly for
@@ -1466,6 +1476,11 @@ internal sealed partial class ModuleBinder
                     for (var index = 0; index < variableStatement.DeclarationList.Declarations.Count; index++)
                     {
                         var declaration = variableStatement.DeclarationList.Declarations[index];
+                        if (declaration.Type is { } declaredType)
+                        {
+                            _resolver.RegisterDeclarationTypeResolver(declaredType);
+                        }
+
                         var symbol = new ValueSymbol(declaration.Name.Value, declaration.Name.Span)
                         {
                             Modifiers = variableStatement.Modifiers,
@@ -1879,7 +1894,14 @@ internal sealed partial class ModuleBinder
             };
             var checker = new Checker(nestedModule, Context, Context.Libraries);
             nestedModule.Checker = checker;
-            var binder = new ModuleBinder(nestedModule, Context, checker.Resolver, this);
+            checker.Resolver.SourceDiagnosticsLookup = Context.GetSourceDiagnostics;
+            checker.Resolver.RouteDiagnosticsBySource = true;
+            var binder = new ModuleBinder(
+                nestedModule,
+                Context,
+                checker.Resolver,
+                this,
+                [.. NamespacePath, builder.Name]);
             nestedModule.Binder = binder;
             binder.RegisterDeclarations();
             NestedNamespaceBindersByName[builder.Name] = binder;
@@ -3627,6 +3649,13 @@ internal sealed partial class ModuleBinder
         // propagation must originate at this binder (recursing into its descendants), after
         // this binder's imports and exports have been registered.
         PropagateOuterScopeToNestedNamespaces();
+        if (NamespacePath.Count > 0)
+        {
+            _resolver.RegisterExportedNamespaceScope(
+                NamespacePath,
+                CreateExportedNamespaceScope(NamespacePath[^1]));
+        }
+
         if (_nestedNamespaceBinders is not null)
         {
             foreach (var nested in _nestedNamespaceBinders)
@@ -5119,7 +5148,9 @@ internal sealed partial class ModuleBinder
         };
         var checker = new Checker(nestedModule, Context, Context.Libraries);
         nestedModule.Checker = checker;
-        var binder = new ModuleBinder(nestedModule, Context, checker.Resolver);
+        checker.Resolver.SourceDiagnosticsLookup = Context.GetSourceDiagnostics;
+        checker.Resolver.RouteDiagnosticsBySource = true;
+        var binder = new ModuleBinder(nestedModule, Context, checker.Resolver, namespacePath: [name]);
         nestedModule.Binder = binder;
         binder.RegisterDeclarations();
 

@@ -2725,6 +2725,7 @@ public sealed class TypeResolver
     internal static readonly TypeParameterType ThisType = new("this", identity: ThisTypeIdentity);
 
     private static readonly IReadOnlyDictionary<string, TsType> EmptyEnvironment = ImmutableDictionary<string, TsType>.Empty;
+    private static readonly ConditionalWeakTable<TypeSyntax, TypeResolver> DeclarationTypeResolvers = new();
     private static readonly UnionType PropertyKeyType = new(
         [PrimitiveType.String, PrimitiveType.Number, PrimitiveType.Symbol]);
     private SourceText _source;
@@ -2822,6 +2823,15 @@ public sealed class TypeResolver
 
     public Func<string, TypeSymbol?>? LocalTypeLookup { get; set; }
 
+    /// <summary>
+    /// Maps declaration-file/original-module source texts to the diagnostic bags owned by
+    /// the real source modules. Synthetic ambient-module and namespace binders otherwise
+    /// collect diagnostics in detached bags that never reach the compilation result.
+    /// </summary>
+    internal Func<SourceText, DiagnosticBag?>? SourceDiagnosticsLookup { get; set; }
+
+    internal bool RouteDiagnosticsBySource { get; set; }
+
     internal Func<ExpressionSyntax, IReadOnlyDictionary<string, TsType>, TsType?>? HeritageExpressionEvaluator { get; set; }
 
     internal UnionOrIntersectionPropertyResolver? UnionOrIntersectionPropertyResolver { get; set; }
@@ -2840,6 +2850,11 @@ public sealed class TypeResolver
         {
             EnsureClassStaticMemberCache(declaration);
         }
+    }
+
+    internal void RegisterDeclarationTypeResolver(TypeSyntax type)
+    {
+        DeclarationTypeResolvers.AddOrUpdate(type, this);
     }
 
     public TypeResolver(
@@ -2872,7 +2887,50 @@ public sealed class TypeResolver
     public TsType ResolveType(TypeSyntax type, IReadOnlyDictionary<string, TsType>? environment = null)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-        environment ??= EmptyEnvironment;
+        if (DeclarationTypeResolvers.TryGetValue(type, out var declaringResolver) &&
+            !ReferenceEquals(declaringResolver, this))
+        {
+            // Synthetic namespace binders are exposed through ModuleNamespaceType, and the
+            // checker may resolve their variable annotations from a consumer's resolver.
+            // Resolve the annotation in its declaring lexical scope instead.
+            return declaringResolver.ResolveDeclarationType(type);
+        }
+
+        return ResolveTypeInSource(type, environment ?? EmptyEnvironment);
+    }
+
+    private TsType ResolveDeclarationType(TypeSyntax type) =>
+        ResolveTypeInSource(type, EmptyEnvironment);
+
+    private TsType ResolveTypeInSource(TypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
+    {
+        var source = type.Source;
+        if (!RouteDiagnosticsBySource && ReferenceEquals(source, _source))
+        {
+            return ResolveTypeCore(type, environment);
+        }
+
+        var previousSource = _source;
+        var previousDiagnostics = _diagnostics;
+        _source = source;
+        if (SourceDiagnosticsLookup?.Invoke(source) is { } sourceDiagnostics)
+        {
+            _diagnostics = sourceDiagnostics;
+        }
+
+        try
+        {
+            return ResolveTypeCore(type, environment);
+        }
+        finally
+        {
+            _source = previousSource;
+            _diagnostics = previousDiagnostics;
+        }
+    }
+
+    private TsType ResolveTypeCore(TypeSyntax type, IReadOnlyDictionary<string, TsType> environment)
+    {
         return type switch
         {
             KeywordTypeSyntax keyword => ResolveKeywordType(keyword.Kind),
@@ -4014,6 +4072,50 @@ public sealed class TypeResolver
         if (isExported)
         {
             scope.ExportedNamespaces.Add(aliasName);
+        }
+    }
+
+    internal void RegisterExportedNamespaceScope(
+        IReadOnlyList<string> namespacePath,
+        NamespaceScope exportedScope)
+    {
+        if (namespacePath.Count == 0)
+        {
+            return;
+        }
+
+        var scope = GetOrCreateNamespace(namespacePath[0]);
+        for (var i = 1; i < namespacePath.Count; i++)
+        {
+            var segment = namespacePath[i];
+            if (!scope.Namespaces.TryGetValue(segment, out var nested))
+            {
+                nested = new NamespaceScope(segment) { Parent = scope };
+                scope.Namespaces[segment] = nested;
+            }
+
+            scope.ExportedNamespaces.Add(segment);
+            scope = nested;
+        }
+
+        foreach (var pair in exportedScope.Types)
+        {
+            scope.Types.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in exportedScope.ExportedTypes)
+        {
+            scope.ExportedTypes.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in exportedScope.Values)
+        {
+            scope.Values.TryAdd(pair.Key, pair.Value);
+        }
+
+        foreach (var pair in exportedScope.ExportedValues)
+        {
+            scope.ExportedValues.TryAdd(pair.Key, pair.Value);
         }
     }
 
