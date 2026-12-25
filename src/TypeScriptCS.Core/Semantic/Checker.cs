@@ -23412,36 +23412,32 @@ public sealed partial class Checker
         var targetType = _resolver.ResolveType(assertion.Type, CurrentTypeEnvironment);
         if (assertion.Kind == SyntaxKind.SatisfiesExpression)
         {
-            if (assertion.Expression is ObjectLiteralExpressionSyntax literal && TypeRelations.Materialize(targetType) is ObjectType targetObject)
+            // Provenance: pinned typescript-go internal/checker/checker.go getContextualType:
+            // a `satisfies` operand is contextually typed by the expected type for every
+            // expression shape, including nested objects and callbacks inside arrays.
+            var result = CheckExpressionWithContextPropagated(
+                assertion.Expression,
+                ResolveAssertionContextType(targetType));
+            if (result.HadError)
             {
-                RegisterContextualExpressionTypes(literal, targetObject);
-                var result = CheckObjectLiteralWithContext(literal, targetObject);
-                if (result.HadError)
-                {
-                    return result.Type;
-                }
-
-                if (!TypeRelations.IsAssignableTo(result.Type, targetObject))
-                {
-                    ReportRelationFailure(result.Type, targetObject, GetKeywordSpan(assertion.Span, "satisfies"), 1360, usePreferredCode: false);
-                }
-
                 return result.Type;
             }
 
-            var sourceType = CheckExpression(assertion.Expression);
-            if (!TypeRelations.IsAssignableTo(sourceType, targetType))
+            if (!TypeRelations.IsAssignableTo(result.Type, targetType))
             {
-                ReportRelationFailure(sourceType, targetType, GetKeywordSpan(assertion.Span, "satisfies"), 1360, usePreferredCode: false);
+                ReportRelationFailure(result.Type, targetType, GetKeywordSpan(assertion.Span, "satisfies"), 1360, usePreferredCode: false);
             }
 
-            return sourceType;
+            return result.Type;
         }
 
-        var assertionSource = UnwrapParentheses(assertion.Expression);
-        var asSourceType = assertionSource is ArrowFunctionSyntax or FunctionExpressionSyntax
-            ? CheckExpressionWithContextPropagated(assertion.Expression, ResolveAssertionContextType(targetType)).Type
-            : CheckExpression(assertion.Expression);
+        // Provenance: pinned typescript-go internal/checker/checker.go getContextualType:
+        // the operand of a type assertion is contextually typed by the asserted type. This
+        // flows through object/array literals and nested callbacks as well as bare functions.
+        var asSourceType = CheckExpressionWithContextPropagated(
+            assertion.Expression,
+            ResolveAssertionContextType(targetType),
+            reportContextualMismatches: false).Type;
         CheckAssertionCompatibility(asSourceType, targetType, assertion.Span);
         return targetType;
     }
@@ -23494,8 +23490,13 @@ public sealed partial class Checker
 
     private TsType CheckTypeAssertion(TypeAssertionExpressionSyntax assertion)
     {
-        var sourceType = CheckExpression(assertion.Expression);
         var targetType = _resolver.ResolveType(assertion.Type, CurrentTypeEnvironment);
+        // Provenance: pinned typescript-go internal/checker/checker.go getContextualType
+        // treats the angle-bracket assertion operand like an `as` operand.
+        var sourceType = CheckExpressionWithContextPropagated(
+            assertion.Expression,
+            ResolveAssertionContextType(targetType),
+            reportContextualMismatches: false).Type;
         CheckAssertionCompatibility(sourceType, targetType, assertion.Span);
         return targetType;
     }
