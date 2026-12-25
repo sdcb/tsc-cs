@@ -1199,7 +1199,7 @@ public sealed class ClassSymbol : TypeSymbol
             return resolved = members;
         }
         var arrayElementType = _resolver.ResolveClassArrayElementType(_declaration, environment);
-        return new ObjectType(
+        var objectType = new ObjectType(
             displayName,
             () => GetMembers().Properties,
             environment,
@@ -1208,6 +1208,8 @@ public sealed class ClassSymbol : TypeSymbol
             callSignatureResolver: () => GetMembers().CallSignatures,
             constructSignatureResolver: () => GetMembers().ConstructSignatures,
             indexSignatureResolver: () => GetMembers().IndexSignatures);
+        objectType.GenericSymbol = this;
+        return objectType;
     }
 }
 
