@@ -1097,6 +1097,8 @@ public sealed class ClassSymbol : TypeSymbol
 
     public ClassDeclarationSyntax Declaration => _declaration;
 
+    internal TypeResolver Resolver => _resolver;
+
     internal IEnumerable<InterfaceDeclarationSyntax> MergedInterfaceDeclarations =>
         _mergedInterfaces is null ? [] : _mergedInterfaces.Select(static merged => merged.Declaration);
 

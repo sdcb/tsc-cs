@@ -7343,7 +7343,8 @@ public static class TypeRelations
         // the same anonymous/reference type compare corresponding signatures pairwise and erase
         // type parameters, avoiding the quadratic overload matrix for generic interfaces such as
         // Hono's HandlerInterface.
-        if (sourceSignatures.Count == targetSignatures.Count &&
+        if (sourceSignatures.Count > 1 &&
+            sourceSignatures.Count == targetSignatures.Count &&
             SameRelationInstantiation(sourceDisplay, targetDisplay))
         {
             for (var i = 0; i < targetSignatures.Count; i++)
@@ -7429,7 +7430,8 @@ public static class TypeRelations
             return true;
         }
 
-        if (sourceSignatures.Count == targetSignatures.Count &&
+        if (sourceSignatures.Count > 1 &&
+            sourceSignatures.Count == targetSignatures.Count &&
             SameRelationInstantiation(sourceDisplay, targetDisplay))
         {
             for (var i = 0; i < targetSignatures.Count; i++)

@@ -8726,6 +8726,20 @@ public sealed class TypeResolver
             return [];
         }
 
+        var declaringResolver = symbol switch
+        {
+            InterfaceSymbol interfaceSymbol => interfaceSymbol.Resolver,
+            ClassSymbol classSymbol => classSymbol.Resolver,
+            TypeAliasSymbol aliasSymbol => aliasSymbol.Resolver,
+            _ => this,
+        };
+        if (!ReferenceEquals(declaringResolver, this))
+        {
+            var resolvedByDeclaration = declaringResolver.GetDeclaredTypeParameters(symbol, parameters);
+            _declaredTypeParametersCache[symbol] = resolvedByDeclaration;
+            return resolvedByDeclaration;
+        }
+
         if (_declaredTypeParametersCache.TryGetValue(symbol, out var cached))
         {
             return cached;
@@ -8750,6 +8764,13 @@ public sealed class TypeResolver
         var previousSource = _source;
         var previousDiagnostics = _diagnostics;
         var previousSuppression = _diagnosticSuppressionDepth;
+        var pushedDeclarationNamespace = symbol switch
+        {
+            InterfaceSymbol interfaceSymbol => PushDeclarationNamespace(interfaceSymbol.Declaration),
+            ClassSymbol classSymbol => PushDeclarationNamespace(classSymbol.Declaration),
+            TypeAliasSymbol aliasSymbol => PushDeclarationNamespace(aliasSymbol.Declaration),
+            _ => false,
+        };
         _source = declarationSource;
         _diagnostics = new DiagnosticBag();
         _diagnosticSuppressionDepth++;
@@ -8770,6 +8791,11 @@ public sealed class TypeResolver
         }
         finally
         {
+            if (pushedDeclarationNamespace)
+            {
+                _namespaceScopes.Pop();
+            }
+
             _source = previousSource;
             _diagnostics = previousDiagnostics;
             _diagnosticSuppressionDepth = previousSuppression;
