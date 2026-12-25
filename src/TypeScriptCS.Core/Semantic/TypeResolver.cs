@@ -2749,6 +2749,8 @@ public sealed class TypeResolver
     private readonly HashSet<TypeSyntax> _reportedCircularMappedConstraints = new(SyntaxIdentityComparer<TypeSyntax>.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularConstraints = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
     private readonly HashSet<ComputedPropertyNameSyntax> _checkedComputedPropertyNames = new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
+    private readonly Dictionary<ComputedPropertyNameSyntax, TsType> _evaluatedComputedPropertyTypes =
+        new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
     private readonly HashSet<SyntaxNode> _checkedDuplicateMemberContainers = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly HashSet<SyntaxNode> _validatedIndexSignatures = new(SyntaxIdentityComparer<SyntaxNode>.Instance);
     private readonly Stack<PropertySignatureSyntax> _resolvingPropertySignatures = new();
@@ -5224,22 +5226,8 @@ public sealed class TypeResolver
     private void AddArrayHeritageMembers(ArrayType arrayType, List<TsProperty> properties)
     {
         AddOrReplaceProperty(properties, "length", PrimitiveType.Number, false, arrayType.IsReadonly);
-        var arrayName = arrayType.IsReadonly ? "ReadonlyArray" : "Array";
-        TypeSymbol? arraySymbol = null;
-        if (PreferLibraryTypes && _libraries is not null && _libraries.TryGetType(arrayName, out var preferredLibraryArray))
-        {
-            arraySymbol = preferredLibraryArray;
-        }
-        else if (_types.TryGetValue(arrayName, out var localArray))
-        {
-            arraySymbol = localArray;
-        }
-        else if (_libraries is not null && _libraries.TryGetType(arrayName, out var libraryArray))
-        {
-            arraySymbol = libraryArray;
-        }
-
-        if (arraySymbol is not InterfaceSymbol arrayInterface ||
+        var arrayInterface = FindArrayInterface(arrayType);
+        if (arrayInterface is null ||
             arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.ContainsKey(declaration.Declaration)))
         {
             return;
@@ -5262,6 +5250,47 @@ public sealed class TypeResolver
                 property.IsOptional,
                 arrayType.IsReadonly || property.IsReadonly);
         }
+    }
+
+    private InterfaceSymbol? FindArrayInterface(ArrayType arrayType)
+    {
+        var arrayName = arrayType.IsReadonly ? "ReadonlyArray" : "Array";
+        TypeSymbol? arraySymbol = null;
+        if (PreferLibraryTypes && _libraries is not null && _libraries.TryGetType(arrayName, out var preferredLibraryArray))
+        {
+            arraySymbol = preferredLibraryArray;
+        }
+        else if (_types.TryGetValue(arrayName, out var localArray))
+        {
+            arraySymbol = localArray;
+            if (arraySymbol is InterfaceSymbol localInterface && LocalTypeLookup?.Target is Checker checker)
+            {
+                checker.TryMergeGlobalScriptInterface(localInterface);
+            }
+        }
+        else if (_libraries is not null && _libraries.TryGetType(arrayName, out var libraryArray))
+        {
+            arraySymbol = libraryArray;
+        }
+
+        return arraySymbol as InterfaceSymbol;
+    }
+
+    internal TsType? ResolveArrayKeyOf(ArrayType arrayType)
+    {
+        var arrayInterface = FindArrayInterface(arrayType);
+        if (arrayInterface is null ||
+            arrayInterface.AllDeclarations.Any(declaration => _resolvingInterfaces.ContainsKey(declaration.Declaration)))
+        {
+            return null;
+        }
+
+        var instantiated = arrayInterface.Declaration.TypeParameters.Count == 0
+            ? arrayInterface.Type
+            : arrayInterface.Instantiate([arrayType.ElementType]);
+        return instantiated is ObjectType arrayObject
+            ? TypeOperations.ResolveKeyOf(new KeyOfType(arrayObject))
+            : null;
     }
 
     internal ResolvedObjectMembers ResolveClassMembers(ClassDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType>? suppliedArguments = null)
@@ -11640,7 +11669,7 @@ public sealed class TypeResolver
     private static bool HasUnresolvedEnvironment(IReadOnlyDictionary<string, TsType> environment) =>
         environment.Values.Any(static type => type is TypeParameterType or InferTypePlaceholder or DeferredType);
 
-    private static TsType ResolveKeyOfType(TsType target)
+    private TsType ResolveKeyOfType(TsType target)
     {
         // Provenance: pinned typescript-go internal/checker/checker.go getIndexTypeEx maps
         // keyof NoInfer<T> to NoInfer<keyof T>, preserving the inference barrier.
@@ -11676,7 +11705,7 @@ public sealed class TypeResolver
                 var normalizedIntersection = materializedMembers.Length == 1
                     ? materializedMembers[0]
                     : new IntersectionType(materializedMembers);
-                if (TypeOperations.ResolveKeyOf(new KeyOfType(normalizedIntersection)) is { } keys &&
+                if (TypeOperations.ResolveKeyOf(new KeyOfType(normalizedIntersection, this)) is { } keys &&
                     keys is not DeferredType)
                 {
                     return keys;
@@ -11684,7 +11713,7 @@ public sealed class TypeResolver
             }
         }
 
-        return new KeyOfType(target);
+        return new KeyOfType(target, this);
     }
 
     private static void CollectInferTypes(TypeSyntax type, List<InferTypeSyntax> inferTypes)
@@ -11876,7 +11905,8 @@ public sealed class TypeResolver
             switch (member)
             {
                 case PropertySignatureSyntax property:
-                    ValidateComputedPropertyName(property.Name, environment);
+                    var propertyKeyType = ValidateComputedPropertyName(property.Name, environment);
+                    var propertyIsSymbolKey = IsComputedSymbolType(propertyKeyType);
                     TsType propertyType;
                     if (property.Type is null)
                     {
@@ -11910,12 +11940,15 @@ public sealed class TypeResolver
                         declaredName,
                         property.Name.Span,
                         property.Type?.Span,
-                        Declaration: property));
+                        Declaration: property,
+                        IsSymbolKey: propertyIsSymbolKey));
                     break;
                 case MethodSignatureSyntax method:
                     ValidateComputedPropertyName(method.Name, environment);
                     if (method.AccessorKind == AccessorKind.Get)
                     {
+                        var getterKeyType = ValidateComputedPropertyName(method.Name, environment);
+                        var getterIsSymbolKey = IsComputedSymbolType(getterKeyType);
                         TsType getterType;
                         using (new DeferredAliasBoundary())
                         {
@@ -11928,7 +11961,8 @@ public sealed class TypeResolver
                             getterType,
                             method.IsOptional,
                             IsReadonly: true,
-                            Declaration: method));
+                            Declaration: method,
+                            IsSymbolKey: getterIsSymbolKey));
                         break;
                     }
 
@@ -11948,6 +11982,7 @@ public sealed class TypeResolver
                             }
                         }
                         var setterName = ResolvePropertyName(method.Name);
+                        var setterIsSymbolKey = IsComputedSymbolType(ValidateComputedPropertyName(method.Name, environment));
                         var existingPropertyIndex = -1;
                         if (properties is not null)
                         {
@@ -11966,6 +12001,7 @@ public sealed class TypeResolver
                             properties![existingPropertyIndex] = properties[existingPropertyIndex] with
                             {
                                 IsReadonly = false,
+                                IsSymbolKey = properties[existingPropertyIndex].IsSymbolKey || setterIsSymbolKey,
                             };
                         }
                         else
@@ -11976,7 +12012,8 @@ public sealed class TypeResolver
                                 setterType,
                                 method.IsOptional,
                                 IsReadonly: false,
-                                Declaration: method));
+                                Declaration: method,
+                                IsSymbolKey: setterIsSymbolKey));
                         }
 
                         break;
@@ -12012,6 +12049,7 @@ public sealed class TypeResolver
                     }
 
                     properties ??= new List<TsProperty>(members.Count);
+                    var methodIsSymbolKey = IsComputedSymbolType(ValidateComputedPropertyName(method.Name, environment));
                     AddOrMergeMemberProperty(properties, new TsProperty(
                         ResolvePropertyName(method.Name),
                         new FunctionType(
@@ -12022,7 +12060,8 @@ public sealed class TypeResolver
                             bivariantParameters: true),
                         method.IsOptional,
                         (method.Modifiers & SyntaxModifiers.Readonly) != 0,
-                        Declaration: method));
+                        Declaration: method,
+                        IsSymbolKey: methodIsSymbolKey));
                     break;
                 case IndexSignatureSyntax indexSignature:
                     var indexKeyType = ResolveType(indexSignature.KeyType, environment);
@@ -13904,21 +13943,37 @@ public sealed class TypeResolver
         return UnquotePropertyName(name.Value);
     }
 
-    private void ValidateComputedPropertyName(NameSyntax name, IReadOnlyDictionary<string, TsType> environment)
+    private TsType? ValidateComputedPropertyName(NameSyntax name, IReadOnlyDictionary<string, TsType> environment)
     {
-        if (name is not ComputedPropertyNameSyntax computed || !_checkedComputedPropertyNames.Add(computed))
+        if (name is not ComputedPropertyNameSyntax computed)
         {
-            return;
+            return null;
+        }
+
+        if (_evaluatedComputedPropertyTypes.TryGetValue(computed, out var cachedType))
+        {
+            return cachedType;
         }
 
         var expressionType = EvaluateComputedPropertyExpression(computed.Expression, environment);
+        _evaluatedComputedPropertyTypes[computed] = expressionType;
+        if (!_checkedComputedPropertyNames.Add(computed))
+        {
+            return expressionType;
+        }
+
         if (IsValidComputedPropertyNameType(expressionType, depth: 0))
         {
-            return;
+            return expressionType;
         }
 
         _diagnostics.ReportError(_source, computed.Span, 2464, DiagnosticMessages.Format(2464));
+        return expressionType;
     }
+
+    private static bool IsComputedSymbolType(TsType? expressionType) =>
+        expressionType is not null &&
+        (TypeFlagsClassifier.GetFlags(TypeRelations.Materialize(expressionType)) & TypeFlags.ESSymbolLike) != TypeFlags.None;
 
     private TsType EvaluateComputedPropertyExpression(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType> environment)
     {

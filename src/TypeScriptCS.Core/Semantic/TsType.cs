@@ -1237,7 +1237,8 @@ public sealed record TsProperty(
     TextSpan? TypeSpan = null,
     CheckFlags CheckFlags = CheckFlags.None,
     SyntaxNode? Declaration = null,
-    bool IsObjectLiteralDirectProperty = false);
+    bool IsObjectLiteralDirectProperty = false,
+    bool IsSymbolKey = false);
 
 public sealed record IndexSignatureType(
     TsType KeyType,
@@ -5392,7 +5393,7 @@ public static class TypeRelations
 
                 if (nestedBase is not null)
                 {
-                    var nestedResolved = TypeOperations.ResolveKeyOf(new KeyOfType(nestedBase));
+                    var nestedResolved = TypeOperations.ResolveKeyOf(new KeyOfType(nestedBase, keyOf.Resolver));
                     if (nestedResolved is not null)
                     {
                         return nestedResolved;
@@ -5401,7 +5402,7 @@ public static class TypeRelations
             }
             else
             {
-                var resolved = TypeOperations.ResolveKeyOf(new KeyOfType(constraintType));
+                var resolved = TypeOperations.ResolveKeyOf(new KeyOfType(constraintType, keyOf.Resolver));
                 if (resolved is not null)
                 {
                     return resolved;
@@ -5508,7 +5509,7 @@ public static class TypeRelations
         var targetBase = GetBaseConstraintOfTypeForRelation(targetTarget);
         if (targetBase is not null && !ReferenceEquals(targetBase, targetTarget))
         {
-            var baseTargetKeys = Materialize(new KeyOfType(targetBase));
+            var baseTargetKeys = Materialize(new KeyOfType(targetBase, target.Resolver));
             if (baseTargetKeys is not KeyOfType &&
                 IsAssignableTo(source, baseTargetKeys, active, out _))
             {
@@ -5599,7 +5600,7 @@ public static class TypeRelations
             var targetBase = GetBaseConstraintOfTypeForRelation(targetParameter);
             if (targetBase is not null && !ReferenceEquals(targetBase, targetParameter))
             {
-                var baseTargetKeys = Materialize(new KeyOfType(targetBase));
+                var baseTargetKeys = Materialize(new KeyOfType(targetBase, target.Resolver));
                 if (baseTargetKeys is not KeyOfType)
                 {
                     return IsAssignableTo(source, baseTargetKeys, active, out failure);

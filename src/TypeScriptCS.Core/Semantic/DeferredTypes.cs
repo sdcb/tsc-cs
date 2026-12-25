@@ -114,9 +114,11 @@ internal sealed class InferTypePlaceholder(string name, TsType? constraint = nul
     public override string DisplayName => Name;
 }
 
-internal sealed class KeyOfType(TsType target) : DeferredType
+internal sealed class KeyOfType(TsType target, TypeResolver? resolver = null) : DeferredType
 {
     public TsType Target { get; } = target;
+
+    internal TypeResolver? Resolver { get; } = resolver;
 
     public override string DisplayName => $"keyof {Target.DisplayName}";
 
@@ -125,7 +127,7 @@ internal sealed class KeyOfType(TsType target) : DeferredType
     internal override TsType Substitute(TypeRelations.TypeSubstituter substituter)
     {
         var target = substituter.Apply(Target);
-        return ReferenceEquals(target, Target) ? this : new KeyOfType(target);
+        return ReferenceEquals(target, Target) ? this : new KeyOfType(target, Resolver);
     }
 }
 
@@ -588,7 +590,7 @@ internal static class TypeOperations
         // NoInfer around the resolved key type (keyof NoInfer<T> -> NoInfer<keyof T>).
         if (keyOf.Target is NoInferType noInfer)
         {
-            var innerKeyOf = new KeyOfType(noInfer.Inner);
+            var innerKeyOf = new KeyOfType(noInfer.Inner, keyOf.Resolver);
             return NoInferType.Create(ResolveKeyOf(innerKeyOf) ?? innerKeyOf);
         }
 
@@ -625,7 +627,7 @@ internal static class TypeOperations
             var hasNumericIndexKey = false;
             foreach (var property in obj.Properties)
             {
-                keys.Add(StringLiteral(property.Name));
+                keys.Add(property.IsSymbolKey ? PrimitiveType.Symbol : StringLiteral(property.Name));
             }
 
             foreach (var signature in obj.IndexSignatures)
@@ -647,8 +649,13 @@ internal static class TypeOperations
             return keys.Count == 0 ? PrimitiveType.Never : new UnionType(keys);
         }
 
-        if (target is ArrayType)
+        if (target is ArrayType array)
         {
+            if (keyOf.Resolver?.ResolveArrayKeyOf(array) is { } arrayKeys)
+            {
+                return arrayKeys;
+            }
+
             return new UnionType([PrimitiveType.Number, StringLiteral("length")]);
         }
 
@@ -673,7 +680,7 @@ internal static class TypeOperations
             var memberKeys = new List<TsType>(union.Types.Count);
             foreach (var member in union.Types)
             {
-                var memberKeyOf = ResolveKeyOf(new KeyOfType(member));
+                var memberKeyOf = ResolveKeyOf(new KeyOfType(member, keyOf.Resolver));
                 if (memberKeyOf is null)
                 {
                     return null;
@@ -723,7 +730,7 @@ internal static class TypeOperations
             var keys = new List<TsType>();
             foreach (var member in intersection.Types)
             {
-                if (ResolveKeyOf(new KeyOfType(member)) is not { } memberKeys)
+                if (ResolveKeyOf(new KeyOfType(member, keyOf.Resolver)) is not { } memberKeys)
                 {
                     return null;
                 }
@@ -736,12 +743,12 @@ internal static class TypeOperations
 
         if (target is LiteralType literal)
         {
-            return ResolveKeyOf(new KeyOfType(literal.BaseType));
+            return ResolveKeyOf(new KeyOfType(literal.BaseType, keyOf.Resolver));
         }
 
         if (target is TemplateLiteralType)
         {
-            return ResolveKeyOf(new KeyOfType(PrimitiveType.String));
+            return ResolveKeyOf(new KeyOfType(PrimitiveType.String, keyOf.Resolver));
         }
 
         if (target is PrimitiveType { DisplayName: "string" })
