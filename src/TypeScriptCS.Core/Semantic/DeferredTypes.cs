@@ -605,7 +605,7 @@ internal static class TypeOperations
             return null;
         }
 
-        if (target is PrimitiveType { DisplayName: "unknown" })
+        if (target is PrimitiveType { DisplayName: "unknown" or "object" })
         {
             return PrimitiveType.Never;
         }

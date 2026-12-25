@@ -161,6 +161,7 @@ public sealed partial class Checker
     private readonly HashSet<int> _reportedRestrictedLexicalNames = [];
     private readonly HashSet<GetAccessorDeclarationSyntax> _checkedObjectLiteralGetters =
         new(SyntaxIdentityComparer<GetAccessorDeclarationSyntax>.Instance);
+    private ValueSymbol? _globalThisFlowSymbol;
     private readonly Dictionary<ComputedPropertyNameSyntax, TsType> _bindingComputedPropertyKeyTypes =
         new(SyntaxIdentityComparer<ComputedPropertyNameSyntax>.Instance);
     private readonly Dictionary<ValueSymbol, Dictionary<string, ValueSymbol>> _lexicalDeclarationScopes = new(ReferenceEqualityComparer.Instance);
@@ -5890,7 +5891,8 @@ public sealed partial class Checker
     private TsType ReportNonIterableSpread(ExpressionSyntax expression, TsType rawSpreadType)
     {
         var spreadType = TypeRelations.Materialize(rawSpreadType);
-        if (spreadType is ErrorType || spreadType.IsNever)
+        if (spreadType is ErrorType or DeferredType ||
+            spreadType.IsNever)
         {
             return ErrorType.Instance;
         }
@@ -10174,16 +10176,6 @@ public sealed partial class Checker
 
         var materializedParameterType = TypeRelations.Materialize(parameterType);
         var parameterIsFunction = materializedParameterType is FunctionType;
-        var hasFunctionReturnProvisional = materializedParameterType is FunctionType parameterFunctionType &&
-            hasInferentialFunction &&
-            mapping.Any(pair =>
-                contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
-                ReferenceEquals(pair.Value, provisional) &&
-                ContainsAnyTypeParameterIdentityCore(
-                    parameterFunctionType.ReturnType,
-                    identity => ReferenceEquals(identity, pair.Key),
-                    new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-                    0));
         var parameterIsDirectTypeParameter = materializedParameterType is TypeParameterType;
         var directParameterIdentity = materializedParameterType is TypeParameterType directSignatureParameter
             ? directSignatureParameter.Identity
@@ -10245,11 +10237,22 @@ public sealed partial class Checker
                 contextualReturnMapping.TryGetValue(pair.Key, out var provisional) &&
                 ReferenceEquals(pair.Value, provisional) &&
                 IsClosedContextualReturnProvisional(provisional));
+        var materializedArgumentForContext = TypeRelations.Materialize(argumentType);
+        var argumentIsCallableObject = materializedArgumentForContext is ObjectType callableArgument &&
+            callableArgument.CallSignatures.Count > 0 &&
+            callableArgument.ConstructSignatures.Count == 0 &&
+            callableArgument.Properties.Count == 0 &&
+            callableArgument.IndexSignatures.Count == 0;
+        var argumentIsConstructableObject = materializedArgumentForContext is
+            ObjectType { ConstructSignatures.Count: > 0 };
         var canReplaceOpenContextIndependentProvisional =
             argumentIsContextIndependent &&
             !argumentIsNestedCall &&
             !argumentIsTypeParameter &&
-            !IsFunctionTypedInferenceCandidate(argumentType);
+            !IsFunctionTypedInferenceCandidate(argumentType) &&
+            !argumentIsCallableObject &&
+            (!TypeOperations.ContainsUnresolved(argumentType) ||
+             argumentIsConstructableObject);
         var hasOpenContextIndependentArgumentProvisional =
             canReplaceOpenContextIndependentProvisional &&
             mapping.Any(pair =>
@@ -10270,7 +10273,7 @@ public sealed partial class Checker
             contextualReturnMapping.TryGetValue(directParameter.Identity, out var directProvisional) &&
             mapping.TryGetValue(directParameter.Identity, out var directBound) &&
             ReferenceEquals(directBound, directProvisional);
-        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional && !hasFunctionReturnProvisional)
+        if (!refineProvisionalContext && !hasFunctionTypedProvisional && !hasTypeParameterProvisional && !hasAnyTypedProvisional && !hasOpenTypeParameterUnionProvisional && !hasContextIndependentArgumentProvisional && !hasDirectContextSensitiveArgumentProvisional && !hasDirectParameterProvisional)
         {
             InferTypeArguments(parameterType, argumentType, mapping, typeParameters);
             return;
@@ -10297,7 +10300,7 @@ public sealed partial class Checker
             // the parameter signature, so fresh literal results (for example `() => "a"`)
             // stay literal. Provenance: pinned typescript-go inference.go
             // InferenceState.topLevel / getCovariantInference.
-            deferWidening: hasClosedContextIndependentArgumentProvisional || parameterIsFunction);
+            deferWidening: hasClosedContextIndependentArgumentProvisional);
         foreach (var pair in argumentMapping)
         {
             if (!mapping.ContainsKey(pair.Key))
@@ -10348,14 +10351,7 @@ public sealed partial class Checker
                 var replaceDirectParameterProvisional = hasDirectParameterProvisional &&
                     TypeRelations.Materialize(parameterType) is TypeParameterType directParameterType &&
                     ReferenceEquals(directParameterType.Identity, pair.Key);
-                var replaceFunctionReturnProvisional = hasFunctionReturnProvisional &&
-                    materializedParameterType is FunctionType functionReturnType &&
-                    ContainsAnyTypeParameterIdentityCore(
-                        functionReturnType.ReturnType,
-                        identity => ReferenceEquals(identity, pair.Key),
-                        new HashSet<TsType>(ReferenceEqualityComparer.Instance),
-                        0);
-                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional || replaceFunctionReturnProvisional)
+                if (refineProvisionalContext || replaceFunctionProvisional || replaceTypeParameterProvisional || replaceAnyProvisional || replaceOpenTypeParameterUnionProvisional || replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional || replaceDirectParameterProvisional)
                 {
                     var replacement = pair.Value;
                     if ((replaceContextIndependentArgumentProvisional || replaceDirectContextSensitiveArgumentProvisional) &&
@@ -13278,7 +13274,7 @@ public sealed partial class Checker
             PrimitiveType { IsAny: false, DisplayName: not "unknown" and not "object" } => true,
             ArrayType { IsReadonly: false } => true,
             ObjectType { Name: { } name } when BaseGenericName(name) == "Array" => true,
-            ObjectType obj when
+            ObjectType obj when TypeRelations.StrictNullChecks &&
                 obj.CallSignatures.Count == 0 &&
                 obj.ConstructSignatures.Count == 0 &&
                 obj.Properties.Count == 0 &&
@@ -13286,7 +13282,7 @@ public sealed partial class Checker
                 obj.IndexSignatures.All(signature =>
                     IsSimpleClosedConstraintType(signature.KeyType) &&
                     IsSimpleClosedConstraintType(signature.ValueType)) => true,
-            ObjectType obj when
+            ObjectType obj when TypeRelations.StrictNullChecks &&
                 obj.Name is null &&
                 obj.CallSignatures.Count == 0 &&
                 obj.ConstructSignatures.Count == 0 &&
@@ -13309,39 +13305,26 @@ public sealed partial class Checker
 
     private static bool IsSimpleClosedConstraintType(TsType rawType, int depth = 0)
     {
-        if (depth > 6)
+        if (depth > 6 || rawType is DeferredType or TypeParameterType)
         {
             return false;
         }
 
-        if (rawType is DeferredType or TypeParameterType)
-        {
-            return false;
-        }
-
-        var type = TypeRelations.Materialize(rawType);
-        return type switch
+        return TypeRelations.Materialize(rawType) switch
         {
             PrimitiveType or LiteralType or EnumType => true,
+            ObjectType { Name: "Function", GenericArguments: null or { Count: 0 } } => true,
             ObjectType obj when
-                obj.CallSignatures.Count == 0 &&
-                obj.ConstructSignatures.Count == 0 &&
-                obj.Properties.Count == 0 &&
-                obj.IndexSignatures.Count > 0 &&
-                obj.IndexSignatures.All(signature =>
-                    IsSimpleClosedConstraintType(signature.KeyType, depth + 1) &&
-                    IsSimpleClosedConstraintType(signature.ValueType, depth + 1)) => true,
-            // A named, non-generic object (such as the bundled `Function` interface) is
-            // concrete at the constraint boundary. Do not walk its recursive members here;
-            // this predicate runs in hot inference paths and must stay shallow.
-            ObjectType { Name: not null } obj =>
-                (obj.TypeArguments is null or { Count: 0 }) &&
-                (obj.GenericArguments is null or { Count: 0 }),
-            ObjectType { Name: null } obj =>
                 (obj.TypeArguments is null or { Count: 0 }) &&
                 (obj.GenericArguments is null or { Count: 0 }) &&
-                obj.Properties.Count > 0 &&
-                obj.Properties.All(property => IsSimpleClosedConstraintType(property.Type, depth + 1)),
+                obj.CallSignatures.Count == 0 &&
+                obj.ConstructSignatures.Count == 0 &&
+                (obj.Properties.Count > 0 || obj.IndexSignatures.Count > 0) &&
+                obj.IndexSignatures.All(signature =>
+                    IsSimpleClosedConstraintType(signature.KeyType, depth + 1) &&
+                    IsSimpleClosedConstraintType(signature.ValueType, depth + 1)) &&
+                obj.Properties.All(property =>
+                    IsSimpleClosedConstraintType(property.Type, depth + 1)) => true,
             UnionType union => union.Types.All(member => IsSimpleClosedConstraintType(member, depth + 1)),
             IntersectionType intersection => intersection.Types.All(member => IsSimpleClosedConstraintType(member, depth + 1)),
             ArrayType array => IsSimpleClosedConstraintType(array.ElementType, depth + 1),
@@ -18999,7 +18982,16 @@ public sealed partial class Checker
             UnwrapParentheses(access.Expression) is IdentifierExpressionSyntax { Value: "globalThis" } &&
             TryLookupValueIncludingGlobals(access.Name.Value, out var globalMember))
         {
-            return ResolveValueUse(globalMember, access.Name.Value, access.Name.Span, applyFlow: false);
+            var globalPropertyType = ResolveValueUse(globalMember, access.Name.Value, access.Name.Span, applyFlow: false);
+            if (TryGetFlowPath(access, out var globalFlowPath) &&
+                globalFlowPath.Root is not null &&
+                globalFlowPath.Property is not null &&
+                _flow.Paths.TryGetValue(globalFlowPath, out var narrowedGlobalPathType))
+            {
+                return NarrowUnionByDescendantFlowPaths(narrowedGlobalPathType, globalFlowPath);
+            }
+
+            return globalPropertyType;
         }
 
         var hasFlowPath = TryGetFlowPath(access, out var flowPath) && flowPath.Root is not null && flowPath.Property is not null;
@@ -24537,6 +24529,13 @@ public sealed partial class Checker
 
         return _values.TryGetValue(name, out symbol!);
     }
+
+    private ValueSymbol GetGlobalThisFlowSymbol() =>
+        _globalThisFlowSymbol ??= new ValueSymbol("globalThis", default)
+        {
+            Type = PrimitiveType.Any,
+            IsTypeResolved = true,
+        };
 
     private bool TryLookupValueIncludingGlobals(string name, out ValueSymbol symbol)
     {

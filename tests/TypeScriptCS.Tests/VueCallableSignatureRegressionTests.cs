@@ -83,6 +83,30 @@ public sealed class VueCallableSignatureRegressionTests
     }
 
     [Fact]
+    public void ObjectLiteralMethodBindsThisToContextualInterface()
+    {
+        const string source = """
+            type Install<Options = any[]> = Options extends unknown[]
+              ? (app: App, ...options: Options) => any
+              : (app: App, options: Options) => any;
+            type Plugin<Options = any[]> = Install<Options> & { install?: Install<Options> };
+            interface App {
+              use<Options extends unknown[]>(plugin: Plugin<Options>, ...options: Options): this;
+              use<Options>(plugin: Plugin<Options>, options: Options): this;
+              mixin(x: string): this;
+            }
+            declare let app: App;
+            const value: App = {
+              use(plugin: Plugin, ...options: any[]) { return app; },
+              mixin(x) { return app; },
+            };
+            void value;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2018"));
+    }
+
+    [Fact]
     public void TrailingExpectErrorDirectiveSuppressesFollowingLine()
     {
         const string source = """

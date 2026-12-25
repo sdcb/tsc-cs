@@ -7667,7 +7667,10 @@ public sealed partial class Checker
             case ConditionalTypeSyntax conditionalType:
                 CheckTypeGrammar(conditionalType.CheckType, environment, namespacePath);
                 CheckTypeGrammar(conditionalType.ExtendsType, environment, namespacePath);
-                CheckTypeGrammar(conditionalType.TrueType, environment, namespacePath);
+                CheckTypeGrammar(
+                    conditionalType.TrueType,
+                    _resolver.CreateConditionalTrueGrammarEnvironment(conditionalType, environment),
+                    namespacePath);
                 CheckTypeGrammar(conditionalType.FalseType, environment, namespacePath);
                 break;
             case InferTypeSyntax inferType:
@@ -7681,14 +7684,20 @@ public sealed partial class Checker
             case MappedTypeSyntax mappedType:
                 CheckReservedTypeName(mappedType.TypeParameterName, 2368);
                 CheckTypeGrammar(mappedType.Constraint, environment, namespacePath);
+                var mappedEnvironment = new Dictionary<string, TsType>(environment, StringComparer.Ordinal)
+                {
+                    [mappedType.TypeParameterName.Value] = new TypeParameterType(
+                        mappedType.TypeParameterName.Value,
+                        identity: mappedType),
+                };
                 if (mappedType.NameType is not null)
                 {
-                    CheckTypeGrammar(mappedType.NameType, environment, namespacePath);
+                    CheckTypeGrammar(mappedType.NameType, mappedEnvironment, namespacePath);
                 }
 
                 if (mappedType.Type is not null)
                 {
-                    CheckTypeGrammar(mappedType.Type, environment, namespacePath);
+                    CheckTypeGrammar(mappedType.Type, mappedEnvironment, namespacePath);
                 }
 
                 break;

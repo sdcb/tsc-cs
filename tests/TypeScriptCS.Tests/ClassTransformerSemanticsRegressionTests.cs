@@ -177,6 +177,23 @@ public sealed class ClassTransformerSemanticsRegressionTests
             diagnostic.Message);
     }
 
+    [Fact]
+    public void GenericOverloadSelfCallAcceptsTypeParameterArrayUnionWithoutStrictNullChecks()
+    {
+        const string source = """
+            class Transformer {
+              instanceToPlain<T extends Record<string, any>>(object: T): number;
+              instanceToPlain<T extends Record<string, any>>(object: T[]): number[];
+              instanceToPlain<T>(object: T | T[]): number | number[] {
+                return this.instanceToPlain(object);
+              }
+            }
+            void Transformer;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2018", strict: false));
+    }
+
     private static IReadOnlyList<Diagnostic> CompileCheck(string source)
     {
         var config = JsonSerializer.Serialize(new Dictionary<string, object?>

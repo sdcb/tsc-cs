@@ -41,6 +41,19 @@ public sealed class KeyOfArrayRegressionTests
     }
 
     [Fact]
+    public void KeyOfNonPrimitiveObjectIsNever()
+    {
+        const string source = """
+            type ObjectKeys = keyof object;
+            declare const keys: ObjectKeys;
+            const neverValue: never = keys;
+            void neverValue;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022", strict: true));
+    }
+
+    [Fact]
     public void KeyOfArrayUsesSymbolTypeForComputedInterfaceMembers()
     {
         const string source = """

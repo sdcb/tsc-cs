@@ -121,6 +121,20 @@ public sealed class V5ParameterAndClassGrammarRegressionTests
     }
 
     [Fact]
+    public void AcceptsRestParameterNarrowedInConditionalTrueBranch()
+    {
+        var diagnostics = CompileCheck("""
+            type F<Options = any[]> = Options extends unknown[]
+              ? (app: object, ...options: Options) => any
+              : (app: object, options: Options) => any;
+            declare const f: F<[string, number]>;
+            f({}, 'x', 1);
+            """, strict: true);
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
     public void ReportsNullishRestParametersUnderStrictNullChecks()
     {
         var diagnostics = CompileCheck("""

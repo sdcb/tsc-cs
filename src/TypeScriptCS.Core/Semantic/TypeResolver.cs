@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using TypeScriptCS.Diagnostics;
+using TypeScriptCS.Project;
 using TypeScriptCS.Syntax;
 using TypeScriptCS.Text;
 using TypeScriptCS.StringUtil;
@@ -2936,7 +2937,7 @@ public sealed class TypeResolver
             KeywordTypeSyntax keyword => ResolveKeywordType(keyword.Kind),
             LiteralTypeSyntax literal => ResolveLiteralType(literal.Literal),
             TypeReferenceSyntax reference => ResolveTypeReference(reference, environment),
-            ArrayTypeSyntax array => new ArrayType(ResolveType(array.ElementType, environment), array.IsReadonly),
+            ArrayTypeSyntax array => CreateArrayType(ResolveType(array.ElementType, environment), array.IsReadonly),
             TupleTypeSyntax tuple => ResolveTupleType(tuple, environment, tuple.IsReadonly),
             UnionTypeSyntax union => ResolveUnionType(union, environment),
             IntersectionTypeSyntax intersection => ResolveIntersectionType(intersection, environment),
@@ -2949,7 +2950,7 @@ public sealed class TypeResolver
             KeyOfTypeSyntax keyOf => ResolveKeyOfType(ResolveType(keyOf.Type, environment)),
             InferTypeSyntax infer => ResolveInferType(infer, environment),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: ArrayTypeSyntax array } =>
-                new ArrayType(ResolveType(array.ElementType, environment), isReadonly: true),
+                CreateArrayType(ResolveType(array.ElementType, environment), isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: TupleTypeSyntax tuple } =>
                 ResolveTupleType(tuple, environment, isReadonly: true),
             TypeOperatorSyntax { OperatorToken: SyntaxKind.ReadonlyKeyword, Type: var operand } => ResolveReadonlyType(ResolveType(operand, environment)),
@@ -5320,6 +5321,72 @@ public sealed class TypeResolver
                 property.IsOptional,
                 arrayType.IsReadonly || property.IsReadonly);
         }
+    }
+
+    private ArrayType CreateArrayType(TsType elementType, bool isReadonly = false) =>
+        new(elementType, isReadonly)
+        {
+            MissingMemberSummaryCount = GetArrayMissingMemberSummaryCount(_libraries?.Options),
+        };
+
+    private static int GetArrayMissingMemberSummaryCount(CompilerOptions? options)
+    {
+        if (options is null)
+        {
+            return 25;
+        }
+
+        var year = options.Lib.Count == 0
+            ? options.TargetVersion
+            : options.Lib.Max(static lib => GetLibVersion(lib));
+        return year switch
+        {
+            <= 5 => 16,
+            <= 2015 => 25,
+            <= 2018 => 26,
+            <= 2021 => 28,
+            <= 2022 => 29,
+            _ => 35,
+        };
+    }
+
+    private static int GetLibVersion(string lib)
+    {
+        var normalized = lib.Trim().ToLowerInvariant();
+        if (normalized.StartsWith("lib.", StringComparison.Ordinal))
+        {
+            normalized = normalized[4..];
+        }
+
+        if (normalized.EndsWith(".d.ts", StringComparison.Ordinal))
+        {
+            normalized = normalized[..^5];
+        }
+
+        if (normalized.StartsWith("esnext", StringComparison.Ordinal))
+        {
+            return 9999;
+        }
+
+        if (normalized.StartsWith("es6", StringComparison.Ordinal))
+        {
+            return 2015;
+        }
+
+        if (normalized.StartsWith("es5", StringComparison.Ordinal))
+        {
+            return 5;
+        }
+
+        if (normalized.StartsWith("es", StringComparison.Ordinal) &&
+            normalized.Length >= 6 &&
+            int.TryParse(normalized.AsSpan(2, 4), out var year))
+        {
+            return year;
+        }
+
+        // DOM/webworker libraries reference ES5, so they inherit the ES5 array shape.
+        return 5;
     }
 
     private InterfaceSymbol? FindArrayInterface(ArrayType arrayType)
@@ -8255,7 +8322,7 @@ public sealed class TypeResolver
                 return ErrorType.Instance;
             }
 
-            return new ArrayType(arguments[0], isReadonly: name == "ReadonlyArray");
+            return CreateArrayType(arguments[0], isReadonly: name == "ReadonlyArray");
         }
 
         // `Readonly<number[]>` and `Readonly<[number]>` are the readonly array/tuple
@@ -8265,7 +8332,7 @@ public sealed class TypeResolver
         {
             return arguments[0] switch
             {
-                ArrayType array => new ArrayType(array.ElementType, isReadonly: true),
+                ArrayType array => CreateArrayType(array.ElementType, isReadonly: true),
                 TupleType tuple => tuple.WithReadonly(isReadonly: true),
                 _ => arguments[0],
             };
@@ -11690,6 +11757,32 @@ public sealed class TypeResolver
             : values;
     }
 
+    internal IReadOnlyDictionary<string, TsType> CreateConditionalTrueGrammarEnvironment(
+        ConditionalTypeSyntax conditional,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var checkType = UnwrapParenthesizedType(conditional.CheckType);
+        if (checkType is TupleTypeSyntax { Elements.Count: 1 } checkTuple)
+        {
+            checkType = UnwrapParenthesizedType(checkTuple.Elements[0]);
+        }
+
+        // Only a naked check type can narrow an outer type parameter in the true branch.
+        // Avoid resolving the extends clause for computed checks such as T[K], where mapped
+        // parameters are intentionally absent from the grammar environment.
+        if (checkType is not TypeReferenceSyntax { TypeArguments.Count: 0 })
+        {
+            return environment;
+        }
+
+        var extendsType = ResolveTypeForGrammarCheck(conditional.ExtendsType, environment);
+        return CreateConditionalTrueDiagnosticEnvironment(
+            conditional,
+            environment,
+            environment,
+            extendsType);
+    }
+
     private static bool IsSymbolicNarrowableBinding(TsType type) => type switch
     {
         TypeParameterType or InferTypePlaceholder => true,
@@ -12777,7 +12870,6 @@ public sealed class TypeResolver
         {
             value = localValue;
         }
-
         if (value is null)
         {
             return null;

@@ -44,4 +44,26 @@ public sealed class TypePredicateGenericFunctionNarrowingRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2022", strict: true));
     }
+
+    [Fact]
+    public void TypePredicateOnLaterParameterDoesNotNarrowFirstArgument()
+    {
+        const string source = """
+            const hasOwnProperty = Object.prototype.hasOwnProperty;
+            const hasOwn = (val: object, key: string | symbol): key is keyof typeof val =>
+              hasOwnProperty.call(val, key);
+            declare const tag: unique symbol;
+            type Raw<T> = T & { readonly [tag]?: true };
+            declare function define(value: object, key: unknown, flag: boolean): void;
+            function markRaw<T extends object>(value: T): Raw<T> {
+              if (!hasOwn(value, '__v_skip') && Object.isExtensible(value)) {
+                define(value, '__v_skip', true);
+              }
+              return value;
+            }
+            void markRaw;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2018", strict: true));
+    }
 }

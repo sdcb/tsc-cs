@@ -70,6 +70,75 @@ public sealed class React19JsxNamespaceRegressionTests
             string.Join(Environment.NewLine, result.Diagnostics.Select(static diagnostic => diagnostic.Message)));
     }
 
+    [Fact]
+    public void GlobalJsxNamespaceDoesNotRemapModuleLocalNativeMouseEvent()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2018",
+                "lib": ["es2018", "dom"],
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "jsx": "react",
+                "esModuleInterop": true,
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": false,
+                "types": []
+              },
+              "files": ["index.tsx", "react.d.ts"]
+            }
+            """,
+            ("react.d.ts", """
+                type NativeMouseEvent = MouseEvent;
+                export = React;
+                export as namespace React;
+                declare namespace React {
+                  const createElement: any;
+                  interface MouseEvent<T = Element, E = NativeMouseEvent> {
+                    currentTarget: T;
+                    nativeEvent: E;
+                  }
+                  type MouseEventHandler<T = Element> = (event: MouseEvent<T>) => void;
+                  interface ButtonHTMLAttributes<T> {
+                    onClick?: MouseEventHandler<T>;
+                  }
+                  interface DetailedHTMLProps<E, T> extends E { ref?: T }
+                }
+                declare global {
+                  namespace JSX {
+                    interface Element {}
+                    interface ElementChildrenAttribute { children: {} }
+                    interface IntrinsicElements {
+                      button: React.DetailedHTMLProps<
+                        React.ButtonHTMLAttributes<HTMLButtonElement>,
+                        HTMLButtonElement
+                      >;
+                    }
+                  }
+                }
+                """),
+            ("index.tsx", """
+                import React from './react';
+
+                interface Action {
+                  onClick: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void;
+                }
+                declare const action: Action;
+                const view = <button onClick={(event) => action.onClick(event)} />;
+                void view;
+                """));
+
+        var result = TypeScriptCS.Compilation.Compiler.CompileProject(
+            TypeScriptCS.Project.ProjectLoader.Load(project.Directory),
+            emit: false);
+        Assert.False(
+            result.HasErrors,
+            string.Join(Environment.NewLine, result.Diagnostics.Select(static diagnostic => diagnostic.Message)));
+    }
+
     private sealed class TemporaryProject(string directory) : IDisposable
     {
         public string Directory { get; } = directory;

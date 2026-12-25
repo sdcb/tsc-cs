@@ -151,6 +151,8 @@ public sealed class ArrayType(TsType elementType, bool isReadonly = false) : TsT
 
     public bool IsReadonly { get; } = isReadonly;
 
+    internal int MissingMemberSummaryCount { get; init; } = 25;
+
     public override bool IsObjectLike => true;
 
     public override string DisplayName
@@ -3385,6 +3387,21 @@ public static class TypeRelations
             }
         }
 
+        // `object` is a non-primitive structured type with no known properties. Upstream only
+        // performs the weak-type common-property check when the source itself has properties
+        // (or call/construct signatures), so `object` (and `T extends object` through its
+        // constraint) satisfies a weak target that has only optional properties.
+        if (source is PrimitiveType { DisplayName: "object" } &&
+            target is ObjectType weakTarget &&
+            weakTarget.Properties.Count > 0 &&
+            weakTarget.IndexSignatures.Count == 0 &&
+            weakTarget.CallSignatures.Count == 0 &&
+            weakTarget.ConstructSignatures.Count == 0 &&
+            weakTarget.Properties.All(static property => property.IsOptional))
+        {
+            return true;
+        }
+
         if (source is KeyOfType sourceKeyOfBeforeUnion)
         {
             return RelateKeyOfSource(sourceKeyOfBeforeUnion, target, active, out failure);
@@ -3921,6 +3938,26 @@ public static class TypeRelations
                 return true;
             }
 
+            if (target is IntersectionType parameterTargetIntersection &&
+                parameterTargetIntersection.Types.Any(type =>
+                    type is TypeParameterType { Identity: var identity } &&
+                    ReferenceEquals(identity, sourceParameter.Identity)))
+            {
+                foreach (var constituent in parameterTargetIntersection.Types)
+                {
+                    if (!IsAssignableTo(sourceParameter, constituent, active, out var constituentFailure))
+                    {
+                        failure = WrapIntersectionFailure(
+                            source,
+                            target,
+                            constituentFailure ?? Mismatch(source, target));
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
             if (sourceParameter.ActualConstraint is not null)
             {
                 if (AreStructurallyEquivalent(sourceParameter.ActualConstraint, target))
@@ -4437,8 +4474,9 @@ public static class TypeRelations
 
                 if (!arrayTarget.IsReadonly && sourceObject.ConstructSignatures.Count == 0 && sourceObject.CallSignatures.Count == 0)
                 {
+                    var remainingMembers = arrayTarget.MissingMemberSummaryCount;
                     failure = RelationFailure.Simple(
-                        $"Type '{source.DisplayName}' is missing the following properties from type '{arrayTarget.DisplayName}': length, pop, push, concat, and 26 more.",
+                        $"Type '{source.DisplayName}' is missing the following properties from type '{arrayTarget.DisplayName}': length, pop, push, concat, and {remainingMembers} more.",
                         2740);
                     return false;
                 }
@@ -7050,7 +7088,7 @@ public static class TypeRelations
                         ? HasThisOutsideIndexedAccessInTypes(genericArguments, active, depth)
                         : obj.TypeArguments is { Count: > 0 } typeArguments
                             ? HasThisOutsideIndexedAccessInValues(typeArguments.Values, active, depth)
-                            : obj.Name is null &&
+                            : (obj.Name is null || obj.IsSyntheticOverloadHolder) &&
                                 (HasThisOutsideIndexedAccessInProperties(obj.Properties, active, depth) ||
                                  HasThisOutsideIndexedAccessInIndexSignatures(obj.IndexSignatures, active, depth) ||
                                  HasThisOutsideIndexedAccessInCallSignatures(obj.CallSignatures, active, depth) ||

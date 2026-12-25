@@ -6178,6 +6178,14 @@ public sealed partial class Checker
                         var contextualMethodType = contextualMethodProperty is not null
                             ? FindContextualMethodFunctionType(contextualMethodProperty.Type, method)
                             : null;
+                        if (contextualMethodType is not null && context is not null)
+                        {
+                            // The object literal's contextual interface is the receiver for
+                            // polymorphic `this` in a method signature such as `use(): this`.
+                            contextualMethodType = (FunctionType)TypeRelations.SubstituteThis(
+                                contextualMethodType,
+                                context);
+                        }
                         var methodEnvironment = _resolver.CreateTypeArgumentMap(method.TypeParameters, CurrentTypeEnvironment);
                         var runtimeMethodParameters = TypeResolver.GetRuntimeParameters(method.Parameters);
                         var methodValueBindings = TypeResolver.CreateTypeQueryBindings();
@@ -6235,6 +6243,12 @@ public sealed partial class Checker
                             if (contextualMethodProperty is not null)
                             {
                                 var contextualValidationType = GetAssignablePropertyType(contextualMethodProperty);
+                                if (context is not null)
+                                {
+                                    contextualValidationType = TypeRelations.SubstituteThis(
+                                        contextualValidationType,
+                                        context);
+                                }
                                 if (!TypeRelations.IsAssignableTo(methodFunctionType, contextualValidationType))
                                 {
                                     if (effectiveReportMemberErrors)

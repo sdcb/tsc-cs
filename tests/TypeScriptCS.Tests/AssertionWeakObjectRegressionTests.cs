@@ -52,5 +52,29 @@ public sealed class AssertionWeakObjectRegressionTests
 
         Assert.Contains(diagnostic.Code, new[] { 2322, 2559 });
     }
+
+    [Fact]
+    public void ObjectKeywordSatisfiesWeakOptionalComputedPropertyTargets()
+    {
+        const string source = """
+            enum Flags {
+              A = '__a',
+              B = '__b',
+            }
+            interface Target {
+              [Flags.A]?: boolean;
+              [Flags.B]?: string;
+            }
+            declare const value: object;
+            const direct: Target = value;
+            function fromGeneric<T extends object>(generic: T): Target {
+              return generic;
+            }
+            void direct;
+            void fromGeneric;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source, target: "es2018"));
+    }
 }
 

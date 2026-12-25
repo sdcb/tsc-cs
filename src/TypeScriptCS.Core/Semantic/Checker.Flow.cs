@@ -4000,6 +4000,22 @@ public sealed partial class Checker
             return;
         }
 
+        if (ReferenceEquals(path.Root, _globalThisFlowSymbol))
+        {
+            TsType globalPathType;
+            if (!state.Paths.TryGetValue(path, out globalPathType))
+            {
+                globalPathType = GetGlobalThisPathTypeForNarrowing(propertyPath, out var globalPathExists);
+                if (!globalPathExists)
+                {
+                    return;
+                }
+            }
+
+            state.Paths.SetNarrowed(path, narrow(globalPathType));
+            return;
+        }
+
         var rootType = state.Narrowed.TryGetValue(path.Root, out var narrowedRoot) ? narrowedRoot : path.Root.Type;
         var effectiveRootType = TypeRelations.Materialize(rootType);
         if (effectiveRootType is TypeParameterType { Constraint: not null } parameterRoot)
@@ -4226,6 +4242,44 @@ public sealed partial class Checker
         }
 
         state.Paths.SetNarrowed(path, nextPathType);
+    }
+
+    private TsType GetGlobalThisPathTypeForNarrowing(string propertyPath, out bool exists)
+    {
+        var segments = propertyPath.Split(FlowPathSeparator);
+        var name = DecodeFlowPathProperty(segments[0]);
+        ValueSymbol? symbol = null;
+        if (!TryLookupValueIncludingGlobals(name, out symbol) &&
+            _module?.Syntax.IsExternalModule != true &&
+            !_values.TryGetValue(name, out symbol))
+        {
+            symbol = null;
+        }
+
+        if (symbol is null)
+        {
+            exists = false;
+            return PrimitiveType.Undefined;
+        }
+
+        if (!symbol.IsTypeResolved)
+        {
+            ResolveValueSymbolType(symbol, topLevel: false);
+        }
+
+        var current = symbol.Type;
+        for (var i = 1; i < segments.Length; i++)
+        {
+            current = GetFlowPathSegmentTypeForNarrowing(current, segments[i], out var segmentExists);
+            if (!segmentExists)
+            {
+                exists = false;
+                return PrimitiveType.Undefined;
+            }
+        }
+
+        exists = true;
+        return current;
     }
 
     private void PropagateNarrowedThisProperties(FlowState state, ValueSymbol root, TsType narrowedType)
@@ -5167,7 +5221,7 @@ public sealed partial class Checker
         switch (type)
         {
             case ObjectType obj:
-                var property = obj.Properties.FirstOrDefault(item => item.Name == propertyName);
+                var property = obj.GetProperty(propertyName);
                 if (property is not null)
                 {
                     exists = true;
@@ -5713,12 +5767,22 @@ public sealed partial class Checker
         }
         else
         {
-            if (call.Arguments.Count == 0)
+            var parameterIndex = -1;
+            for (var i = 0; i < function.Parameters.Count; i++)
+            {
+                if (function.Parameters[i].Name == predicate.ParameterName)
+                {
+                    parameterIndex = i;
+                    break;
+                }
+            }
+
+            if (parameterIndex < 0 || parameterIndex >= call.Arguments.Count)
             {
                 return false;
             }
 
-            argument = call.Arguments[0];
+            argument = call.Arguments[parameterIndex];
         }
 
         var asserted = predicate.AssertedType;
@@ -7390,6 +7454,12 @@ public sealed partial class Checker
             else if (expression is ThisExpressionSyntax)
             {
                 root = TryGetThisFlowSymbol();
+            }
+            else if (expression is IdentifierExpressionSyntax { Value: "globalThis" } &&
+                     properties.Count > 0 &&
+                     !TryLookupValue("globalThis", out _))
+            {
+                root = GetGlobalThisFlowSymbol();
             }
 
             if (root is not null)
