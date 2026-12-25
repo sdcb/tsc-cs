@@ -262,7 +262,7 @@ CoreCLR and Native AOT timings are never mixed.
 | Gate | Result |
 | --- | --- |
 | `dotnet build TypeScriptCS.slnx -c Release -warnaserror` | 0 warnings / 0 errors |
-| `dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s` | **2,122 passed / 0 failed / 0 skipped**, 17 s |
+| `dotnet test TypeScriptCS.slnx -c Release --blame-hang-timeout 30s` | **2,122 passed / 0 failed / 0 skipped**, 17-22 s |
 | Clean detached checkout build + test (`73f5ca6`) | **2,122 passed / 0 failed / 0 skipped**; clean-built AOT repeated curated gate **PASS** and held-out v1-v8 **635 configurations / 522 executed / 0 candidate mismatches** |
 | Conformance runner self-checks | 30/30 passed |
 | Curated gate | **PASS** — 179 passed / 27 retained oracle-baseline / 3 skipped; candidate regressions 0, new skips 0, missing expected 0, integrity failures 0 |
