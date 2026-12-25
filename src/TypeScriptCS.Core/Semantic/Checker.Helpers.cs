@@ -173,6 +173,17 @@ public sealed partial class Checker
 
     private void ReportMissingProperty(TextSpan nameSpan, string propertyName, TsType containingType)
     {
+        if (TypeRelations.Materialize(containingType) is ReducedIntersectionNeverType reduced)
+        {
+            var message = DiagnosticMessages.Format(2339, propertyName, PrimitiveType.Never.DisplayName) +
+                "\n  " + DiagnosticMessages.Format(
+                    18031,
+                    reduced.Intersection.DisplayName,
+                    reduced.ConflictingPropertyName);
+            Report(nameSpan, 2339, message);
+            return;
+        }
+
         var suggestedLib = GetSuggestedLibForNonExistentProperty(containingType, propertyName);
         if (suggestedLib is not null)
         {
@@ -1037,7 +1048,7 @@ public sealed partial class Checker
 
     private static TsType CreateCollapsedUnion(IEnumerable<TsType> members)
     {
-        var union = new UnionType(members);
+        var union = new UnionType(members.Select(CanonicalizeReducedNever));
         return union.Types.Count == 1 ? union.Types[0] : union;
     }
 
@@ -3576,7 +3587,7 @@ public sealed partial class Checker
             foreach (var member in union.Types)
             {
                 var narrowedMember = NarrowTypeForTypeofWithIntrinsicFunction(member, kind, keep);
-                if (narrowedMember is not PrimitiveType { IsNever: true })
+                if (!narrowedMember.IsNever)
                 {
                     kept.Add(narrowedMember);
                 }
@@ -3593,8 +3604,8 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowedConstraint = NarrowTypeForTypeofWithIntrinsicFunction(parameter.Constraint, kind, keep);
-            return narrowedConstraint is PrimitiveType { IsNever: true }
-                ? PrimitiveType.Never
+            return narrowedConstraint.IsNever
+                ? narrowedConstraint
                 : parameter.Narrow(narrowedConstraint);
         }
 
@@ -3634,7 +3645,7 @@ public sealed partial class Checker
         }
 
         if (state.Paths.TryGetValue(path, out var narrowedPath) &&
-            TypeRelations.Materialize(narrowedPath) is PrimitiveType { IsNever: true })
+            TypeRelations.Materialize(narrowedPath).IsNever)
         {
             SetFlowType(state, path.Root, PrimitiveType.Never);
         }
@@ -7358,7 +7369,7 @@ public sealed partial class Checker
             };
         }
 
-        if (source is PrimitiveType { IsNever: true })
+        if (source.IsNever)
         {
             return new ObjectType(null);
         }

@@ -230,7 +230,7 @@ public sealed partial class Checker
     private static TsType CreateFinalEvolvingArrayType(TsType rawElementType)
     {
         var elementType = TypeRelations.Materialize(rawElementType);
-        if (elementType is PrimitiveType { IsNever: true })
+        if (elementType.IsNever)
         {
             return new ArrayType(PrimitiveType.Any);
         }
@@ -247,12 +247,12 @@ public sealed partial class Checker
     {
         var left = TypeRelations.Materialize(rawLeft);
         var right = TypeRelations.Materialize(rawRight);
-        if (left is PrimitiveType { IsNever: true })
+        if (left.IsNever)
         {
             return right;
         }
 
-        if (right is PrimitiveType { IsNever: true } || FlowTypesMatch(left, right))
+        if (right.IsNever || FlowTypesMatch(left, right))
         {
             return left;
         }
@@ -273,7 +273,7 @@ public sealed partial class Checker
         }
 
         var newElementType = TypeRelations.Materialize(rawNewElementType);
-        if (newElementType is ErrorType or PrimitiveType { IsNever: true })
+        if (newElementType is ErrorType || newElementType.IsNever)
         {
             return;
         }
@@ -1164,6 +1164,23 @@ public sealed partial class Checker
             var hasLeft = merged.Narrowed.TryGetValue(symbol, out var leftType);
             var hasRight = other.Narrowed.TryGetValue(symbol, out var rightType);
             if (hasLeft && hasRight &&
+                leftType is ReducedIntersectionNeverType && ReferenceEquals(leftType, rightType))
+            {
+                merged.Narrowed[symbol] = leftType;
+                continue;
+            }
+
+            if (hasLeft)
+            {
+                leftType = CanonicalizeReducedNever(leftType!);
+            }
+
+            if (hasRight)
+            {
+                rightType = CanonicalizeReducedNever(rightType!);
+            }
+
+            if (hasLeft && hasRight &&
                 (leftType is EvolvingArrayFlowType || rightType is EvolvingArrayFlowType))
             {
                 if (leftType is EvolvingArrayFlowType leftEvolving &&
@@ -1293,6 +1310,13 @@ public sealed partial class Checker
             }
 
             var leftPathType = merged.Paths[path];
+            if (leftPathType is ReducedIntersectionNeverType && ReferenceEquals(leftPathType, rightPathType))
+            {
+                continue;
+            }
+
+            leftPathType = CanonicalizeReducedNever(leftPathType);
+            rightPathType = CanonicalizeReducedNever(rightPathType);
             if (FlowTypesMatch(leftPathType, rightPathType))
             {
                 continue;
@@ -1381,11 +1405,17 @@ public sealed partial class Checker
 
     private TsType GetFlowType(ValueSymbol symbol)
     {
-        var type = GetFlowType(_flow, symbol);
+        var type = GetFlowTypeCore(_flow, symbol);
         return type is EvolvingArrayFlowType ? TypeRelations.Materialize(type) : type;
     }
 
     private TsType GetFlowType(FlowState state, ValueSymbol symbol)
+    {
+        var type = GetFlowTypeCore(state, symbol);
+        return type is ReducedIntersectionNeverType ? PrimitiveType.Never : type;
+    }
+
+    private TsType GetFlowTypeCore(FlowState state, ValueSymbol symbol)
     {
         ActivateFlowChecker();
         state.Owner ??= this;
@@ -1441,7 +1471,7 @@ public sealed partial class Checker
         {
             if (!ReferenceEquals(pair.Key.Root, symbol) ||
                 pair.Key.Property is not { Length: > 0 } propertyPath ||
-                TypeRelations.Materialize(pair.Value) is not PrimitiveType { IsNever: true })
+                !TypeRelations.Materialize(pair.Value).IsNever)
             {
                 continue;
             }
@@ -1483,7 +1513,7 @@ public sealed partial class Checker
             type = TypeRelations.Materialize(type);
         }
 
-        if (type is PrimitiveType { IsNever: true })
+        if (type.IsNever)
         {
             state.Narrowed[symbol] = type;
             return;
@@ -2855,7 +2885,7 @@ public sealed partial class Checker
             return type;
         }
 
-        if (type is PrimitiveType { DisplayName: "never" })
+        if (type.IsNever)
         {
             return type;
         }
@@ -2942,9 +2972,9 @@ public sealed partial class Checker
             if (parameter.Constraint is not null)
             {
                 var narrowedConstraint = NarrowTypeForInstanceof(parameter.Constraint, instanceType, whenTrue);
-                if (narrowedConstraint is PrimitiveType { IsNever: true })
+                if (narrowedConstraint.IsNever)
                 {
-                    return PrimitiveType.Never;
+                    return narrowedConstraint;
                 }
 
                 return FlowTypesMatch(narrowedConstraint, parameter.Constraint)
@@ -2973,15 +3003,40 @@ public sealed partial class Checker
     {
         var intersection = IntersectFlowTypes(left, right);
         if (intersection is IntersectionType normalized &&
-            HasConflictingRequiredProperty(normalized))
+            TryGetConflictingRequiredProperty(normalized, out var conflictingPropertyName))
         {
-            return PrimitiveType.Never;
+            return new ReducedIntersectionNeverType(normalized, conflictingPropertyName);
         }
 
         return intersection;
     }
 
-    private static bool HasConflictingRequiredProperty(IntersectionType intersection)
+    /// <summary>
+    /// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+    /// internal/checker/checker.go getReducedType / isDiscriminantWithNeverType /
+    /// elaborateNeverIntersection. Carries the unreduced intersection and conflicting property
+    /// when an instanceof intersection has to behave as <c>never</c>, while keeping all existing
+    /// IsNever flow and relation behavior.
+    /// </summary>
+    private sealed class ReducedIntersectionNeverType(
+        IntersectionType intersection,
+        string conflictingPropertyName) : TsType
+    {
+        public IntersectionType Intersection { get; } = intersection;
+
+        public string ConflictingPropertyName { get; } = conflictingPropertyName;
+
+        public override string DisplayName => PrimitiveType.Never.DisplayName;
+
+        public override bool IsNever => true;
+    }
+
+    private static TsType CanonicalizeReducedNever(TsType type) =>
+        type is ReducedIntersectionNeverType ? PrimitiveType.Never : type;
+
+    private static bool TryGetConflictingRequiredProperty(
+        IntersectionType intersection,
+        out string conflictingPropertyName)
     {
         var constituents = intersection.Types
             .Select(TypeRelations.Materialize)
@@ -3004,12 +3059,14 @@ public sealed partial class Checker
                         !other.IsOptional &&
                         AreDisjointFlowPropertyTypes(property.Type, other.Type))
                     {
+                        conflictingPropertyName = property.Name;
                         return true;
                     }
                 }
             }
         }
 
+        conflictingPropertyName = string.Empty;
         return false;
     }
 
@@ -3237,12 +3294,24 @@ public sealed partial class Checker
     private static bool IsGlobalObjectOrFunctionInstance(TsType type) =>
         TypeRelations.Materialize(type) is ObjectType { Name: "Object" or "Function" };
 
-    private static TsType CombineFlowTypes(IReadOnlyList<TsType> types) => types.Count switch
+    private static TsType CombineFlowTypes(IReadOnlyList<TsType> types)
     {
-        0 => PrimitiveType.Never,
-        1 => types[0],
-        _ => new UnionType(types),
-    };
+        if (types.Count == 1)
+        {
+            return types[0];
+        }
+
+        var nonNever = types
+            .Where(static type => !type.IsNever)
+            .Select(CanonicalizeReducedNever)
+            .ToArray();
+        return nonNever.Length switch
+        {
+            0 => PrimitiveType.Never,
+            1 => nonNever[0],
+            _ => new UnionType(nonNever),
+        };
+    }
 
     private void ApplySwitchCaseNarrowing(FlowState state, ExpressionSyntax discriminant, TsType caseValue, bool equal)
     {
@@ -3617,7 +3686,7 @@ public sealed partial class Checker
                         ? IntersectNarrowedPathTypes(PrimitiveType.Undefined, previousPathType!)
                         : PrimitiveType.Undefined;
                     var missingNarrowed = narrow(currentMissingType);
-                    if (missingNarrowed is not PrimitiveType { IsNever: true })
+                    if (!missingNarrowed.IsNever)
                     {
                         kept.Add(constituent);
                         narrowedPaths.Add(missingNarrowed);
@@ -3635,7 +3704,7 @@ public sealed partial class Checker
                     ? IntersectNarrowedPathTypes(propertyType, previousPathType!)
                     : propertyType;
                 var narrowedProperty = narrow(currentPropertyType);
-                if (narrowedProperty is not PrimitiveType { IsNever: true })
+                if (!narrowedProperty.IsNever)
                 {
                     kept.Add(constituent);
                     narrowedPaths.Add(narrowedProperty);
@@ -3710,12 +3779,12 @@ public sealed partial class Checker
         }
 
         var nextPathType = narrow(currentPathType);
-        if (nextPathType is PrimitiveType { IsNever: true } && rootType is PrimitiveType { IsAny: true })
+        if (nextPathType.IsNever && rootType is PrimitiveType { IsAny: true })
         {
             return;
         }
 
-        if (nextPathType is PrimitiveType { IsNever: true } &&
+        if (nextPathType.IsNever &&
             state.Narrowed.ContainsKey(path.Root) &&
             state.UnionFilteredPaths.Contains(path))
         {
@@ -3744,7 +3813,7 @@ public sealed partial class Checker
         var kept = new List<TsType>();
         foreach (var filterMember in FlattenUnionMembers(rawFilterType))
         {
-            if (filterMember is PrimitiveType { IsNever: true })
+            if (filterMember.IsNever)
             {
                 continue;
             }
@@ -4703,8 +4772,8 @@ public sealed partial class Checker
         if (type is TypeParameterType { Constraint: not null } constrained)
         {
             var narrowedConstraint = NarrowTypeForIn(constrained.Constraint, propertyName, whenTrue);
-            return narrowedConstraint is PrimitiveType { IsNever: true }
-                ? PrimitiveType.Never
+            return narrowedConstraint.IsNever
+                ? narrowedConstraint
                 : constrained.Narrow(narrowedConstraint);
         }
 
@@ -4721,7 +4790,7 @@ public sealed partial class Checker
                 .Select(member => (
                     Member: member,
                     Narrowed: NarrowTypeForIn(member, propertyName, whenTrue, allowUnknownPropertyIntersection: false)))
-                .Where(pair => pair.Narrowed is not PrimitiveType { IsNever: true })
+                .Where(static pair => !pair.Narrowed.IsNever)
                 .Select(static pair => pair.Narrowed)
                 .ToArray();
             return kept.Length == 0 ? PrimitiveType.Never : kept.Length == 1 ? kept[0] : new UnionType(kept);
@@ -5628,6 +5697,11 @@ public sealed partial class Checker
             return type;
         }
 
+        if (type.IsNever)
+        {
+            return type;
+        }
+
         if (type is PrimitiveType { DisplayName: "unknown" })
         {
             if (!keep)
@@ -5656,7 +5730,7 @@ public sealed partial class Checker
         {
             var kept = union.Types
                 .Select(member => NarrowTypeForTypeof(member, kind, keep))
-                .Where(static member => member is not PrimitiveType { IsNever: true })
+                .Where(static member => !member.IsNever)
                 .ToArray();
             return kept.Length switch
             {
@@ -5671,7 +5745,7 @@ public sealed partial class Checker
             if (parameter.Constraint is not null)
             {
                 var narrowed = NarrowTypeForTypeof(parameter.Constraint, kind, keep);
-                return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
+                return narrowed.IsNever ? narrowed : parameter.Narrow(narrowed);
             }
 
             if (!keep)
@@ -5751,6 +5825,11 @@ public sealed partial class Checker
             return type;
         }
 
+        if (type.IsNever)
+        {
+            return type;
+        }
+
         // Provenance: pinned typescript-go internal/checker/checker.go getDefinitelyFalsyPartOfType
         // and TypeFacts boolean narrowing; truthiness narrows boolean to its true/false literal.
         if (type is PrimitiveType { DisplayName: "boolean" })
@@ -5765,7 +5844,7 @@ public sealed partial class Checker
             foreach (var member in union.Types)
             {
                 var narrowedMember = NarrowTypeForTruthy(member, truthy);
-                if (narrowedMember is PrimitiveType { IsNever: true })
+                if (narrowedMember.IsNever)
                 {
                     changed = true;
                     continue;
@@ -5795,7 +5874,7 @@ public sealed partial class Checker
         if (type is TypeParameterType parameter && parameter.Constraint is not null)
         {
             var narrowed = NarrowTypeForTruthy(parameter.Constraint, truthy);
-            return narrowed is PrimitiveType { IsNever: true } ? PrimitiveType.Never : parameter.Narrow(narrowed);
+            return narrowed.IsNever ? narrowed : parameter.Narrow(narrowed);
         }
 
         if (truthy)
@@ -5851,6 +5930,11 @@ public sealed partial class Checker
             return type;
         }
 
+        if (type.IsNever)
+        {
+            return type;
+        }
+
         if (type is PrimitiveType { DisplayName: "unknown" })
         {
             if (!StrictNullChecks || !IsNullishType(literal))
@@ -5881,7 +5965,7 @@ public sealed partial class Checker
             foreach (var member in union.Types)
             {
                 var narrowedMember = NarrowTypeForEquality(member, literal, equal, loose);
-                if (narrowedMember is not PrimitiveType { IsNever: true })
+                if (!narrowedMember.IsNever)
                 {
                     kept.Add(narrowedMember);
                 }
@@ -5899,8 +5983,8 @@ public sealed partial class Checker
         if (type is TypeParameterType { Constraint: not null } constrainedParameter)
         {
             var narrowedConstraint = NarrowTypeForEquality(constrainedParameter.Constraint, literal, equal, loose);
-            return narrowedConstraint is PrimitiveType { IsNever: true }
-                ? PrimitiveType.Never
+            return narrowedConstraint.IsNever
+                ? narrowedConstraint
                 : constrainedParameter.Narrow(narrowedConstraint);
         }
 
