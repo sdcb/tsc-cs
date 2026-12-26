@@ -504,4 +504,60 @@ public sealed class CheckerDeltaRegressionTests
             [(1, 18, 7022), (1, 24, 2729), (1, 34, 7022)],
             strict.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
     }
+
+    [Fact]
+    public void UnannotatedStaticMethodsAndGettersInferReturnTypes()
+    {
+        var method = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            class C { static m() { return "s"; } }
+            const n: number = C.m();
+            """));
+        Assert.Equal((2, 7, 2322), (method.Line, method.Column, method.Code));
+        Assert.Contains("Type 'string' is not assignable to type 'number'.", method.Message);
+
+        var asyncAndGenerator = TestCompiler.CompileDiagnosticsWithPositions("""
+            class C {
+              static async p() { return "s"; }
+              static *g() { yield "s"; }
+            }
+            const a: number = C.p();
+            const b: number = C.g();
+            """);
+        Assert.Equal(
+            [(5, 7, 2322), (6, 7, 2322)],
+            asyncAndGenerator.Select(static d => (d.Line, d.Column, d.Code)).ToArray());
+        Assert.Contains("Promise<string>", asyncAndGenerator[0].Message);
+        Assert.Contains("Generator<string, void, unknown>", asyncAndGenerator[1].Message);
+
+        var getter = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            class C { static get x() { const y = 0; return "s"; } }
+            const n: number = C.x;
+            """));
+        Assert.Equal((2, 7, 2322), (getter.Line, getter.Column, getter.Code));
+        Assert.Contains("Type 'string' is not assignable to type 'number'.", getter.Message);
+
+        var getterThis = Assert.Single(TestCompiler.CompileDiagnosticsWithPositions("""
+            class C { static a = "s"; static get x() { return this.a; } }
+            const n: number = C.x;
+            """));
+        Assert.Equal((2, 7, 2322), (getterThis.Line, getterThis.Column, getterThis.Code));
+        Assert.Contains("Type 'string' is not assignable to type 'number'.", getterThis.Message);
+
+        Assert.Empty(TestCompiler.CompileDiagnosticsWithPositions("""
+            declare const cond: boolean;
+            class C {
+              static m() { return 1; }
+              static async p() { return 1; }
+              static *g() { yield 1; }
+              static get x() { if (cond) return "a"; return "b"; }
+              mInstance() { return 1; }
+              explicit(): string { return "s"; }
+            }
+            const a: number = C.m();
+            const b: Promise<number> = C.p();
+            const c: Generator<number, void, unknown> = C.g();
+            const d: string = C.x;
+            const e: number = new C().mInstance();
+            """));
+    }
 }

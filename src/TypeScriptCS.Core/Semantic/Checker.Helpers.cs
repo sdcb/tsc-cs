@@ -11541,6 +11541,12 @@ public sealed partial class Checker
         }
 
         var properties = new List<TsProperty>();
+        var staticThisType = new ObjectType("this", () => properties.ToArray());
+        IReadOnlyDictionary<string, TsType> WithStaticThis(IReadOnlyDictionary<string, TsType> memberEnvironment) =>
+            new Dictionary<string, TsType>(memberEnvironment, StringComparer.Ordinal)
+            {
+                ["this"] = staticThisType,
+            };
         foreach (var member in declaration.Members)
         {
             switch (member)
@@ -11609,7 +11615,10 @@ public sealed partial class Checker
                     else
                     {
                         returnType = method.ReturnType is null
-                            ? PrimitiveType.Any
+                            ? _resolver.InferSimpleMethodReturnType(
+                                method,
+                                parameters,
+                                WithStaticThis(methodEnvironment))
                             : _resolver.ResolveTypeWithTypeQueryBindings(method.ReturnType, methodEnvironment, methodValueBindings);
                     }
 
@@ -11639,10 +11648,12 @@ public sealed partial class Checker
                             Unquote(setter.Name.Value) == staticGetterName);
                     var getterType = getter.ReturnType is not null
                         ? _resolver.ResolveType(getter.ReturnType, environment)
-                        : getter.Body is { Statements.Count: 1 } getterBody &&
-                          getterBody.Statements[0] is ReturnStatementSyntax { Expression: { } getterExpression }
-                            ? _resolver.InferSimpleExpressionReturnType(getterExpression, environment)
-                            : PrimitiveType.Any;
+                        : _resolver.InferGetterReturnType(
+                            getter,
+                            environment,
+                            properties,
+                            [],
+                            staticThisType);
                     AddOrMergeStaticProperty(properties, new TsProperty(
                         staticGetterName,
                         getterType,

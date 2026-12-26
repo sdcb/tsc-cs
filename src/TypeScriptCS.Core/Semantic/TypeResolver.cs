@@ -7856,11 +7856,12 @@ public sealed class TypeResolver
     internal TsType InferSimpleExpressionReturnType(ExpressionSyntax expression, IReadOnlyDictionary<string, TsType>? environment = null) =>
         InferSimpleReturnExpressionType(expression, environment ?? EmptyEnvironment);
 
-    private TsType InferGetterReturnType(
+    internal TsType InferGetterReturnType(
         GetAccessorDeclarationSyntax getter,
         IReadOnlyDictionary<string, TsType> environment,
         IReadOnlyList<TsProperty> properties,
-        IReadOnlyList<IndexSignatureType> indexSignatures)
+        IReadOnlyList<IndexSignatureType> indexSignatures,
+        TsType? explicitThisType = null)
     {
         if (getter.Body is null)
         {
@@ -7870,7 +7871,7 @@ public sealed class TypeResolver
         // A getter without an annotation is inferred from its return expressions. Expose the
         // enclosing class through a lazy `this` type so member chains such as `this._def.values`
         // retain the already instantiated heritage members instead of degrading to `any`.
-        var thisType = new ObjectType(
+        var thisType = explicitThisType ?? new ObjectType(
             "this",
             () => properties.ToArray(),
             environment,
@@ -9295,6 +9296,126 @@ public sealed class TypeResolver
         }
     }
 
+    private static IEnumerable<YieldExpressionSyntax> EnumerateYieldExpressions(StatementSyntax statement)
+    {
+        switch (statement)
+        {
+            case ExpressionStatementSyntax { Expression: YieldExpressionSyntax yieldExpression }:
+                yield return yieldExpression;
+                break;
+            case BlockSyntax block:
+                foreach (var child in block.Statements)
+                {
+                    foreach (var nested in EnumerateYieldExpressions(child))
+                    {
+                        yield return nested;
+                    }
+                }
+
+                break;
+            case IfStatementSyntax ifStatement:
+                foreach (var nested in EnumerateYieldExpressions(ifStatement.ThenStatement))
+                {
+                    yield return nested;
+                }
+
+                if (ifStatement.ElseStatement is not null)
+                {
+                    foreach (var nested in EnumerateYieldExpressions(ifStatement.ElseStatement))
+                    {
+                        yield return nested;
+                    }
+                }
+
+                break;
+            case WhileStatementSyntax whileStatement:
+                foreach (var nested in EnumerateYieldExpressions(whileStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case DoStatementSyntax doStatement:
+                foreach (var nested in EnumerateYieldExpressions(doStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case ForStatementSyntax forStatement:
+                foreach (var nested in EnumerateYieldExpressions(forStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case ForInStatementSyntax forInStatement:
+                foreach (var nested in EnumerateYieldExpressions(forInStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case ForOfStatementSyntax forOfStatement:
+                foreach (var nested in EnumerateYieldExpressions(forOfStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case SwitchStatementSyntax switchStatement:
+                foreach (var clause in switchStatement.Clauses)
+                {
+                    foreach (var child in clause.Statements)
+                    {
+                        foreach (var nested in EnumerateYieldExpressions(child))
+                        {
+                            yield return nested;
+                        }
+                    }
+                }
+
+                break;
+            case TryStatementSyntax tryStatement:
+                foreach (var nested in EnumerateYieldExpressions(tryStatement.TryBlock))
+                {
+                    yield return nested;
+                }
+
+                if (tryStatement.CatchClause is { } catchClause)
+                {
+                    foreach (var nested in EnumerateYieldExpressions(catchClause.Block))
+                    {
+                        yield return nested;
+                    }
+                }
+
+                if (tryStatement.FinallyBlock is not null)
+                {
+                    foreach (var nested in EnumerateYieldExpressions(tryStatement.FinallyBlock))
+                    {
+                        yield return nested;
+                    }
+                }
+
+                break;
+            case LabeledStatementSyntax labeledStatement:
+                foreach (var nested in EnumerateYieldExpressions(labeledStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+            case WithStatementSyntax withStatement:
+                foreach (var nested in EnumerateYieldExpressions(withStatement.Statement))
+                {
+                    yield return nested;
+                }
+
+                break;
+        }
+    }
+
     private static TsType InferSimpleInitializerType(ExpressionSyntax? initializer) => initializer?.Kind switch
     {
         SyntaxKind.NumericLiteralExpression => PrimitiveType.Number,
@@ -9303,7 +9424,7 @@ public sealed class TypeResolver
         _ => PrimitiveType.Any,
     };
 
-    private TsType InferSimpleMethodReturnType(
+    internal TsType InferSimpleMethodReturnType(
         MethodDeclarationSyntax method,
         IReadOnlyList<ParameterType> parameters,
         IReadOnlyDictionary<string, TsType> environment)
@@ -9319,59 +9440,94 @@ public sealed class TypeResolver
             inferenceEnvironment.TryAdd(parameter.Name, parameter.Type);
         }
 
+        AddSimpleLocalVariableDeclarations(body, inferenceEnvironment);
         TsType? inferred = null;
         var sawBareReturn = false;
-        foreach (var statement in body.Statements)
+        foreach (var returnStatement in EnumerateReturnStatements(body))
         {
-            if (statement is VariableStatementSyntax variableStatement)
-            {
-                foreach (var declaration in variableStatement.DeclarationList.Declarations)
-                {
-                    if (declaration.Name is not IdentifierNameSyntax identifier)
-                    {
-                        continue;
-                    }
-
-                    inferenceEnvironment[identifier.Value] = declaration.Type is not null
-                        ? ResolveType(declaration.Type, inferenceEnvironment)
-                        : declaration.Initializer is not null
-                            ? InferSimpleReturnExpressionType(declaration.Initializer, inferenceEnvironment)
-                            : PrimitiveType.Any;
-                }
-            }
-            else if (statement is IfStatementSyntax ifStatement)
-            {
-                TryApplySimpleNullishGuardAssignment(ifStatement, inferenceEnvironment);
-            }
-            else if (statement is ReturnStatementSyntax { Expression: { } expression })
-            {
-                var returnType = InferSimpleReturnExpressionType(expression, inferenceEnvironment);
-                if (returnType.IsAny)
-                {
-                    return PrimitiveType.Any;
-                }
-
-                inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
-            }
-            else if (statement is ReturnStatementSyntax)
+            if (returnStatement.Expression is not { } expression)
             {
                 sawBareReturn = true;
+                continue;
             }
+
+            var returnType = InferSimpleReturnExpressionType(expression, inferenceEnvironment);
+            if (returnType.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            inferred = inferred is null ? returnType : new UnionType([inferred, returnType]);
         }
 
+        if (method.IsGenerator)
+        {
+            var yieldType = InferSimpleYieldType(body, inferenceEnvironment);
+            var generatorReturn = inferred is null
+                ? sawBareReturn ? PrimitiveType.Undefined : PrimitiveType.Void
+                : EnumLiteralWidening.Widen(
+                    sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred);
+            return WrapGeneratorTypeForInference(
+                yieldType,
+                generatorReturn,
+                (method.Modifiers & SyntaxModifiers.Async) != 0);
+        }
+
+        var isAsync = (method.Modifiers & SyntaxModifiers.Async) != 0;
         if (inferred is null)
         {
-            return PrimitiveType.Any;
+            var emptyReturn = sawBareReturn ? PrimitiveType.Undefined : PrimitiveType.Void;
+            return isAsync ? WrapPromiseTypeForInference(emptyReturn) : emptyReturn;
         }
 
         var result = EnumLiteralWidening.Widen(
             sawBareReturn ? new UnionType([inferred, PrimitiveType.Undefined]) : inferred);
-        if ((method.Modifiers & SyntaxModifiers.Async) != 0 && !method.IsGenerator)
+        if (isAsync)
         {
             result = WrapPromiseTypeForInference(result);
         }
 
         return result;
+    }
+
+    private TsType InferSimpleYieldType(BlockSyntax body, IReadOnlyDictionary<string, TsType> environment)
+    {
+        TsType? yieldType = null;
+        foreach (var yieldExpression in EnumerateYieldExpressions(body))
+        {
+            TsType elementType;
+            if (yieldExpression.IsStar)
+            {
+                elementType = PrimitiveType.Any;
+            }
+            else if (yieldExpression.Expression is null)
+            {
+                elementType = PrimitiveType.Undefined;
+            }
+            else
+            {
+                elementType = InferSimpleReturnExpressionType(yieldExpression.Expression, environment);
+            }
+
+            if (elementType.IsAny)
+            {
+                return PrimitiveType.Any;
+            }
+
+            yieldType = yieldType is null ? elementType : new UnionType([yieldType, elementType]);
+        }
+
+        return yieldType is null ? PrimitiveType.Never : EnumLiteralWidening.Widen(yieldType);
+    }
+
+    private TsType WrapGeneratorTypeForInference(TsType yieldType, TsType returnType, bool isAsync)
+    {
+        var name = isAsync ? "AsyncGenerator" : "Generator";
+        return _libraries is not null &&
+            _libraries.TryGetType(name, out var generatorType) &&
+            generatorType is InterfaceSymbol generatorInterface
+            ? generatorInterface.Instantiate([yieldType, returnType, PrimitiveType.Unknown])
+            : new ObjectType($"{name}<{yieldType.DisplayName}, {returnType.DisplayName}, unknown>");
     }
 
     private TsType WrapPromiseTypeForInference(TsType returnType) =>
