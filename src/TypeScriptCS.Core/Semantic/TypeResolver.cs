@@ -7012,7 +7012,7 @@ public sealed class TypeResolver
                 for (var heritageIndex = 0; heritageIndex < clause.Types.Count; heritageIndex++)
                 {
                     var heritage = clause.Types[heritageIndex];
-                    var resolvedBase = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
+                    var resolvedBase = ResolveClassHeritageType(heritage, environment);
                     if (resolvedBase is ObjectType baseType)
                     {
                         AddObjectHeritage(baseType, combineDuplicateProperties: false);
@@ -9723,7 +9723,7 @@ public sealed class TypeResolver
                         continue;
                     }
 
-                    var resolved = MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
+                    var resolved = ResolveClassHeritageType(heritage, environment);
                     if (resolved is ArrayType arrayType)
                     {
                         return arrayType.ElementType;
@@ -11380,7 +11380,7 @@ public sealed class TypeResolver
     internal TsType ResolveClassHeritageType(
         ExpressionWithTypeArgumentsSyntax heritage,
         IReadOnlyDictionary<string, TsType> environment) =>
-        MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
+        MaterializeHeritageBase(ResolveHeritageType(heritage, environment, preferValueSymbols: true));
 
     internal TsType ResolveImplementedInterfaceType(
         ExpressionWithTypeArgumentsSyntax heritage,
@@ -11403,7 +11403,7 @@ public sealed class TypeResolver
                     heritage.TypeArguments));
         }
 
-        return ResolveClassHeritageType(heritage, environment);
+        return MaterializeHeritageBase(ResolveHeritageType(heritage, environment));
     }
 
     private static bool TryCreateQualifiedName(ExpressionSyntax expression, out QualifiedNameSyntax qualifiedName)
@@ -11450,7 +11450,10 @@ public sealed class TypeResolver
         }
     }
 
-    private TsType ResolveHeritageType(ExpressionWithTypeArgumentsSyntax heritage, IReadOnlyDictionary<string, TsType> environment)
+    private TsType ResolveHeritageType(
+        ExpressionWithTypeArgumentsSyntax heritage,
+        IReadOnlyDictionary<string, TsType> environment,
+        bool preferValueSymbols = false)
     {
         if (heritage.Expression is ClassExpressionSyntax classExpression)
         {
@@ -11465,68 +11468,19 @@ public sealed class TypeResolver
         }
         if (heritage.Expression is IdentifierExpressionSyntax identifier)
         {
-            if (identifier.Value == "Array")
+            TsType ResolveValue(ValueSymbol valueSymbol)
             {
-                if (arguments.Length == 0)
+                if (valueSymbol.DeclarationTypeSymbol is ClassSymbol declaredClass)
                 {
-                    return new ArrayType(PrimitiveType.Any);
+                    return ResolveTypeSymbol(
+                        declaredClass,
+                        arguments,
+                        heritage.Span,
+                        heritage.TypeArguments,
+                        environment,
+                        heritage);
                 }
 
-                if (arguments.Length == 1)
-                {
-                    return new ArrayType(arguments[0]);
-                }
-
-                _diagnostics.ReportError(
-                    _source,
-                    heritage.Expression.Span,
-                    2508,
-                    DiagnosticMessages.Format(2508));
-                return ErrorType.Instance;
-            }
-
-            if (identifier.Value == "ReadonlyArray")
-            {
-                if (arguments.Length != 1)
-                {
-                    _diagnostics.ReportError(_source, heritage.Span, 2314, DiagnosticMessages.Format(2314, "ReadonlyArray<T>", 1));
-                    return ErrorType.Instance;
-                }
-
-                return new ArrayType(arguments[0], isReadonly: true);
-            }
-
-            foreach (var namespaceScope in _namespaceScopes)
-            {
-                if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
-                {
-                    return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
-                }
-
-                if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
-                {
-                    var scopedValueType = _resolveValueType is not null ? _resolveValueType(scopedValue) : scopedValue.Type;
-                    if (TryExtractHeritageInstanceType(scopedValueType, arguments, out var scopedInstance))
-                    {
-                        return scopedInstance;
-                    }
-
-                    if (scopedValueType.IsAny || scopedValueType is ErrorType)
-                    {
-                        return scopedValueType;
-                    }
-
-                    return PrimitiveType.Any;
-                }
-            }
-
-            if (_types.TryGetValue(identifier.Value, out var symbol) || (_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
-            {
-                return ResolveTypeSymbol(symbol!, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
-            }
-
-            if (_values.TryGetValue(identifier.Value, out var valueSymbol))
-            {
                 var valueType = _resolveValueType is not null ? _resolveValueType(valueSymbol) : valueSymbol.Type;
                 if (TryExtractHeritageInstanceType(valueType, arguments, out var valueInstance))
                 {
@@ -11542,6 +11496,130 @@ public sealed class TypeResolver
                 }
 
                 return PrimitiveType.Any;
+            }
+
+            bool TryResolveBuiltinArray(out TsType builtinResult)
+            {
+                if (identifier.Value == "Array")
+                {
+                    if (arguments.Length == 0)
+                    {
+                        builtinResult = new ArrayType(PrimitiveType.Any);
+                        return true;
+                    }
+
+                    if (arguments.Length == 1)
+                    {
+                        builtinResult = new ArrayType(arguments[0]);
+                        return true;
+                    }
+
+                    _diagnostics.ReportError(
+                        _source,
+                        heritage.Expression.Span,
+                        2508,
+                        DiagnosticMessages.Format(2508));
+                    builtinResult = ErrorType.Instance;
+                    return true;
+                }
+
+                if (identifier.Value == "ReadonlyArray")
+                {
+                    if (arguments.Length != 1)
+                    {
+                        _diagnostics.ReportError(_source, heritage.Span, 2314, DiagnosticMessages.Format(2314, "ReadonlyArray<T>", 1));
+                        builtinResult = ErrorType.Instance;
+                        return true;
+                    }
+
+                    builtinResult = new ArrayType(arguments[0], isReadonly: true);
+                    return true;
+                }
+
+                builtinResult = ErrorType.Instance;
+                return false;
+            }
+
+            if (!preferValueSymbols && TryResolveBuiltinArray(out var nonValueBuiltin))
+            {
+                return nonValueBuiltin;
+            }
+
+            if (preferValueSymbols)
+            {
+                if (LookupLocalValue(identifier.Value) is { } localValue)
+                {
+                    return ResolveValue(localValue);
+                }
+
+                foreach (var namespaceScope in _namespaceScopes)
+                {
+                    if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
+                    {
+                        return ResolveValue(scopedValue);
+                    }
+                }
+
+                if (_values.TryGetValue(identifier.Value, out var valueSymbol))
+                {
+                    return ResolveValue(valueSymbol);
+                }
+
+                // A type-only local declaration named Array does not hide the global Array
+                // constructor from value-space class heritage lookup.
+                if (identifier.Value == "Array" && TryResolveBuiltinArray(out var valueBuiltin))
+                {
+                    return valueBuiltin;
+                }
+
+                foreach (var namespaceScope in _namespaceScopes)
+                {
+                    if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
+                    {
+                        return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                    }
+                }
+
+                if (_types.TryGetValue(identifier.Value, out var localType))
+                {
+                    return ResolveTypeSymbol(localType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                }
+
+                if (identifier.Value == "ReadonlyArray" && TryResolveBuiltinArray(out var readonlyBuiltin))
+                {
+                    return readonlyBuiltin;
+                }
+            }
+            else
+            {
+                foreach (var namespaceScope in _namespaceScopes)
+                {
+                    if (namespaceScope.Types.TryGetValue(identifier.Value, out var scopedType))
+                    {
+                        return ResolveTypeSymbol(scopedType, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                    }
+
+                    if (namespaceScope.Values.TryGetValue(identifier.Value, out var scopedValue))
+                    {
+                        return ResolveValue(scopedValue);
+                    }
+                }
+
+                if (_types.TryGetValue(identifier.Value, out var symbol) ||
+                    (_libraries is not null && _libraries.TryGetType(identifier.Value, out symbol)))
+                {
+                    return ResolveTypeSymbol(symbol!, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
+                }
+
+                if (_values.TryGetValue(identifier.Value, out var valueSymbol))
+                {
+                    return ResolveValue(valueSymbol);
+                }
+            }
+
+            if (_libraries is not null && _libraries.TryGetType(identifier.Value, out var librarySymbol))
+            {
+                return ResolveTypeSymbol(librarySymbol, arguments, heritage.Span, heritage.TypeArguments, environment, heritage);
             }
 
             if (HeritageExpressionEvaluator is not null)
@@ -11577,17 +11655,17 @@ public sealed class TypeResolver
     private static bool TryExtractHeritageInstanceType(TsType? type, IReadOnlyList<TsType> arguments, out TsType instanceType)
     {
         type = type is null ? null : TypeRelations.Materialize(type);
-        if (type is not null && TryGetConstructSignature(type, out var typeParameters, out var signatureInstance))
+        if (type is not null && TryGetConstructSignature(type, arguments.Count, out var typeParameters, out var signatureInstance))
         {
             // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
-            // internal/checker/checker.go instantiateTypeWithAlias / mapper.go newTypeMapper
-            // maps declared type parameters by identity to type arguments.
-            var mapper = CreateTypeParameterMapper(typeParameters, arguments);
+            // internal/checker/checker.go getInstantiatedConstructorsForTypeArguments
+            // (19389-19408) and fillMissingTypeArguments (22077-22095).
+            var mapper = CreateHeritageTypeParameterMapper(typeParameters, arguments);
             instanceType = TypeRelations.Materialize(TypeRelations.Substitute(signatureInstance, mapper));
             return true;
         }
 
-        if (type is ObjectType objectType)
+        if (type is ObjectType { ConstructSignatures.Count: 0 } objectType)
         {
             instanceType = objectType;
             return true;
@@ -11599,6 +11677,7 @@ public sealed class TypeResolver
 
     private static bool TryGetConstructSignature(
         TsType rawType,
+        int typeArgumentCount,
         out IReadOnlyList<TypeParameterType> typeParameters,
         out TsType instanceType)
     {
@@ -11606,18 +11685,34 @@ public sealed class TypeResolver
         switch (type)
         {
             case ConstructorType constructor:
+                if (typeArgumentCount < GetMinimumTypeArgumentCount(constructor.TypeParameters) ||
+                    typeArgumentCount > constructor.TypeParameters.Count)
+                {
+                    break;
+                }
+
                 typeParameters = constructor.TypeParameters;
                 instanceType = constructor.InstanceType;
                 return true;
             case ObjectType { ConstructSignatures.Count: > 0 } constructable:
-                var signature = constructable.ConstructSignatures[0];
-                typeParameters = signature.TypeParameters;
-                instanceType = signature.InstanceType;
-                return true;
+                foreach (var signature in constructable.ConstructSignatures)
+                {
+                    if (typeArgumentCount < GetMinimumTypeArgumentCount(signature.TypeParameters) ||
+                        typeArgumentCount > signature.TypeParameters.Count)
+                    {
+                        continue;
+                    }
+
+                    typeParameters = signature.TypeParameters;
+                    instanceType = signature.InstanceType;
+                    return true;
+                }
+
+                break;
             case IntersectionType intersection:
                 foreach (var member in intersection.Types)
                 {
-                    if (TryGetConstructSignature(member, out typeParameters, out instanceType))
+                    if (TryGetConstructSignature(member, typeArgumentCount, out typeParameters, out instanceType))
                     {
                         return true;
                     }
@@ -11629,6 +11724,55 @@ public sealed class TypeResolver
         typeParameters = [];
         instanceType = PrimitiveType.Any;
         return false;
+    }
+
+    private static int GetMinimumTypeArgumentCount(IReadOnlyList<TypeParameterType> typeParameters)
+    {
+        var minimum = 0;
+        for (var i = 0; i < typeParameters.Count; i++)
+        {
+            if (typeParameters[i].DefaultType is null)
+            {
+                minimum++;
+            }
+        }
+
+        return minimum;
+    }
+
+    private static TypeMapper CreateHeritageTypeParameterMapper(
+        IReadOnlyList<TypeParameterType> parameters,
+        IReadOnlyList<TsType> arguments)
+    {
+        if (parameters.Count == 0)
+        {
+            return TypeMapper.Unknown;
+        }
+
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/checker/checker.go fillMissingTypeArguments seeds errorType slots before
+        // instantiating defaults, which lets later defaults reference earlier supplied or
+        // defaulted arguments and keeps self-referential defaults from escaping as free T.
+        var completed = new TsType[parameters.Count];
+        Array.Fill(completed, ErrorType.Instance);
+        for (var i = 0; i < completed.Length; i++)
+        {
+            if (i < arguments.Count)
+            {
+                completed[i] = arguments[i];
+                continue;
+            }
+
+            if (parameters[i].DefaultType is not { } defaultType)
+            {
+                continue;
+            }
+
+            completed[i] = TypeRelations.Materialize(
+                TypeRelations.Substitute(defaultType, CreateTypeParameterMapper(parameters, completed)));
+        }
+
+        return CreateTypeParameterMapper(parameters, completed);
     }
 
     private static TypeMapper CreateTypeParameterMapper(
