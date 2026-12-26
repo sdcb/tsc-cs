@@ -6137,7 +6137,14 @@ public sealed partial class Checker
             return InPropertyPresence.Unknown;
         }
 
-        var tupleIndex = int.Parse(propertyName, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture);
+        if (!int.TryParse(
+                propertyName,
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var tupleIndex))
+        {
+            return InPropertyPresence.Possible;
+        }
         var restIndex = -1;
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
@@ -6155,7 +6162,7 @@ public sealed partial class Checker
 
         if (tupleIndex >= tuple.ElementTypes.Count)
         {
-            return InPropertyPresence.Unknown;
+            return InPropertyPresence.Possible;
         }
 
         return tuple.IsOptionalElement(tupleIndex)
@@ -6180,14 +6187,38 @@ public sealed partial class Checker
             : new UnionType(tuple.ElementTypes);
     }
 
-    private static bool IsArrayIndexPropertyName(string propertyName) =>
-        propertyName.Length > 0 &&
-        propertyName.All(static character => character is >= '0' and <= '9') &&
-        int.TryParse(
-            propertyName,
-            System.Globalization.NumberStyles.None,
-            System.Globalization.CultureInfo.InvariantCulture,
-            out _);
+    private static bool IsArrayIndexPropertyName(string propertyName)
+    {
+        if (propertyName.Length == 0)
+        {
+            return false;
+        }
+
+        if (propertyName is "Infinity" or "-Infinity" or "NaN")
+        {
+            return true;
+        }
+
+        if (!double.TryParse(
+                propertyName,
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var number) ||
+            double.IsNaN(number) ||
+            double.IsInfinity(number))
+        {
+            return false;
+        }
+
+        if (number == 0d)
+        {
+            return propertyName == "0";
+        }
+
+        var roundTrip = number.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        return string.Equals(propertyName, roundTrip, StringComparison.Ordinal) ||
+               string.Equals(propertyName, roundTrip.Replace('E', 'e'), StringComparison.Ordinal);
+    }
 
     private static bool TryParseCanonicalTupleIndex(string propertyName, out int index)
     {
