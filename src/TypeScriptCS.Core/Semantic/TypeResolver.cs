@@ -1918,64 +1918,6 @@ internal sealed class InferenceConditionalType(
             isAbstract: constructor.IsAbstract);
     }
 
-    private static TsType ProjectTupleRestCarrierElementType(TsType rawRestType)
-    {
-        var restType = TypeRelations.Materialize(rawRestType);
-        if (restType is TypeParameterType parameter &&
-            (parameter.ActualConstraint ?? parameter.Constraint) is { } constraint)
-        {
-            return ProjectTupleRestCarrierElementType(constraint);
-        }
-
-        switch (restType)
-        {
-            case ArrayType array:
-                return array.ElementType;
-            case ObjectType { ArrayElementType: { } arrayElementType }:
-                return arrayElementType;
-            case UnionType union:
-            {
-                var members = union.Types.Select(ProjectTupleRestCarrierElementType).ToArray();
-                return members.Length switch
-                {
-                    0 => PrimitiveType.Never,
-                    1 => members[0],
-                    _ => new UnionType(members),
-                };
-            }
-            case IntersectionType intersection:
-            {
-                var members = intersection.Types.Select(ProjectTupleRestCarrierElementType).ToArray();
-                return members.Length switch
-                {
-                    0 => PrimitiveType.Unknown,
-                    1 => members[0],
-                    _ => new IntersectionType(members),
-                };
-            }
-            case TupleType tuple:
-            {
-                var elements = new List<TsType>(tuple.ElementTypes.Count);
-                for (var i = 0; i < tuple.ElementTypes.Count; i++)
-                {
-                    var element = tuple.ElementTypes[i];
-                    elements.Add(tuple.IsRestElement(i)
-                        ? ProjectTupleRestCarrierElementType(element)
-                        : element);
-                }
-
-                return elements.Count switch
-                {
-                    0 => PrimitiveType.Undefined,
-                    1 => elements[0],
-                    _ => new UnionType(elements),
-                };
-            }
-            default:
-                return restType;
-        }
-    }
-
     private static TsType CreateTupleTail(TupleType tuple, int start)
     {
         if (start >= tuple.ElementTypes.Count)
@@ -2201,7 +2143,7 @@ internal sealed class InferenceConditionalType(
                     var elementType = checkTuple.ElementTypes[i];
                     if (checkTuple.IsRestElement(i))
                     {
-                        elementType = ProjectTupleRestCarrierElementType(elementType);
+                        elementType = TypeRelations.ProjectTupleRestCarrierElementType(elementType);
                     }
 
                     elementTypes.Add(elementType);

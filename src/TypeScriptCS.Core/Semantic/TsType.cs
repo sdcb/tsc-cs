@@ -2957,6 +2957,79 @@ public static class TypeRelations
         IReadOnlyList<bool> Optional,
         int RestArrayIndex);
 
+    /// <summary>
+    /// Projects the element type contributed by a tuple rest carrier. TypeScript permits
+    /// tuple and union-of-array carriers in addition to a plain array, so relation and
+    /// inference consumers must use the carrier's element projection rather than testing
+    /// the carrier object itself against the target element type.
+    /// </summary>
+    internal static TsType ProjectTupleRestCarrierElementType(TsType rawRestType, int depth = 0)
+    {
+        if (depth > 16)
+        {
+            return rawRestType;
+        }
+
+        var restType = TypeRelations.Materialize(rawRestType);
+        if (restType is TypeParameterType parameter &&
+            (parameter.ActualConstraint ?? parameter.Constraint) is { } constraint)
+        {
+            return ProjectTupleRestCarrierElementType(constraint, depth + 1);
+        }
+
+        switch (restType)
+        {
+            case ArrayType array:
+                return array.ElementType;
+            case ObjectType { ArrayElementType: { } arrayElementType }:
+                return arrayElementType;
+            case UnionType union:
+            {
+                var members = union.Types
+                    .Select(member => ProjectTupleRestCarrierElementType(member, depth + 1))
+                    .ToArray();
+                return members.Length switch
+                {
+                    0 => PrimitiveType.Never,
+                    1 => members[0],
+                    _ => UnionType.CreateFromResolvedTypes(members),
+                };
+            }
+            case IntersectionType intersection:
+            {
+                var members = intersection.Types
+                    .Select(member => ProjectTupleRestCarrierElementType(member, depth + 1))
+                    .ToArray();
+                return members.Length switch
+                {
+                    0 => PrimitiveType.Unknown,
+                    1 => members[0],
+                    _ => new IntersectionType(members),
+                };
+            }
+            case TupleType tuple:
+            {
+                var elements = new List<TsType>(tuple.ElementTypes.Count);
+                for (var i = 0; i < tuple.ElementTypes.Count; i++)
+                {
+                    var element = tuple.ElementTypes[i];
+                    elements.Add(tuple.IsRestElement(i)
+                        ? ProjectTupleRestCarrierElementType(element, depth + 1)
+                        : element);
+                }
+
+                return elements.Count switch
+                {
+                    0 => PrimitiveType.Undefined,
+                    1 => elements[0],
+                    _ => UnionType.CreateFromResolvedTypes(elements.ToArray()),
+                };
+            }
+            default:
+                return restType;
+        }
+    }
+
     private static ExpandedTupleInfo ExpandTupleRestElements(TupleType tuple, int depth = 0)
     {
         var elements = new List<TsType>();
@@ -4518,8 +4591,8 @@ public static class TypeRelations
 
                     for (var i = 0; i < sourceTuple.ElementTypes.Count; i++)
                     {
-                        var element = sourceTuple.IsRestElement(i) && sourceTuple.ElementTypes[i] is ArrayType restElement
-                            ? restElement.ElementType
+                        var element = sourceTuple.IsRestElement(i)
+                            ? ProjectTupleRestCarrierElementType(sourceTuple.ElementTypes[i])
                             : sourceTuple.ElementTypes[i];
                         if (!IsAssignableTo(element, targetArray.ElementType, active, out var elementFailure))
                         {
@@ -4712,8 +4785,8 @@ public static class TypeRelations
                     TsType tupleElementType = sourceTuple.ElementTypes.Count == 0
                         ? PrimitiveType.Never
                         : new UnionType(sourceTuple.ElementTypes.Select((element, index) =>
-                            sourceTuple.IsRestElement(index) && element is ArrayType restElement
-                                ? restElement.ElementType
+                            sourceTuple.IsRestElement(index)
+                                ? ProjectTupleRestCarrierElementType(element)
                                 : element));
                     if (IsArrayLikeTargetAssignableTo(sourceTuple, tupleElementType, targetTupleObject, active))
                     {
@@ -16375,8 +16448,8 @@ public static class TypeRelations
     {
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
-            var elementType = tuple.IsRestElement(i) && tuple.ElementTypes[i] is ArrayType rest
-                ? rest.ElementType
+            var elementType = tuple.IsRestElement(i)
+                ? ProjectTupleRestCarrierElementType(tuple.ElementTypes[i])
                 : tuple.ElementTypes[i];
             if (!AreComparableDirectional(elementType, target, active, depth + 1))
             {
@@ -16398,18 +16471,19 @@ public static class TypeRelations
         if (index < tuple.ElementTypes.Count)
         {
             var element = tuple.ElementTypes[index];
-            elementType = tuple.IsRestElement(index) && element is ArrayType rest
-                ? rest.ElementType
+            elementType = tuple.IsRestElement(index)
+                ? ProjectTupleRestCarrierElementType(element)
                 : element;
             return true;
         }
 
-        if (tuple.ElementTypes.Count > 0 &&
-            tuple.IsRestElement(tuple.ElementTypes.Count - 1) &&
-            tuple.ElementTypes[^1] is ArrayType trailingRest)
+        for (var i = tuple.ElementTypes.Count - 1; i >= 0; i--)
         {
-            elementType = trailingRest.ElementType;
-            return true;
+            if (tuple.IsRestElement(i))
+            {
+                elementType = ProjectTupleRestCarrierElementType(tuple.ElementTypes[i]);
+                return true;
+            }
         }
 
         elementType = null!;
@@ -16433,7 +16507,9 @@ public static class TypeRelations
         for (var i = 0; i < tuple.ElementTypes.Count; i++)
         {
             var element = tuple.ElementTypes[i];
-            elementTypes.Add(tuple.IsRestElement(i) && element is ArrayType rest ? rest.ElementType : element);
+            elementTypes.Add(tuple.IsRestElement(i)
+                ? ProjectTupleRestCarrierElementType(element)
+                : element);
         }
 
         return elementTypes.Count == 1 ? elementTypes[0] : new UnionType(elementTypes);

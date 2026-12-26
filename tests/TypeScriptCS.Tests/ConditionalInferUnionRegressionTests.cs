@@ -128,4 +128,35 @@ public sealed class ConditionalInferUnionRegressionTests
             ],
             diagnostics);
     }
+
+    [Fact]
+    public void InfersArrayPatternElementUnionFromNestedAndUnionTupleRestCarriers()
+    {
+        var diagnostics = TestCompiler.CompileDiagnosticsWithPositions("""
+            type Elem<T> = T extends (infer U)[] ? U : never;
+            declare const outside: symbol;
+            declare const nested: Elem<[string, ...[number, boolean]]>;
+            const badNested: string | number = nested;
+            const witnessNested: Elem<[string, ...[number, boolean]]> = outside;
+            declare const unioned: Elem<[string, ...(number[] | boolean[])]>;
+            const badUnion: string = unioned;
+            const witnessUnion: Elem<[string, ...(number[] | boolean[])]> = outside;
+            declare const tupleValue: [string, ...[number, boolean]];
+            const tupleArray: (string | number | boolean)[] = tupleValue;
+            declare const unionValue: [string, ...(number[] | boolean[])];
+            const unionArray: (string | number | boolean)[] = unionValue;
+            """).Select(static diagnostic => (
+                diagnostic.Line,
+                diagnostic.Code,
+                diagnostic.Message.Split('\n')[0].TrimEnd('\r'))).ToArray();
+
+        Assert.Equal(
+            [
+                (4, 2322, "Type 'string | number | boolean' is not assignable to type 'string | number'."),
+                (5, 2322, "Type 'symbol' is not assignable to type 'string | number | boolean'."),
+                (7, 2322, "Type 'string | number | boolean' is not assignable to type 'string'."),
+                (8, 2322, "Type 'symbol' is not assignable to type 'string | number | boolean'."),
+            ],
+            diagnostics);
+    }
 }
