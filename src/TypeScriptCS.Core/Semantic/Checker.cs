@@ -5217,7 +5217,7 @@ public sealed partial class Checker
     private FlowResult CheckIfStatement(IfStatementSyntax ifStatement)
     {
         _flow = _flow.Clone();
-        CheckExpression(ifStatement.Condition);
+        CheckTruthinessCondition(ifStatement.Condition);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, ifStatement.Condition, true);
         var thenResult = CheckStatement(ifStatement.ThenStatement);
@@ -5237,6 +5237,13 @@ public sealed partial class Checker
         result.AddBranches(elseResult);
         _flow = MergeStates(result.Normals) ?? new FlowState { IsUnreachable = true };
         return result;
+    }
+
+    private TsType CheckTruthinessCondition(ExpressionSyntax condition)
+    {
+        var type = CheckExpression(condition);
+        ReportVoidTruthiness(type, condition);
+        return type;
     }
 
     private FlowState NarrowCheckerStateForCondition(FlowState state, ExpressionSyntax condition, bool whenTrue)
@@ -5725,7 +5732,7 @@ public sealed partial class Checker
         {
             var loopEntry = ComputeWhileLoopEntry(_flow.Clone(), whileStatement);
             _flow = loopEntry.Clone();
-            CheckExpression(whileStatement.Condition);
+            CheckTruthinessCondition(whileStatement.Condition);
             var afterCondition = _flow.Clone();
             _flow = NarrowCheckerStateForCondition(afterCondition, whileStatement.Condition, true);
             var bodyResult = CheckStatement(whileStatement.Statement);
@@ -6174,7 +6181,7 @@ public sealed partial class Checker
             {
                 _flow = state.Clone();
                 ClearJumpTarget(_flow);
-                CheckExpression(doStatement.Condition);
+                CheckTruthinessCondition(doStatement.Condition);
                 var afterCondition = _flow.Clone();
                 result.Normals.Add(NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, false));
                 var truthy = NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, true);
@@ -6194,7 +6201,7 @@ public sealed partial class Checker
 
                 _flow = state.Clone();
                 ClearJumpTarget(_flow);
-                CheckExpression(doStatement.Condition);
+                CheckTruthinessCondition(doStatement.Condition);
                 var afterCondition = _flow.Clone();
                 result.Normals.Add(NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, false));
                 var truthy = NarrowCheckerStateForCondition(afterCondition, doStatement.Condition, true);
@@ -6233,7 +6240,7 @@ public sealed partial class Checker
             _flow = loopEntry.Clone();
             if (forStatement.Condition is not null)
             {
-                CheckExpression(forStatement.Condition);
+                CheckTruthinessCondition(forStatement.Condition);
             }
 
             var afterCondition = _flow.Clone();
@@ -11867,7 +11874,7 @@ public sealed partial class Checker
 
     private TsType CheckConditionalExpression(ConditionalExpressionSyntax conditional, TsType? contextualType = null)
     {
-        CheckExpression(conditional.Condition);
+        CheckTruthinessCondition(conditional.Condition);
         var afterCondition = _flow.Clone();
         _flow = NarrowCheckerStateForCondition(afterCondition, conditional.Condition, true);
         var trueType = contextualType is null

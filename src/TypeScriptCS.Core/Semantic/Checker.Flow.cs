@@ -1711,6 +1711,14 @@ public sealed partial class Checker
     {
         ActivateFlowChecker();
         state.Owner ??= this;
+        if (state.IsUnreachable)
+        {
+            // Provenance: pinned typescript-go internal/checker/flow.go
+            // getTypeAtFlowNode default branch: unreachable flow returns the declared
+            // type (auto converts to any) instead of carrying branch-local narrowings.
+            return symbol.IsEvolvingAny ? PrimitiveType.Any : symbol.Type;
+        }
+
         if (StrictNullChecks &&
             _nonNullOperandDepth == 0 &&
             _decoratorOuterFlowDepth == 0 &&
