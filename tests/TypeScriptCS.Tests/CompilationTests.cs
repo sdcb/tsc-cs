@@ -372,6 +372,93 @@ public sealed class CompilationTests
     }
 
     [Fact]
+    public void Ts5011CountsJsonWhenOutDirResolvesToConfigDirectory()
+    {
+        foreach (var outDir in new[] { ".", "./", "out/../" })
+        {
+            using var mixed = TemporaryProject.Create(
+                $$"""
+                {
+                  "compilerOptions": {
+                    "module": "esnext",
+                    "moduleResolution": "bundler",
+                    "outDir": "{{outDir}}",
+                    "skipLibCheck": true
+                  },
+                  "files": ["src/a.ts", "data/d.json"]
+                }
+                """,
+                ("src/a.ts", "export const a: number = 1;\n"),
+                ("data/d.json", "{ \"x\": 1 }\n"));
+            Assert.DoesNotContain(
+                Compiler.CompileProject(ProjectLoader.Load(mixed.Directory)).Diagnostics,
+                static diagnostic => diagnostic.Code == 5011);
+
+            using var jsonOnly = TemporaryProject.Create(
+                $$"""
+                {
+                  "compilerOptions": {
+                    "module": "esnext",
+                    "moduleResolution": "bundler",
+                    "outDir": "{{outDir}}",
+                    "skipLibCheck": true
+                  },
+                  "files": ["data/d.json"]
+                }
+                """,
+                ("data/d.json", "{ \"x\": 1 }\n"));
+            var diagnostic = Assert.Single(
+                Compiler.CompileProject(ProjectLoader.Load(jsonOnly.Directory)).Diagnostics,
+                static diagnostic => diagnostic.Code == 5011);
+            Assert.Contains("'./data'", diagnostic.Message, StringComparison.Ordinal);
+        }
+
+        using var rootJson = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": ".",
+                "declaration": true,
+                "declarationDir": "types",
+                "skipLibCheck": true
+              },
+              "files": ["src/a.ts", "d.json"]
+            }
+            """,
+            ("src/a.ts", "export const a: number = 1;\n"),
+            ("d.json", "{ \"x\": 1 }\n"));
+        Assert.DoesNotContain(
+            Compiler.CompileProject(ProjectLoader.Load(rootJson.Directory)).Diagnostics,
+            static diagnostic => diagnostic.Code == 5011);
+    }
+
+    [Fact]
+    public void Ts5011CountsJsonWhenInheritedOutDirResolvesToConfigDirectory()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "extends": "./config/base.json",
+              "compilerOptions": {
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "skipLibCheck": true
+              },
+              "files": ["src/a.ts", "d.json"]
+            }
+            """,
+            ("config/base.json", "{\"compilerOptions\":{\"outDir\":\"..\"}}\n"),
+            ("src/a.ts", "export const a: number = 1;\n"),
+            ("d.json", "{ \"x\": 1 }\n"));
+
+        Assert.DoesNotContain(
+            Compiler.CompileProject(ProjectLoader.Load(project.Directory)).Diagnostics,
+            static diagnostic => diagnostic.Code == 5011);
+    }
+
+    [Fact]
     public void PackageDirectoryIndexAcceptsTsAndDtsInGoOrderButNotMtsDeclarations()
     {
         foreach (var extension in new[] { ".d.mts", ".d.cts" })

@@ -60,6 +60,15 @@ public static class CompilerOptionValidator
             var comparison = OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
+            // Mirrors sourceFileMayBeEmitted's JSON path in internal/compiler/emitter.go and
+            // outputpaths.GetSourceFilePathInNewDirWorker/tspath.CombinePaths in the pinned
+            // typescript-go checkout. GetNormalizedAbsolutePath removes the config directory's
+            // trailing separator except at a path root, so trimming that prefix leaves a rooted
+            // suffix for files inside the directory and ComparePaths keeps them distinct.
+            var configRoot = Path.GetPathRoot(configDirectory) ?? string.Empty;
+            var configPrefix = configDirectory.Length > configRoot.Length
+                ? configDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                : configDirectory;
             string? outDirectory = null;
             if (!string.IsNullOrEmpty(options.OutDir))
             {
@@ -88,8 +97,10 @@ public static class CompilerOptionValidator
                 }
 
                 var sourcePath = Path.GetFullPath(file);
-                var relativePath = Path.GetRelativePath(configDirectory, sourcePath);
-                var outputPath = Path.GetFullPath(Path.Combine(outDirectory, relativePath));
+                var trimmedPath = sourcePath.StartsWith(configPrefix, comparison)
+                    ? sourcePath[configPrefix.Length..]
+                    : sourcePath;
+                var outputPath = Path.GetFullPath(Path.Combine(outDirectory, trimmedPath));
                 return !string.Equals(sourcePath, outputPath, comparison);
             }
 
