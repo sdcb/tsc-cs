@@ -9387,7 +9387,8 @@ public sealed partial class Checker
             declaration.Parameters,
             hasBody: declaration.Body is not null,
             functionEnvironment,
-            namespacePath);
+            namespacePath,
+            isAmbient: isAmbientFunction);
         ReportUseStrictParameterListGrammar(declaration.Parameters, declaration.Body);
         if (declaration.ReturnType is not null)
         {
@@ -9419,7 +9420,8 @@ public sealed partial class Checker
         bool isConstructor = false,
         bool isAccessor = false,
         bool isArrow = false,
-        bool allowLegacyParameterDecorators = false)
+        bool allowLegacyParameterDecorators = false,
+        bool isAmbient = false)
     {
         var grammarReported = false;
         var seenOptionalParameter = false;
@@ -9460,6 +9462,16 @@ public sealed partial class Checker
                         1014,
                         DiagnosticMessages.Format(1014));
                     grammarReported = true;
+                }
+
+                if (i == parameters.Count - 1 &&
+                    !isAmbient &&
+                    parameter.TrailingCommaSpan is { } trailingCommaSpan)
+                {
+                    Report(
+                        trailingCommaSpan,
+                        1013,
+                        DiagnosticMessages.Format(1013));
                 }
 
                 if (parameter.IsOptional && !grammarReported)
@@ -9776,7 +9788,8 @@ public sealed partial class Checker
                     constructorEnvironment,
                     namespacePath,
                     isConstructor: true,
-                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && constructorDeclaration.Body is not null);
+                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && constructorDeclaration.Body is not null,
+                    isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(constructorDeclaration.Parameters, constructorDeclaration.Body);
                 if (constructorDeclaration.ReturnType is not null)
                 {
@@ -9833,7 +9846,8 @@ public sealed partial class Checker
                     hasBody: methodDeclaration.Body is not null,
                     methodEnvironment,
                     namespacePath,
-                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && methodDeclaration.Body is not null);
+                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && methodDeclaration.Body is not null,
+                    isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(methodDeclaration.Parameters, methodDeclaration.Body);
                 if (methodDeclaration.ReturnType is not null)
                 {
@@ -9864,7 +9878,8 @@ public sealed partial class Checker
                     hasBody: getterDeclaration.Body is not null,
                     environment,
                     namespacePath,
-                    isAccessor: true);
+                    isAccessor: true,
+                    isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(getterDeclaration.Parameters, getterDeclaration.Body);
                 if (getterDeclaration.ReturnType is not null)
                 {
@@ -9901,7 +9916,8 @@ public sealed partial class Checker
                     environment,
                     namespacePath,
                     isAccessor: true,
-                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && setterDeclaration.Body is not null);
+                    allowLegacyParameterDecorators: allowLegacyParameterDecorators && setterDeclaration.Body is not null,
+                    isAmbient: inAmbientContext);
                 ReportUseStrictParameterListGrammar(setterDeclaration.Parameters, setterDeclaration.Body);
                 if (setterDeclaration.ReturnType is not null)
                 {
@@ -10030,7 +10046,8 @@ public sealed partial class Checker
                     methodSignature.Parameters,
                     hasBody: false,
                     methodEnvironment,
-                    namespacePath);
+                    namespacePath,
+                    isAmbient: IsSourceFileAmbientContext);
                 if (methodSignature.ReturnType is not null)
                 {
                     CheckTypeGrammar(methodSignature.ReturnType, methodEnvironment, namespacePath);
@@ -10046,7 +10063,8 @@ public sealed partial class Checker
                     callSignature.Parameters,
                     hasBody: false,
                     callEnvironment,
-                    namespacePath);
+                    namespacePath,
+                    isAmbient: IsSourceFileAmbientContext);
                 if (callSignature.ReturnType is not null)
                 {
                     CheckTypeGrammar(callSignature.ReturnType, callEnvironment, namespacePath);
@@ -10063,7 +10081,8 @@ public sealed partial class Checker
                     hasBody: false,
                     constructEnvironment,
                     namespacePath,
-                    isConstructor: true);
+                    isConstructor: true,
+                    isAmbient: IsSourceFileAmbientContext);
                 if (constructSignature.ReturnType is not null)
                 {
                     CheckTypeGrammar(constructSignature.ReturnType, constructEnvironment, namespacePath);
@@ -10197,7 +10216,8 @@ public sealed partial class Checker
                     hasBody: false,
                     functionEnvironment,
                     namespacePath,
-                    isConstructor: functionType.IsConstructor);
+                    isConstructor: functionType.IsConstructor,
+                    isAmbient: IsSourceFileAmbientContext);
                 if (functionType.ReturnType is not null)
                 {
                     CheckTypeGrammar(functionType.ReturnType, functionEnvironment, namespacePath);

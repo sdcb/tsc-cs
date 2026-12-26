@@ -448,7 +448,8 @@ public sealed class ParameterSyntax(
     NameSyntax name,
     bool isOptional,
     TypeSyntax? type,
-    ExpressionSyntax? initializer)
+    ExpressionSyntax? initializer,
+    TextSpan? trailingCommaSpan = null)
     : SyntaxNode(SyntaxKind.Parameter, source, span)
 {
     public SyntaxModifiers Modifiers { get; } = modifiers;
@@ -457,6 +458,7 @@ public sealed class ParameterSyntax(
     public bool IsOptional { get; } = isOptional;
     public TypeSyntax? Type { get; } = type;
     public ExpressionSyntax? Initializer { get; } = initializer;
+    public TextSpan? TrailingCommaSpan { get; } = trailingCommaSpan;
 }
 
 public sealed class FunctionDeclarationSyntax(

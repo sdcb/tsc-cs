@@ -1801,6 +1801,7 @@ public sealed class Parser
         bool allowLegacyParameterDecorators = false)
     {
         var result = new SyntaxListBuilder<ParameterSyntax>();
+        TextSpan? trailingCommaSpan = null;
         Expect(SyntaxKind.OpenParenToken, 1005, "'(' expected.");
         var previousGenerator = _inGenerator;
         var previousAwait = _awaitContext;
@@ -1828,6 +1829,7 @@ public sealed class Parser
 
                 var before = _current.Start;
                 result.Add(ParseParameter(allowLegacyParameterDecorators));
+                var commaToken = _current;
                 if (!Take(SyntaxKind.CommaToken))
                 {
                     if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken))
@@ -1841,6 +1843,10 @@ public sealed class Parser
                         NextToken();
                     }
                 }
+                else if (At(SyntaxKind.CloseParenToken) || At(SyntaxKind.EndOfFileToken))
+                {
+                    trailingCommaSpan = commaToken.Span;
+                }
             }
         }
         finally
@@ -1850,7 +1856,23 @@ public sealed class Parser
         }
 
         Expect(SyntaxKind.CloseParenToken, 1005, "')' expected.");
-        return result.ToList();
+        var parameters = new List<ParameterSyntax>(result.ToList());
+        if (trailingCommaSpan is { } trailing && parameters.Count > 0)
+        {
+            var last = parameters[^1];
+            parameters[^1] = new ParameterSyntax(
+                last.Source,
+                last.Span,
+                last.Modifiers,
+                last.IsRest,
+                last.Name,
+                last.IsOptional,
+                last.Type,
+                last.Initializer,
+                trailing);
+        }
+
+        return parameters;
     }
 
     private ParameterSyntax ParseParameter(bool allowLegacyParameterDecorators = false)

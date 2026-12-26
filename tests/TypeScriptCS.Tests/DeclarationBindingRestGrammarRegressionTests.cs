@@ -71,6 +71,36 @@ public sealed class DeclarationBindingRestGrammarRegressionTests
     }
 
     [Fact]
+    public void RestParameterListOuterTrailingCommaReportsTs1013ExceptAmbient()
+    {
+        Assert.Equal(
+            [(1, 29, 1013, RestTrailingComma)],
+            Compile("function f(...rest: number[],) {}"));
+        Assert.Equal(
+            [(1, 26, 1013, RestTrailingComma)],
+            Compile("const f = (...a: number[],) => {};"));
+        Assert.Equal(
+            [(1, 37, 1013, RestTrailingComma)],
+            Compile("class C { constructor(...a: number[],) {} }"));
+        Assert.Equal(
+            [(1, 27, 1013, RestTrailingComma)],
+            Compile("function* f(...a: number[],) {}"));
+        Assert.Equal(
+            [(1, 32, 1013, RestTrailingComma)],
+            Compile("async function f(...a: number[],) {}"));
+        Assert.Equal(
+            [(1, 25, 1013, RestTrailingComma)],
+            Compile("type F = (...a: number[],) => void;"));
+        Assert.Equal(
+            [(1, 31, 1013, RestTrailingComma)],
+            Compile("interface I { m(...a: number[],): void; }"));
+        Assert.Equal(
+            [(1, 27, 1013, RestTrailingComma)],
+            Compile("class C { m(...a: number[],): void; m(...a: number[]) {} }"));
+        Assert.Empty(Compile("declare function f(...rest: number[],): void;"));
+    }
+
+    [Fact]
     public void DeclarationBindingRestPropertyAndInitializerBoundariesMatchOracle()
     {
         Assert.Equal(
