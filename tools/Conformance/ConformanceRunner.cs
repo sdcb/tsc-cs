@@ -108,33 +108,30 @@ internal sealed class ConformanceRunner
             var sourcePath = _manifest.SourcePaths[manifestCase.Id];
             var container = OfficialTestParser.Parse(sourcePath);
             var expansion = OptionCatalog.Expand(container);
-            var preSkip = GetPreExecutionSkip(container, sourcePath);
-
-            if (preSkip is not null)
+            if (expansion.Configurations.Count == 0)
             {
-                if (expansion.Configurations.Count == 0)
+                var preSkip = GetPreExecutionSkip(container, sourcePath, manifestCase.Mode, container.CompilerSettings);
+                if (preSkip is not null)
                 {
                     results.Add(CreateSkipResult(manifestCase, container, expansion, configuration: null, preSkip));
                 }
-                else
+                else if (expansion.GlobalSkip is not null)
                 {
-                    foreach (var configuration in expansion.Configurations)
-                    {
-                        results.Add(CreateSkipResult(manifestCase, container, expansion, configuration, preSkip));
-                    }
+                    results.Add(CreateSkipResult(manifestCase, container, expansion, configuration: null, expansion.GlobalSkip));
                 }
 
-                continue;
-            }
-
-            if (expansion.GlobalSkip is not null)
-            {
-                results.Add(CreateSkipResult(manifestCase, container, expansion, configuration: null, expansion.GlobalSkip));
                 continue;
             }
 
             foreach (var configuration in expansion.Configurations)
             {
+                var preSkip = GetPreExecutionSkip(container, sourcePath, manifestCase.Mode, configuration.Values);
+                if (preSkip is not null)
+                {
+                    results.Add(CreateSkipResult(manifestCase, container, expansion, configuration, preSkip));
+                    continue;
+                }
+
                 var resultId = MakeResultId(manifestCase.Id, configuration);
                 var safeId = PathUtil.SanitizeComponent(resultId);
                 if (!safeIdCounts.TryAdd(safeId, 1))
@@ -375,11 +372,9 @@ internal sealed class ConformanceRunner
             ? DiagnosticTextParser.ParseExpected(TextSourceReader.ReadUtf8(errorsBaselinePath))
             : new DiagnosticParseResult();
         var expectedDiagnostics = expectedParse.Diagnostics;
-        var expectedErrorCount = expectedDiagnostics.Count(static diagnostic => diagnostic.Category == "error");
+        var expectedDiagnosticCount = expectedDiagnostics.Count;
 
-        var modeForcesNoEmit = manifestCase.Mode == "check";
-        var effectiveNoEmit = modeForcesNoEmit ||
-                              (configuration.Values.TryGetValue("noemit", out var noEmitValue) && noEmitValue == "true");
+        var effectiveNoEmit = IsEffectiveNoEmit(manifestCase.Mode, configuration.Values);
         var noEmitOnError = configuration.Values.TryGetValue("noemitonerror", out var noEmitOnErrorValue) &&
                             noEmitOnErrorValue == "true";
         var hasNonDtsFiles = units.Any(static unit => !IsDeclarationUnitPath(NormalizeUnitPath(unit.Name)));
@@ -433,7 +428,7 @@ internal sealed class ConformanceRunner
                         });
                 }
             }
-            else if (hasNonDtsFiles && !(expectedErrorCount > 0 && noEmitOnError))
+            else if (hasNonDtsFiles && !(expectedDiagnosticCount > 0 && noEmitOnError))
             {
                 return CreateSkipResult(
                     manifestCase,
@@ -605,13 +600,7 @@ internal sealed class ConformanceRunner
         // exit 2; noEmitOnError forces status 1. Without noEmitOnError, declaration emit can
         // still be blocked by declaration diagnostics while JS emits, so both 1 and 2 are
         // valid diagnostic statuses when emit is enabled.
-        var allowedOracleExitCodes = expectedErrorCount == 0
-            ? new[] { 0 }
-            : effectiveNoEmit
-                ? new[] { 2 }
-                : noEmitOnError
-                    ? new[] { 1 }
-                    : new[] { 1, 2 };
+        var allowedOracleExitCodes = GetAllowedOracleExitCodes(expectedDiagnosticCount, effectiveNoEmit, noEmitOnError);
         var expectedOracleExitLabel = string.Join(
             " or ",
             allowedOracleExitCodes.Select(static code => code.ToString(System.Globalization.CultureInfo.InvariantCulture)));
@@ -674,6 +663,20 @@ internal sealed class ConformanceRunner
                 "Candidate exit code differs from the pinned oracle.",
                 oracleProcess.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<oracle failed>",
                 candidateProcess.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<candidate failed>");
+        }
+
+        var candidateExitConsistent = candidateCompleted &&
+                                      candidateProcess.ExitCode is { } candidateExitCode &&
+                                      allowedOracleExitCodes.Contains(candidateExitCode);
+        AddCheck(checks, "candidate-exit-code-consistent", candidateExitConsistent);
+        if (!candidateExitConsistent)
+        {
+            AddDifference(
+                differences,
+                "candidate-exit-code-consistent",
+                "Candidate exit code does not match the pinned typescript-go exit-status convention for the baseline result.",
+                expectedOracleExitLabel,
+                candidateProcess.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "<no exit code>");
         }
 
         var artifactSummary = string.Empty;
@@ -793,7 +796,43 @@ internal sealed class ConformanceRunner
         };
     }
 
-    internal static SkipReason? GetPreExecutionSkip(ParsedTestContainer container, string sourcePath)
+    internal static bool IsEffectiveNoEmit(
+        string mode,
+        IReadOnlyDictionary<string, string>? effectiveOptions)
+    {
+        if (string.Equals(mode, "check", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return effectiveOptions is not null &&
+               effectiveOptions.TryGetValue("noemit", out var noEmitValue) &&
+               string.Equals(noEmitValue, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static int[] GetAllowedOracleExitCodes(
+        int expectedDiagnosticCount,
+        bool effectiveNoEmit,
+        bool noEmitOnError)
+    {
+        if (expectedDiagnosticCount == 0)
+        {
+            return [0];
+        }
+
+        if (effectiveNoEmit)
+        {
+            return [2];
+        }
+
+        return noEmitOnError ? [1] : [1, 2];
+    }
+
+    internal static SkipReason? GetPreExecutionSkip(
+        ParsedTestContainer container,
+        string sourcePath,
+        string mode = "official",
+        IReadOnlyDictionary<string, string>? effectiveOptions = null)
     {
         var currentDirectory = container.Directives
             .LastOrDefault(static directive => directive.Name == "currentdirectory");
@@ -901,58 +940,62 @@ internal sealed class ConformanceRunner
             };
         }
 
-        var hasExplicitOutDir = container.CompilerSettings.TryGetValue("outdir", out var configuredOutDir);
-        var outDir = hasExplicitOutDir ? TryNormalizeUnitPath(configuredOutDir!) ?? "." : null;
-        if (outDir is not null && outDir != ".")
+        var effectiveNoEmit = IsEffectiveNoEmit(mode, effectiveOptions ?? container.CompilerSettings);
+        if (!effectiveNoEmit)
         {
-            var outPrefix = outDir + "/";
-            if (normalizedUnitPaths.Any(path => path.Equals(outDir, StringComparison.OrdinalIgnoreCase) ||
-                                                path.StartsWith(outPrefix, StringComparison.OrdinalIgnoreCase)))
+            var hasExplicitOutDir = container.CompilerSettings.TryGetValue("outdir", out var configuredOutDir);
+            var outDir = hasExplicitOutDir ? TryNormalizeUnitPath(configuredOutDir!) ?? "." : null;
+            if (outDir is not null && outDir != ".")
             {
-                return new SkipReason
-                {
-                    Code = "unit-collides-with-output-directory",
-                    Detail = $"a materialized unit is inside outDir '{outDir}'",
-                };
-            }
-        }
-
-        var hasExplicitDeclarationDir = container.CompilerSettings.TryGetValue("declarationdir", out var configuredDeclarationDir);
-        var declarationDir = hasExplicitDeclarationDir ? TryNormalizeUnitPath(configuredDeclarationDir!) ?? "." : null;
-        var willEmitDeclarations =
-            (container.CompilerSettings.TryGetValue("declaration", out var declarationSetting) &&
-             declarationSetting.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
-            (container.CompilerSettings.TryGetValue("emitdeclarationonly", out var emitDeclarationOnlySetting) &&
-             emitDeclarationOnlySetting.Equals("true", StringComparison.OrdinalIgnoreCase));
-        if (willEmitDeclarations && declarationDir is not null && declarationDir != ".")
-        {
-            var declarationPrefix = declarationDir + "/";
-            if (normalizedUnitPaths.Any(path => path.Equals(declarationDir, StringComparison.OrdinalIgnoreCase) ||
-                                                path.StartsWith(declarationPrefix, StringComparison.OrdinalIgnoreCase)))
-            {
-                return new SkipReason
-                {
-                    Code = "unit-collides-with-output-directory",
-                    Detail = $"a materialized unit is inside declarationDir '{declarationDir}'",
-                };
-            }
-        }
-
-        if (willEmitDeclarations &&
-            (outDir is null || outDir == ".") &&
-            (declarationDir is null || declarationDir == "."))
-        {
-            var unitPathSet = normalizedUnitPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var path in normalizedUnitPaths)
-            {
-                var emittedDeclaration = GetDeclarationOutputPath(path);
-                if (emittedDeclaration is not null && unitPathSet.Contains(emittedDeclaration))
+                var outPrefix = outDir + "/";
+                if (normalizedUnitPaths.Any(path => path.Equals(outDir, StringComparison.OrdinalIgnoreCase) ||
+                                                    path.StartsWith(outPrefix, StringComparison.OrdinalIgnoreCase)))
                 {
                     return new SkipReason
                     {
-                        Code = "unit-collides-with-emitted-output",
-                        Detail = $"unit '{path}' would emit a declaration over materialized unit '{emittedDeclaration}'",
+                        Code = "unit-collides-with-output-directory",
+                        Detail = $"a materialized unit is inside outDir '{outDir}'",
                     };
+                }
+            }
+
+            var hasExplicitDeclarationDir = container.CompilerSettings.TryGetValue("declarationdir", out var configuredDeclarationDir);
+            var declarationDir = hasExplicitDeclarationDir ? TryNormalizeUnitPath(configuredDeclarationDir!) ?? "." : null;
+            var willEmitDeclarations =
+                (container.CompilerSettings.TryGetValue("declaration", out var declarationSetting) &&
+                 declarationSetting.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
+                (container.CompilerSettings.TryGetValue("emitdeclarationonly", out var emitDeclarationOnlySetting) &&
+                 emitDeclarationOnlySetting.Equals("true", StringComparison.OrdinalIgnoreCase));
+            if (willEmitDeclarations && declarationDir is not null && declarationDir != ".")
+            {
+                var declarationPrefix = declarationDir + "/";
+                if (normalizedUnitPaths.Any(path => path.Equals(declarationDir, StringComparison.OrdinalIgnoreCase) ||
+                                                    path.StartsWith(declarationPrefix, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new SkipReason
+                    {
+                        Code = "unit-collides-with-output-directory",
+                        Detail = $"a materialized unit is inside declarationDir '{declarationDir}'",
+                    };
+                }
+            }
+
+            if (willEmitDeclarations &&
+                (outDir is null || outDir == ".") &&
+                (declarationDir is null || declarationDir == "."))
+            {
+                var unitPathSet = normalizedUnitPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var path in normalizedUnitPaths)
+                {
+                    var emittedDeclaration = GetDeclarationOutputPath(path);
+                    if (emittedDeclaration is not null && unitPathSet.Contains(emittedDeclaration))
+                    {
+                        return new SkipReason
+                        {
+                            Code = "unit-collides-with-emitted-output",
+                            Detail = $"unit '{path}' would emit a declaration over materialized unit '{emittedDeclaration}'",
+                        };
+                    }
                 }
             }
         }
@@ -966,28 +1009,24 @@ internal sealed class ConformanceRunner
             .Select(static unit =>
             {
                 var path = NormalizeUnitPath(unit.Name);
-                return (Path: path, IsJson: IsJsonUnitPath(path));
+                return (Unit: unit, Path: path, IsJson: IsJsonUnitPath(path));
             })
+            .Where(static unit => !unit.IsJson)
             .ToList();
-        var paths = units.Where(static unit => !unit.IsJson).Select(static unit => unit.Path).ToList();
-        if (paths.Count == 0)
+        var paths = units.Select(static unit => unit.Path).ToList();
+        if (paths.Count <= 1)
         {
             return paths;
         }
 
-        if (units.Count <= 1)
-        {
-            return paths;
-        }
-
-        var lastContent = container.Units[^1].Content;
+        var lastContent = units[^1].Unit.Content;
         var hasNoImplicitReferences = container.CompilerSettings.TryGetValue("noimplicitreferences", out var value) &&
                                       value.Length > 0;
         if (hasNoImplicitReferences ||
             lastContent.Contains("require(", StringComparison.Ordinal) ||
             ReferencePathRegex.IsMatch(lastContent))
         {
-            return units[^1].IsJson ? [] : [units[^1].Path];
+            return [units[^1].Path];
         }
 
         return paths;
@@ -1720,7 +1759,11 @@ internal sealed class ConformanceRunner
                                      failed.Contains("oracle-emissions-match-baseline") ||
                                      failed.Contains("oracle-exit-code-consistent");
         var oracleDiagnosticsMismatch = failed.Contains("oracle-diagnostics-match-baseline");
+        var oracleCompleted = !failed.Contains("oracle-process-completed");
         var candidateCompleted = !failed.Contains("candidate-process-completed");
+        var oracleExitInconsistent = failed.Contains("oracle-exit-code-consistent");
+        var candidateExitConsistent = !failed.Contains("candidate-exit-code-consistent");
+        var candidateExitInconsistent = failed.Contains("candidate-exit-code-consistent");
         var diagnosticsFailed = failed.Contains("candidate-diagnostics-match-oracle");
         var emissionsOracleFailed = failed.Contains("candidate-emissions-match-oracle");
         var exitCodeFailed = failed.Contains("candidate-exit-code-matches-oracle");
@@ -1731,11 +1774,16 @@ internal sealed class ConformanceRunner
             .FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-oracle")?.Summary ??
             differences.FirstOrDefault(static difference => difference.Check == "candidate-emissions-match-baseline")?.Summary;
 
-        // Prioritize candidate gaps relative to the pinned oracle. An oracle-vs-official
-        // baseline discrepancy is the primary cluster only when the candidate itself matches
-        // the oracle across diagnostics, exit status, emissions, and non-diagnostic output.
+        // When the oracle itself did not complete, candidate comparison results are
+        // unavailable rather than candidate mismatches. Otherwise prioritize candidate gaps,
+        // while treating an oracle exit-code violation as an oracle discrepancy when the
+        // candidate still satisfies the baseline exit-status convention.
         string cluster;
-        if (!candidateCompleted)
+        if (!oracleCompleted)
+        {
+            cluster = "oracle-timeout-or-start-failure";
+        }
+        else if (!candidateCompleted)
         {
             cluster = "candidate-timeout-or-start-failure";
         }
@@ -1761,7 +1809,7 @@ internal sealed class ConformanceRunner
         {
             cluster = "candidate-emit-mismatch";
         }
-        else if (exitCodeFailed)
+        else if (candidateExitInconsistent || (exitCodeFailed && !(oracleExitInconsistent && candidateExitConsistent)))
         {
             cluster = "candidate-exit-code-only";
         }
@@ -1802,7 +1850,11 @@ internal sealed class ConformanceRunner
 
         string? primaryCode;
         string? primaryDirection;
-        if (cluster == "oracle-baseline-discrepancy")
+        if (cluster == "oracle-timeout-or-start-failure")
+        {
+            (primaryCode, primaryDirection) = ("oracle-timeout-or-start", null);
+        }
+        else if (cluster == "oracle-baseline-discrepancy")
         {
             (primaryCode, primaryDirection) = missingCodes.Count > 0
                 ? (missingCodes[0].Code, "missing")
@@ -2172,15 +2224,24 @@ internal sealed class ConformanceRunner
             using var process = Process.Start(startInfo);
             if (process is not null)
             {
-                var output = process.StandardOutput.ReadToEnd();
-                _ = process.StandardError.ReadToEnd();
+                var outputTask = process.StandardOutput.ReadToEndAsync();
+                var errorTask = process.StandardError.ReadToEndAsync();
                 if (process.WaitForExit(5000))
                 {
+                    var output = outputTask.GetAwaiter().GetResult();
+                    _ = errorTask.GetAwaiter().GetResult();
                     version = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
                 }
                 else
                 {
                     process.Kill(entireProcessTree: true);
+                    try
+                    {
+                        Task.WhenAll(outputTask, errorTask).Wait(TimeSpan.FromSeconds(1));
+                    }
+                    catch (AggregateException)
+                    {
+                    }
                 }
             }
         }

@@ -20,6 +20,13 @@ internal static class OutcomeNormalizer
     private const string CandidateEmissionsBaselineCheck = "candidate-emissions-match-baseline";
     private const string CandidateEmissionsOracleCheck = "candidate-emissions-match-oracle";
     private const string OracleEmissionsBaselineCheck = "oracle-emissions-match-baseline";
+    private static readonly string[] CrossProcessOracleComparisonChecks =
+    [
+        "candidate-diagnostics-match-oracle",
+        "candidate-exit-code-matches-oracle",
+        "candidate-emissions-match-oracle",
+        "candidate-output-matches-oracle",
+    ];
 
     internal static NormalizedCaseOutcome Normalize(
         string id,
@@ -102,6 +109,30 @@ internal static class OutcomeNormalizer
                 // Unknown checks and runner-owned checks fail closed as integrity failures.
                 runnerFailures.Add(check);
             }
+        }
+
+        // Oracle non-completion makes cross-process comparisons unavailable. Keep those
+        // failures out of candidate regressions when the candidate itself completed; fail
+        // closed as runner-integrity failures instead.
+        if (failedSet.Contains("oracle-process-completed") &&
+            !failedSet.Contains("candidate-process-completed"))
+        {
+            foreach (var check in CrossProcessOracleComparisonChecks)
+            {
+                if (candidateFailures.Remove(check))
+                {
+                    runnerFailures.Add(check);
+                }
+            }
+        }
+
+        // An oracle exit code that violates the baseline contract must not make a candidate
+        // that satisfies that contract appear to have a candidate exit-code regression.
+        if (failedSet.Contains("oracle-exit-code-consistent") &&
+            !failedSet.Contains("candidate-exit-code-consistent") &&
+            candidateFailures.Remove("candidate-exit-code-matches-oracle"))
+        {
+            oracleDiscrepancies.Add("candidate-exit-code-matches-oracle");
         }
 
         // When the candidate emits exactly what the oracle emits, but the oracle differs from

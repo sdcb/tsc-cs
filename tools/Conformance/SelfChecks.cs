@@ -12,6 +12,8 @@ internal static class SelfCheckRunner
             ("normalizer-retains-oracle-only-discrepancy-outside-candidate-failures", NormalizerRetainsOracleOnlyDiscrepancy),
             ("normalizer-attributes-shared-emission-baseline-mismatch-to-oracle", NormalizerAttributesSharedEmissionMismatch),
             ("normalizer-routes-runner-and-unknown-checks-to-integrity", NormalizerRoutesRunnerAndUnknownChecks),
+            ("normalizer-reclassifies-oracle-process-failure-comparisons", NormalizerReclassifiesOracleProcessFailure),
+            ("normalizer-attributes-invalid-oracle-exit-to-oracle", NormalizerAttributesInvalidOracleExit),
             ("legacy-schema-1-baseline-derives-normalized-outcomes", LegacySchemaOneBaselineNormalizes),
             ("baseline-validation-rejects-duplicates-and-inconsistent-records", BaselineValidationRejectsBadRecords),
             ("gate-passes-with-no-regressions-despite-known-failures", GatePassesWithKnownFailures),
@@ -28,9 +30,13 @@ internal static class SelfCheckRunner
             ("filtered-gate-with-no-baseline-scope-passes-with-warning", FilteredGateNoBaselineScopePasses),
             ("gate-retains-oracle-discrepancies-separately", GateRetainsOracleDiscrepanciesSeparately),
             ("gate-fails-on-runner-integrity-failure", GateFailsOnRunnerIntegrityFailure),
+            ("gate-keeps-oracle-failures-out-of-candidate-regressions", GateKeepsOracleFailuresOutOfCandidateRegressions),
             ("baseline-builder-and-json-roundtrip-are-stable", BaselineRoundtripAndBuilder),
             ("run-exit-code-mapping-is-explicit", ExitCodeMapping),
+            ("exit-code-contract-covers-message-warning-and-noemit-grid", ExitCodeContractCoversDiagnosticSeverities),
             ("option-catalog-expands-jsx-variations-and-preserves-string-values", OptionCatalogExpandsJsxAndStrings),
+            ("option-catalog-normalizes-rooted-directory-directives", OptionCatalogNormalizesRootedDirectories),
+            ("option-catalog-rejects-variation-count-overflow", OptionCatalogRejectsVariationOverflow),
             ("unit-materialization-supports-tsx-modern-modules-and-json-roots", UnitMaterializationSupportsNewExtensions),
             ("pre-execution-skips-allow-tsx-and-reject-unsafe-layouts", PreExecutionSkipsAllowTsx),
             ("expected-diagnostics-ignore-squiggle-duplicate-lines", ExpectedDiagnosticsIgnoreSquiggleDuplicates),
@@ -133,6 +139,90 @@ internal static class SelfCheckRunner
         AssertEqual("pass", outcome.CandidateStatus, "runner-only candidate status");
         AssertSequence([], outcome.CandidateFailedChecks, "runner-only candidate failures");
         AssertSequence(["expected-diagnostics-baseline-valid", "future-check"], outcome.RunnerFailedChecks, "runner failures");
+    }
+
+    private static void NormalizerReclassifiesOracleProcessFailure()
+    {
+        var outcome = OutcomeNormalizer.Normalize(
+            "case/oracle-timeout",
+            "case/oracle-timeout",
+            "fail",
+            skipCode: null,
+            [
+                "oracle-process-completed",
+                "oracle-diagnostics-match-baseline",
+                "oracle-exit-code-consistent",
+                "oracle-emissions-match-baseline",
+                "candidate-diagnostics-match-oracle",
+                "candidate-exit-code-matches-oracle",
+                "candidate-emissions-match-oracle",
+                "candidate-output-matches-oracle",
+            ]);
+        AssertEqual("pass", outcome.CandidateStatus, "oracle failure candidate status");
+        AssertSequence([], outcome.CandidateFailedChecks, "oracle failure candidate failures");
+        AssertSequence(
+            [
+                "candidate-diagnostics-match-oracle",
+                "candidate-emissions-match-oracle",
+                "candidate-exit-code-matches-oracle",
+                "candidate-output-matches-oracle",
+            ],
+            outcome.RunnerFailedChecks,
+            "oracle failure runner failures");
+        AssertSequence(
+            [
+                "oracle-diagnostics-match-baseline",
+                "oracle-emissions-match-baseline",
+                "oracle-exit-code-consistent",
+                "oracle-process-completed",
+            ],
+            outcome.OracleDiscrepancyChecks,
+            "oracle failure discrepancies");
+
+        var bothFailed = OutcomeNormalizer.Normalize(
+            "case/both-failed",
+            "case/both-failed",
+            "fail",
+            skipCode: null,
+            ["oracle-process-completed", "candidate-process-completed", "candidate-diagnostics-match-oracle"]);
+        AssertEqual("fail", bothFailed.CandidateStatus, "both processes failed candidate status");
+        AssertSequence(
+            ["candidate-diagnostics-match-oracle", "candidate-process-completed"],
+            bothFailed.CandidateFailedChecks,
+            "both processes failed candidate checks");
+        AssertSequence([], bothFailed.RunnerFailedChecks, "both processes failed runner checks");
+    }
+
+    private static void NormalizerAttributesInvalidOracleExit()
+    {
+        var oracleInvalid = OutcomeNormalizer.Normalize(
+            "case/oracle-exit",
+            "case/oracle-exit",
+            "fail",
+            skipCode: null,
+            ["oracle-exit-code-consistent", "candidate-exit-code-matches-oracle"]);
+        AssertEqual("pass", oracleInvalid.CandidateStatus, "invalid oracle exit candidate status");
+        AssertSequence([], oracleInvalid.CandidateFailedChecks, "invalid oracle exit candidate failures");
+        AssertSequence(
+            ["candidate-exit-code-matches-oracle", "oracle-exit-code-consistent"],
+            oracleInvalid.OracleDiscrepancyChecks,
+            "invalid oracle exit discrepancies");
+
+        var candidateInvalid = OutcomeNormalizer.Normalize(
+            "case/candidate-exit",
+            "case/candidate-exit",
+            "fail",
+            skipCode: null,
+            ["oracle-exit-code-consistent", "candidate-exit-code-consistent", "candidate-exit-code-matches-oracle"]);
+        AssertEqual("fail", candidateInvalid.CandidateStatus, "invalid candidate exit candidate status");
+        AssertSequence(
+            ["candidate-exit-code-consistent", "candidate-exit-code-matches-oracle"],
+            candidateInvalid.CandidateFailedChecks,
+            "invalid candidate exit candidate failures");
+        AssertSequence(
+            ["oracle-exit-code-consistent"],
+            candidateInvalid.OracleDiscrepancyChecks,
+            "invalid candidate exit oracle discrepancies");
     }
 
     private static void LegacySchemaOneBaselineNormalizes()
@@ -454,6 +544,52 @@ internal static class SelfCheckRunner
         AssertSequence(["case/added-integrity"], addedReport.RunnerIntegrityFailures.Select(static item => item.Id), "added-case runner integrity id");
     }
 
+    private static void GateKeepsOracleFailuresOutOfCandidateRegressions()
+    {
+        var timeoutBaseline = MakeBaseline(
+            BaseRecord("case/oracle-timeout", "pass"),
+            BaseRecord("case/clean", "pass"));
+        var timeoutReport = Evaluate(
+            timeoutBaseline,
+            [
+                Current(
+                    "case/oracle-timeout",
+                    "fail",
+                    null,
+                    "oracle-process-completed",
+                    "oracle-diagnostics-match-baseline",
+                    "oracle-exit-code-consistent",
+                    "oracle-emissions-match-baseline",
+                    "candidate-diagnostics-match-oracle",
+                    "candidate-exit-code-matches-oracle",
+                    "candidate-emissions-match-oracle",
+                    "candidate-output-matches-oracle"),
+                Current("case/clean", "pass"),
+            ]);
+        AssertTrue(!timeoutReport.Passed, "oracle timeout must fail closed as runner integrity");
+        AssertEqual(0, timeoutReport.CandidateRegressionCount, "oracle timeout candidate regression count");
+        AssertEqual(1, timeoutReport.RunnerIntegrityFailureCount, "oracle timeout runner integrity count");
+        AssertSequence(["runner-integrity-failure"], timeoutReport.ViolationKinds, "oracle timeout violation kinds");
+
+        var exitBaseline = MakeBaseline(BaseRecord("case/oracle-exit", "pass"));
+        var exitReport = Evaluate(
+            exitBaseline,
+            [
+                Current(
+                    "case/oracle-exit",
+                    "fail",
+                    null,
+                    "oracle-exit-code-consistent",
+                    "candidate-exit-code-matches-oracle"),
+            ]);
+        AssertEqual(0, exitReport.CandidateRegressionCount, "invalid oracle exit candidate regression count");
+        AssertEqual(0, exitReport.RunnerIntegrityFailureCount, "invalid oracle exit runner integrity count");
+        AssertSequence(
+            ["case/oracle-exit"],
+            exitReport.OracleDiscrepancies.NewlyObserved.Select(static item => item.Id),
+            "invalid oracle exit discrepancy");
+    }
+
     private static void BaselineRoundtripAndBuilder()
     {
         var document = MakeDocument(
@@ -519,6 +655,46 @@ internal static class SelfCheckRunner
         AssertEqual(0, Program.ResolveRunExitCode(false, null, failOnFailure: true, failedCount: 0), "clean run exit code");
     }
 
+    private static void ExitCodeContractCoversDiagnosticSeverities()
+    {
+        var cases = new (int ExpectedDiagnostics, bool EffectiveNoEmit, bool NoEmitOnError, int[] Expected)[]
+        {
+            (0, false, false, [0]),
+            (0, true, true, [0]),
+            (1, false, false, [1, 2]),
+            (1, false, true, [1]),
+            (1, true, false, [2]),
+            (1, true, true, [2]),
+        };
+
+        foreach (var testCase in cases)
+        {
+            AssertSequence(
+                testCase.Expected,
+                ConformanceRunner.GetAllowedOracleExitCodes(
+                    testCase.ExpectedDiagnostics,
+                    testCase.EffectiveNoEmit,
+                    testCase.NoEmitOnError),
+                $"exit codes for diagnostics={testCase.ExpectedDiagnostics}, " +
+                $"noEmit={testCase.EffectiveNoEmit}, noEmitOnError={testCase.NoEmitOnError}");
+        }
+
+        var parsedMessage = DiagnosticTextParser.ParseExpected(
+            "main.ts(1,1): message TS1450: Dynamic import.\n");
+        var parsedWarning = DiagnosticTextParser.ParseExpected(
+            "main.ts(1,1): warning TS9000: Warning only.\n");
+        AssertEqual(1, parsedMessage.Diagnostics.Count, "message diagnostic count");
+        AssertEqual(1, parsedWarning.Diagnostics.Count, "warning diagnostic count");
+        AssertSequence(
+            [2],
+            ConformanceRunner.GetAllowedOracleExitCodes(parsedMessage.Diagnostics.Count, effectiveNoEmit: true, noEmitOnError: false),
+            "message noEmit exit code");
+        AssertSequence(
+            [1, 2],
+            ConformanceRunner.GetAllowedOracleExitCodes(parsedWarning.Diagnostics.Count, effectiveNoEmit: false, noEmitOnError: false),
+            "warning emit exit codes");
+    }
+
     private static void OptionCatalogExpandsJsxAndStrings()
     {
         var variation = MakeParsedContainer(
@@ -578,6 +754,79 @@ internal static class SelfCheckRunner
             [new ParsedTestUnit { Name = "file.tsx", Content = "" }]);
         var emptyExpansion = OptionCatalog.Expand(emptyFactory);
         AssertEqual("invalid-directive-value", emptyExpansion.GlobalSkip?.Code, "empty jsxFactory skip code");
+    }
+
+    private static void OptionCatalogNormalizesRootedDirectories()
+    {
+        var rooted = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["outdir"] = "/pkg/dist",
+                ["rootdir"] = "/pkg/src",
+                ["declarationdir"] = "/pkg/types/",
+            },
+            [new ParsedTestUnit { Name = "/pkg/src/index.ts", Content = "export const x = 1;\n" }]);
+        var rootedExpansion = OptionCatalog.Expand(rooted);
+        AssertTrue(rootedExpansion.GlobalSkip is null, "rooted directory directives should be accepted");
+        var rootedValues = rootedExpansion.Configurations.Single().Values;
+        AssertEqual("pkg/dist", rootedValues["outdir"], "rooted outDir");
+        AssertEqual("pkg/src", rootedValues["rootdir"], "rooted rootDir");
+        AssertEqual("pkg/types", rootedValues["declarationdir"], "rooted declarationDir");
+
+        var relative = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["outdir"] = "./out/",
+                ["rootdir"] = ".",
+                ["declarationdir"] = "./types",
+            },
+            [new ParsedTestUnit { Name = "src/index.ts", Content = "export const x = 1;\n" }]);
+        var relativeExpansion = OptionCatalog.Expand(relative);
+        AssertTrue(relativeExpansion.GlobalSkip is null, "relative directory directives should be accepted");
+        var relativeValues = relativeExpansion.Configurations.Single().Values;
+        AssertEqual("out", relativeValues["outdir"], "normalized relative outDir");
+        AssertEqual(".", relativeValues["rootdir"], "current-directory rootDir");
+        AssertEqual("types", relativeValues["declarationdir"], "normalized relative declarationDir");
+
+        string[] badPaths = ["/", "///", "/.", "//server/share", "C:/out", "/../out", "../out", "/CON", "bad?"];
+        string[] directives = ["outdir", "rootdir", "declarationdir"];
+        foreach (var directive in directives)
+        {
+            foreach (var badPath in badPaths)
+            {
+                var container = MakeParsedContainer(
+                    new Dictionary<string, string>(StringComparer.Ordinal) { [directive] = badPath },
+                    [new ParsedTestUnit { Name = "index.ts", Content = "export const x = 1;\n" }]);
+                var expansion = OptionCatalog.Expand(container);
+                AssertEqual(
+                    "unsafe-or-unsupported-path-directive",
+                    expansion.GlobalSkip?.Code,
+                    $"unsafe directory directive @{directive}: {badPath}");
+            }
+        }
+    }
+
+    private static void OptionCatalogRejectsVariationOverflow()
+    {
+        var booleanVaryOptions = OptionCatalog.All
+            .Where(static spec => spec.Kind == OptionValueKind.Boolean && spec.Vary)
+            .ToArray();
+        AssertTrue(booleanVaryOptions.Length >= 31, "catalog needs at least 31 varying boolean options");
+
+        var sixteenExpansion = OptionCatalog.Expand(MakeVaryingBooleanContainer(booleanVaryOptions.Take(4)));
+        AssertTrue(sixteenExpansion.GlobalSkip is null, "16 variations should expand");
+        AssertEqual(16, sixteenExpansion.Configurations.Count, "16 variation configurations");
+
+        var thirtyTwoExpansion = OptionCatalog.Expand(MakeVaryingBooleanContainer(booleanVaryOptions.Take(5)));
+        AssertEqual("too-many-variations", thirtyTwoExpansion.GlobalSkip?.Code, "32 variations must be rejected");
+        AssertEqual(0, thirtyTwoExpansion.Configurations.Count, "rejected 32 variations must not expand");
+
+        var overflowExpansion = OptionCatalog.Expand(MakeVaryingBooleanContainer(booleanVaryOptions.Take(31)));
+        AssertEqual(
+            "too-many-variations",
+            overflowExpansion.GlobalSkip?.Code,
+            "31 boolean factors must reject without 32-bit overflow");
+        AssertEqual(0, overflowExpansion.Configurations.Count, "overflowing variations must not expand");
     }
 
     private static void UnitMaterializationSupportsNewExtensions()
@@ -672,6 +921,42 @@ internal static class SelfCheckRunner
                 new ParsedTestUnit { Name = "main.ts", Content = "const dep = require('./dep');\n" },
             ]);
         AssertSequence(["main.ts"], ConformanceRunner.SelectRootUnitPaths(requireLast), "require root selection");
+
+        var trailingJsonNoImplicitReferences = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["noimplicitreferences"] = "true" },
+            [
+                new ParsedTestUnit { Name = "dep.ts", Content = "export const dep = 1;\n" },
+                new ParsedTestUnit { Name = "main.ts", Content = "import { dep } from './dep';\n" },
+                new ParsedTestUnit { Name = "package.json", Content = "{\"name\":\"probe\"}\n" },
+            ]);
+        AssertSequence(
+            ["main.ts"],
+            ConformanceRunner.SelectRootUnitPaths(trailingJsonNoImplicitReferences),
+            "trailing JSON noImplicitReferences root selection");
+
+        var trailingJsonRequire = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "dep.ts", Content = "export const dep = 1;\n" },
+                new ParsedTestUnit { Name = "main.ts", Content = "const dep = require('./dep');\n" },
+                new ParsedTestUnit { Name = "package.json", Content = "{\"name\":\"probe\"}\n" },
+            ]);
+        AssertSequence(
+            ["main.ts"],
+            ConformanceRunner.SelectRootUnitPaths(trailingJsonRequire),
+            "trailing JSON require root selection");
+
+        var trailingJsonReference = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            [
+                new ParsedTestUnit { Name = "dep.ts", Content = "export const dep = 1;\n" },
+                new ParsedTestUnit { Name = "main.ts", Content = "/// <reference path=\"./dep.ts\" />\n" },
+                new ParsedTestUnit { Name = "package.json", Content = "{\"name\":\"probe\"}\n" },
+            ]);
+        AssertSequence(
+            ["main.ts"],
+            ConformanceRunner.SelectRootUnitPaths(trailingJsonReference),
+            "trailing JSON reference-path root selection");
     }
 
     private static void PreExecutionSkipsAllowTsx()
@@ -764,6 +1049,47 @@ internal static class SelfCheckRunner
                 new ParsedTestUnit { Name = "index.d.ts", Content = "export declare const x: number;\n" },
             ]);
         AssertTrue(ConformanceRunner.GetPreExecutionSkip(noDeclarationCollision, "case.ts") is null, "no-declaration layout should not collide");
+
+        AssertTrue(
+            ConformanceRunner.GetPreExecutionSkip(declarationCollision, "case.tsx", "check") is null,
+            "check mode should bypass collision pre-skip because it forces noEmit");
+
+        var explicitNoEmitCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["declaration"] = "true", ["noemit"] = "true" },
+            [
+                new ParsedTestUnit { Name = "index.tsx", Content = "export const x = 1;\n" },
+                new ParsedTestUnit { Name = "index.d.ts", Content = "export declare const x: number;\n" },
+            ]);
+        AssertTrue(
+            ConformanceRunner.GetPreExecutionSkip(explicitNoEmitCollision, "case.tsx") is null,
+            "explicit noEmit should bypass collision pre-skip");
+        AssertEqual(
+            "unit-collides-with-emitted-output",
+            ConformanceRunner.GetPreExecutionSkip(
+                explicitNoEmitCollision,
+                "case.tsx",
+                "official",
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["declaration"] = "true", ["noemit"] = "false" })?.Code,
+            "per-configuration noEmit=false must still skip emitting collision");
+
+        var checkModeOutDirCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["outdir"] = "out" },
+            [new ParsedTestUnit { Name = "out/index.ts", Content = "export const x = 1;\n" }]);
+        AssertTrue(
+            ConformanceRunner.GetPreExecutionSkip(checkModeOutDirCollision, "case.ts", "check") is null,
+            "check mode should bypass outDir collision pre-skip");
+
+        var noEmitDeclarationDirCollision = MakeParsedContainer(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["declarationdir"] = "types",
+                ["declaration"] = "true",
+                ["noemit"] = "true",
+            },
+            [new ParsedTestUnit { Name = "types/index.d.ts", Content = "export declare const x: number;\n" }]);
+        AssertTrue(
+            ConformanceRunner.GetPreExecutionSkip(noEmitDeclarationDirCollision, "case.ts") is null,
+            "noEmit should bypass declarationDir collision pre-skip");
     }
 
     private static void ExpectedDiagnosticsIgnoreSquiggleDuplicates()
@@ -910,6 +1236,19 @@ internal static class SelfCheckRunner
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    private static ParsedTestContainer MakeVaryingBooleanContainer(IEnumerable<OptionSpec> options)
+    {
+        var settings = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var option in options)
+        {
+            settings[option.Name] = "true,false";
+        }
+
+        return MakeParsedContainer(
+            settings,
+            [new ParsedTestUnit { Name = "file.ts", Content = "export const x = 1;\n" }]);
     }
 
     private static ParsedTestContainer MakeParsedContainer(

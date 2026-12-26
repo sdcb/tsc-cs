@@ -247,18 +247,23 @@ internal static class OptionCatalog
             fixedValues[spec.Name] = single.Value!;
         }
 
-        var variationCount = 1;
+        const int maxVariations = 25;
+        long variationCount = 1;
         foreach (var variation in varyingOptions)
         {
             variationCount *= variation.Values.Count;
+            if (variationCount > maxVariations)
+            {
+                break;
+            }
         }
 
-        if (variationCount > 25)
+        if (variationCount > maxVariations)
         {
             result.GlobalSkip = new SkipReason
             {
                 Code = "too-many-variations",
-                Detail = $"{variationCount} combinations exceeds the upstream test harness limit of 25",
+                Detail = $"{variationCount} combinations exceeds the upstream test harness limit of {maxVariations}",
             };
             return result;
         }
@@ -469,41 +474,43 @@ internal static class OptionCatalog
                 return (string.Join(',', entries), null);
 
             case OptionValueKind.RelativePath:
-                var pathValue = rawValue.Trim();
-                if (!PathUtil.IsSafeRelativePath(pathValue, allowCurrentDirectory: true))
-                {
-                    return (null, new SkipReason
-                    {
-                        Code = "unsafe-or-unsupported-path-directive",
-                        Detail = $"@{spec.Name}: {rawValue}",
-                    });
-                }
-
-                return (pathValue, null);
-
             case OptionValueKind.RootDirectory:
-                var rootValue = rawValue.Trim().Replace('\\', '/').TrimEnd('/');
-                if (rootValue.Length == 0)
-                {
-                    rootValue = ".";
-                }
-
-                if (rootValue != "." && !PathUtil.IsSafeRelativePath(rootValue, allowCurrentDirectory: true))
-                {
-                    return (null, new SkipReason
-                    {
-                        Code = "unsafe-or-unsupported-path-directive",
-                        Detail = $"@rootdir: {rawValue}",
-                    });
-                }
-
-                return (rootValue, null);
+                return ParseDirectoryPath(spec, rawValue);
 
             default:
                 return NormalizeScalarValue(spec, rawValue, out var skip) is { } normalized
                     ? (normalized, skip)
                     : (null, skip);
         }
+    }
+
+    private static (string? Value, SkipReason? Skip) ParseDirectoryPath(OptionSpec spec, string rawValue)
+    {
+        var trimmed = rawValue.Trim();
+        var normalized = ConformanceRunner.TryNormalizeUnitPath(trimmed);
+        if (normalized is not null)
+        {
+            return (normalized, null);
+        }
+
+        // Preserve explicit current-directory directives such as "." or "./" while keeping
+        // root-only "/" and "/." rejected instead of folding them to ".".
+        if (trimmed.Length > 0)
+        {
+            var slashNormalized = trimmed.Replace('\\', '/');
+            if (!slashNormalized.StartsWith('/', StringComparison.Ordinal) &&
+                slashNormalized.Split('/', StringSplitOptions.RemoveEmptyEntries)
+                    .All(static segment => segment == "."))
+            {
+                return (".", null);
+            }
+        }
+
+        return (null, new SkipReason
+        {
+            Code = "unsafe-or-unsupported-path-directive",
+            Detail = $"@{spec.Name}: {rawValue}",
+        });
     }
 
     private static string? NormalizeScalarValue(OptionSpec spec, string rawValue, out SkipReason? skip)
