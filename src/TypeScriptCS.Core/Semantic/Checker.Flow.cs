@@ -8510,16 +8510,19 @@ public sealed partial class Checker
         {
             var receiverType = GetOptionalAccessReceiverType(access.Expression);
             var usedDeclaredFallback = false;
-            if (ContainsNullish(receiverType) && RemoveNullish(receiverType).IsNever)
+            if ((ContainsNullish(receiverType) || ContainsVoid(receiverType)) &&
+                RemoveNullishIncludingVoid(receiverType).IsNever)
             {
-                var declaredReceiverType = CheckExpressionWithoutFlow(access.Expression);
-                if (!RemoveNullish(declaredReceiverType).IsNever &&
+                var allowDeclaredFallback = AllowsDeclaredOptionalAccessFallback(access.Expression);
+                var declaredReceiverType = allowDeclaredFallback ? CheckExpressionWithoutFlow(access.Expression) : null;
+                if (declaredReceiverType is not null &&
+                    !RemoveNullishIncludingVoid(declaredReceiverType).IsNever &&
                     TypeRelations.Materialize(declaredReceiverType) is not ErrorType)
                 {
                     receiverType = declaredReceiverType;
                     usedDeclaredFallback = true;
                 }
-                else if (TypeRelations.Materialize(declaredReceiverType) is ErrorType)
+                else if (declaredReceiverType is not null && TypeRelations.Materialize(declaredReceiverType) is ErrorType)
                 {
                     path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
                     _flow.Paths.SetNarrowed(path, ErrorType.Instance);
@@ -8578,6 +8581,20 @@ public sealed partial class Checker
         path = new FlowPath(_optionalFlowSymbol, OptionalFlowPathProperty);
         _flow.Paths.SetNarrowed(path, memberType!);
         return true;
+    }
+
+    private static bool AllowsDeclaredOptionalAccessFallback(ExpressionSyntax expression)
+    {
+        expression = UnwrapParentheses(expression);
+        while (expression is NonNullExpressionSyntax nonNull)
+        {
+            expression = UnwrapParentheses(nonNull.Expression);
+        }
+
+        // Provenance: the d8e8b2c fallback is needed only where tuple-length flow
+        // narrowing over-narrows an optional tuple element; flow-narrowed identifiers,
+        // `this`, and property paths must report TS2339 on the narrowed never type.
+        return expression is ElementAccessExpressionSyntax;
     }
 
     private static bool IsOptionalChainParticipant(ExpressionSyntax expression) => expression switch
