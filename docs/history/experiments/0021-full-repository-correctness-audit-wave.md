@@ -226,3 +226,38 @@ and unmerged. Ledger: 103 entries; coverage remains partial; open correctness bl
 the residual huge-file performance gap keep **0.4.0 held** with no release/tag/version or
 frozen-input changes.
 
+### Rejected and superseded experiments retained for the next wave
+
+- **EMR residual prototype** (`E565B733...`: 157 fixtures, 123/157 exact): Galileo rejected it
+  with 25 semantic blocks among 60 new controls (7 fail-open, 18 false-reject/invalid
+  declarations) and 3 output differences. Not merged; `0775728` remains the highest verified
+  EMR repair and `AUD-0111` stays open.
+- **CFJ optional-access residual prototype**: Hubble found 17 new regressions in 319 fixtures
+  (required-prefix rest tuples and parenthesized element indices), so the prototype remains
+  unmerged; `AUD-0114` stays open on the original `c4d65d4` base.
+- **CMP-07 namespace control-flow traversal**: the attempted traversal was reverted after 12
+  class-expression static-method regressions; `d9ae302`/`88d1f63` retain only the verified
+  lookup-shadowing and class-expression coverage parts. CMP-07 stays partial.
+- **CR2 generator/keyword scanner `81e32d3`**: Ampere found 7 regressions (decorated generator
+  short-circuit, Unicode whitespace and regex-comment span). Reverted in `2201d33` after Hume
+  confirmed the rollback returned to the `d31b69c` baseline with no new differences; CR2-03/04
+  boundary, CR2-06 and CR2-07 remain open.
+- **PRR-02 iterations**: Plato's `2c7c7b2` was rejected by Kant for seven silent accepts and
+  three exact regressions; `940a0ea` was rejected by Harvey for inactive-root field fallthrough
+  and stopping ancestor `node_modules` search. `76eac0c` was approved by Hooke as the
+  no-regression correction (206 fixtures, 43 fixes, zero new regressions) while PRR wildcard/
+  trailer/typesVersions residuals remain open.
+- **Parser/decorator and accessor iterations**: Sagan rejected `dd853db`/`067a808` for extra
+  decorated-parameter modifiers and TS1031/18010 checkpoint leakage; Heisenberg approved the
+  `740d496` short-circuit/delayed-diagnostic correction. Darwin rejected `dda39ee` for 331
+  accessor regressions; Copernicus approved `ba6a80a` (1,020/1,020 exhaustive G/S, 0 new
+  regressions).
+- **Circular-heritage and AFR default-flow iterations**: Anscombe found neighboring residuals
+  in `207ef3a`/`55d4757` (no new regressions), keeping `AUD-0097`/`AUD-0103` open. Feynman,
+  Mill and Lorentz rejected successive AFR snapshots for one, four and three clean regressions;
+  Celsius approved the final `db47021` chain (185/211 exact, zero strict regressions).
+- **MBR2 and MBR-01**: Popper/James rejected `0a277c0` and `9184718` (178/205 exact overall,
+  14 new declare-global/default-export/TS2383 controls); the first `f3315fb` owner fix and
+  safe-owner prototype were rejected for cross-file merge regressions. Both findings remain
+  open and no unsafe owner change is retained.
+
