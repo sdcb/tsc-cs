@@ -5173,8 +5173,9 @@ public static class TypeRelations
             {
                 if (!targetProperty.IsOptional)
                 {
+                    var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
                     failure = RelationFailure.Simple(
-                        $"Property '{targetProperty.Name}' is missing in type '{source.DisplayName}' but required in type '{target.DisplayName}'.",
+                        $"Property '{targetProperty.Name}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
                         2741);
                     return false;
                 }
@@ -5506,10 +5507,59 @@ public static class TypeRelations
             ? FormatConstructorSignatureDisplay(anonymousConstructor)
             : type.DisplayName;
 
-    private static RelationFailure Mismatch(TsType source, TsType target) =>
-        RelationFailure.Simple(
-            $"Type '{FormatMismatchSourceDisplay(source, target)}' is not assignable to type '{FormatDiagnosticTypeDisplay(target)}'.",
+    // Provenance: pinned typescript-go internal/checker/relater.go getTypeNamesForErrorDisplay.
+    // A pair of distinct types with the same short display is re-rendered with fully qualified
+    // class names. This avoids mutating shared ObjectType display caches while preserving the
+    // oracle's collision-only qualification.
+    private static (string Source, string Target) GetTypeNamesForErrorDisplay(TsType source, TsType target)
+    {
+        var sourceDisplay = FormatMismatchSourceDisplay(source, target);
+        var targetDisplay = FormatDiagnosticTypeDisplay(target);
+        if (!string.Equals(sourceDisplay, targetDisplay, StringComparison.Ordinal))
+        {
+            return (sourceDisplay, targetDisplay);
+        }
+
+        return (
+            FormatFullyQualifiedDiagnosticTypeDisplay(source),
+            FormatFullyQualifiedDiagnosticTypeDisplay(target));
+    }
+
+    private static string FormatFullyQualifiedDiagnosticTypeDisplay(TsType type)
+    {
+        var materialized = Materialize(type);
+        switch (materialized)
+        {
+            case ObjectType { GenericSymbol: ClassSymbol classSymbol } when classSymbol.NamespacePath.Count > 0:
+                var display = FormatDiagnosticTypeDisplay(type);
+                var prefix = string.Join('.', classSymbol.NamespacePath) + ".";
+                return display.StartsWith(prefix, StringComparison.Ordinal)
+                    ? display
+                    : prefix + display;
+
+            case UnionType { AliasDisplayName: null } union:
+                return string.Join(" | ", union.Types.Select(static member => member switch
+                {
+                    FunctionType { AliasDisplayName: null } or ConstructorType or IntersectionType { AliasDisplayName: null } =>
+                        "(" + FormatFullyQualifiedDiagnosticTypeDisplay(member) + ")",
+                    _ => FormatFullyQualifiedDiagnosticTypeDisplay(member),
+                }));
+
+            case IntersectionType { AliasDisplayName: null } intersection:
+                return string.Join(" & ", intersection.Types.Select(FormatFullyQualifiedDiagnosticTypeDisplay));
+
+            default:
+                return FormatDiagnosticTypeDisplay(type);
+        }
+    }
+
+    private static RelationFailure Mismatch(TsType source, TsType target)
+    {
+        var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
+        return RelationFailure.Simple(
+            $"Type '{sourceDisplay}' is not assignable to type '{targetDisplay}'.",
             2322);
+    }
 
     // Provenance: pinned typescript-go internal/checker/relater.go indexSignaturesRelatedTo /
     // typeRelatedToIndexInfo. Callable and constructable signatures have no applicable index
@@ -7892,8 +7942,9 @@ public static class TypeRelations
 
             if (missingCount == 1)
             {
+                var (sourceDisplay, targetDisplay) = GetTypeNamesForErrorDisplay(source, target);
                 failure = RelationFailure.Simple(
-                    $"Property '{missing[0].Name}' is missing in type '{source.DisplayName}' but required in type '{target.DisplayName}'.",
+                    $"Property '{missing[0].Name}' is missing in type '{sourceDisplay}' but required in type '{targetDisplay}'.",
                     2741);
                 return false;
             }
@@ -7903,12 +7954,13 @@ public static class TypeRelations
                 : missing.Length == 3
                     ? missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name
                     : missing[0].Name + ", " + missing[1].Name + ", " + missing[2].Name + ", " + missing[3].Name;
+            var (missingSourceDisplay, missingTargetDisplay) = GetTypeNamesForErrorDisplay(source, target);
             failure = missingCount > 5
                 ? RelationFailure.Simple(
-                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}, and {missingCount - 4} more.",
+                    $"Type '{missingSourceDisplay}' is missing the following properties from type '{missingTargetDisplay}': {names}, and {missingCount - 4} more.",
                     2740)
                 : RelationFailure.Simple(
-                    $"Type '{source.DisplayName}' is missing the following properties from type '{target.DisplayName}': {names}",
+                    $"Type '{missingSourceDisplay}' is missing the following properties from type '{missingTargetDisplay}': {names}",
                     2739);
             return false;
         }

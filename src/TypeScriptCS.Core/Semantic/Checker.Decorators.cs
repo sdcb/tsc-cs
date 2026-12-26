@@ -1471,7 +1471,7 @@ public sealed partial class Checker
         var className = classSymbol?.Name ?? declaration.Name?.Value ?? "default";
         var instanceType = classSymbol?.Type ??
             value?.DeclarationTypeSymbol?.Type ??
-            (TsType)new ClassSymbol(className, declaration, _resolver).Type;
+            (TsType)new ClassSymbol(className, declaration, _resolver, namespacePath).Type;
         var environment = instanceType is ObjectType { TypeArguments: { } instanceEnvironment }
             ? instanceEnvironment
             : _resolver.CreateTypeArgumentMap(declaration.TypeParameters);
@@ -2767,7 +2767,7 @@ public sealed partial class Checker
         var className = classSymbol?.Name ?? declaration.Name?.Value ?? "default";
         instanceType = classSymbol?.Type ??
             value?.DeclarationTypeSymbol?.Type ??
-            (TsType)new ClassSymbol(className, declaration, _resolver).Type;
+            (TsType)new ClassSymbol(className, declaration, _resolver, namespacePath).Type;
         staticType = BuildLegacyClassDecoratorTargetType(declaration, out _);
         return true;
     }

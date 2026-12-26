@@ -3221,13 +3221,11 @@ public sealed partial class Checker
         }
     }
 
-    private static bool IsFunctionOrConstructorLikeType(TsType rawType, int depth = 0)
+    // Provenance: pinned typescript-go internal/checker/checker.go isFunctionType and
+    // isConstructorType. A callable intersection is not a function type for constructor
+    // narrowing unless it also supplies a construct signature.
+    private static bool IsFunctionOrConstructorLikeType(TsType rawType)
     {
-        if (depth > 16)
-        {
-            return false;
-        }
-
         var type = TypeRelations.Materialize(rawType);
         return type switch
         {
@@ -3235,7 +3233,7 @@ public sealed partial class Checker
             ObjectType objectType =>
                 objectType.CallSignatures.Count > 0 || objectType.ConstructSignatures.Count > 0,
             IntersectionType intersection =>
-                intersection.Types.Any(member => IsFunctionOrConstructorLikeType(member, depth + 1)),
+                TryCollectConstructSignatures(intersection, out _),
             _ => false,
         };
     }
@@ -3284,7 +3282,7 @@ public sealed partial class Checker
         {
             return sourceClass is not null &&
                 candidateClass is not null &&
-                ReferenceEquals(sourceClass, candidateClass);
+                AreSameClassSymbol(sourceClass, candidateClass);
         }
 
         if (TypeRelations.IsAssignableTo(type, candidateType))
@@ -3382,82 +3380,62 @@ public sealed partial class Checker
         return TryGetInstanceofInstanceType(constructorType, out instanceType);
     }
 
-    // Mirrors getInstanceType in the pinned typescript-go flow checker: prefer the constructor's
-    // prototype instance type and otherwise use the return types of its construct signatures.
-    private static bool TryGetInstanceofInstanceType(TsType rawConstructor, out TsType instanceType)
+    // Provenance: pinned typescript-go internal/checker/flow.go getInstanceType and mapType.
+    // mapType distributes over union constructors, so each constituent first takes its non-any
+    // apparent prototype and only falls back to that constituent's construct signatures.
+    private bool TryGetInstanceofInstanceType(TsType rawConstructor, out TsType instanceType)
     {
         var constructorType = TypeRelations.Materialize(rawConstructor);
-        switch (constructorType)
+        if (constructorType is UnionType constructorUnion)
         {
-            case ConstructorType constructor:
-                instanceType = GetErasedConstructorInstanceType(constructor);
-                return IsUsableInstanceofTarget(instanceType);
-
-            case ObjectType constructorObject:
-                var prototype = constructorObject.Properties.FirstOrDefault(static property => property.Name == "prototype");
-                if (prototype is not null)
+            var mapped = new List<TsType>(constructorUnion.Types.Count);
+            foreach (var member in constructorUnion.Types)
+            {
+                if (!TryGetInstanceofInstanceType(member, out var memberInstance))
                 {
-                    var prototypeType = TypeRelations.Materialize(prototype.Type);
-                    if (IsUsableInstanceofTarget(prototypeType))
-                    {
-                        instanceType = prototypeType;
-                        return true;
-                    }
+                    instanceType = null!;
+                    return false;
                 }
 
-                var constructed = constructorObject.ConstructSignatures
-                    .Select(GetErasedConstructorInstanceType)
-                    .Where(IsUsableInstanceofTarget)
-                    .ToArray();
-                if (constructed.Length > 0)
-                {
-                    instanceType = CombineFlowTypes(constructed);
-                    return true;
-                }
+                mapped.Add(memberInstance);
+            }
 
-                break;
+            if (mapped.Count == 0)
+            {
+                instanceType = null!;
+                return false;
+            }
 
-            case TypeParameterType { Constraint: not null } constrained:
-                return TryGetInstanceofInstanceType(constrained.Constraint, out instanceType);
+            instanceType = CombineFlowTypes(mapped);
+            return IsUsableInstanceofTarget(instanceType);
+        }
 
-            case UnionType constructorUnion:
-                var constructedParts = new List<TsType>(constructorUnion.Types.Count);
-                foreach (var member in constructorUnion.Types)
-                {
-                    if (!TryGetInstanceofInstanceType(member, out var memberInstance))
-                    {
-                        instanceType = null!;
-                        return false;
-                    }
+        if (TryGetPropertyType(constructorType, "prototype", out var prototypeType))
+        {
+            prototypeType = TypeRelations.Materialize(prototypeType);
+            if (!prototypeType.IsAny)
+            {
+                instanceType = prototypeType;
+                return IsUsableInstanceofTarget(prototypeType);
+            }
+        }
 
-                    constructedParts.Add(memberInstance);
-                }
+        if (constructorType is TypeParameterType { Constraint: not null } constrained)
+        {
+            return TryGetInstanceofInstanceType(constrained.Constraint, out instanceType);
+        }
 
-                if (constructedParts.Count > 0)
-                {
-                    instanceType = CombineFlowTypes(constructedParts);
-                    return true;
-                }
-
-                break;
-
-            case IntersectionType constructorIntersection:
-                var intersectionInstances = new List<TsType>(constructorIntersection.Types.Count);
-                foreach (var member in constructorIntersection.Types)
-                {
-                    if (TryGetInstanceofInstanceType(member, out var memberInstance))
-                    {
-                        intersectionInstances.Add(memberInstance);
-                    }
-                }
-
-                if (intersectionInstances.Count > 0)
-                {
-                    instanceType = CombineFlowTypes(intersectionInstances);
-                    return true;
-                }
-
-                break;
+        if (TryCollectConstructSignatures(constructorType, out var signatures))
+        {
+            var constructed = signatures
+                .Select(GetErasedConstructorInstanceType)
+                .Where(IsUsableInstanceofTarget)
+                .ToArray();
+            if (constructed.Length > 0)
+            {
+                instanceType = CombineFlowTypes(constructed);
+                return true;
+            }
         }
 
         instanceType = null!;
@@ -3489,7 +3467,7 @@ public sealed partial class Checker
             PrimitiveType { IsAny: true } or PrimitiveType { DisplayName: "unknown" or "never" } => false,
             TypeParameterType { Constraint: not null } constrained => IsUsableInstanceofTarget(constrained.Constraint),
             TypeParameterType => false,
-            UnionType union => union.Types.Count > 0 && union.Types.All(IsUsableInstanceofTarget),
+            UnionType union => union.Types.Any(IsUsableInstanceofTarget),
             IntersectionType intersection => intersection.Types.Count > 0 && intersection.Types.Any(IsUsableInstanceofTarget),
             _ => type.IsObjectLike,
         };
@@ -3518,6 +3496,14 @@ public sealed partial class Checker
         var type = TypeRelations.Materialize(rawType);
         var instanceType = TypeRelations.Materialize(rawInstanceType);
         if (!IsUsableInstanceofTarget(instanceType) || type is ErrorType or DeferredType)
+        {
+            return type;
+        }
+
+        // Provenance: pinned typescript-go internal/checker/flow.go narrowTypeByInstanceof.
+        // The false branch only filters when the candidate is a non-empty object type; unions
+        // (including optional-prototype P | undefined) do not filter the false branch.
+        if (!whenTrue && !CanNarrowInstanceofFalseBranch(instanceType))
         {
             return type;
         }
@@ -3561,39 +3547,50 @@ public sealed partial class Checker
 
             var matched = new List<TsType>();
             var parameterFallback = new List<TsType>();
-            foreach (var member in union.Types)
+            IReadOnlyList<TsType> targetMembers = instanceType is UnionType targetUnion
+                ? targetUnion.Types
+                : [instanceType];
+            foreach (var targetMember in targetMembers)
             {
-                if (member is UnionType)
+                if (!IsUsableInstanceofTarget(targetMember))
                 {
-                    var narrowedMember = NarrowTypeForInstanceof(member, instanceType, whenTrue: true);
-                    if (!narrowedMember.IsNever)
-                    {
-                        matched.Add(narrowedMember);
-                    }
-
                     continue;
                 }
 
-                switch (GetInstanceofRelation(member, instanceType))
+                foreach (var member in union.Types)
                 {
-                    case InstanceofRelation.MemberDerivedFromTarget:
-                        matched.Add(member);
-                        break;
-                    case InstanceofRelation.TargetDerivedFromMember:
-                    case InstanceofRelation.Equivalent:
-                        matched.Add(instanceType);
-                        break;
-                    default:
-                        if (member is TypeParameterType)
+                    if (member is UnionType)
+                    {
+                        var narrowedMember = NarrowTypeForInstanceof(member, targetMember, whenTrue: true);
+                        if (!narrowedMember.IsNever)
                         {
-                            var narrowedMember = NarrowTypeForInstanceof(member, instanceType, whenTrue: true);
-                            if (!narrowedMember.IsNever)
-                            {
-                                parameterFallback.Add(narrowedMember);
-                            }
+                            matched.Add(narrowedMember);
                         }
 
-                        break;
+                        continue;
+                    }
+
+                    switch (GetInstanceofRelation(member, targetMember))
+                    {
+                        case InstanceofRelation.MemberDerivedFromTarget:
+                            matched.Add(member);
+                            break;
+                        case InstanceofRelation.TargetDerivedFromMember:
+                        case InstanceofRelation.Equivalent:
+                            matched.Add(targetMember);
+                            break;
+                        default:
+                            if (member is TypeParameterType)
+                            {
+                                var narrowedMember = NarrowTypeForInstanceof(member, targetMember, whenTrue: true);
+                                if (!narrowedMember.IsNever)
+                                {
+                                    parameterFallback.Add(narrowedMember);
+                                }
+                            }
+
+                            break;
+                    }
                 }
             }
 
@@ -3620,6 +3617,53 @@ public sealed partial class Checker
             }
 
             return whenTrue ? CreateInstanceofIntersection(type, instanceType) : type;
+        }
+
+        if (instanceType is UnionType instanceUnion)
+        {
+            var matched = new List<TsType>();
+            var parameterFallback = new List<TsType>();
+            foreach (var targetMember in instanceUnion.Types)
+            {
+                if (!IsUsableInstanceofTarget(targetMember))
+                {
+                    continue;
+                }
+
+                switch (GetInstanceofRelation(type, targetMember))
+                {
+                    case InstanceofRelation.MemberDerivedFromTarget:
+                        matched.Add(type);
+                        break;
+                    case InstanceofRelation.TargetDerivedFromMember:
+                    case InstanceofRelation.Equivalent:
+                        matched.Add(targetMember);
+                        break;
+                    default:
+                        if (type is TypeParameterType)
+                        {
+                            var narrowedMember = NarrowTypeForInstanceof(type, targetMember, whenTrue: true);
+                            if (!narrowedMember.IsNever)
+                            {
+                                parameterFallback.Add(narrowedMember);
+                            }
+                        }
+
+                        break;
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                return CombineFlowTypes(matched);
+            }
+
+            if (parameterFallback.Count > 0)
+            {
+                return CombineFlowTypes(parameterFallback);
+            }
+
+            return CreateInstanceofIntersection(type, instanceType);
         }
 
         var relation = GetInstanceofRelation(type, instanceType);
@@ -3734,13 +3778,11 @@ public sealed partial class Checker
     {
         var member = TypeRelations.Materialize(rawMember);
         var target = TypeRelations.Materialize(rawTarget);
-        var memberBaseName = GetInstanceofBaseName(member);
-        var targetBaseName = GetInstanceofBaseName(target);
         var memberClass = GetObjectClassSymbol(member);
         var targetClass = GetObjectClassSymbol(target);
         if (memberClass is not null && targetClass is not null)
         {
-            if (ReferenceEquals(memberClass, targetClass))
+            if (AreSameClassSymbol(memberClass, targetClass))
             {
                 // Generic instantiations of the same class are instances of that constructor.
                 return InstanceofRelation.MemberDerivedFromTarget;
@@ -3749,7 +3791,7 @@ public sealed partial class Checker
             var memberDerivation = GetClassDerivation(
                 memberClass,
                 targetClass,
-                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+                new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance));
             if (memberDerivation == ClassDerivation.Derived)
             {
                 return InstanceofRelation.MemberDerivedFromTarget;
@@ -3758,48 +3800,67 @@ public sealed partial class Checker
             var targetDerivation = GetClassDerivation(
                 targetClass,
                 memberClass,
-                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+                new HashSet<ClassDeclarationSyntax>(ReferenceEqualityComparer.Instance));
             if (targetDerivation == ClassDerivation.Derived)
             {
                 return InstanceofRelation.TargetDerivedFromMember;
             }
 
-            if (memberDerivation == ClassDerivation.Unrelated &&
-                targetDerivation == ClassDerivation.Unrelated)
+            // Only definite derivation results establish the relation here. When either
+            // heritage graph contains an unmodeled/dynamic base, retain the structural
+            // assignability fallback used for those declarations.
+            if (memberDerivation != ClassDerivation.Unknown &&
+                targetDerivation != ClassDerivation.Unknown)
             {
                 return InstanceofRelation.Unrelated;
             }
         }
-        else if (memberBaseName is not null &&
-                 string.Equals(memberBaseName, targetBaseName, StringComparison.Ordinal))
-        {
-            return InstanceofRelation.MemberDerivedFromTarget;
-        }
 
-        if (memberClass is not null && targetBaseName is not null)
+        var memberInterface = GetObjectInterfaceSymbol(member);
+        var targetInterface = GetObjectInterfaceSymbol(target);
+        if (memberInterface is not null && targetInterface is not null)
         {
-            var memberDerivation = GetClassDerivation(
-                memberClass,
-                targetBaseName,
-                new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance));
+            if (AreSameInterfaceSymbol(memberInterface, targetInterface))
+            {
+                return InstanceofRelation.MemberDerivedFromTarget;
+            }
+
+            var memberDerivation = GetInterfaceDerivation(
+                memberInterface,
+                member,
+                targetInterface,
+                new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance));
             if (memberDerivation == ClassDerivation.Derived)
             {
                 return InstanceofRelation.MemberDerivedFromTarget;
             }
 
-            if (targetClass is not null &&
-                !ReferenceEquals(memberClass, targetClass) &&
-                GetClassDerivation(
-                    targetClass,
-                    memberClass.Name,
-                    new HashSet<ClassSymbol>(ReferenceEqualityComparer.Instance)) == ClassDerivation.Derived)
+            var targetDerivation = GetInterfaceDerivation(
+                targetInterface,
+                target,
+                memberInterface,
+                new HashSet<InterfaceDeclarationSyntax>(ReferenceEqualityComparer.Instance));
+            if (targetDerivation == ClassDerivation.Derived)
             {
                 return InstanceofRelation.TargetDerivedFromMember;
             }
 
-            if (memberDerivation == ClassDerivation.Unrelated)
+            if (memberDerivation != ClassDerivation.Unknown &&
+                targetDerivation != ClassDerivation.Unknown)
             {
                 return InstanceofRelation.Unrelated;
+            }
+        }
+
+        if (memberClass is null && targetClass is null &&
+            memberInterface is null && targetInterface is null)
+        {
+            var memberBaseName = GetInstanceofBaseName(member);
+            var targetBaseName = GetInstanceofBaseName(target);
+            if (memberBaseName is not null &&
+                string.Equals(memberBaseName, targetBaseName, StringComparison.Ordinal))
+            {
+                return InstanceofRelation.MemberDerivedFromTarget;
             }
         }
 
@@ -3827,197 +3888,203 @@ public sealed partial class Checker
 
     private ClassSymbol? GetObjectClassSymbol(TsType type)
     {
-        if (type is ObjectType objectType)
-        {
-            if (objectType.InstantiationIdentity?.Symbol is ClassSymbol identityClass)
-            {
-                return identityClass;
-            }
+        return GetExplicitClassSymbol(type);
+    }
 
-            if (objectType.GenericSymbol is ClassSymbol genericClass)
-            {
-                return genericClass;
-            }
-        }
-
-        var name = GetInstanceofBaseName(type);
-        if (name is null)
+    private static InterfaceSymbol? GetObjectInterfaceSymbol(TsType rawType)
+    {
+        if (TypeRelations.Materialize(rawType) is not ObjectType objectType)
         {
             return null;
         }
 
-        TypeSymbol? symbol = null;
-        if (!_types.TryGetValue(name, out symbol) &&
-            (_libraries is null || !_libraries.TryGetType(name, out symbol)))
+        return objectType.InstantiationIdentity?.Symbol as InterfaceSymbol ??
+            objectType.GenericSymbol as InterfaceSymbol;
+    }
+
+    private ClassDerivation GetInterfaceDerivation(
+        InterfaceSymbol interfaceSymbol,
+        TsType instanceType,
+        InterfaceSymbol targetInterface,
+        HashSet<InterfaceDeclarationSyntax> active)
+    {
+        // Provenance: pinned typescript-go internal/checker/relater.go isTypeDerivedFrom.
+        // Object `instanceof` narrowing follows declared symbol inheritance instead of a bare
+        // display name, which otherwise collides across namespaces.
+        if (AreSameInterfaceSymbol(interfaceSymbol, targetInterface))
         {
-            return null;
+            return ClassDerivation.Derived;
         }
 
-        while (symbol is ImportedTypeSymbol imported)
+        if (!active.Add(interfaceSymbol.Declaration))
         {
-            var result = imported.LookupTarget();
-            if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } resolved)
+            return ClassDerivation.Unknown;
+        }
+
+        var environment = TypeRelations.Materialize(instanceType) is ObjectType { TypeArguments: { } instanceEnvironment }
+            ? instanceEnvironment
+            : interfaceSymbol.Resolver.CreateTypeArgumentMap(interfaceSymbol.EffectiveTypeParameters);
+        var hasUnknownClause = false;
+        foreach (var heritage in interfaceSymbol.Declaration.Extends)
+        {
+            var resolvedBase = TypeRelations.Materialize(
+                interfaceSymbol.Resolver.ResolveInterfaceHeritageType(
+                    interfaceSymbol.Declaration,
+                    heritage,
+                    environment));
+            if (resolvedBase is IntersectionType intersection)
             {
-                return null;
+                foreach (var member in intersection.Types)
+                {
+                    var memberInterface = GetObjectInterfaceSymbol(member);
+                    if (memberInterface is null)
+                    {
+                        hasUnknownClause = true;
+                        continue;
+                    }
+
+                    var memberDerivation = GetInterfaceDerivation(
+                        memberInterface,
+                        member,
+                        targetInterface,
+                        active);
+                    if (memberDerivation == ClassDerivation.Derived)
+                    {
+                        return ClassDerivation.Derived;
+                    }
+
+                    if (memberDerivation == ClassDerivation.Unknown)
+                    {
+                        hasUnknownClause = true;
+                    }
+                }
+
+                continue;
             }
 
-            symbol = resolved;
+            var baseInterface = GetObjectInterfaceSymbol(resolvedBase);
+            if (baseInterface is null)
+            {
+                hasUnknownClause = true;
+                continue;
+            }
+
+            var baseDerivation = GetInterfaceDerivation(
+                baseInterface,
+                resolvedBase,
+                targetInterface,
+                active);
+            if (baseDerivation == ClassDerivation.Derived)
+            {
+                return ClassDerivation.Derived;
+            }
+
+            if (baseDerivation == ClassDerivation.Unknown)
+            {
+                hasUnknownClause = true;
+            }
         }
 
-        return symbol as ClassSymbol;
+        return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
     }
 
     private ClassDerivation GetClassDerivation(
         ClassSymbol classSymbol,
         ClassSymbol targetClass,
-        HashSet<ClassSymbol> active)
+        HashSet<ClassDeclarationSyntax> active)
     {
-        if (ReferenceEquals(classSymbol, targetClass))
-        {
-            return ClassDerivation.Derived;
-        }
-
-        if (!active.Add(classSymbol))
-        {
-            return ClassDerivation.Unknown;
-        }
-
-        var hasUnknownClause = false;
-        foreach (var clause in classSymbol.Declaration.HeritageClauses)
-        {
-            if (clause.Token != SyntaxKind.ExtendsKeyword)
-            {
-                continue;
-            }
-
-            foreach (var heritage in clause.Types)
-            {
-                if (heritage.Expression is not IdentifierExpressionSyntax identifier)
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
-
-                TypeSymbol? baseSymbol = null;
-                if (!_types.TryGetValue(identifier.Value, out baseSymbol) &&
-                    (_libraries is null || !_libraries.TryGetType(identifier.Value, out baseSymbol)))
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
-
-                while (baseSymbol is ImportedTypeSymbol imported)
-                {
-                    var result = imported.LookupTarget();
-                    if (result.Status != ExportLookupStatus.Found ||
-                        result.Binding?.TypeSymbol is not { } resolvedTarget)
-                    {
-                        baseSymbol = null;
-                        break;
-                    }
-
-                    baseSymbol = resolvedTarget;
-                }
-
-                if (baseSymbol is not ClassSymbol baseClass)
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
-
-                var baseDerivation = GetClassDerivation(baseClass, targetClass, active);
-                if (baseDerivation == ClassDerivation.Derived)
-                {
-                    return ClassDerivation.Derived;
-                }
-
-                if (baseDerivation == ClassDerivation.Unknown)
-                {
-                    hasUnknownClause = true;
-                }
-            }
-        }
-
-        return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
+        return GetClassDerivation(classSymbol.Declaration, targetClass.Declaration, active);
     }
 
     private ClassDerivation GetClassDerivation(
-        ClassSymbol classSymbol,
-        string targetBaseName,
-        HashSet<ClassSymbol> active)
+        ClassDeclarationSyntax declaration,
+        ClassDeclarationSyntax targetDeclaration,
+        HashSet<ClassDeclarationSyntax> active)
     {
-        if (string.Equals(classSymbol.Name, targetBaseName, StringComparison.Ordinal))
+        if (ReferenceEquals(declaration, targetDeclaration))
         {
             return ClassDerivation.Derived;
         }
 
-        if (!active.Add(classSymbol))
+        if (!active.Add(declaration))
         {
             return ClassDerivation.Unknown;
         }
 
-        var hasUnknownClause = false;
-        foreach (var clause in classSymbol.Declaration.HeritageClauses)
+        if (!TryGetClassHeritageDeclarationInfo(declaration, out _, out var info))
         {
-            if (clause.Token != SyntaxKind.ExtendsKeyword)
+            return declaration.HeritageClauses.Any(static clause =>
+                clause.Token == SyntaxKind.ExtendsKeyword && clause.Types.Count > 0)
+                ? ClassDerivation.Unknown
+                : ClassDerivation.Unrelated;
+        }
+
+        var hasUnknownClause = false;
+        foreach (var baseInfo in info.Bases)
+        {
+            var baseDeclaration = baseInfo.TargetClass ?? baseInfo.TargetClassSymbol?.Declaration;
+            if (baseDeclaration is null)
             {
+                hasUnknownClause = true;
                 continue;
             }
 
-            foreach (var heritage in clause.Types)
+            var baseDerivation = GetClassDerivation(baseDeclaration, targetDeclaration, active);
+            if (baseDerivation == ClassDerivation.Derived)
             {
-                if (heritage.Expression is not IdentifierExpressionSyntax identifier)
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
+                return ClassDerivation.Derived;
+            }
 
-                if (string.Equals(identifier.Value, targetBaseName, StringComparison.Ordinal))
-                {
-                    return ClassDerivation.Derived;
-                }
-
-                TypeSymbol? baseSymbol = null;
-                if (!_types.TryGetValue(identifier.Value, out baseSymbol) &&
-                    (_libraries is null || !_libraries.TryGetType(identifier.Value, out baseSymbol)))
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
-
-                while (baseSymbol is ImportedTypeSymbol imported)
-                {
-                    var result = imported.LookupTarget();
-                    if (result.Status != ExportLookupStatus.Found || result.Binding?.TypeSymbol is not { } resolvedTarget)
-                    {
-                        baseSymbol = null;
-                        break;
-                    }
-
-                    baseSymbol = resolvedTarget;
-                }
-
-                if (baseSymbol is not ClassSymbol baseClass)
-                {
-                    hasUnknownClause = true;
-                    continue;
-                }
-
-                var baseDerivation = GetClassDerivation(baseClass, targetBaseName, active);
-                if (baseDerivation == ClassDerivation.Derived)
-                {
-                    return ClassDerivation.Derived;
-                }
-
-                if (baseDerivation == ClassDerivation.Unknown)
-                {
-                    hasUnknownClause = true;
-                }
+            if (baseDerivation == ClassDerivation.Unknown)
+            {
+                hasUnknownClause = true;
             }
         }
 
         return hasUnknownClause ? ClassDerivation.Unknown : ClassDerivation.Unrelated;
     }
+
+    private bool TryGetClassHeritageDeclarationInfo(
+        ClassDeclarationSyntax declaration,
+        out Checker owner,
+        out ClassHeritageDeclarationInfo info)
+    {
+        owner = GetClassDeclarationOwnerChecker(declaration);
+        owner.PrepareClassHeritageDeclarations();
+        if (owner._classHeritageDeclarations?.TryGetValue(declaration, out info!) == true)
+        {
+            return true;
+        }
+
+        if (!ReferenceEquals(owner, this))
+        {
+            owner = this;
+            PrepareClassHeritageDeclarations();
+            if (_classHeritageDeclarations?.TryGetValue(declaration, out info!) == true)
+            {
+                return true;
+            }
+        }
+
+        info = null!;
+        return false;
+    }
+
+    private Checker GetClassDeclarationOwnerChecker(ClassDeclarationSyntax declaration)
+    {
+        if (_linkContext?.GetModule(declaration.Source.FilePath)?.Checker is { } moduleChecker)
+        {
+            return moduleChecker;
+        }
+
+        return this;
+    }
+
+    private static bool AreSameClassSymbol(ClassSymbol left, ClassSymbol right) =>
+        ReferenceEquals(left, right) || ReferenceEquals(left.Declaration, right.Declaration);
+
+    private static bool AreSameInterfaceSymbol(InterfaceSymbol left, InterfaceSymbol right) =>
+        ReferenceEquals(left, right) || ReferenceEquals(left.Declaration, right.Declaration);
 
     private static ClassSymbol? GetExplicitClassSymbol(TsType rawType)
     {
@@ -4049,26 +4116,82 @@ public sealed partial class Checker
         return genericStart < 0 ? name : name[..genericStart];
     }
 
-    private static bool IsGlobalObjectOrFunctionInstance(TsType type)
+    private bool IsGlobalObjectOrFunctionInstance(TsType type)
     {
         if (TypeRelations.Materialize(type) is not ObjectType objectType ||
-            objectType.Name is not ("Object" or "Function"))
+            GetExplicitClassSymbol(objectType) is not null ||
+            objectType.GenericSymbol is not TypeSymbol typeSymbol)
         {
             return false;
         }
 
-        if (GetExplicitClassSymbol(objectType) is not null)
+        return IsGlobalLibraryBuiltinSymbol(typeSymbol, "Object") ||
+            IsGlobalLibraryBuiltinSymbol(typeSymbol, "Function");
+    }
+
+    private bool IsGlobalLibraryBuiltinSymbol(TypeSymbol symbol, string name)
+    {
+        symbol = UnwrapImportedTypeSymbolForFlow(symbol);
+        // Avoid touching the lazy bundled-library cache from parallel read-only module
+        // workers. Bundled provenance is only a safety gate; the identity check below still
+        // compares the resolved global built-in symbol/declarations.
+        if (!HasBundledLibraryDeclaration(symbol) ||
+            _libraries is null ||
+            !_libraries.TryGetType(name, out var builtin))
         {
             return false;
         }
 
-        if (objectType.GenericSymbol is InterfaceSymbol interfaceSymbol &&
-            !interfaceSymbol.Declaration.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal))
+        builtin = UnwrapImportedTypeSymbolForFlow(builtin);
+        if (ReferenceEquals(symbol, builtin))
         {
+            return true;
+        }
+
+        if (symbol is InterfaceSymbol symbolInterface && builtin is InterfaceSymbol builtinInterface)
+        {
+            foreach (var symbolDeclaration in symbolInterface.AllDeclarations)
+            {
+                foreach (var builtinDeclaration in builtinInterface.AllDeclarations)
+                {
+                    if (ReferenceEquals(symbolDeclaration.Declaration, builtinDeclaration.Declaration))
+                    {
+                        return true;
+                    }
+                }
+            }
+
             return false;
         }
 
-        return true;
+        return symbol is ClassSymbol symbolClass &&
+            builtin is ClassSymbol builtinClass &&
+            ReferenceEquals(symbolClass.Declaration, builtinClass.Declaration);
+    }
+
+    private static bool HasBundledLibraryDeclaration(TypeSymbol symbol) => symbol switch
+    {
+        InterfaceSymbol interfaceSymbol => interfaceSymbol.AllDeclarations.Any(static declaration =>
+            declaration.Declaration.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal)),
+        ClassSymbol classSymbol => classSymbol.Declaration.Source.FilePath.StartsWith("<bundled>/", StringComparison.Ordinal),
+        _ => false,
+    };
+
+    private static TypeSymbol UnwrapImportedTypeSymbolForFlow(TypeSymbol symbol)
+    {
+        for (var depth = 0; depth < 16 && symbol is ImportedTypeSymbol imported; depth++)
+        {
+            var result = imported.LookupTarget();
+            if (result.Status != ExportLookupStatus.Found ||
+                result.Binding?.TypeSymbol is not { } resolved)
+            {
+                break;
+            }
+
+            symbol = resolved;
+        }
+
+        return symbol;
     }
 
     private static TsType CombineFlowTypes(IReadOnlyList<TsType> types)
@@ -7155,7 +7278,7 @@ public sealed partial class Checker
         }
     }
 
-    private static TsType NarrowTypeForTypePredicate(
+    private TsType NarrowTypeForTypePredicate(
         TsType type,
         TsType assertedType,
         bool whenTrue,

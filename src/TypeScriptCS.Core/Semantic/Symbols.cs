@@ -1160,14 +1160,21 @@ public sealed class ClassSymbol : TypeSymbol
     private Dictionary<string, ObjectType>? _instances;
     private ObjectType? _type;
 
-    public ClassSymbol(string name, ClassDeclarationSyntax declaration, TypeResolver resolver)
+    public ClassSymbol(
+        string name,
+        ClassDeclarationSyntax declaration,
+        TypeResolver resolver,
+        IReadOnlyList<string>? namespacePath = null)
         : base(name, declaration.Name?.Span ?? declaration.Span)
     {
         _declaration = declaration;
         _resolver = resolver;
+        NamespacePath = namespacePath ?? [];
     }
 
     public ClassDeclarationSyntax Declaration => _declaration;
+
+    internal IReadOnlyList<string> NamespacePath { get; }
 
     internal TypeResolver Resolver => _resolver;
 

@@ -238,7 +238,11 @@ internal sealed class BundledLibraryLoader(CompilerOptions options, IReadOnlyLis
             // symbol whose members include both class and interface declarations. Preserve
             // encounter order on either side of the class so the first declaration owns
             // conflicting properties.
-            var mergedClass = new ClassSymbol(classSymbol.Name, classSymbol.Declaration, classSymbol.Resolver);
+            var mergedClass = new ClassSymbol(
+                classSymbol.Name,
+                classSymbol.Declaration,
+                classSymbol.Resolver,
+                classSymbol.NamespacePath);
             for (var i = 0; i < classIndex; i++)
             {
                 if (symbols[i] is not InterfaceSymbol precedingInterface)

@@ -1633,7 +1633,7 @@ internal sealed partial class ModuleBinder
                     break;
                 case ClassDeclarationSyntax declaration:
                     var className = declaration.Name?.Value ?? "default";
-                    var classSymbol = new ClassSymbol(className, declaration, _resolver);
+                    var classSymbol = new ClassSymbol(className, declaration, _resolver, NamespacePath);
                     RegisterType(classSymbol, declaration.Name?.Span ?? declaration.Span);
                     AddDeclarationExport(
                         declaration.Modifiers,
@@ -6417,7 +6417,7 @@ internal sealed partial class ModuleBinder
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
                     RecordBlockDeclaration(className, SymbolFlags.Class);
-                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver);
+                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath);
                     var classValue = new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,

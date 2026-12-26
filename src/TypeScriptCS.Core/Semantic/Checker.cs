@@ -606,7 +606,7 @@ public sealed partial class Checker
                     break;
                 case ClassDeclarationSyntax classDeclaration:
                     var className = classDeclaration.Name?.Value ?? "default";
-                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver);
+                    var classSymbol = new ClassSymbol(className, classDeclaration, _resolver, namespacePath);
                     _resolver.RegisterNamespaceMember(namespacePath, classSymbol, new ValueSymbol(className, classDeclaration.Name?.Span ?? classDeclaration.Span)
                     {
                         Modifiers = classDeclaration.Modifiers,

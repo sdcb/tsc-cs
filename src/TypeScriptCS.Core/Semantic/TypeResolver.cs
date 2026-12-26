@@ -11920,6 +11920,25 @@ public sealed class TypeResolver
         IReadOnlyDictionary<string, TsType> environment) =>
         MaterializeHeritageBase(ResolveHeritageType(heritage, environment, preferValueSymbols: true));
 
+    internal TsType ResolveInterfaceHeritageType(
+        InterfaceDeclarationSyntax declaration,
+        TypeSyntax heritage,
+        IReadOnlyDictionary<string, TsType> environment)
+    {
+        var pushedNamespace = PushDeclarationNamespace(declaration);
+        try
+        {
+            return MaterializeHeritageBase(ResolveType(heritage, environment));
+        }
+        finally
+        {
+            if (pushedNamespace)
+            {
+                _namespaceScopes.Pop();
+            }
+        }
+    }
+
     internal TsType ResolveImplementedInterfaceType(
         ExpressionWithTypeArgumentsSyntax heritage,
         IReadOnlyDictionary<string, TsType> environment)
