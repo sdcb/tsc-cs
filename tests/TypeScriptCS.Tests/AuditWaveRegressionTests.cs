@@ -1980,6 +1980,51 @@ public sealed class AuditWaveRegressionTests
         Assert.DoesNotContain(2322, codes);
     }
 
+    [Fact]
+    public void DeclarationFileClassHeritageReportsCyclesArityAndMissingBases()
+    {
+        var options = new Dictionary<string, object?>
+        {
+            ["target"] = "esnext",
+            ["noEmit"] = true,
+            ["strict"] = true,
+        };
+
+        Assert.Equal(
+            [(1, 15, 2506)],
+            CompileProjectDiagnostics(options, ("main.d.ts", "declare class A extends A {}\n"))
+                .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+        Assert.Equal(
+            [(2, 25, 2314)],
+            CompileProjectDiagnostics(options, ("main.d.ts", "declare class Base<T> {}\ndeclare class D extends Base {}\n"))
+                .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+        Assert.Equal(
+            [(1, 25, 2304)],
+            CompileProjectDiagnostics(options, ("main.d.ts", "declare class D extends Missing {}\n"))
+                .Select(static diagnostic => (diagnostic.Line, diagnostic.Column, diagnostic.Code)));
+        Assert.Empty(CompileProjectDiagnostics(
+            options,
+            ("main.d.ts", "declare class Base<T> {}\ndeclare class D extends Base<number> {}\n")));
+    }
+
+    [Fact]
+    public void ExportImportClassAliasStillChecksGenericHeritageArity()
+    {
+        var options = new Dictionary<string, object?>
+        {
+            ["target"] = "esnext",
+            ["noEmit"] = true,
+            ["strict"] = true,
+        };
+        var diagnostics = CompileProjectDiagnostics(
+            options,
+            ("main.ts", "namespace N { export class Base<T> {} }\nnamespace M { export import X = N.Base; }\nclass D extends M.X {}\n"));
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal((3, 17, 2314), (diagnostic.Line, diagnostic.Column, diagnostic.Code));
+        Assert.Equal("Generic type 'Base<T>' requires 1 type argument(s).", diagnostic.Message);
+    }
+
     private static Dictionary<string, object?> CreateDeclarationOptions() =>
         new()
         {

@@ -82,18 +82,16 @@ public sealed partial class Checker
         CheckForInOfTypeAnnotationGrammar(_sourceFile.Statements);
         CheckDeclarationGrammar(_sourceFile.Statements);
 
-        if (_module?.IsDeclarationFile == true ||
-            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
         PrepareClassHeritageDeclarations();
-        EnsureAllClassStaticMemberCaches();
-
-        foreach (var statement in _sourceFile.Statements)
+        var isDeclarationFile = _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
+        if (!isDeclarationFile)
         {
-            CheckClassDeclarationStatement(statement, [], inAmbientContext: false, namespaceBlock: null);
+            EnsureAllClassStaticMemberCaches();
+            foreach (var statement in _sourceFile.Statements)
+            {
+                CheckClassDeclarationStatement(statement, [], inAmbientContext: false, namespaceBlock: null);
+            }
         }
 
         if (_classHeritageDeclarationOrder is not null)

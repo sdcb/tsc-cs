@@ -78,10 +78,12 @@ public sealed partial class Checker
         }
 
         var collected = new List<ClassHeritageDeclarationInfo>();
+        var inDeclarationFile = _module?.IsDeclarationFile == true ||
+            _sourceFile.Source.FilePath.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase);
         CollectClassHeritageDeclarations(
             _sourceFile.Statements,
             [],
-            inAmbientContext: false,
+            inAmbientContext: inDeclarationFile,
             namespaceBlock: null,
             collected);
 
@@ -332,6 +334,14 @@ public sealed partial class Checker
         {
             var classDeclaration = GetClassDeclaration(value);
             var classSymbol = GetClassSymbol(value);
+            if (classSymbol is null &&
+                _types.TryGetValue(name, out var matchingType) &&
+                matchingType is ClassSymbol declaredClassSymbol)
+            {
+                classSymbol = declaredClassSymbol;
+                classDeclaration ??= declaredClassSymbol.Declaration;
+            }
+
             var namespaceBinder = GetNamespaceBinder(value);
             if (classSymbol is null &&
                 value is ImportedValueSymbol imported &&
