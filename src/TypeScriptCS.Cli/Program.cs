@@ -24,20 +24,20 @@ if (commandLine.Project is not null && commandLine.Files.Count > 0)
     return CompilerExitCodes.UsageOrConfigurationError;
 }
 
-if (commandLine.Composite == true)
+if (commandLine.Composite.IsTrue)
 {
     Console.WriteLine(
         "error TS6230: Option 'composite' can only be specified in 'tsconfig.json' file or set to 'false' or 'null' on command line.");
     return CompilerExitCodes.UsageOrConfigurationError;
 }
 
-if (commandLine.Version)
+if (commandLine.Version.IsTrue)
 {
     Console.WriteLine($"Version {CompilerVersion.Version}");
     return 0;
 }
 
-if (commandLine.Help)
+if (commandLine.Help.IsTrue)
 {
     PrintHelp();
     return 0;
@@ -45,7 +45,7 @@ if (commandLine.Help)
 
 if (commandLine.Project is null &&
     commandLine.Files.Count > 0 &&
-    commandLine.IgnoreConfig != true &&
+    !commandLine.IgnoreConfig.IsTrue &&
     FindConfigFile(Environment.CurrentDirectory) is not null)
 {
     Console.WriteLine(
@@ -92,7 +92,7 @@ try
             if (extension.Length == 0)
             {
                 string? resolved = null;
-                foreach (var candidateExtension in GetProbedRootExtensions(commandLine.AllowJs == true))
+                foreach (var candidateExtension in GetProbedRootExtensions(commandLine.AllowJs.IsTrue))
                 {
                     var candidate = Path.GetFullPath(requestedFile + candidateExtension);
                     if (File.Exists(candidate))
@@ -116,7 +116,7 @@ try
 
             if (IsJavaScriptRootExtension(extension))
             {
-                if (commandLine.AllowJs != true)
+                if (!commandLine.AllowJs.IsTrue)
                 {
                     diagnostics.Add(CreateRootFileDiagnostic(
                         6504,
@@ -431,49 +431,62 @@ static bool TryExpandResponseFiles(
     return failure is null;
 }
 
+// Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+// internal/tsoptions/commandlineparser.go:282-337 preserves explicit true/false/null,
+// internal/tsoptions/parsinghelpers.go:644-694 clears merged fields on explicit null,
+// internal/tsoptions/tsconfigparsing.go:1259 applies that merge, internal/core/tristate.go
+// defines TSUnknown/IsTrue, and internal/execute/tsc.go:145-153 only treats IsTrue as an
+// early help/version exit.
+internal readonly record struct BooleanOption(bool IsSpecified, bool? Value)
+{
+    public bool IsTrue => IsSpecified && Value == true;
+
+    public static implicit operator BooleanOption(bool? value) => new(true, value);
+}
+
 internal sealed class CommandLineOptions
 {
-    public bool Version { get; private set; }
-    public bool Help { get; private set; }
+    public BooleanOption Version { get; private set; }
+    public BooleanOption Help { get; private set; }
     public string? Project { get; private set; }
     public List<string> Files { get; } = [];
-    public bool? NoEmit { get; private set; }
-    public bool? Declaration { get; private set; }
-    public bool? DeclarationMap { get; private set; }
-    public bool? EmitDeclarationOnly { get; private set; }
-    public bool? SourceMap { get; private set; }
-    public bool? InlineSourceMap { get; private set; }
-    public bool? InlineSources { get; private set; }
-    public bool? RemoveComments { get; private set; }
+    public BooleanOption NoEmit { get; private set; }
+    public BooleanOption Declaration { get; private set; }
+    public BooleanOption DeclarationMap { get; private set; }
+    public BooleanOption EmitDeclarationOnly { get; private set; }
+    public BooleanOption SourceMap { get; private set; }
+    public BooleanOption InlineSourceMap { get; private set; }
+    public BooleanOption InlineSources { get; private set; }
+    public BooleanOption RemoveComments { get; private set; }
     public string? NewLine { get; private set; }
-    public bool? NoEmitOnError { get; private set; }
-    public bool? NoCheck { get; private set; }
-    public bool? NoResolve { get; private set; }
+    public BooleanOption NoEmitOnError { get; private set; }
+    public BooleanOption NoCheck { get; private set; }
+    public BooleanOption NoResolve { get; private set; }
     public bool PhaseTimings { get; private set; }
     public bool WorkMetrics { get; private set; }
 
-    public bool? NoEmitHelpers { get; private set; }
-    public bool? AllowImportingTsExtensions { get; private set; }
-    public bool? RewriteRelativeImportExtensions { get; private set; }
-    public bool? Strict { get; private set; }
+    public BooleanOption NoEmitHelpers { get; private set; }
+    public BooleanOption AllowImportingTsExtensions { get; private set; }
+    public BooleanOption RewriteRelativeImportExtensions { get; private set; }
+    public BooleanOption Strict { get; private set; }
     public string? ModuleResolution { get; private set; }
-    public bool? Composite { get; private set; }
-    public bool? IgnoreConfig { get; private set; }
-    public bool? SkipLibCheck { get; private set; }
-    public bool? SkipDefaultLibCheck { get; private set; }
-    public bool? AllowJs { get; private set; }
-    public bool? ResolveJsonModule { get; private set; }
-    public bool? IsolatedModules { get; private set; }
-    public bool? VerbatimModuleSyntax { get; private set; }
-    public bool? ExperimentalDecorators { get; private set; }
-    public bool? EmitDecoratorMetadata { get; private set; }
-    public bool? UseDefineForClassFields { get; private set; }
-    public bool? PreserveConstEnums { get; private set; }
-    public bool? NoLib { get; private set; }
-    public bool? StrictNullChecks { get; private set; }
-    public bool? StrictPropertyInitialization { get; private set; }
-    public bool? NoUncheckedIndexedAccess { get; private set; }
-    public bool? ExactOptionalPropertyTypes { get; private set; }
+    public BooleanOption Composite { get; private set; }
+    public BooleanOption IgnoreConfig { get; private set; }
+    public BooleanOption SkipLibCheck { get; private set; }
+    public BooleanOption SkipDefaultLibCheck { get; private set; }
+    public BooleanOption AllowJs { get; private set; }
+    public BooleanOption ResolveJsonModule { get; private set; }
+    public BooleanOption IsolatedModules { get; private set; }
+    public BooleanOption VerbatimModuleSyntax { get; private set; }
+    public BooleanOption ExperimentalDecorators { get; private set; }
+    public BooleanOption EmitDecoratorMetadata { get; private set; }
+    public BooleanOption UseDefineForClassFields { get; private set; }
+    public BooleanOption PreserveConstEnums { get; private set; }
+    public BooleanOption NoLib { get; private set; }
+    public BooleanOption StrictNullChecks { get; private set; }
+    public BooleanOption StrictPropertyInitialization { get; private set; }
+    public BooleanOption NoUncheckedIndexedAccess { get; private set; }
+    public BooleanOption ExactOptionalPropertyTypes { get; private set; }
     public string? OutDir { get; private set; }
     public string? DeclarationDir { get; private set; }
     public string? RootDir { get; private set; }
@@ -496,12 +509,12 @@ internal sealed class CommandLineOptions
             {
                 case "--version":
                 case "-v":
-                    options.Version = true;
+                    options.Version = ReadBooleanValue(args, ref i);
                     break;
                 case "--help":
                 case "-h":
                 case "?":
-                    options.Help = true;
+                    options.Help = ReadBooleanValue(args, ref i);
                     break;
                 case "-p":
                 case "--project":
@@ -811,44 +824,48 @@ internal sealed class CommandLineOptions
 
     public void ApplyTo(CompilerOptions compilerOptions)
     {
-        if (NoEmit is not null)
+        // Provenance: pinned typescript-go 89d5d5b2849a0db0957065889ca58536fa6d2e4a,
+        // internal/tsoptions/parsinghelpers.go:644-694 (mergeCompilerOptions) and
+        // internal/tsoptions/commandlineparser.go:282-337. Explicit CLI null clears the
+        // inherited config value to its zero/unknown value; an omitted option preserves it.
+        if (NoEmit.IsSpecified)
         {
-            compilerOptions.NoEmit = NoEmit.Value;
+            compilerOptions.NoEmit = NoEmit.Value == true;
         }
 
-        if (Declaration is not null)
+        if (Declaration.IsSpecified)
         {
-            compilerOptions.Declaration = Declaration.Value;
+            compilerOptions.Declaration = Declaration.Value == true;
         }
 
-        if (DeclarationMap is not null)
+        if (DeclarationMap.IsSpecified)
         {
-            compilerOptions.DeclarationMap = DeclarationMap.Value;
+            compilerOptions.DeclarationMap = DeclarationMap.Value == true;
         }
 
-        if (EmitDeclarationOnly is not null)
+        if (EmitDeclarationOnly.IsSpecified)
         {
-            compilerOptions.EmitDeclarationOnly = EmitDeclarationOnly.Value;
+            compilerOptions.EmitDeclarationOnly = EmitDeclarationOnly.Value == true;
         }
 
-        if (SourceMap is not null)
+        if (SourceMap.IsSpecified)
         {
-            compilerOptions.SourceMap = SourceMap.Value;
+            compilerOptions.SourceMap = SourceMap.Value == true;
         }
 
-        if (InlineSourceMap is not null)
+        if (InlineSourceMap.IsSpecified)
         {
-            compilerOptions.InlineSourceMap = InlineSourceMap.Value;
+            compilerOptions.InlineSourceMap = InlineSourceMap.Value == true;
         }
 
-        if (InlineSources is not null)
+        if (InlineSources.IsSpecified)
         {
-            compilerOptions.InlineSources = InlineSources.Value;
+            compilerOptions.InlineSources = InlineSources.Value == true;
         }
 
-        if (RemoveComments is not null)
+        if (RemoveComments.IsSpecified)
         {
-            compilerOptions.RemoveComments = RemoveComments.Value;
+            compilerOptions.RemoveComments = RemoveComments.Value == true;
         }
 
         if (NewLine is not null)
@@ -856,119 +873,119 @@ internal sealed class CommandLineOptions
             compilerOptions.NewLine = NewLine;
         }
 
-        if (NoEmitOnError is not null)
+        if (NoEmitOnError.IsSpecified)
         {
-            compilerOptions.NoEmitOnError = NoEmitOnError.Value;
+            compilerOptions.NoEmitOnError = NoEmitOnError.Value == true;
         }
 
-        if (NoCheck is not null)
+        if (NoCheck.IsSpecified)
         {
-            compilerOptions.NoCheck = NoCheck.Value;
+            compilerOptions.NoCheck = NoCheck.Value == true;
         }
 
-        if (NoResolve is not null)
+        if (NoResolve.IsSpecified)
         {
-            compilerOptions.NoResolve = NoResolve.Value;
+            compilerOptions.NoResolve = NoResolve.Value == true;
         }
 
-        if (NoEmitHelpers is not null)
+        if (NoEmitHelpers.IsSpecified)
         {
-            compilerOptions.NoEmitHelpers = NoEmitHelpers.Value;
+            compilerOptions.NoEmitHelpers = NoEmitHelpers.Value == true;
         }
 
-        if (AllowImportingTsExtensions is not null)
+        if (AllowImportingTsExtensions.IsSpecified)
         {
-            compilerOptions.AllowImportingTsExtensions = AllowImportingTsExtensions.Value;
+            compilerOptions.AllowImportingTsExtensions = AllowImportingTsExtensions.Value == true;
         }
 
-        if (RewriteRelativeImportExtensions is not null)
+        if (RewriteRelativeImportExtensions.IsSpecified)
         {
-            compilerOptions.RewriteRelativeImportExtensions = RewriteRelativeImportExtensions.Value;
+            compilerOptions.RewriteRelativeImportExtensions = RewriteRelativeImportExtensions.Value == true;
         }
 
-        if (Strict is not null)
+        if (Strict.IsSpecified)
         {
             compilerOptions.Strict = Strict.Value;
         }
 
-        if (StrictNullChecks is not null)
+        if (StrictNullChecks.IsSpecified)
         {
             compilerOptions.StrictNullChecks = StrictNullChecks.Value;
         }
 
-        if (StrictPropertyInitialization is not null)
+        if (StrictPropertyInitialization.IsSpecified)
         {
             compilerOptions.StrictPropertyInitialization = StrictPropertyInitialization.Value;
         }
 
-        if (NoUncheckedIndexedAccess is not null)
+        if (NoUncheckedIndexedAccess.IsSpecified)
         {
             compilerOptions.NoUncheckedIndexedAccess = NoUncheckedIndexedAccess.Value;
         }
 
-        if (ExactOptionalPropertyTypes is not null)
+        if (ExactOptionalPropertyTypes.IsSpecified)
         {
             compilerOptions.ExactOptionalPropertyTypes = ExactOptionalPropertyTypes.Value;
         }
 
-        if (Composite is not null)
+        if (Composite.IsSpecified)
         {
             compilerOptions.Composite = Composite.Value;
         }
 
-        if (SkipLibCheck is not null)
+        if (SkipLibCheck.IsSpecified)
         {
-            compilerOptions.SkipLibCheck = SkipLibCheck.Value;
+            compilerOptions.SkipLibCheck = SkipLibCheck.Value == true;
         }
 
-        if (SkipDefaultLibCheck is not null)
+        if (SkipDefaultLibCheck.IsSpecified)
         {
-            compilerOptions.SkipDefaultLibCheck = SkipDefaultLibCheck.Value;
+            compilerOptions.SkipDefaultLibCheck = SkipDefaultLibCheck.Value == true;
         }
 
-        if (AllowJs is not null)
+        if (AllowJs.IsSpecified)
         {
-            compilerOptions.AllowJs = AllowJs.Value;
+            compilerOptions.AllowJs = AllowJs.Value == true;
         }
 
-        if (ResolveJsonModule is not null)
+        if (ResolveJsonModule.IsSpecified)
         {
             compilerOptions.ResolveJsonModule = ResolveJsonModule.Value;
         }
 
-        if (IsolatedModules is not null)
+        if (IsolatedModules.IsSpecified)
         {
             compilerOptions.IsolatedModules = IsolatedModules.Value;
         }
 
-        if (VerbatimModuleSyntax is not null)
+        if (VerbatimModuleSyntax.IsSpecified)
         {
             compilerOptions.VerbatimModuleSyntax = VerbatimModuleSyntax.Value;
         }
 
-        if (ExperimentalDecorators is not null)
+        if (ExperimentalDecorators.IsSpecified)
         {
             compilerOptions.ExperimentalDecorators = ExperimentalDecorators.Value;
         }
 
-        if (EmitDecoratorMetadata is not null)
+        if (EmitDecoratorMetadata.IsSpecified)
         {
             compilerOptions.EmitDecoratorMetadata = EmitDecoratorMetadata.Value;
         }
 
-        if (UseDefineForClassFields is not null)
+        if (UseDefineForClassFields.IsSpecified)
         {
             compilerOptions.UseDefineForClassFields = UseDefineForClassFields.Value;
         }
 
-        if (PreserveConstEnums is not null)
+        if (PreserveConstEnums.IsSpecified)
         {
             compilerOptions.PreserveConstEnums = PreserveConstEnums.Value;
         }
 
-        if (NoLib is not null)
+        if (NoLib.IsSpecified)
         {
-            compilerOptions.NoLib = NoLib.Value;
+            compilerOptions.NoLib = NoLib.Value == true;
         }
 
         if (OutDir is not null)
@@ -978,7 +995,9 @@ internal sealed class CommandLineOptions
 
         if (DeclarationDir is not null)
         {
-            compilerOptions.DeclarationDir = DeclarationDir.Length == 0 ? string.Empty : Path.GetFullPath(DeclarationDir);
+            // Provenance: pinned typescript-go internal/tsoptions/parsinghelpers.go:696-737
+            // normalizes file-path command-line values to the current directory when empty.
+            compilerOptions.DeclarationDir = Path.GetFullPath(DeclarationDir.Length == 0 ? "." : DeclarationDir);
         }
 
         if (RootDir is not null)

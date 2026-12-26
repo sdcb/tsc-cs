@@ -22,6 +22,9 @@
     <ProjectReference Include="../TypeScriptCS.Core/TypeScriptCS.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="TypeScriptCS.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="../../assets/icon.png" Pack="true" PackagePath="/" Link="icon.png" />
     <None Include="../../README.md" Pack="true" PackagePath="/" Link="README.md" />
   </ItemGroup>
