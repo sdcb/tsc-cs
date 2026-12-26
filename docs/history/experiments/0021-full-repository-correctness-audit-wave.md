@@ -200,3 +200,29 @@ and the simplified static method/getter inference introduced four flow-sensitive
 positives. The first MBR-01 export-owner fix likewise introduced cross-file merge regressions
 and was reverted; all rejected fixes and their verifier reports are retained for the next wave.
 
+### Final continuation freeze — 19:14
+
+The frozen candidate advanced to `bdae2db` (106 commits after `3a149fb`; clean and synchronized
+with `origin/main`). Its Native AOT is
+`artifacts/publish/wave1226-candidate-bdae2db/tscs.exe`, 16,637,440 bytes, SHA-256
+`E17D52C0DDD57252B04A9CB23381B1175A07709793371073CAFB975E8EF8DBA9`, `Version 0.3.1`.
+The complete final-AOT gates are: Release xUnit **2,898/2,898**; curated **179/27/3 PASS**
+(0 candidate regressions, mapped-type-any PASS); held-out v1–v9 **574/39/127** with
+**0 candidate mismatches**; 16-seed robustness **432/432 cases, 864/864 normal exits**;
+VSCode subset **5/5 raw exact**; real-project `20261223` check **4/4 PASS** (zod ~9.38 s,
+~590 MiB, two exact TS2339, two exact repeats). A held-out v8 candidate-only regression in
+class-expression static private methods was traced to `d9ae302`, fixed in `bdae2db` by adding
+static method signatures to `ResolveClassExpressionStaticProperties`, and all gates were
+rerun after the fix.
+
+Final detached 3800X bidirectional A/B versus `74cf97b` (7 warmups/15 samples, start CPU 0%,
+identical output fingerprints): forward / reverse-folded ratios `version 0.997× / 1.001×`,
+`medium 1.019× / 1.014×`, `declarations 1.027× / 1.045×`, `huge-file 1.035× / 1.060×`.
+Declarations improved from the earlier ~1.18–1.19× slowdown; huge-file retains a consistent
+~3.5–6% slowdown. Independent reviews accepted the final PRR-02, AFR default-flow, parser
+decorator, computed-name narrowing and TS6059 continuation corrections within their stated
+scopes, while the rejected MBR2/EMR/CFJ/CD03/ER1346/prototype experiments remain documented
+and unmerged. Ledger: 103 entries; coverage remains partial; open correctness blockers and
+the residual huge-file performance gap keep **0.4.0 held** with no release/tag/version or
+frozen-input changes.
+

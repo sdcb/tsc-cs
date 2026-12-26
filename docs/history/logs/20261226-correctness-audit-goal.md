@@ -189,3 +189,44 @@ remain unavailable, not counted as passes.
   MBR-01 owner fix (cross-file export merge regressions). All remain next-wave work, not
   release claims. Ledger at this freeze has 95 entries; coverage remains partial.
 
+## 19:14 final source freeze, correctness gates and 3800X A/B
+
+- Final frozen source: `HEAD == origin/main == bdae2db` (clean; 106 commits after `3a149fb`).
+  Native AOT candidate: `artifacts/publish/wave1226-candidate-bdae2db/tscs.exe`,
+  16,637,440 bytes, SHA-256 `E17D52C0DDD57252B04A9CB23381B1175A07709793371073CAFB975E8EF8DBA9`,
+  `Version 0.3.1`; oracle remains
+  `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`.
+- Final gate results on that frozen AOT: Release xUnit **2,898/2,898**; curated
+  **179 passed / 27 failed / 3 skipped**, gate **PASS**, 0 candidate regressions,
+  `check/mapped-type-any` PASS; held-out v1–v9 **574 passed / 39 failed / 127 skipped**
+  (v1–v8 484/38/113, v9 90/1/14), **0 candidate-vs-oracle mismatches**; robustness
+  16 seeds **432/432 cases, 864/864 normal backend exits**, 0 timeouts/abnormal exits;
+  VSCode subset **5/5 raw exact**; real projects `20261223` check **4/4 PASS**.
+- Real-project zod check ran at **9.38 s / ~590 MiB** with the two exact TS2339 diagnostics;
+  two additional repeats were also exact (9.32 s and 10.68 s), with no intermittent TS2322.
+- A final held-out v8 check caught one candidate-only TS2339 regression in
+  `privateNameStaticMethodAsync`; bisect isolated `d9ae302`, whose class-expression static
+  `this` fix used a constructor-value type that omitted static methods. `bdae2db` exposed
+  static method signatures on `ResolveClassExpressionStaticProperties`, added a regression
+  test, and restored exact output; all v1–v9 gates were then rerun at the final freeze.
+- Final quiet-host 3800X A/B (7 warmups, 15 samples, both directions, start load 0%, 39 s,
+  output fingerprints identical): forward / reverse-folded candidate-vs-baseline
+  `version 0.997× / 1.001×`, `medium 1.019× / 1.014×`, `declarations 1.027× / 1.045×`,
+  `huge-file 1.035× / 1.060×`. Declarations regression is much smaller than the earlier
+  ~1.18–1.19× result; huge-file remains consistently ~3.5–6% slower, so the performance
+  hold remains.
+- Independent verifier approvals in this final round: Hooke on `76eac0c` (PRR-02 correction),
+  Celsius on `db47021` (AFR flow chain, 185/211 exact, 0 regressions), Heisenberg on
+  `740d496` (parser decorator short-circuit, 185/194, 0 new regressions), Hume scoped on
+  `2201d33` (CR2/Ampere regressions closed; full residual parity open), and Hegel on
+  `c9adee9` (TS6059 semantic continuation, 93/112, 0 regressions). Earlier counterexamples
+  and rejected prototypes (MBR2 `9184718`, EMR residual prototype, CFJ residual prototype,
+  81e32d3 unsafe generator/keyword scan, CD03, ER1346 simplified inference, first MBR-01
+  owner fix) remain in findings and are not merged as claims of closure.
+- Open blockers/residuals remain: MBR2 merged controls, MBR-01 owner, circular heritage/CDR2
+  neighboring cases, CR2/PRS residual groups, CMP-05/CMP-07 stage residuals, EMR/CFJ,
+  variance V-01–V-09 and r6 exploratory failures. Ledger: **103 entries** (2 confirmed-blocker,
+  43 confirmed-should-fix, 25 pending-independent-verification, 31 rejected-resolved, 1 active,
+  1 accepted-gap). Coverage remains partial. **Recommendation: hold `0.4.0`**, with no tag,
+  release, version bump, frozen-input, workflow, public-release-document or asset edits.
+
