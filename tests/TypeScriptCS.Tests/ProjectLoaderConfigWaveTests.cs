@@ -212,6 +212,30 @@ public sealed class ProjectLoaderConfigWaveTests
     }
 
     [Fact]
+    public void ExtendsResolvesPackageTsconfigFieldFromNodeModules()
+    {
+        using var project = TemporaryProject.Create(
+            [
+                ("node_modules/cfg/package.json", """
+                    { "name": "cfg", "tsconfig": "./base.json" }
+                    """),
+                ("node_modules/cfg/base.json", """
+                    { "compilerOptions": { "strict": true, "target": "es2021" } }
+                    """),
+                ("tsconfig.json", """
+                    { "extends": "cfg", "compilerOptions": { "noEmit": true }, "files": ["main.ts"] }
+                    """),
+                ("main.ts", "export const value: number = 1;\n"),
+            ]);
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        Assert.Empty(loaded.ConfigDiagnostics);
+        Assert.True(loaded.Options.EffectiveStrict);
+        Assert.Equal("es2021", loaded.Options.Target);
+    }
+
+    [Fact]
     public void GlobMatchingHonorsHiddenFilesRunesAndExcludeTraversal()
     {
         using var hidden = TemporaryProject.Create(

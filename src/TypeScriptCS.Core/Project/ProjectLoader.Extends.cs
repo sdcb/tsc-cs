@@ -488,6 +488,14 @@ public static partial class ProjectLoader
             }
 
             if (subpathParts.Length == 0 &&
+                root.TryGetProperty("tsconfig", out var tsconfig) &&
+                tsconfig.ValueKind == JsonValueKind.String &&
+                tsconfig.GetString() is { Length: > 0 } tsconfigPath)
+            {
+                return ResolveConfigCandidate(Path.GetFullPath(Path.Combine(packageDirectory, tsconfigPath)));
+            }
+
+            if (subpathParts.Length == 0 &&
                 root.TryGetProperty("main", out var main) &&
                 main.ValueKind == JsonValueKind.String)
             {
