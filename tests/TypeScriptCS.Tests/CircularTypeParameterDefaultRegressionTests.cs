@@ -234,4 +234,28 @@ public sealed class CircularTypeParameterDefaultRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void DoesNotReportExcessiveInstantiationForMutualConstraintsWithAnyDefault()
+    {
+        const string source = """
+            type Evolvable<E extends Evolver> = { [P in keyof E]: never; };
+            type Evolver<T extends Evolvable<any> = any> = { [key in keyof Partial<T>]: never; };
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
+
+    [Fact]
+    public void PreservesConstrainedMappedKeyThroughGenericAliasDefault()
+    {
+        const string source = """
+            type Tag<Token extends PropertyKey, TagMetadata> = { [K in Token]: TagMetadata };
+            type Tagged<Type, TagName extends PropertyKey, TagMetadata = never> =
+              Type & Tag<TagName, TagMetadata>;
+            type Example = Tagged<{ value: string }, "tag", number>;
+            """;
+
+        Assert.Empty(TestCompiler.CompileDiagnostics(source));
+    }
 }

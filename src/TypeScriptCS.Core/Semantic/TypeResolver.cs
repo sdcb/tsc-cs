@@ -2922,6 +2922,8 @@ public sealed class TypeResolver
         public TypeParameterDefaultState State { get; set; }
 
         public TsType? DefaultType { get; set; }
+
+        public bool DependsOnTypeParameters { get; set; }
     }
 
     private static readonly TypeParameterDefaultEntry NoTypeParameterDefault = new()
@@ -11378,7 +11380,11 @@ public sealed class TypeResolver
                 slots[j] = completed[j];
             }
 
-            completed.Add(InstantiateCachedTypeParameterDefault(entry.DefaultType, ownerParameters, slots));
+            completed.Add(owner.InstantiateCachedTypeParameterDefault(
+                defaultParameter,
+                entry,
+                ownerParameters,
+                slots));
         }
 
         return completed;
@@ -16298,7 +16304,11 @@ public sealed class TypeResolver
                 }
                 else
                 {
-                    resolvedDefault = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, slotValues);
+                    resolvedDefault = InstantiateCachedTypeParameterDefault(
+                        syntax,
+                        entry,
+                        parameters,
+                        slotValues);
                 }
 
                 slotValues[index] = resolvedDefault;
@@ -16379,7 +16389,11 @@ public sealed class TypeResolver
                 }
                 else
                 {
-                    resolvedDefault = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, slotValues);
+                    resolvedDefault = InstantiateCachedTypeParameterDefault(
+                        syntax,
+                        entry,
+                        parameters,
+                        slotValues);
                 }
 
                 slotValues[index] = resolvedDefault;
@@ -16564,6 +16578,7 @@ public sealed class TypeResolver
                 {
                     State = TypeParameterDefaultState.Resolved,
                     DefaultType = suppressedDefault,
+                    DependsOnTypeParameters = DefaultSyntaxMayReferenceParameters(parameter, parameters),
                 };
             }
             finally
@@ -16597,7 +16612,11 @@ public sealed class TypeResolver
         // resolvedDefaultType slot; resolvingDefaultType blocks recursion and a recursive
         // observation settles the slot as circularConstraintType. The slot is per parameter,
         // not tied to the last pushed resolver frame.
-        var entry = new TypeParameterDefaultEntry { State = TypeParameterDefaultState.Resolving };
+        var entry = new TypeParameterDefaultEntry
+        {
+            State = TypeParameterDefaultState.Resolving,
+            DependsOnTypeParameters = DefaultSyntaxMayReferenceParameters(parameter, parameters),
+        };
         _resolvedTypeParameterDefaults[parameter] = entry;
         var pushedScopes = PushTypeParameterDeclarationScopes(parameters);
         try
@@ -16665,33 +16684,100 @@ public sealed class TypeResolver
                 continue;
             }
 
-            completed[i] = InstantiateCachedTypeParameterDefault(entry.DefaultType, parameters, completed);
+            completed[i] = InstantiateCachedTypeParameterDefault(
+                parameters[i],
+                entry,
+                parameters,
+                completed);
         }
 
         return completed;
     }
 
-    private static TsType InstantiateCachedTypeParameterDefault(
-        TsType defaultType,
+    private TsType InstantiateCachedTypeParameterDefault(
+        TypeParameterSyntax parameter,
+        TypeParameterDefaultEntry entry,
         IReadOnlyList<TypeParameterSyntax> parameters,
         IReadOnlyList<TsType> completedArguments)
     {
-        if (parameters.Count == 0)
+        var defaultType = entry.DefaultType!;
+        if (!entry.DependsOnTypeParameters)
+        {
+            return defaultType;
+        }
+
+        if (parameter.Default is null || parameters.Count == 0)
         {
             return TypeRelations.Materialize(defaultType);
         }
 
-        var sources = new TsType[parameters.Count];
-        var targets = new TsType[parameters.Count];
+        var environment = new Dictionary<string, TsType>(parameters.Count, StringComparer.Ordinal);
         for (var i = 0; i < parameters.Count; i++)
         {
-            sources[i] = new TypeParameterType(parameters[i].Name.Value, identity: parameters[i]);
-            targets[i] = i < completedArguments.Count ? completedArguments[i] : ErrorType.Instance;
+            var name = parameters[i].Name.Value;
+            var completed = i < completedArguments.Count &&
+                            !ReferenceEquals(completedArguments[i], ErrorType.Instance)
+                ? completedArguments[i]
+                : null;
+            environment[name] = completed ?? new TypeParameterType(name, identity: parameters[i]);
         }
 
-        var mapper = TypeMapper.Create(sources, targets);
-        return TypeRelations.Materialize(TypeRelations.Substitute(defaultType, mapper));
+        return ResolveType(parameter.Default, environment);
     }
+
+    private static bool DefaultSyntaxMayReferenceParameters(
+        TypeParameterSyntax parameter,
+        IReadOnlyList<TypeParameterSyntax> parameters)
+    {
+        if (parameter.Default is not { } defaultType)
+        {
+            return false;
+        }
+
+        var text = defaultType.Text.AsSpan();
+        for (var characterIndex = 0; characterIndex < text.Length; characterIndex++)
+        {
+            if (text[characterIndex] >= 0x80 || text[characterIndex] == '\\')
+            {
+                return true;
+            }
+        }
+
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var name = parameters[i].Name.Value;
+            if (name.Length == 0)
+            {
+                continue;
+            }
+
+            var searchStart = 0;
+            while (searchStart < text.Length)
+            {
+                var index = text[searchStart..].IndexOf(name.AsSpan(), StringComparison.Ordinal);
+                if (index < 0)
+                {
+                    break;
+                }
+
+                index += searchStart;
+                var beforeIsIdentifier = index > 0 && IsIdentifierPart(text[index - 1]);
+                var afterIndex = index + name.Length;
+                var afterIsIdentifier = afterIndex < text.Length && IsIdentifierPart(text[afterIndex]);
+                if (!beforeIsIdentifier && !afterIsIdentifier)
+                {
+                    return true;
+                }
+
+                searchStart = index + 1;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsIdentifierPart(char character) =>
+        char.IsLetterOrDigit(character) || character is '_' or '$';
 
     private static IReadOnlyDictionary<string, TsType> CreateDeclarationTypeParameterEnvironment(
         IReadOnlyList<TypeParameterSyntax> parameters)
@@ -16779,7 +16865,9 @@ public sealed class TypeResolver
 
     private void CheckTypeParameterDefaultsForDeclaration(IReadOnlyList<TypeParameterSyntax> parameters)
     {
-        if (parameters.Count == 0 || _diagnosticSuppressionDepth > 0)
+        if (parameters.Count == 0 ||
+            _diagnosticSuppressionDepth > 0 ||
+            !parameters.Any(static parameter => parameter.Default is not null))
         {
             return;
         }
