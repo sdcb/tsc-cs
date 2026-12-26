@@ -2918,6 +2918,7 @@ public sealed class TypeResolver
     private readonly Dictionary<InterfaceDeclarationSyntax, HashSet<string>> _resolvingInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<InterfaceDeclarationSyntax> _resolvingNonGenericInterfaces = new(SyntaxIdentityComparer<InterfaceDeclarationSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClasses = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
+    private readonly HashSet<ClassExpressionSyntax> _resolvingClassExpressionStaticProperties = new(SyntaxIdentityComparer<ClassExpressionSyntax>.Instance);
     private readonly HashSet<ClassDeclarationSyntax> _resolvingClassArrayElementTypes = new(SyntaxIdentityComparer<ClassDeclarationSyntax>.Instance);
     private readonly HashSet<TypeParameterSyntax> _reportedCircularTypeParameterDefaults = new(SyntaxIdentityComparer<TypeParameterSyntax>.Instance);
     private readonly Dictionary<TypeParameterSyntax, TypeParameterDefaultEntry> _resolvedTypeParameterDefaults =
@@ -7896,7 +7897,15 @@ public sealed class TypeResolver
         ClassExpressionSyntax expression,
         IReadOnlyDictionary<string, TsType> environment)
     {
+        if (!_resolvingClassExpressionStaticProperties.Add(expression))
+        {
+            return [];
+        }
+
+        try
+        {
         var properties = new List<TsProperty>();
+        AppendInheritedClassExpressionStaticProperties(expression, properties);
         foreach (var member in expression.Members)
         {
             switch (member)
@@ -7908,7 +7917,7 @@ public sealed class TypeResolver
                         : property.Initializer is not null
                             ? InferSimpleReturnExpressionType(property.Initializer, environment)
                             : PrimitiveType.Any;
-                    properties.Add(new TsProperty(
+                    SetClassExpressionStaticProperty(properties, new TsProperty(
                         ResolvePropertyName(property.Name),
                         propertyType,
                         property.IsOptional,
@@ -7949,7 +7958,7 @@ public sealed class TypeResolver
                                 methodValueBindings);
                     }
 
-                    properties.Add(new TsProperty(
+                    SetClassExpressionStaticProperty(properties, new TsProperty(
                         ResolvePropertyName(method.Name),
                         new FunctionType(
                             parameters,
@@ -7967,7 +7976,7 @@ public sealed class TypeResolver
                 case GetAccessorDeclarationSyntax getter
                     when (getter.Modifiers & SyntaxModifiers.Static) != 0 &&
                          getter.ReturnType is { } getterType:
-                    properties.Add(new TsProperty(
+                    SetClassExpressionStaticProperty(properties, new TsProperty(
                         ResolvePropertyName(getter.Name),
                         ResolveType(getterType, environment),
                         false,
@@ -7980,6 +7989,62 @@ public sealed class TypeResolver
         }
 
         return properties;
+        }
+        finally
+        {
+            _resolvingClassExpressionStaticProperties.Remove(expression);
+        }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go class static side
+    // inheritance (getTypeOfClass / resolveBaseTypesOfClass): a class expression's
+    // constructor value inherits the static members of its base class. Only identifier
+    // heritage bases are resolved here; namespace-qualified and arbitrary expressions keep
+    // their existing behavior until their value-type resolution is wired through Checker.
+    private void AppendInheritedClassExpressionStaticProperties(
+        ClassExpressionSyntax expression,
+        List<TsProperty> properties)
+    {
+        foreach (var heritage in expression.HeritageClauses
+            .Where(static clause => clause.Token == SyntaxKind.ExtendsKeyword)
+            .SelectMany(static clause => clause.Types))
+        {
+            if (heritage.Expression is not IdentifierExpressionSyntax identifier)
+            {
+                continue;
+            }
+
+            ValueSymbol? baseValue = null;
+            if (!_values.TryGetValue(identifier.Value, out baseValue) &&
+                !(_libraries is not null && _libraries.TryGetValue(identifier.Value, out baseValue)))
+            {
+                continue;
+            }
+
+            var resolvedBase = _resolveValueType is not null ? _resolveValueType(baseValue) : baseValue.Type;
+            if (TypeRelations.Materialize(resolvedBase) is not ObjectType { IsClassConstructorValue: true } baseType)
+            {
+                continue;
+            }
+
+            foreach (var property in baseType.Properties)
+            {
+                SetClassExpressionStaticProperty(properties, property);
+            }
+        }
+    }
+
+    private static void SetClassExpressionStaticProperty(List<TsProperty> properties, TsProperty property)
+    {
+        var index = properties.FindIndex(existing => existing.Name == property.Name);
+        if (index < 0)
+        {
+            properties.Add(property);
+        }
+        else
+        {
+            properties[index] = property;
+        }
     }
 
     internal TsType InferFunctionReturnType(FunctionDeclarationSyntax declaration, IReadOnlyDictionary<string, TsType> environment)

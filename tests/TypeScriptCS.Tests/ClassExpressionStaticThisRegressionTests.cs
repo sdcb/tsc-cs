@@ -16,4 +16,43 @@ public sealed class ClassExpressionStaticThisRegressionTests
 
         Assert.Empty(TestCompiler.CompileDiagnostics(source));
     }
+
+    [Fact]
+    public void ClassExpressionStaticSideInheritsBaseClassStaticMembers()
+    {
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            class B {
+              static other = 1;
+            }
+            const C = class extends B {
+              static get value() { return this.other; }
+              static set value(v: number) { this.other = v; }
+              static method() { return this.other; }
+            };
+            const direct: number = C.other;
+            const called: number = C.method();
+            """));
+
+        Assert.Empty(TestCompiler.CompileDiagnostics("""
+            class A {
+              static base = "s";
+            }
+            const Base = class extends A {
+              static middle = 2;
+            };
+            const C = class extends Base {
+              static get value() { return this.middle; }
+            };
+            const middle: number = C.middle;
+            """));
+
+        var diagnostic = Assert.Single(TestCompiler.CompileDiagnostics("""
+            class B {
+              static other = 1;
+            }
+            const C = class extends B {};
+            const bad: string = C.other;
+            """));
+        Assert.Equal(2322, diagnostic.Code);
+    }
 }
