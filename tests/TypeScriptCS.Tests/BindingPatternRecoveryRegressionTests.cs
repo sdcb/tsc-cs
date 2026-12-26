@@ -159,6 +159,107 @@ public sealed class BindingPatternRecoveryRegressionTests
     }
 
     [Fact]
+    public void BindingPatternInitializersInferTupleArityForRestAndNestedPatterns()
+    {
+        const string restNotLast = "A rest element must be last in a destructuring pattern.";
+        Assert.Equal(
+            [
+                (1, 11, 2462, restNotLast),
+                (1, 14, 2493, "Tuple type '[]' of length '0' has no element at index '1'."),
+            ],
+            Compile("const [...a, b] = [];"));
+        Assert.Equal(
+            [(1, 10, 2493, "Tuple type '[]' of length '0' has no element at index '1'.")],
+            Compile("const [, a, , ...rest] = [];"));
+        Assert.Equal(
+            [(1, 15, 2493, "Tuple type '[]' of length '0' has no element at index '0'.")],
+            Compile("const [a, ...[b,]] = [[1, 2]];"));
+        Assert.Equal(
+            [
+                (1, 14, 2462, restNotLast),
+                (1, 16, 2493, "Tuple type '[]' of length '0' has no element at index '1'."),
+            ],
+            Compile("const {x:[...a,b]} = {x:[]};"));
+    }
+
+    [Fact]
+    public void ObjectBindingDefaultsKeepLiteralInferenceWithPatternContext()
+    {
+        var diagnostics = Compile("""
+            const { x = 1 } = {};
+            const ok: 1 = x;
+            const bad: 2 = x;
+            """);
+        Assert.Equal(
+            [(3, 7, 2322, "Type '1' is not assignable to type '2'.")],
+            diagnostics);
+    }
+
+    [Fact]
+    public void ForInPatternsAndObjectTypedParametersStillReportMissingProperties()
+    {
+        const string restNotLast = "A rest element must be last in a destructuring pattern.";
+        const string restTypes = "Rest types may only be created from object types.";
+        const string forInLhs =
+            "The left-hand side of a 'for...in' statement cannot be a destructuring pattern.";
+        Assert.Equal(
+            [
+                (1, 16, 2462, restNotLast),
+                (1, 18, 2339, "Property 'b' does not exist on type '{}'."),
+            ],
+            Compile("function f({...a,b}: object) {}"));
+        Assert.Equal(
+            [
+                (1, 12, 2491, forInLhs),
+                (1, 16, 2462, restNotLast),
+                (1, 16, 2700, restTypes),
+                (1, 18, 2339, "Property 'b' does not exist on type 'String'."),
+            ],
+            Compile("for (const {...a,b} in {}) {}"));
+        Assert.Equal(
+            [
+                (1, 12, 2491, forInLhs),
+                (1, 13, 2339, "Property 'a' does not exist on type 'String'."),
+                (1, 15, 2339, "Property 'b' does not exist on type 'String'."),
+            ],
+            Compile("for (const {a,b} in {}) {}"));
+    }
+
+    [Fact]
+    public void AssignmentDestructuringReportsRestGrammarTupleBoundsAndComputedKeyErrors()
+    {
+        const string restNotLast = "A rest element must be last in a destructuring pattern.";
+        const string trailingComma =
+            "A rest parameter or binding pattern may not have a trailing comma.";
+        Assert.Equal(
+            [
+                (1, 5, 2304, "Cannot find name 'a'."),
+                (1, 6, 1013, trailingComma),
+            ],
+            Compile("[...a,] = [];"));
+        Assert.Equal(
+            [
+                (1, 6, 2304, "Cannot find name 'a'."),
+                (1, 7, 1013, trailingComma),
+            ],
+            Compile("({...a,} = {});"));
+        Assert.Equal(
+            [
+                (1, 2, 2462, restNotLast),
+                (1, 5, 2304, "Cannot find name 'a'."),
+                (1, 7, 2304, "Cannot find name 'b'."),
+                (1, 7, 2493, "Tuple type '[]' of length '0' has no element at index '1'."),
+            ],
+            Compile("[...a,b] = [];"));
+        Assert.Equal(
+            [
+                (1, 9, 2304, "Cannot find name 'a'."),
+                (1, 9, 2538, "Type 'any' cannot be used as an index type."),
+            ],
+            Compile("const {[a]: { ... /*c*/ b }} = {};"));
+    }
+
+    [Fact]
     public void RestParameterTrailingCommaPreservesDecoratorExpressions()
     {
         Assert.Equal(

@@ -1927,6 +1927,14 @@ public sealed partial class Checker
                         _deferredTopLevelInitializerBodies.Add(declaration);
                         initializerType = CheckArrow(arrow, contextualType: null, checkBody: false);
                     }
+                    else if ((declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax) &&
+                             GetBindingPatternContextualType(declaration.Name) is { } patternContext)
+                    {
+                        initializerType = CheckExpressionWithContextPropagated(
+                            initializer,
+                            patternContext,
+                            reportContextualMismatches: false).Type;
+                    }
                     else
                     {
                         initializerType = CheckExpression(initializer);
@@ -3172,6 +3180,15 @@ public sealed partial class Checker
                                 declaration.Type is null)
                             {
                                 initializerType = CheckExpression(initializer);
+                            }
+                            else if (declaredType is null &&
+                                     (declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax) &&
+                                     GetBindingPatternContextualType(declaration.Name) is { } patternContext)
+                            {
+                                initializerType = CheckExpressionWithContextPropagated(
+                                    initializer,
+                                    patternContext,
+                                    reportContextualMismatches: false).Type;
                             }
                             else if (declaredType is null)
                             {
@@ -6374,6 +6391,14 @@ public sealed partial class Checker
                             declaration.Name.Span,
                             2491,
                             DiagnosticMessages.Format(2491));
+                        BindDeclaredBindingPattern(
+                            declaration.Name,
+                            PrimitiveType.String,
+                            _localScopes.Peek(),
+                            _flow,
+                            declarationList.DeclarationKind == SyntaxKind.ConstKeyword,
+                            declaration,
+                            declarationList.DeclarationKind);
                         continue;
                     }
 
@@ -6837,6 +6862,14 @@ public sealed partial class Checker
                         var contextual = CheckExpressionWithContextPropagated(initializer, declaredType);
                         initializerType = contextual.Type;
                         hadContextualError = contextual.HadError;
+                    }
+                    else if ((declaration.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax) &&
+                             GetBindingPatternContextualType(declaration.Name) is { } patternContext)
+                    {
+                        initializerType = CheckExpressionWithContextPropagated(
+                            initializer,
+                            patternContext,
+                            reportContextualMismatches: false).Type;
                     }
                     else
                     {
@@ -28987,6 +29020,136 @@ public sealed partial class Checker
         {
             RegisterDestructuredBindingAlias(group, simple, propertyPath, isConst);
         }
+    }
+
+    // Provenance: pinned typescript-go internal/checker/checker.go
+    // getContextualTypeForInitializerExpression and getTypeFromBindingPattern. A binding
+    // pattern implies a tuple/object shape used as the contextual type of an unannotated
+    // initializer, so array literals are inferred as tuples matching the pattern's arity.
+    private TsType? GetBindingPatternContextualType(NameSyntax pattern, int depth = 0)
+    {
+        if (depth >= 64)
+        {
+            return null;
+        }
+
+        if (pattern is ObjectBindingPatternSyntax objectPattern)
+        {
+            var properties = new List<TsProperty>(objectPattern.Elements.Count);
+            var hasRest = false;
+            foreach (var element in objectPattern.Elements)
+            {
+                if (element.IsRest)
+                {
+                    hasRest = true;
+                    continue;
+                }
+
+                var key = ResolveObjectDestructuringKey(element.PropertyName ?? element.Name);
+                if (key.PropertyName is not { } propertyName)
+                {
+                    continue;
+                }
+
+                var propertyType = element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax
+                    ? GetBindingPatternContextualType(element.Name, depth + 1) ?? PrimitiveType.Any
+                    : PrimitiveType.Any;
+                var property = new TsProperty(
+                    propertyName,
+                    propertyType,
+                    IsOptional: false,
+                    IsReadonly: false);
+                var existingIndex = properties.FindIndex(candidate =>
+                    string.Equals(candidate.Name, propertyName, StringComparison.Ordinal));
+                if (existingIndex >= 0)
+                {
+                    properties[existingIndex] = property;
+                }
+                else
+                {
+                    properties.Add(property);
+                }
+            }
+
+            return new ObjectType(
+                null,
+                propertyResolver: () => properties,
+                indexValueType: hasRest ? PrimitiveType.Any : null);
+        }
+
+        if (pattern is not ArrayBindingPatternSyntax arrayPattern || arrayPattern.Elements.Count == 0)
+        {
+            return null;
+        }
+
+        var restIndex = arrayPattern.Elements[^1].IsRest
+            ? arrayPattern.Elements.Count - 1
+            : -1;
+        if (arrayPattern.Elements.Count == 1 && restIndex == 0)
+        {
+            // Go uses an iterable<any> contextual type for empty/rest-only patterns; retaining
+            // the ordinary array-literal path here preserves its existing array inference.
+            return null;
+        }
+
+        var minLength = 0;
+        for (var index = 0; index < arrayPattern.Elements.Count; index++)
+        {
+            if (index == restIndex)
+            {
+                continue;
+            }
+
+            var element = arrayPattern.Elements[index];
+            if (!IsOmittedArrayBindingElement(element) && element.Initializer is null)
+            {
+                minLength = index + 1;
+            }
+        }
+
+        var elementTypes = new List<TsType>(arrayPattern.Elements.Count);
+        var declaredElementTypes = new List<TsType>(arrayPattern.Elements.Count);
+        var optionalElements = new List<bool>(arrayPattern.Elements.Count);
+        var restElements = new List<bool>(arrayPattern.Elements.Count);
+        var hasOptional = false;
+        var hasRestElement = false;
+        for (var index = 0; index < arrayPattern.Elements.Count; index++)
+        {
+            var element = arrayPattern.Elements[index];
+            var isRest = index == restIndex;
+            TsType elementType;
+            if (isRest)
+            {
+                elementType = new ArrayType(PrimitiveType.Any);
+                hasRestElement = true;
+            }
+            else if (IsOmittedArrayBindingElement(element))
+            {
+                elementType = PrimitiveType.Any;
+            }
+            else if (element.Name is ObjectBindingPatternSyntax or ArrayBindingPatternSyntax)
+            {
+                elementType = GetBindingPatternContextualType(element.Name, depth + 1) ?? PrimitiveType.Any;
+            }
+            else
+            {
+                elementType = PrimitiveType.Any;
+            }
+
+            var isOptional = !isRest && index >= minLength;
+            hasOptional |= isOptional;
+            elementTypes.Add(elementType);
+            declaredElementTypes.Add(elementType);
+            optionalElements.Add(isOptional);
+            restElements.Add(isRest);
+        }
+
+        return new TupleType(
+            elementTypes,
+            isReadonly: false,
+            optionalElements: hasOptional ? optionalElements : null,
+            declaredElementTypes: declaredElementTypes,
+            restElements: hasRestElement ? restElements : null);
     }
 
     private TsType ResolveObjectBindingElementType(

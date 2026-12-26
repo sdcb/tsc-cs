@@ -170,9 +170,14 @@ public sealed partial class Checker
 
     private TsType CheckDestructuringAssignment(AssignmentExpressionSyntax assignment, TsType? contextualType)
     {
-        var rightType = contextualType is null
+        var effectiveContext = contextualType ??
+            GetDestructuringAssignmentPatternContextualType(assignment.Left);
+        var rightType = effectiveContext is null
             ? CheckExpression(assignment.Right)
-            : CheckExpressionWithContextPropagated(assignment.Right, contextualType).Type;
+            : CheckExpressionWithContextPropagated(
+                assignment.Right,
+                effectiveContext,
+                reportContextualMismatches: false).Type;
         var previousDefaultFlow = _destructuringDefaultFlowSnapshot;
         var previousMergeSnapshot = _mergeDestructuringDefaultSnapshot;
         _destructuringDefaultFlowSnapshot = _flow.Clone();
@@ -188,6 +193,186 @@ public sealed partial class Checker
         }
 
         return rightType;
+    }
+
+    private TsType? GetDestructuringAssignmentPatternContextualType(
+        ExpressionSyntax rawPattern,
+        int depth = 0)
+    {
+        if (depth >= 64)
+        {
+            return null;
+        }
+
+        var pattern = UnwrapParentheses(rawPattern);
+        if (pattern is ObjectLiteralExpressionSyntax objectPattern)
+        {
+            var properties = new List<TsProperty>(objectPattern.Properties.Count);
+            var hasRest = false;
+            foreach (var property in objectPattern.Properties)
+            {
+                switch (property)
+                {
+                    case SpreadAssignmentSyntax:
+                        hasRest = true;
+                        break;
+                    case PropertyAssignmentSyntax assignment:
+                    {
+                        var key = ResolveObjectDestructuringKey(assignment.Name);
+                        if (key.PropertyName is not { } propertyName)
+                        {
+                            break;
+                        }
+
+                        var value = UnwrapAssignmentPatternDefault(assignment.Initializer, out var hasDefault);
+                        var propertyType = value is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax
+                            ? GetDestructuringAssignmentPatternContextualType(value, depth + 1) ?? PrimitiveType.Any
+                            : PrimitiveType.Any;
+                        AddContextualPatternProperty(properties, propertyName, propertyType, isOptional: false);
+                        break;
+                    }
+                    case ShorthandPropertyAssignmentSyntax shorthand:
+                    {
+                        var key = ResolveObjectDestructuringKey(shorthand.Name);
+                        if (key.PropertyName is { } propertyName)
+                        {
+                            AddContextualPatternProperty(
+                                properties,
+                                propertyName,
+                                PrimitiveType.Any,
+                                isOptional: false);
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            return new ObjectType(
+                null,
+                propertyResolver: () => properties,
+                indexValueType: hasRest ? PrimitiveType.Any : null);
+        }
+
+        if (pattern is not ArrayLiteralExpressionSyntax arrayPattern || arrayPattern.Elements.Count == 0)
+        {
+            return null;
+        }
+
+        var restIndex = arrayPattern.Elements[^1] is SpreadElementSyntax
+            ? arrayPattern.Elements.Count - 1
+            : -1;
+        if (arrayPattern.Elements.Count == 1 && restIndex == 0)
+        {
+            return null;
+        }
+
+        var minLength = 0;
+        for (var index = 0; index < arrayPattern.Elements.Count; index++)
+        {
+            if (index == restIndex || arrayPattern.Elements[index] is OmittedExpressionSyntax)
+            {
+                continue;
+            }
+
+            var elementTarget = arrayPattern.Elements[index] is SpreadElementSyntax spread
+                ? UnwrapParentheses(spread.Expression)
+                : arrayPattern.Elements[index];
+            _ = UnwrapAssignmentPatternDefault(elementTarget, out var hasDefault);
+            if (!hasDefault)
+            {
+                minLength = index + 1;
+            }
+        }
+
+        var elementTypes = new List<TsType>(arrayPattern.Elements.Count);
+        var declaredElementTypes = new List<TsType>(arrayPattern.Elements.Count);
+        var optionalElements = new List<bool>(arrayPattern.Elements.Count);
+        var restElements = new List<bool>(arrayPattern.Elements.Count);
+        var hasOptional = false;
+        var hasRestElement = false;
+        for (var index = 0; index < arrayPattern.Elements.Count; index++)
+        {
+            var rawElement = arrayPattern.Elements[index];
+            var isRest = index == restIndex;
+            var targetElement = rawElement is SpreadElementSyntax spread
+                ? UnwrapParentheses(spread.Expression)
+                : rawElement;
+            TsType elementType;
+            bool hasDefault;
+            if (isRest)
+            {
+                elementType = new ArrayType(PrimitiveType.Any);
+                hasRestElement = true;
+                hasDefault = false;
+            }
+            else if (rawElement is OmittedExpressionSyntax)
+            {
+                elementType = PrimitiveType.Any;
+                hasDefault = false;
+            }
+            else
+            {
+                var target = UnwrapAssignmentPatternDefault(targetElement, out hasDefault);
+                elementType = target is ArrayLiteralExpressionSyntax or ObjectLiteralExpressionSyntax
+                    ? GetDestructuringAssignmentPatternContextualType(target, depth + 1) ?? PrimitiveType.Any
+                    : PrimitiveType.Any;
+            }
+
+            var isOptional = !isRest && (hasDefault || index >= minLength);
+            hasOptional |= isOptional;
+            elementTypes.Add(elementType);
+            declaredElementTypes.Add(elementType);
+            optionalElements.Add(isOptional);
+            restElements.Add(isRest);
+        }
+
+        return new TupleType(
+            elementTypes,
+            isReadonly: false,
+            optionalElements: hasOptional ? optionalElements : null,
+            declaredElementTypes: declaredElementTypes,
+            restElements: hasRestElement ? restElements : null);
+    }
+
+    private static void AddContextualPatternProperty(
+        List<TsProperty> properties,
+        string name,
+        TsType type,
+        bool isOptional)
+    {
+        var property = new TsProperty(name, type, IsOptional: isOptional, IsReadonly: false);
+        var existingIndex = properties.FindIndex(candidate =>
+            string.Equals(candidate.Name, name, StringComparison.Ordinal));
+        if (existingIndex >= 0)
+        {
+            properties[existingIndex] = property;
+        }
+        else
+        {
+            properties.Add(property);
+        }
+    }
+
+    private static ExpressionSyntax UnwrapAssignmentPatternDefault(
+        ExpressionSyntax expression,
+        out bool hasDefault)
+    {
+        hasDefault = false;
+        expression = UnwrapParentheses(expression);
+        if (expression is BinaryExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } binary)
+        {
+            hasDefault = true;
+            return UnwrapParentheses(binary.Left);
+        }
+
+        if (expression is AssignmentExpressionSyntax { OperatorToken: SyntaxKind.EqualsToken } assignment)
+        {
+            hasDefault = true;
+            return UnwrapParentheses(assignment.Left);
+        }
+
+        return expression;
     }
 
     private void CheckDestructuringAssignmentPattern(
@@ -449,6 +634,13 @@ public sealed partial class Checker
                 if (i != pattern.Elements.Count - 1)
                 {
                     Report(spread.Span, 2462, DiagnosticMessages.Format(2462));
+                    CheckDestructuringAssignmentPattern(
+                        spread.Expression,
+                        PrimitiveType.Any,
+                        sourceExpression,
+                        patternDepth: patternDepth,
+                        flowUpdates: flowUpdates,
+                        isObjectRestTarget: isObjectRestTarget);
                     continue;
                 }
 
@@ -477,6 +669,11 @@ public sealed partial class Checker
                         1186,
                         DiagnosticMessages.Format(1186));
                     continue;
+                }
+
+                if (FindTrailingCommaSpan(pattern, spread.Expression.Span) is { } trailingCommaSpan)
+                {
+                    Report(trailingCommaSpan, 1013, DiagnosticMessages.Format(1013));
                 }
 
                 var restType = isIterable &&
@@ -697,6 +894,10 @@ public sealed partial class Checker
                     {
                         Report(spread.Span, 2462, DiagnosticMessages.Format(2462));
                     }
+                    else if (FindTrailingCommaSpan(pattern, spread.Expression.Span) is { } trailingCommaSpan)
+                    {
+                        Report(trailingCommaSpan, 1013, DiagnosticMessages.Format(1013));
+                    }
 
                     var restType = GetObjectRestType(materializedSource, nonRestKeys);
                     CheckDestructuringAssignmentPattern(
@@ -733,6 +934,59 @@ public sealed partial class Checker
                 left.Span.End,
                 right.Span.Start),
             1);
+
+    private static TextSpan? FindTrailingCommaSpan(ExpressionSyntax container, TextSpan lastItemSpan)
+    {
+        var bytes = container.Source.Bytes;
+        var position = Math.Clamp(lastItemSpan.End, 0, bytes.Length);
+        var end = Math.Clamp(container.Span.End, position, bytes.Length);
+        while (position < end)
+        {
+            var value = bytes[position];
+            if (value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n' or (byte)'\f' or (byte)'\v')
+            {
+                position++;
+                continue;
+            }
+
+            if (value == (byte)'/' && position + 1 < end)
+            {
+                var next = bytes[position + 1];
+                if (next == (byte)'/')
+                {
+                    position += 2;
+                    while (position < end && bytes[position] is not ((byte)'\r' or (byte)'\n'))
+                    {
+                        position++;
+                    }
+
+                    continue;
+                }
+
+                if (next == (byte)'*')
+                {
+                    position += 2;
+                    while (position + 1 < end &&
+                           !(bytes[position] == (byte)'*' && bytes[position + 1] == (byte)'/'))
+                    {
+                        position++;
+                    }
+
+                    position = Math.Min(position + 2, end);
+                    continue;
+                }
+            }
+
+            if (value == (byte)',')
+            {
+                return new TextSpan(position, 1);
+            }
+
+            break;
+        }
+
+        return null;
+    }
 
     private void CheckDestructuringAssignmentTarget(
         ExpressionSyntax target,
@@ -982,6 +1236,7 @@ public sealed partial class Checker
 
     private readonly HashSet<TextSpan> _reportedDestructuringIterabilityErrors = [];
     private readonly HashSet<(int Start, int Index)> _reportedTupleDestructuringErrors = [];
+    private static readonly ObjectType EmptyObjectDiagnosticType = new(null, static () => []);
 
     private bool TryResolveDestructuringElementType(
         TsType rawSource,
@@ -1894,9 +2149,22 @@ public sealed partial class Checker
 
                 return false;
             case PrimitiveType { DisplayName: "string" }:
-                return IsNumericPropertyName(propertyName) ||
+                if (IsNumericPropertyName(propertyName) ||
                     TypeRelations.TryGetPrimitiveApparentType(PrimitiveType.String, out var stringApparent) &&
-                    stringApparent.GetProperty(propertyName) is not null;
+                    stringApparent.GetProperty(propertyName) is not null)
+                {
+                    return true;
+                }
+
+                if (TypeRelations.TryGetPrimitiveApparentType(PrimitiveType.String, out var missingStringApparent))
+                {
+                    containingType = missingStringApparent;
+                }
+
+                return false;
+            case PrimitiveType { DisplayName: "object" }:
+                containingType = EmptyObjectDiagnosticType;
+                return false;
             case PrimitiveType primitive when TypeRelations.TryGetPrimitiveApparentType(primitive, out var apparent):
                 if (apparent.GetProperty(propertyName) is not null)
                 {

@@ -8769,16 +8769,20 @@ public sealed partial class Checker
         if (source is ObjectType objectType)
         {
             var keyType = TypeRelations.Materialize(key.Type);
-            if (keyType.IsAny)
-            {
-                matched = true;
-                return PrimitiveType.Any;
-            }
-
-            if (objectType.GetIndexValueType(keyType) is { } indexValueType)
+            var indexValueType = objectType.GetIndexValueType(keyType) ??
+                (keyType.IsAny ? objectType.GetIndexValueType(PrimitiveType.String) : null);
+            if (indexValueType is not null)
             {
                 matched = true;
                 return indexValueType;
+            }
+
+            if (reportErrors && keyType.IsAny)
+            {
+                matched = true;
+                var displayName = keyType is ErrorType ? "any" : keyType.DisplayName;
+                Report(key.ErrorSpan, 2538, DiagnosticMessages.Format(2538, displayName));
+                return PrimitiveType.Any;
             }
 
             if (reportErrors)
