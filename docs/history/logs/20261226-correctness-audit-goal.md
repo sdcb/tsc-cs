@@ -133,8 +133,10 @@ remain unavailable, not counted as passes.
   private/static 7/7, checker delta 8/8, residual semantics 5/5, semantic2 11/11 and
   ObjectRest 7/7; compilation-residual and JSX audits were added as 13:20 work continued
   (`Jsx.Helpers` 1–751 full, `LogicalAssignments` 1–785 combined full, 2 High findings
-  confirmed by verifier-jsx-1230, with AJ1230-02 linked to JSE4-06). The live ledger at
-  13:25 has 75 entries (18 fixed-pending, 27 confirmed should-fix, 25 pending independent
+  confirmed by verifier-jsx-1230, with AJ1230-02 linked to JSE4-06). A final bounded pass
+  covered `Checker.Classes.Heritage.cs` 1–1024 and all 70 changed `JavaScriptEmitter.cs`
+  hunks; verifiers confirmed its 2 heritage and 4 enum-emitter findings. The live ledger at
+  13:33 has 77 entries (18 fixed-pending, 29 confirmed should-fix, 25 pending independent
   verification, 1 confirmed-blocker). A separate verifier
   checked all 10 frozen-AOT conformance summaries and 16 robustness reports: candidate hash,
   counts, logs and post-AOT timestamps are consistent.
