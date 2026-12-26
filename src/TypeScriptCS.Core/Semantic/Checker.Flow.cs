@@ -3032,8 +3032,20 @@ public sealed partial class Checker
             return false;
         }
 
-        var current = GetFlowType(state, path.Root);
-        var narrowed = FilterConstructedBy(current, candidate);
+        var rootType = GetFlowType(state, path.Root);
+        if (path.Property is not null)
+        {
+            var pathType = GetPropertyPathTypeForNarrowing(state, path, rootType, out var exists);
+            if (!exists)
+            {
+                return false;
+            }
+
+            state.Paths.SetNarrowed(path, FilterConstructedBy(pathType, candidate));
+            return true;
+        }
+
+        var narrowed = FilterConstructedBy(rootType, candidate);
         SetFlowType(state, path.Root, narrowed);
         if (StrictNullChecks &&
             !ContainsUndefined(narrowed) &&
