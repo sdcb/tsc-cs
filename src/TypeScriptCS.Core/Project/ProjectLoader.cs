@@ -776,7 +776,7 @@ public static partial class ProjectLoader
         var extension = Path.GetExtension(candidate);
         if (string.IsNullOrEmpty(extension))
         {
-            foreach (var implementationExtension in new[] { ".ts", ".tsx", ".mts", ".cts" })
+            foreach (var implementationExtension in new[] { ".ts", ".tsx" })
             {
                 var implementation = candidate + implementationExtension;
                 if (File.Exists(implementation))
@@ -873,10 +873,10 @@ public static partial class ProjectLoader
         {
             var withoutExtension = extension.Length == 0 ? normalized : normalized[..^extension.Length];
             var declarationExtensions = extension.Equals(".mjs", StringComparison.OrdinalIgnoreCase)
-                ? new[] { ".d.mts", ".d.ts" }
+                ? new[] { ".d.mts" }
                 : extension.Equals(".cjs", StringComparison.OrdinalIgnoreCase)
-                    ? new[] { ".d.cts", ".d.ts" }
-                    : new[] { ".d.ts", ".d.mts", ".d.cts" };
+                    ? new[] { ".d.cts" }
+                    : new[] { ".d.ts" };
             foreach (var declarationExtension in declarationExtensions)
             {
                 var declarationPath = withoutExtension + declarationExtension;

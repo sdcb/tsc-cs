@@ -1613,7 +1613,7 @@ public sealed class ModuleResolver
                     break;
                 case ".ts" or ".d.ts" or ".js" or "":
                     candidates = declarationOnly
-                        ? [".d.ts", ".d.mts", ".d.cts"]
+                        ? [".d.ts"]
                         : [".ts", ".tsx", ".d.ts"];
                     break;
                 default:
