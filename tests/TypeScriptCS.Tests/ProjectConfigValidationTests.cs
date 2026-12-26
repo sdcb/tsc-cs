@@ -116,6 +116,68 @@ public sealed class ProjectConfigValidationTests
     }
 
     [Fact]
+    public void ConfigOptionErrorsDoNotSuppressSemanticOrUnusedExpectErrorDiagnostics()
+    {
+        using var semantic = TemporaryProject.Create(
+            """{"compilerOptions":{"noEmit":true,"bogusOption":true},"files":["index.ts"]}""",
+            ("index.ts", "const bad: number = \"bad\";\n"));
+        Assert.Equal(
+            [5023, 2322],
+            Compiler.CompileProject(ProjectLoader.Load(semantic.Directory), emit: false)
+                .Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+
+        using var directive = TemporaryProject.Create(
+            """{"compilerOptions":{"noEmit":true,"bogusOption":true},"files":["index.ts"]}""",
+            ("index.ts", "// @ts-expect-error\nconst ok: number = 1;\n"));
+        Assert.Equal(
+            [5023, 2578],
+            Compiler.CompileProject(ProjectLoader.Load(directive.Directory), emit: false)
+                .Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+    }
+
+    [Fact]
+    public void ProgramFileErrorsSuppressDeferredGrammarAndSemanticDiagnostics()
+    {
+        const string source = """
+            declare var dec: any;
+            export class C {
+                @dec x: any;
+                constructor(@dec x: any) {}
+            }
+            """;
+        using var validConfig = TemporaryProject.Create(
+            """{"compilerOptions":{"experimentalDecorators":false,"noEmit":true},"files":["index.ts","missing.ts"]}""",
+            ("index.ts", source));
+        Assert.Equal(
+            [6053],
+            Compiler.CompileProject(ProjectLoader.Load(validConfig.Directory), emit: false)
+                .Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+
+        using var invalidConfig = TemporaryProject.Create(
+            """{"compilerOptions":{"experimentalDecorators":false,"noEmit":true,"bogusOption":true},"files":["index.ts","missing.ts"]}""",
+            ("index.ts", source));
+        Assert.Equal(
+            [5023, 6053],
+            Compiler.CompileProject(ProjectLoader.Load(invalidConfig.Directory), emit: false)
+                .Diagnostics.Select(static diagnostic => diagnostic.Code).ToArray());
+    }
+
+    [Fact]
+    public void UnknownOptionWithNoLibStillReportsMissingCoreGlobals()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"strict":false,"noLib":true,"noEmit":true,"bogusOption":true},"files":["index.ts"]}""",
+            ("index.ts", "const bad: number = \"bad\";\n"));
+
+        var diagnostics = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false)
+            .Diagnostics.ToArray();
+
+        Assert.Equal(8, diagnostics.Count(static diagnostic => diagnostic.Code == 2318));
+        Assert.Contains(diagnostics, static diagnostic => diagnostic.Code == 5023);
+        Assert.DoesNotContain(diagnostics, static diagnostic => diagnostic.Code == 2322);
+    }
+
+    [Fact]
     public void ReportsMissingExplicitFilesAndEmptyDiscoveredInputs()
     {
         using var missing = TemporaryProject.Create(

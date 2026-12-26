@@ -124,17 +124,12 @@ public sealed partial class Compiler
         var phaseStarted = totalStarted;
         var options = project.Options;
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
-        var hasConfigFileProgramErrors = !string.IsNullOrEmpty(project.ConfigPath)
-            ? project.ConfigDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
-            : project.ConfigDiagnostics.Any(static diagnostic =>
-                diagnostic.Severity == DiagnosticSeverity.Error &&
-                diagnostic.Code is 6053 or 6054 or 6231 or 6504);
-        var hasOptionErrors =
+        var hasConfigFileProgramErrors = project.ConfigDiagnostics.Any(static diagnostic =>
+            diagnostic.Severity == DiagnosticSeverity.Error &&
+            diagnostic.Code is 2688 or 6053 or 6054 or 6231 or 6504);
+        var hasBlockingProgramErrors =
             projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
-            hasConfigFileProgramErrors ||
-            project.ConfigDiagnostics.Any(static diagnostic =>
-                diagnostic.Severity == DiagnosticSeverity.Error &&
-                diagnostic.Code is 5023 or 5024 or 5025 or 6046);
+            hasConfigFileProgramErrors;
         // Provenance: pinned typescript-go internal/compiler/program.go
         // GetDiagnosticsOfAnyProgram short-circuits per-file include/semantic diagnostics
         // after program-level option or file-resolution diagnostics. Config parsing diagnostics
@@ -214,11 +209,12 @@ public sealed partial class Compiler
             static module => module,
             static module => module.Diagnostics.Count);
         phaseStarted = Stopwatch.GetTimestamp();
-        if (!hasOptionErrors)
+        var bindModules = !hasBlockingProgramErrors || (options.NoLib && !hasBlockingSyntaxErrors);
+        if (bindModules)
         {
             graph.Context.BindModules(libraries);
         }
-        if (!hasOptionErrors && options.SkipLibCheck)
+        if (bindModules && options.SkipLibCheck)
         {
             // SkipLibCheck suppresses declaration-file diagnostics, including module resolution
             // and binder diagnostics, while keeping syntax diagnostics produced by parsing.
@@ -231,7 +227,7 @@ public sealed partial class Compiler
                 }
             }
         }
-        if (!hasOptionErrors)
+        if (!hasBlockingProgramErrors)
         {
             foreach (var module in graph.Modules)
             {
@@ -245,7 +241,7 @@ public sealed partial class Compiler
         phaseStarted = Stopwatch.GetTimestamp();
         var hasMissingCoreGlobals = false;
         HashSet<string>? declaredGlobalTypes = null;
-        if (!hasOptionErrors && options.NoLib)
+        if (bindModules && !hasBlockingSyntaxErrors && options.NoLib)
         {
             declaredGlobalTypes = graph.Modules
                 .Where(static module => !module.Syntax.IsExternalModule)
@@ -298,7 +294,7 @@ public sealed partial class Compiler
             libraries,
             moduleResolver,
             externalHelperModuleCache,
-            hasOptionErrors,
+            hasBlockingProgramErrors,
             hasMissingCoreGlobals,
             hasBlockingSyntaxErrors,
             allProjectDiagnostics.Count,
@@ -312,7 +308,7 @@ public sealed partial class Compiler
                 !(options.SkipLibCheck && module.IsDeclarationFile) &&
                 !hasMissingCoreGlobals &&
                 !hasBlockingSyntaxErrors;
-            var checkerRunsForModule = !hasOptionErrors && grammarChecksRunForModule;
+            var checkerRunsForModule = !hasBlockingProgramErrors && grammarChecksRunForModule;
             if (parallelModuleResults.TryGetValue(module, out var completedParallelModule))
             {
                 if (checkerRunsForModule && deferredGrammarDiagnostics is not null)
@@ -341,23 +337,16 @@ public sealed partial class Compiler
                 continue;
             }
 
-            if (hasOptionErrors)
+            if (hasBlockingProgramErrors)
             {
-                // tsgo suppresses semantic diagnostics when configuration validation fails, but
-                // still parses files and emits JavaScript for valid source files.
-                if (grammarChecksRunForModule)
+                // Provenance: pinned typescript-go internal/compiler/program.go
+                // GetDiagnosticsOfAnyProgram appends program diagnostics such as missing
+                // root files or global type libraries, then skips global/semantic checks.
+                // Config-file parsing diagnostics (for example TS5023) do not take this
+                // branch; they coexist with normal checking and comment-directive handling.
+                if (bindModules)
                 {
-                    var grammarChecker = module.Checker ?? new Checker(module, graph.Context, libraries);
-                    grammarChecker.CheckDeclarationGrammarOnly();
-                    if (deferredGrammarDiagnostics is not null)
-                    {
-                        module.Diagnostics.AppendRange(deferredGrammarDiagnostics);
-                    }
-
-                    module.Diagnostics.RemoveSuppressedByComments(
-                        module.Source,
-                        module.Syntax.CommentDirectives,
-                        reportUnused: false);
+                    module.Diagnostics.Truncate(parseDiagnosticCounts[module]);
                 }
 
                 module.Diagnostics.SortAndDeduplicate();
@@ -454,7 +443,7 @@ public sealed partial class Compiler
             checkedModules.Add((module, semantics, module.Diagnostics));
         }
 
-        if (!hasOptionErrors &&
+        if (!hasBlockingProgramErrors &&
             options.NoLib &&
             options.EffectiveExperimentalDecorators &&
             !hasMissingCoreGlobals &&
@@ -1436,7 +1425,7 @@ public sealed partial class Compiler
         BundledLibraryLoader libraries,
         ModuleResolver moduleResolver,
         Dictionary<string, SourceModule?>? externalHelperModuleCache,
-        bool hasOptionErrors,
+        bool hasBlockingProgramErrors,
         bool hasMissingCoreGlobals,
         bool hasBlockingSyntaxErrors,
         int projectDiagnosticCount,
@@ -1446,7 +1435,7 @@ public sealed partial class Compiler
             SourceModule,
             (SourceModule Module, SemanticModel Semantics, DiagnosticBag Diagnostics)>(
             ReferenceEqualityComparer.Instance);
-        if (hasOptionErrors ||
+        if (hasBlockingProgramErrors ||
             project.Options.NoCheck ||
             hasDeferredParseGrammarDiagnostics ||
             hasMissingCoreGlobals ||
