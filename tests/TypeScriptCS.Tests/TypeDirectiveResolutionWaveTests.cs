@@ -557,6 +557,49 @@ public sealed class TypeDirectiveResolutionWaveTests
         Assert.False(File.Exists(project.PathOf("out/node_modules/@types/node/index.js")));
     }
 
+    [Fact]
+    public void AutoTypesFilesDoNotMaskNoInputFilesDiagnostic()
+    {
+        using var project = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] },
+                  "include": []
+                }
+                """),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "types": "index.d.ts" }
+                """),
+            ("node_modules/@types/pkg/index.d.ts", "declare const ONLY_TYPES: string;\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        var diagnostic = Assert.Single(loaded.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18003);
+        Assert.Contains("Specified 'include' paths were '[]'", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains(project.PathOf("node_modules/@types/pkg/index.d.ts"), loaded.TypeDirectiveFiles);
+        Assert.Contains(project.PathOf("node_modules/@types/pkg/index.d.ts"), loaded.SourceFiles);
+        Assert.Contains(
+            Compiler.CompileProject(loaded, emit: false).Diagnostics,
+            static diagnostic => diagnostic.Code == 18003);
+
+        using var control = TemporaryProject.Create(
+            ("tsconfig.json", """
+                {
+                  "compilerOptions": { "strict": true, "noEmit": true, "types": ["pkg"] },
+                  "include": ["main.ts"]
+                }
+                """),
+            ("main.ts", "const value: string = ONLY_TYPES;\n"),
+            ("node_modules/@types/pkg/package.json", """
+                { "name": "@types/pkg", "version": "1.0.0", "types": "index.d.ts" }
+                """),
+            ("node_modules/@types/pkg/index.d.ts", "declare const ONLY_TYPES: string;\n"));
+
+        var controlResult = Compiler.CompileProject(ProjectLoader.Load(control.Directory), emit: false);
+        Assert.DoesNotContain(controlResult.Diagnostics, static diagnostic => diagnostic.Code == 18003);
+        Assert.False(controlResult.HasErrors);
+    }
+
     private sealed class TemporaryProject : IDisposable
     {
         private TemporaryProject(string directory)

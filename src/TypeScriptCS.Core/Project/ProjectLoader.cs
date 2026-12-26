@@ -93,14 +93,13 @@ public static partial class ProjectLoader
             ? ResolveTypeDirectiveFiles(options, projectDirectory, configDiagnostics)
             : [];
 
-        var sourceFiles = literalFiles
+        var discoveredSourceFiles = literalFiles
             .Concat(wildcardFiles)
-            .Concat(typeDirectiveFiles)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Order(StringComparer.Ordinal)
             .ToArray();
 
-        if (sourceFiles.Length == 0 && !effective.HasFiles && !effective.HasReferences)
+        if (discoveredSourceFiles.Length == 0 && !effective.HasFiles && !effective.HasReferences)
         {
             // Provenance: pinned typescript-go internal/tsoptions/tsconfigparsing.go
             // shouldReportNoInputFiles/canJsonReportNoInputFiles.
@@ -128,6 +127,12 @@ public static partial class ProjectLoader
                     includeSpecs,
                     excludeSpecs)));
         }
+
+        var sourceFiles = discoveredSourceFiles
+            .Concat(typeDirectiveFiles)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
 
         return new CompilerProject
         {
