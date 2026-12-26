@@ -150,7 +150,6 @@ public sealed partial class Checker
         {
             var existing = GetFlowTypeForState(snapshot, symbol);
             var combined = CombineDestructuringTypes(existing, update.Type);
-            snapshot.Assigned[symbol] = true;
             if (FlowTypesMatch(combined, symbol.Type))
             {
                 snapshot.Narrowed.Remove(symbol);

@@ -484,6 +484,19 @@ public sealed class ForLoopFlowRegressionTests
               b.toFixed();
             }
             """));
+
+        var forAwait = CompileCheck("""
+            interface Rows extends AsyncIterable<[number?, number?]>, Iterable<[number?, number?]> {}
+            async function f(rows: Rows) {
+              let a: number | string;
+              let b: number | string;
+              for await ([a = 1, b = a] of rows) {
+                a.toFixed();
+                b.toFixed();
+              }
+            }
+            """);
+        Assert.Contains(forAwait, static item => item.Code == 2454);
     }
 
     private static (int Line, int Column, int Code, string Message)[] CompileCheck(string source) =>
