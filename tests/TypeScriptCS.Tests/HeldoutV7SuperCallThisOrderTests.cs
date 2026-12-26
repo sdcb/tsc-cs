@@ -108,4 +108,46 @@ public sealed class HeldoutV7SuperCallThisOrderTests
                 .Select(static diagnostic => diagnostic.Code).ToArray());
 
     }
+
+    [Fact]
+    public void ImplementsClausesAreTypeSideAndDoNotInjectThisBeforeSuper()
+    {
+        var implementsThis = TestCompiler.CompileDiagnosticsWithPositions("""
+            class B {}
+            interface I {}
+            class D extends B {
+              constructor() {
+                class C implements this.I {}
+                super();
+                void C;
+              }
+            }
+            """, target: "es2015");
+        Assert.DoesNotContain(implementsThis, static diagnostic => diagnostic.Code == 17009);
+
+        var implementsCall = TestCompiler.CompileDiagnosticsWithPositions("""
+            declare function foo(value: any): any;
+            class B {}
+            class D extends B {
+              constructor() {
+                class C implements foo(this) {}
+                super();
+                void C;
+              }
+            }
+            """, target: "es2015");
+        Assert.DoesNotContain(implementsCall, static diagnostic => diagnostic.Code == 17009);
+
+        var extendsThis = TestCompiler.CompileDiagnosticsWithPositions("""
+            class B {}
+            class D extends B {
+              constructor() {
+                class C extends this {}
+                super();
+                void C;
+              }
+            }
+            """, target: "es2015");
+        Assert.Contains(extendsThis, static diagnostic => diagnostic.Code == 17009);
+    }
 }

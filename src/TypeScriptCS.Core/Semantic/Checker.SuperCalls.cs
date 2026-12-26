@@ -219,6 +219,11 @@ public sealed partial class Checker
     {
         foreach (var heritageClause in heritageClauses)
         {
+            if (heritageClause.Token != SyntaxKind.ExtendsKeyword)
+            {
+                continue;
+            }
+
             foreach (var heritageType in heritageClause.Types)
             {
                 superCalled = AnalyzeSuperCallExpression(heritageType.Expression, superCalled);
