@@ -7361,14 +7361,27 @@ public sealed partial class Checker
                     AnalyzeForInOfStatement(
                         forInStatement.InitializerDeclaration,
                         forInStatement.InitializerExpression,
-                        forInStatement.Statement);
+                        forInStatement.Statement,
+                        ClassPropertyFlowState.Value(PrimitiveType.String));
                     break;
                 case ForOfStatementSyntax forOfStatement:
                     AnalyzeExpression(forOfStatement.Expression);
+                    var iteratedType = GetRepresentativeType(
+                        ClassifyAssignedExpression(forOfStatement.Expression));
+                    if (Checker.TryGetIterableElementType(iteratedType, out var iteratedElementType))
+                    {
+                        iteratedElementType = Checker.WidenType(iteratedElementType);
+                    }
+                    else
+                    {
+                        iteratedElementType = PrimitiveType.Any;
+                    }
+
                     AnalyzeForInOfStatement(
                         forOfStatement.InitializerDeclaration,
                         forOfStatement.InitializerExpression,
-                        forOfStatement.Statement);
+                        forOfStatement.Statement,
+                        ClassPropertyFlowState.Value(iteratedElementType));
                     break;
                 case SwitchStatementSyntax switchStatement:
                     AnalyzeSwitchStatement(switchStatement);
@@ -7633,7 +7646,8 @@ public sealed partial class Checker
         private void AnalyzeForInOfStatement(
             VariableDeclarationListSyntax? initializerDeclaration,
             ExpressionSyntax? initializerExpression,
-            StatementSyntax statement)
+            StatementSyntax statement,
+            ClassPropertyFlowState assignedState)
         {
             if (_current is null)
             {
@@ -7648,9 +7662,10 @@ public sealed partial class Checker
                     AnalyzeVariableDeclarationList(initializerDeclaration);
                 }
 
+                var entry = CloneState(_current);
                 if (initializerExpression is not null)
                 {
-                    AnalyzeExpression(initializerExpression);
+                    AnalyzeDestructuringAssignmentTarget(initializerExpression, assignedState);
                 }
 
                 if (_current is null)
@@ -7658,7 +7673,7 @@ public sealed partial class Checker
                     return;
                 }
 
-                var entry = CloneState(_current);
+                var loopEntry = CloneState(_current);
                 var breaks = new List<Dictionary<string, ClassPropertyFlowState>>();
                 var continues = new List<Dictionary<string, ClassPropertyFlowState>>();
                 _breakTargets.Push(breaks);
@@ -7666,7 +7681,7 @@ public sealed partial class Checker
                 Dictionary<string, ClassPropertyFlowState>? bodyEnd;
                 try
                 {
-                    SetCurrent(CloneState(entry));
+                    SetCurrent(CloneState(loopEntry));
                     AnalyzeStatement(statement);
                     bodyEnd = _current;
                 }
