@@ -437,9 +437,7 @@ public sealed partial class Checker
             _ = FlowEmptyObjectType.IndexSignatures;
             _ = FlowEmptyObjectType.CallSignatures;
             _ = FlowEmptyObjectType.ConstructSignatures;
-            _ = TypeRelations.IsAssignableTo(
-                FlowEmptyObjectType,
-                new ObjectType("__parallel_warmup_target__"));
+            TypeRelations.PrepareSharedObjectTypeForParallelRelation(FlowEmptyObjectType);
 
             // Primitive apparent types are shared ObjectTypes with lazy member caches. Warm
             // each member once while single-threaded so isolated modules only perform reads.
@@ -463,6 +461,7 @@ public sealed partial class Checker
                     _ = apparentType.IndexSignatures;
                     _ = apparentType.CallSignatures;
                     _ = apparentType.ConstructSignatures;
+                    TypeRelations.PrepareSharedObjectTypeForParallelRelation(apparentType);
                 }
             }
         }

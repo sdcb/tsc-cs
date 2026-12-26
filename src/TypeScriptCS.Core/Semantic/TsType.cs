@@ -7632,6 +7632,20 @@ public static class TypeRelations
         return bound;
     }
 
+    /// <summary>
+    /// Materializes an object type's relation-layer mutable caches while the caller holds the
+    /// serialized parallel-preparation lock. Parallel module checking must only read these
+    /// fields afterwards; warming a target with no matching properties does not populate them.
+    /// </summary>
+    internal static void PrepareSharedObjectTypeForParallelRelation(ObjectType owner)
+    {
+        var bind = CanBindReceiverThis(owner);
+        foreach (var property in owner.Properties)
+        {
+            _ = GetRelationPropertyType(owner, property, bind);
+        }
+    }
+
     private static ObjectType CreateFunctionLikeRelationView(FunctionType? function, ConstructorType? constructor)
     {
         var view = new ObjectType(
