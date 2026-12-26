@@ -759,7 +759,7 @@ public sealed class Parser
         ModifierParseResult parsedModifiers,
         in ParsedModifierList modifierNodes)
     {
-        if (parsedModifiers.Decorators.Count != 0 || modifierNodes.Count == 0)
+        if (modifierNodes.Count == 0)
         {
             return;
         }
@@ -1920,8 +1920,11 @@ public sealed class Parser
         var start = _current.Start;
         Expect(SyntaxKind.ClassKeyword, 1005, "'class' expected.");
         IdentifierNameSyntax? name = null;
-        if (!At(SyntaxKind.OpenBraceToken) && !At(SyntaxKind.ExtendsKeyword) && !At(SyntaxKind.ImplementsKeyword) && !At(SyntaxKind.LessThanToken))
+        if (IsIdentifierToken(_current.Kind) && !At(SyntaxKind.ImplementsKeyword))
         {
+            // Provenance: internal/parser/parser.go parseNameOfClassDeclarationOrExpression.
+            // A class expression name is optional; recovery tokens that cannot be a binding
+            // identifier fall through to the required '{' diagnostic instead of TS1003.
             name = ParseBindingIdentifier("class name", recordReservedAwait: true);
         }
 
@@ -2447,7 +2450,7 @@ public sealed class Parser
         bool isPrivateIdentifierMember,
         bool isAbstractClass)
     {
-        if (parsedModifiers.Decorators.Count != 0 || modifierNodes.Count == 0)
+        if (modifierNodes.Count == 0)
         {
             return false;
         }
