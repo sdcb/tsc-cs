@@ -55,7 +55,7 @@ it does **not** claim that all ~156,000 authored compiler lines were reviewed li
 | CLI C# (`src/TypeScriptCS.Cli`) | 1 | 1 | `Program.cs` 1–1043, `LargeStackExecution.cs` 1–34, csproj 1–28 fully read; findings pending verification | Full behavioral closure pending |
 | Correctness tools C# and PowerShell (`tools`, `eng`) | 28 | 28 | 20 files fully read: 15 Harness/held-out/eng files (7,916 lines) plus 5 Conformance core files (5,029 lines); other tool entry points targeted | New tool findings awaiting independent closure |
 | Functional units | 40 | 40 | All 40 exposed in the functional matrix; most received targeted audit/finding coverage | No unit claimed exhaustively certified at 100% |
-| Reviewed source lines (estimated) | ~156,000 frozen snapshot lines | 100% inventoried | Roughly 35–45% recorded across whole-file and targeted ranges; exact union not machine-instrumented | Roughly 55–65% of lines not yet fully line-reviewed, plus unclosed residuals |
+| Reviewed source lines (estimated) | ~156,000 frozen snapshot lines | 100% inventoried | Explicit current or identical-SHA whole-file reads total about 73,000 lines (~47%) before counting targeted ranges; practical recorded coverage is roughly 50–60%, but exact unique union is not machine-instrumented | At least about 40% of lines lack a full line-by-line review, plus unclosed residuals |
 | Ledger entries | 75 (13:25 closeout) | 75 | 18 fixed-pending-independent-verification, 2 rejected-resolved, 1 accepted-gap | 25 pending independent verification, 27 confirmed-should-fix, 1 confirmed-blocker, 1 active |
 
 The file rows below remain the frozen-snapshot registry and intentionally keep their initial
