@@ -555,7 +555,7 @@ public sealed partial class Checker
             TypeRelations.Materialize(propertyType) is PrimitiveType { IsNever: true };
     }
 
-    private void ValidateJumpStatement(StatementSyntax statement, IdentifierNameSyntax? label, bool isContinue)
+    private bool ValidateJumpStatement(StatementSyntax statement, IdentifierNameSyntax? label, bool isContinue)
     {
         _flow.JumpKind = isContinue ? FlowJumpKind.Continue : FlowJumpKind.Break;
         _flow.JumpLabel = label?.Value;
@@ -568,7 +568,7 @@ public sealed partial class Checker
             {
                 case JumpContextKind.FunctionBoundary:
                     Report(statement.Span, 1107, DiagnosticMessages.Format(1107));
-                    return;
+                    return false;
                 case JumpContextKind.Label when label is not null && context.Label == label.Value:
                     if (!_flow.IsUnreachable || _flow.PreserveLabelReferencesWhenUnreachable)
                     {
@@ -578,13 +578,14 @@ public sealed partial class Checker
                     if (isContinue && !context.LabelTargetsIteration)
                     {
                         Report(statement.Span, 1115, DiagnosticMessages.Format(1115));
+                        return false;
                     }
 
-                    return;
+                    return true;
                 case JumpContextKind.Switch when !isContinue && label is null:
-                    return;
+                    return true;
                 case JumpContextKind.Iteration when label is null:
-                    return;
+                    return true;
             }
         }
 
@@ -598,6 +599,8 @@ public sealed partial class Checker
             var code = isContinue ? 1104 : 1105;
             Report(statement.Span, code, DiagnosticMessages.Format(code));
         }
+
+        return false;
     }
 
     private static bool IsIterationStatement(StatementSyntax statement)

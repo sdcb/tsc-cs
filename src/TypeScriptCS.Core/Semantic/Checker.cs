@@ -4455,10 +4455,20 @@ public sealed partial class Checker
             case WithStatementSyntax withStatement:
                 return CheckWithStatement(withStatement);
             case BreakStatementSyntax breakStatement:
-                ValidateJumpStatement(breakStatement, breakStatement.Label, isContinue: false);
+                if (!ValidateJumpStatement(breakStatement, breakStatement.Label, isContinue: false))
+                {
+                    ClearJumpTarget(_flow);
+                    return FlowResult.FallThrough(_flow.Clone());
+                }
+
                 return new FlowResult { Breaks = { _flow.Clone() } };
             case ContinueStatementSyntax continueStatement:
-                ValidateJumpStatement(continueStatement, continueStatement.Label, isContinue: true);
+                if (!ValidateJumpStatement(continueStatement, continueStatement.Label, isContinue: true))
+                {
+                    ClearJumpTarget(_flow);
+                    return FlowResult.FallThrough(_flow.Clone());
+                }
+
                 return new FlowResult { Continues = { _flow.Clone() } };
             default:
                 return FlowResult.FallThrough(_flow.Clone());
