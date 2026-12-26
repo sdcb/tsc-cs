@@ -189,7 +189,7 @@ remain unavailable, not counted as passes.
   MBR-01 owner fix (cross-file export merge regressions). All remain next-wave work, not
   release claims. Ledger at this freeze has 95 entries; coverage remains partial.
 
-## 19:14 final source freeze, correctness gates and 3800X A/B
+## 19:14 interim source freeze, correctness gates and 3800X A/B (superseded by a7508c5)
 
 - Final frozen source: `HEAD == origin/main == bdae2db` (clean; 106 commits after `3a149fb`).
   Native AOT candidate: `artifacts/publish/wave1226-candidate-bdae2db/tscs.exe`,
@@ -229,4 +229,62 @@ remain unavailable, not counted as passes.
   43 confirmed-should-fix, 25 pending-independent-verification, 31 rejected-resolved, 1 active,
   1 accepted-gap). Coverage remains partial. **Recommendation: hold `0.4.0`**, with no tag,
   release, version bump, frozen-input, workflow, public-release-document or asset edits.
+
+## 20:00 checkpoint — final post-CR2-06 freeze (`a7508c5`)
+
+- **Source freeze:** `HEAD == origin/main == a7508c5` was clean at freeze time; **109 commits**
+  after `3a149fb`. `a7508c5` closes the CR2-1346-06 declaration-binding rest/trailing-comma
+  diagnostic and parser AST retention gap (4 files, +252/-48). Documentation-only follow-up
+  commits do not alter product source or the frozen AOT.
+- **Frozen AOT:** `artifacts/publish/wave1226-candidate-a7508c5/tscs.exe`, 16,638,976 B,
+  SHA-256 `9C771191DFE37E6338AB08090D725FD25D936755FC35C8BBF69CEADEC854943B`,
+  `Version 0.3.1`, payload digest
+  `73EDFB13531E5C3271960BDBA6B0493AAB8A86F2C5389A61D7C56B4131E28B03`. Oracle remains
+  `28FF1FEF62635E80A4F9FBDDFFDBE90904F703DB3447215F137BCDD9710936E5`; baseline A/B AOT
+  `8B87FEA3C37D6C1CB6E9559F0BDBCEEC8C0FA95A0077E73588677B0229FDDCF4`; harness
+  `AFE0987952A143FF8DC49B8FB8AD938E5AF7E053CC26E20729F4BA0AAD702160`.
+- **Correctness gates on the frozen AOT:** Release xUnit **2,902/2,902**; curated
+  **179 passed / 27 failed / 3 skipped**, gate **PASS**, 0 candidate regressions,
+  `check/mapped-type-any` PASS; held-out v1–v9 **574 passed / 39 failed / 127 skipped**
+  (v1–v8 484/38/113, v9 90/1/14), **0 candidate-vs-oracle mismatches**; robustness 16 seeds
+  **432/432 cases and 864/864 normal backend exits** (0 timeouts/abnormal exits); VSCode
+  subset **5/5 raw exact**; real projects `20261223` check **4/4 PASS** (raw exact 1/4,
+  remaining differences CRLF-only; LF-normalized 4/4 exact). Isolated `check/mapped-type-any`
+  and held-out v8 `privatenamestaticmethodasync-0044c8b6` spot replays both PASS.
+- **zod reliability:** main check **8.60 s / 590.54 MiB**, plus repeats **8.34 s** and
+  **8.96 s**; all exit 2, empty stderr, exactly two matched `TS2339` diagnostics, no `TS2322`.
+- **Final quiet 3800X bidirectional A/B:** detached runner completed in 38.86 s from 1% start
+  load, 7 warmups / 15 samples, all four output fingerprints and WorkMetrics identical in both
+  directions. Forward / reverse-folded candidate-vs-baseline ratios: `version 1.004× / 1.011×`,
+  `medium 1.013× / 0.990×`, `declarations 1.049× / 1.039×`, `huge-file 1.041× / 1.049×`.
+  Declarations and huge-file remain **~4–5% slower** than `74cf97b`; performance hold remains.
+- **Independent verification:** Russell gave technical **APPROVE** for the `a7508c5` frozen AOT
+  and evidence chain (10 conformance summaries, 949 configurations / 819 executed / 753 pass /
+  66 retained oracle-baseline failures / 130 skipped; 3,276/3,276 candidate-vs-oracle checks;
+  506 output objects, 4,882 backend files, 12,000 robustness input hashes, VSCode 5/5 and
+  real-project 4/4 all cross-checked). Boyle II gave a scoped **APPROVE** for CR2-06 after
+  rebuilding `a7508c5` and parent in detached worktrees: 188 fixtures / 935 calls (0 overlap,
+  0 timeout, 0 hash drift), b01–b11 16/16 exact, 107 noemit improvements and 0 regressions;
+  existing JS trailing-comma emit / parser-recovery / declaration-emit residuals remain open
+  and do not block this scoped verdict. Planck's broadened-scope verifier returned **REJECT**
+  on 236 fixtures / 554 frozen-tool calls + 82 Node checks (165/236 diagnostics exact; 24/41
+  emit exact; 71 diagnostic and 17 emit differences, including 15 rest-parameter outer-comma
+  TS1013 misses, recovery TS1180/1181 vs TS1003 cascades, and array elision false TS2451), so
+  full binding/rest/recovery/emit parity is **not** claimed; a parent-diff triage verifier is
+  running to separate pre-existing residuals from any a7508c5 regression. Parfit independently confirmed the two automatic
+  `types` exports defects plus the adjacent explicit-`null` sentinel defect. Laplace's PRS-03
+  constructor-recovery prototype remains unmerged in its detached worktree (targeted matrix
+  12/13, 33/33 boundaries, fork xUnit 2901) and is retained for the next wave.
+- **Audit/ledger at checkpoint:** Socrates completed the `Checker.Classes.cs:1000-8500` pass
+  (9 executable candidates) and Arendt independently confirmed all 9 on frozen `a7508c5`
+  (27 fixtures / 54 serial calls, 0 overlap/timeout/hash drift; final severity 7 High/2 Medium
+  after downgrading MID-1346-09 to Medium to avoid double-counting MID-1346-01); Mencius
+  completed `Checker.Helpers.cs` (7 executable candidates, 4 High/3 Medium), and Halley
+  independently confirmed all 7 (54 fixtures / 60 inputs / 218 calls, 0 overlap/timeout/hash
+  drift). Dalton completed full `DeferredTypes.cs` (1–4024) and `TypeMapper.cs` (1–770) audit with 5 executable High candidates pending Pasteur's independent replay. Ledger: **132 entries** — 2 `confirmed-blocker`, 67
+  `confirmed-should-fix`, 25 `pending-independent-verification`, 31 `rejected-resolved`,
+  1 `active`, 1 `accepted-gap`.
+  Coverage remains **partial**; no complete line-by-line claim is made. **Recommendation:
+  hold `0.4.0`**, with no release, tag, version bump, frozen-input, workflow, public-release
+  document or asset change.
 
