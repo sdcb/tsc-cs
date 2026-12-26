@@ -967,6 +967,13 @@ function Invoke-WorkloadBenchmark {
     $safeId = ($Entry.id -replace '[^A-Za-z0-9_.-]', '_')
     $workloadRoot = Join-Path $WorkRoot ("workload-" + $safeId)
     New-Item -ItemType Directory -Force -Path $workloadRoot | Out-Null
+    $executionSourcePath = $SourceInfo.sourcePath
+    $snapshotInputInfo = $null
+    if ($SourceInfo.fixtureAvailable) {
+        $snapshotPath = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot 'input-snapshot') -AllowedRoot $AllowedRoot -FixtureSource $SourceInfo.sourcePath
+        $executionSourcePath = $snapshotPath
+        $snapshotInputInfo = Get-FixtureInfo $snapshotPath
+    }
     $failures = New-Object System.Collections.Generic.List[object]
     $roundLogs = New-Object System.Collections.Generic.List[object]
     $referenceObject = $null
@@ -979,7 +986,7 @@ function Invoke-WorkloadBenchmark {
             throw "Workload '$($Entry.id)': reference combo tscs/default is not supported."
         }
 
-        $referenceDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot 'reference\tscs-default') -AllowedRoot $AllowedRoot -FixtureSource $SourceInfo.sourcePath
+        $referenceDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot 'reference\tscs-default') -AllowedRoot $AllowedRoot -FixtureSource $executionSourcePath
         $referenceRun = Invoke-ToolRun -ExePath $referenceCombo.exePath -WorkloadArguments @($Entry.arguments) -ModeArguments @($referenceCombo.modeArgs) -WorkDir $referenceDir -TimeoutSeconds $TimeoutSeconds -CollectMetrics $false
         $referenceGate = Test-OutputGate -WorkloadKind $Entry.kind -ExpectedExitCode $Entry.expectedExitCode -ObservationOutput $referenceRun.output -ReferenceOutput $null
         $referenceRuns = 1
@@ -1004,7 +1011,7 @@ function Invoke-WorkloadBenchmark {
     $activeComboByKey = @{}
     foreach ($combo in $ActiveCombos) {
         $comboDirName = ($combo.key -replace '/', '-')
-        $comboDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot ("runs\" + $comboDirName)) -AllowedRoot $AllowedRoot -FixtureSource $SourceInfo.sourcePath
+        $comboDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot ("runs\" + $comboDirName)) -AllowedRoot $AllowedRoot -FixtureSource $executionSourcePath
         $comboWorkDirs[$combo.key] = $comboDir
         $activeComboByKey[$combo.key] = $combo
     }
@@ -1032,7 +1039,7 @@ function Invoke-WorkloadBenchmark {
             $noiseEnabled = $false
         }
         else {
-            $noiseDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot 'noise-control\tsgo-default') -AllowedRoot $AllowedRoot -FixtureSource $SourceInfo.sourcePath
+            $noiseDir = Initialize-WorkDirectory -WorkDir (Join-Path $workloadRoot 'noise-control\tsgo-default') -AllowedRoot $AllowedRoot -FixtureSource $executionSourcePath
             for ($pairIndex = 0; $pairIndex -lt $NoiseControlPairs; $pairIndex++) {
                 $quiet = Wait-QuietWindow
                 $runA = Invoke-ToolRun -ExePath $noiseCombo.exePath -WorkloadArguments @($Entry.arguments) -ModeArguments @($noiseCombo.modeArgs) -WorkDir $noiseDir -TimeoutSeconds $TimeoutSeconds -CollectMetrics $true
@@ -1233,8 +1240,16 @@ function Invoke-WorkloadBenchmark {
     $resultArray = $results.ToArray()
     $supportedResultProblems = @($resultArray | Where-Object { $_.status -eq 'gate-failed' -or $_.status -eq 'error' }).Count
     $referencePassed = if ($Entry.kind -eq 'version') { $true } else { $null -ne $referenceOutput }
+    $inputInfo = $snapshotInputInfo
+    $sourceUnchangedDuringRun = $true
+    if ($SourceInfo.fixtureAvailable) {
+        $sourceAfterRun = Get-FixtureInfo $SourceInfo.sourcePath
+        $sourceUnchangedDuringRun = $inputInfo.treeDigest -eq $sourceAfterRun.treeDigest
+        if (-not $sourceUnchangedDuringRun) {
+            $failures.Add([ordered]@{ workload = $Entry.id; tool = $null; mode = $null; phase = 'provenance'; round = $null; sampleIndex = $null; failure = 'source fixture tree changed during run; measured inputs were the immutable snapshot' })
+        }
+    }
     $workloadPassed = ($failures.Count -eq 0) -and $referencePassed -and ($supportedResultProblems -eq 0)
-    $inputInfo = if ($SourceInfo.fixtureAvailable) { Get-FixtureInfo $SourceInfo.sourcePath } else { $null }
     $noiseControl = [ordered]@{
         enabled = $noiseEnabled
         reason = if (-not $noiseEnabled -and $Entry.kind -eq 'version') { 'version workload' } elseif (-not $noiseEnabled -and $NoiseControlPairs -eq 0) { 'disabled by -NoiseControlPairs 0' } elseif (-not $noiseEnabled) { 'reference or tsgo/default unavailable' } else { $null }
@@ -1249,6 +1264,7 @@ function Invoke-WorkloadBenchmark {
         arguments = @($Entry.arguments)
         expectedExitCode = $Entry.expectedExitCode
         input = $inputInfo
+        inputSourceUnchangedDuringRun = $sourceUnchangedDuringRun
         reference = $referenceObject
         noiseControl = $noiseControl
         rounds = $roundLogs.ToArray()
