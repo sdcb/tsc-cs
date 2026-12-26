@@ -1,4 +1,5 @@
 using TypeScriptCS.Compilation;
+using TypeScriptCS.Diagnostics;
 using TypeScriptCS.Project;
 
 namespace TypeScriptCS.Tests;
@@ -158,6 +159,158 @@ public sealed class CompilationTests
 
         Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 2318);
         Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 2578);
+    }
+
+    [Fact]
+    public void BundlerOutDirWithJsonAndTsAcrossDirectoriesDoesNotReportTs5011()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "include": ["src/**/*.ts", "data/*.json"]
+            }
+            """,
+            ("src/a.ts", "export const x = 1;\n"),
+            ("data/d.json", "{ \"x\": 1 }\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        Assert.False(result.HasErrors);
+        Assert.Contains(Path.Combine(project.Directory, "out", "src", "a.js"), result.EmittedFiles);
+        Assert.Contains(Path.Combine(project.Directory, "out", "data", "d.json"), result.EmittedFiles);
+    }
+
+    [Fact]
+    public void JsonOnlyBundlerProjectWithoutRootDirReportsTs5011()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "include": ["data/*.json"]
+            }
+            """,
+            ("data/d.json", "{ \"x\": 1 }\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 5011);
+        Assert.Contains("'./data'", diagnostic.Message, StringComparison.Ordinal);
+        Assert.Contains(Path.Combine(project.Directory, "out", "data", "d.json"), result.EmittedFiles);
+    }
+
+    [Fact]
+    public void Ts5011PrefixesDotDirectoriesAsExplicitRelativePaths()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "out",
+                "skipLibCheck": true
+              },
+              "include": [".src/**/*.ts"]
+            }
+            """,
+            (".src/a.ts", "export const x = 1;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory));
+
+        var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Code == 5011);
+        Assert.Contains("'./.src'", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NodeModulesSiblingFileWinsOverPackageDirectory()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": true
+              },
+              "files": ["main.ts"]
+            }
+            """,
+            ("main.ts", "import { X } from \"pkg\";\nconst n: number = X;\n"),
+            ("node_modules/pkg.ts", "export const X = 1;\n"),
+            ("node_modules/pkg/index.d.ts", "export declare const X: string;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
+    [Fact]
+    public void AutoTypesPackageDirectoryFallsBackToIndexDeclaration()
+    {
+        using var project = TemporaryProject.Create(
+            """
+            {
+              "compilerOptions": {
+                "target": "es2022",
+                "types": ["pkg"],
+                "strict": true,
+                "noEmit": true,
+                "skipLibCheck": true
+              },
+              "files": ["main.ts"]
+            }
+            """,
+            ("main.ts", "const value: number = FROM_PKG;\n"),
+            ("node_modules/@types/pkg/package.json", "{\"name\":\"@types/pkg\",\"types\":\"./types\"}\n"),
+            ("node_modules/@types/pkg/types/index.d.ts", "declare const FROM_PKG: number;\n"));
+
+        var result = Compiler.CompileProject(ProjectLoader.Load(project.Directory), emit: false);
+
+        Assert.False(result.HasErrors);
+        Assert.Empty(result.Diagnostics);
+    }
+
+    [Fact]
+    public void RootFileDiagnosticsWithoutConfigPathSuppressSemanticChecking()
+    {
+        using var project = TemporaryProject.Create(
+            "{}",
+            ("bad.ts", "export const bad: number = \"bad\";\n"));
+        var compilerProject = new CompilerProject
+        {
+            ConfigPath = string.Empty,
+            Directory = project.Directory,
+            SourceFiles = [Path.Combine(project.Directory, "bad.ts")],
+            Options = new CompilerOptions { NoEmit = true },
+            ConfigDiagnostics =
+            [
+                new Diagnostic(string.Empty, default, DiagnosticSeverity.Error, 6053, "File 'missing.ts' not found."),
+            ],
+        };
+
+        var result = Compiler.CompileProject(compilerProject, emit: false);
+
+        Assert.Contains(result.Diagnostics, static diagnostic => diagnostic.Code == 6053);
+        Assert.DoesNotContain(result.Diagnostics, static diagnostic => diagnostic.Code == 2322);
     }
 
     private sealed class TemporaryProject : IDisposable

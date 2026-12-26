@@ -784,7 +784,15 @@ public static partial class ProjectLoader
                 }
             }
 
-            return ResolveDeclarationFile(candidate);
+            var directDeclaration = ResolveDeclarationFile(candidate);
+            if (directDeclaration is not null)
+            {
+                return directDeclaration;
+            }
+
+            return Directory.Exists(candidate)
+                ? ResolveDeclarationFile(Path.Combine(candidate, "index"))
+                : null;
         }
 
         var declaration = ResolveDeclarationFile(candidate);
@@ -1345,8 +1353,7 @@ public static partial class ProjectLoader
     private static string NormalizeIncludePattern(string pattern, string projectDirectory)
     {
         var normalized = ReplaceConfigDirTemplate(pattern, projectDirectory)
-            .Replace('\\', '/')
-            .Trim();
+            .Replace('\\', '/');
         while (normalized.StartsWith("./", StringComparison.Ordinal))
         {
             normalized = normalized[2..];
@@ -1466,7 +1473,11 @@ public static partial class ProjectLoader
         for (var i = 0; i < pattern.Length; i++)
         {
             var current = pattern[i];
-            if (current == '*' && i + 1 < pattern.Length && pattern[i + 1] == '*')
+            var isSegmentStart = i == 0 || pattern[i - 1] == '/';
+            var hasDoubleStar = current == '*' && i + 1 < pattern.Length && pattern[i + 1] == '*';
+            var isWholeSegment = isSegmentStart && hasDoubleStar &&
+                                 (i + 2 == pattern.Length || (i + 2 < pattern.Length && pattern[i + 2] == '/'));
+            if (hasDoubleStar && isWholeSegment)
             {
                 i++;
                 if (i + 1 < pattern.Length && pattern[i + 1] == '/')

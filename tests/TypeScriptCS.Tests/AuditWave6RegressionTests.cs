@@ -357,6 +357,7 @@ public sealed class AuditWave6RegressionTests
                 "module": "esnext",
                 "moduleResolution": "bundler",
                 "target": "es2022",
+                "rootDir": ".",
                 "outDir": "out"
               },
               "include": ["data/*.json"]

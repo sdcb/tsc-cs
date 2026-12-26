@@ -163,6 +163,59 @@ public sealed class ProjectConfigValidationTests
     }
 
     [Fact]
+    public void InheritedEmptyFilesDoesNotReport18002WhenChildOverridesDiscovery()
+    {
+        using var withFiles = TemporaryProject.Create(
+            """{"extends":"./base.json","compilerOptions":{"noEmit":true},"files":["ok.ts"]}""",
+            ("base.json", """{"files":[]}"""),
+            ("ok.ts", "export const ok = 1;\n"));
+        var filesProject = ProjectLoader.Load(withFiles.Directory);
+        Assert.DoesNotContain(filesProject.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18002);
+        Assert.Contains(Path.Combine(withFiles.Directory, "ok.ts"), filesProject.SourceFiles);
+
+        using var withInclude = TemporaryProject.Create(
+            """{"extends":"./base.json","compilerOptions":{"noEmit":true},"include":["src/**/*.ts"]}""",
+            ("base.json", """{"files":[]}"""),
+            ("src/ok.ts", "export const ok = 1;\n"));
+        var includeProject = ProjectLoader.Load(withInclude.Directory);
+        Assert.DoesNotContain(includeProject.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18002);
+        Assert.Contains(Path.Combine(withInclude.Directory, "src", "ok.ts"), includeProject.SourceFiles);
+    }
+
+    [Fact]
+    public void EmbeddedDoubleStarStaysWithinPathSegment()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"noEmit":true},"include":["src/**.ts","src/a**b.ts"]}""",
+            ("src/ok.ts", "export const ok = 1;\n"),
+            ("src/axb.ts", "export const axb = 2;\n"),
+            ("src/sub/b.ts", "const bad: number = \"bad\";\n"),
+            ("src/a/x/b.ts", "const bad: number = \"bad\";\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+        var result = Compiler.CompileProject(loaded, emit: false);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(2, loaded.SourceFiles.Count);
+        Assert.DoesNotContain(loaded.SourceFiles, static path => path.Replace('\\', '/').Contains("/sub/", StringComparison.Ordinal));
+        Assert.DoesNotContain(loaded.SourceFiles, static path => path.Replace('\\', '/').Contains("/a/x/", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void IncludePatternsPreserveLeadingAndTrailingWhitespace()
+    {
+        using var project = TemporaryProject.Create(
+            """{"compilerOptions":{"noEmit":true},"include":[" src/**/*.ts "]}""",
+            ("src/bad.ts", "const bad: number = \"bad\";\n"));
+
+        var loaded = ProjectLoader.Load(project.Directory);
+
+        Assert.Empty(loaded.SourceFiles);
+        var diagnostic = Assert.Single(loaded.ConfigDiagnostics, static diagnostic => diagnostic.Code == 18003);
+        Assert.Contains(" src/**/*.ts ", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NoInputsDiagnosticIncludesDefaultOutDirExclusion()
     {
         using var project = TemporaryProject.Create(

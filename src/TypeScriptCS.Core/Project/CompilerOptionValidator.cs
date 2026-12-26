@@ -60,8 +60,7 @@ public static class CompilerOptionValidator
                 .Where(static file =>
                     !file.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase) &&
                     !file.EndsWith(".d.mts", StringComparison.OrdinalIgnoreCase) &&
-                    !file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase) &&
-                    !file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    !file.EndsWith(".d.cts", StringComparison.OrdinalIgnoreCase))
                 .Select(Path.GetDirectoryName)
                 .Where(static directory => !string.IsNullOrEmpty(directory))
                 .Select(static directory => Path.GetFullPath(directory!))
@@ -86,7 +85,8 @@ public static class CompilerOptionValidator
                         : "declarationDir";
                     var relativeDirectory = Path.GetRelativePath(configDirectory, commonDirectory)
                         .Replace('\\', '/');
-                    if (!relativeDirectory.StartsWith(".", StringComparison.Ordinal))
+                    if (!relativeDirectory.StartsWith("./", StringComparison.Ordinal) &&
+                        !relativeDirectory.StartsWith("../", StringComparison.Ordinal))
                     {
                         relativeDirectory = "./" + relativeDirectory;
                     }

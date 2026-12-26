@@ -936,9 +936,13 @@ public sealed class ModuleResolver
                 return ResolveResult.Continue;
             }
 
-            if (!rootInfo.Exists && !Directory.Exists(packageDirectory))
+            if (!_esmMode)
             {
-                return LoadModuleFromFile(candidate, _esmMode);
+                var fromFile = LoadModuleFromFile(candidate, esmMode: false);
+                if (!fromFile.ContinueSearching)
+                {
+                    return fromFile;
+                }
             }
 
             var directoryResult = LoadNodeModuleFromDirectory(packageDirectory, rootInfo.Exists ? rootInfo : null, _esmMode);

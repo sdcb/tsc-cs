@@ -128,7 +128,8 @@ public static partial class ProjectLoader
 
             var diagnostics = new List<Diagnostic>();
             CompilerOptionSchema.ValidateConfig(root, sourceBytes, fullPath, diagnostics);
-            if (root.TryGetProperty("files", out var filesElement) &&
+            if (resolutionStack.Count == 0 &&
+                root.TryGetProperty("files", out var filesElement) &&
                 filesElement.ValueKind == JsonValueKind.Array &&
                 filesElement.GetArrayLength() == 0 &&
                 !(root.TryGetProperty("extends", out var extendsElement) &&

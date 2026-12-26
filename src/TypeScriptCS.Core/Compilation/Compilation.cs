@@ -124,8 +124,11 @@ public sealed partial class Compiler
         var phaseStarted = totalStarted;
         var options = project.Options;
         var projectDiagnostics = CompilerOptionValidator.Validate(project);
-        var hasConfigFileProgramErrors = !string.IsNullOrEmpty(project.ConfigPath) &&
-            project.ConfigDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        var hasConfigFileProgramErrors = !string.IsNullOrEmpty(project.ConfigPath)
+            ? project.ConfigDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
+            : project.ConfigDiagnostics.Any(static diagnostic =>
+                diagnostic.Severity == DiagnosticSeverity.Error &&
+                diagnostic.Code is 6053 or 6054 or 6231 or 6504);
         var hasOptionErrors =
             projectDiagnostics.Any(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error) ||
             hasConfigFileProgramErrors ||
